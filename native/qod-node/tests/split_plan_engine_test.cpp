@@ -197,6 +197,23 @@ void ExpectWalk(duckdb::ClientContext &context, const std::string &sql, std::vec
 	}
 }
 
+//! The refusal a planning call of `sql` answers.
+std::string RefusalOf(duckdb::Connection &con, const std::string &sql) {
+	auto plan = PlanOf(con, "u-alice", sql, sql);
+	if (plan.kind != qod::JsonValue::Kind::OBJECT) {
+		return "<no analysis>";
+	}
+	return plan.Get("refusal", qod::JsonValue::Kind::STRING).string;
+}
+
+void ExpectRefusal(duckdb::Connection &con, const std::string &sql, const std::string &refusal) {
+	auto got = RefusalOf(con, sql);
+	if (got != refusal) {
+		std::cerr << "FAIL: " << sql << ": refusal \"" << got << "\", expected \"" << refusal << "\"" << std::endl;
+		failures++;
+	}
+}
+
 } // namespace
 
 int main() {
@@ -209,6 +226,11 @@ int main() {
 	                      "range * 0.5 AS v FROM range(100)",
 	            "", "table t");
 	ExpectQuery(internal, "CREATE TABLE secret AS SELECT 1 AS x", "", "table secret");
+	ExpectQuery(internal, "CREATE TABLE u AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS w FROM range(50)", "",
+	            "table u");
+	ExpectQuery(internal, "CREATE VIEW vw AS SELECT * FROM t", "", "view vw");
+	ExpectQuery(internal, "ATTACH ':memory:' AS other", "", "attach other");
+	ExpectQuery(internal, "CREATE TABLE other.main.o AS SELECT range::INTEGER AS k FROM range(5)", "", "table o");
 
 	duckdb::Connection alice(db);
 	TagAsQuackSession(alice);
@@ -251,6 +273,48 @@ int main() {
 	auto root_plan = PlanOf(root, "u-root", "SELECT x FROM secret", "a superuser's planning call", true);
 	Expect(root_plan.kind == qod::JsonValue::Kind::OBJECT, "a superuser's analysis");
 	Expect(decide_calls == before, "a superuser's planning call asks no decision");
+
+	// ---- the shapes a split cannot reproduce, refused in the analysis
+	ExpectRefusal(alice, "INSERT INTO u VALUES (1, 1)", "not_a_lone_select");
+	ExpectRefusal(alice, "SELECT k FROM t UNION SELECT k FROM u", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT * FROM t USING SAMPLE 10", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT sum(v) FROM (SELECT * FROM t LIMIT 5)", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT * FROM t POSITIONAL JOIN u", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT * FROM range(3)", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT (SELECT max(w) FROM u), sum(v) FROM t", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT * FROM vw", "table_in_view");
+	ExpectRefusal(alice, "SELECT * FROM t JOIN other.main.o USING (k)", "multi_catalog");
+	ExpectRefusal(alice, "SELECT k, sum(v) FROM t GROUP BY ROLLUP (k)", "grouping_sets");
+	ExpectRefusal(alice, "SELECT k, sum(v) FROM t GROUP BY CUBE (k, d)", "grouping_sets");
+	ExpectRefusal(alice, "SELECT random() AS r FROM t", "inconsistent_function");
+	ExpectRefusal(alice, "SELECT now() AS n, k FROM t", "inconsistent_function");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE k NOT IN (SELECT k FROM t)", "null_aware_in");
+	ExpectRefusal(alice, "SELECT k IN (SELECT k FROM t) AS f FROM u", "null_aware_in");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE k NOT IN (SELECT k FROM t WHERE t.v > u.w)", "null_aware_in");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE NOT (k = ANY (SELECT k FROM t))", "null_aware_in");
+	ExpectRefusal(alice, "SELECT row_number() OVER (ORDER BY d) AS n FROM t", "distributed_sort");
+	ExpectRefusal(alice, "SELECT * FROM t ORDER BY d", "distributed_sort");
+	ExpectRefusal(alice, "SELECT median(v) AS m FROM t", "not_combinable");
+	ExpectRefusal(alice, "SELECT sum(DISTINCT v) AS s FROM t", "not_combinable");
+	// ... and the nearest shapes that qualify
+	ExpectRefusal(alice, "SELECT k, sum(v) FROM t WHERE d >= DATE '2020-01-01' GROUP BY k", "");
+	ExpectRefusal(alice, "SELECT k, sum(v) FROM t GROUP BY k ORDER BY k", "");
+	ExpectRefusal(alice, "SELECT * FROM t ORDER BY d LIMIT 10", "");
+	ExpectRefusal(alice, "SELECT count(DISTINCT k) AS n FROM t", "");
+	ExpectRefusal(alice, "SELECT k, count(DISTINCT w) FROM u GROUP BY k", "");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE k IN (SELECT k FROM t)", "");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE k IN (SELECT k FROM t WHERE t.v > u.w)", "");
+	// An uncorrelated EXISTS binds as a LIMIT 1 and a count under the top: refused, which is safe.
+	ExpectRefusal(alice, "SELECT * FROM u WHERE EXISTS (SELECT 1 FROM t)", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE w > 2 AND k IN (SELECT k FROM t)", "");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.k = u.k)", "");
+	ExpectRefusal(alice, "SELECT * FROM u WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = u.k)", "");
+	ExpectRefusal(alice, "SELECT k, sum(v) OVER (PARTITION BY k) AS s FROM t", "");
+	ExpectRefusal(alice, "WITH c AS (SELECT * FROM t WHERE k > 3) SELECT sum(v) FROM c", "");
+	ExpectRefusal(alice, "WITH c AS (SELECT * FROM t) SELECT * FROM c ORDER BY k LIMIT 3", "");
+	ExpectRefusal(alice, "WITH c AS (SELECT * FROM t) SELECT * FROM c a JOIN c b ON a.k = b.k", "table_repeated");
+	ExpectRefusal(alice, "SELECT u.w, sum(t.v) FROM t JOIN u ON t.k = u.k GROUP BY u.w", "");
+	ExpectRefusal(alice, "SELECT * FROM t LEFT JOIN u ON t.k = u.k", "");
 
 	// ---- the walk over the parse tree the planning call and the writer share
 	auto &ctx = *internal.context;
