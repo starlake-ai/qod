@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Under a column or a row policy, MCP shows a member the author and message of their own commits only**
+  (#314). In `table_history` and `list_snapshots`, a member holding either policy now gets
+  `author` and `commitMessage` as null on every commit but their own, one stamped exactly
+  `tenant:<tenant id>/user:<user name>` (case included); a commit with no author counts as not
+  their own. The snapshot id, date and kind of change stay. `list_snapshots` still nulls the
+  message of their own commit when the snapshot also touched a table they cannot read or has a
+  change that names no table. `list_snapshots` also leaves out of `tags`, for such a member, every
+  tag whose `createdBy` is set and is not exactly their user name: only a branch merge sets it, and
+  the tag's `merge-<branch>-<id>` name with its creator would give back the message and author. The
+  snapshot stays listed. Tags with no `createdBy`, such as those created by hand, stay, name
+  included. Members holding no policy, admins and superusers see what they saw, and counts and
+  table filtering are unchanged. The REST catalog endpoints and the `iceberg` arguments are
+  unchanged.
+
 ## 0.16.0
 
 ### Upgrading
