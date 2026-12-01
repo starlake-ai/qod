@@ -474,7 +474,13 @@ not CREATE or DROP a SECRET (any storage, `connection` included), SET or RESET a
 `external_file_cache_*` setting nor any of `kReservedSettings` in `screen_rules.cpp` (secret
 defaults, certificate verification, proxies, `extra_http_headers`, the HTTP client and connection
 caching, credential refresh, `gcs_user_project`, etag checks, the caches), nor ATTACH (an attached
-database keeps the keys it was opened with and serves every connection).
+database keeps the keys it was opened with and serves every connection). For every principal, a remote
+path (`az`, `azure`, `abfs`, `abfss`, `s3`, `s3a`, `s3n`, `r2`, `gs`, `gcs`, `http`, `https`) holding a
+`.` or `..` segment is refused whatever reads it, a catalog's file list included: `remote_path_guard.cpp`
+registers, right after the database opens, a file system DuckDB's virtual file system picks first for
+such a path (`IsManuallySet`), whose every operation refuses it; secret scopes are string prefixes and a
+store may resolve the segment after a secret was chosen. Disabling it by name (`disabled_filesystems`)
+makes DuckDB refuse the path instead.
 
 `allow_community_extensions`, `allow_unsigned_extensions` and `autoinstall_known_extensions` are
 false on every node unless the operator sets `quack-on-demand.nodeExtensions.{allowCommunity,

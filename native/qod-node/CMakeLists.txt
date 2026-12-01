@@ -195,6 +195,7 @@ set(QOD_NODE_CORE_SOURCES
   src/column_policies.cpp
   src/policy_client.cpp
   src/protected_scan.cpp
+  src/remote_path_guard.cpp
   src/options.cpp
   src/screen_rules.cpp
   src/secrets.cpp
@@ -323,6 +324,8 @@ if(QOD_NODE_TESTS)
   qod_node_test(http_post_test)
   target_link_libraries(http_post_test PRIVATE qod_node_test_http)
   add_test(NAME http_post COMMAND http_post_test)
+  qod_node_test(remote_path_guard_test)
+  add_test(NAME remote_path_guard COMMAND remote_path_guard_test)
   qod_node_test(decide_client_test)
   target_link_libraries(decide_client_test PRIVATE qod_node_test_http)
   add_test(NAME decide_client COMMAND decide_client_test)

@@ -21,6 +21,7 @@
 #include "lifetime.hpp"
 #include "linked_function_classes.hpp"
 #include "node_config.hpp"
+#include "remote_path_guard.hpp"
 #include "node_hooks.hpp"
 #include "options.hpp"
 #include "secrets.hpp"
@@ -129,6 +130,9 @@ int Serve(const NodeOptions &options) {
 	ApplyOptimizerPolicy(config);
 	RegisterS3EnvironmentGuard(config);
 	duckdb::DuckDB db(nullptr, &config);
+	// Before any SQL: a "." or ".." segment in a remote path is refused whatever reads it, a catalog's
+	// file list included.
+	RegisterRemotePathGuard(*db.instance);
 	LoadExtraExtensions(db);
 	// Linked extensions classified their functions while loading; nothing else may from here on.
 	FreezeLinkedFunctionClasses();

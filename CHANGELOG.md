@@ -10,8 +10,8 @@
   change it to connect there. The Quack front door accepts no token, so it refuses such a
   credential.
 
-- **Restart every node after upgrading.** The nested-schema refusals below apply only to a node
-  started by this release.
+- **Restart every node after upgrading.** The nested-schema refusals and the remote path rule below
+  apply only to a node started by this release.
 
 ### Added
 
@@ -45,6 +45,13 @@
   statement sent through QoD creates a nested schema; one can still exist in a catalog that another
   DuckDB client writes to, or that a superuser's init SQL changed, and only such a client can remove
   it.
+
+- **qod-node refuses a remote path that holds a `.` or `..` segment.** A node now refuses, for every
+  principal, any read, write, listing or glob of an `az://`, `azure://`, `abfs://`, `abfss://`,
+  `s3://`, `s3a://`, `s3n://`, `r2://`, `gs://`, `gcs://`, `http://` or `https://` URL whose path
+  holds such a segment (`/` and `\` both separate segments; `%2e` reads as `.`), whether a statement
+  names it or a catalog lists it: `QoD: a remote path may not hold a '.' or '..' segment`. Write
+  such paths without those segments.
 
 ## 0.15.3
 
