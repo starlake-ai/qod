@@ -185,8 +185,10 @@ every statement on a quack connection without one. A refused handle drops the co
 (retryable). The health probe's canary runs a handle-less `SELECT 1`: a node that answers it is
 unhealthy and never routed to. A node started before session handles does not know `qod_session` and
 is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 9 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 11), and such a node
-refuses every handle of another version, the probe's included (and a protocol 11 node refuses theirs).
+`v` is 10 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 12), and such a node
+refuses every handle of another version, the probe's included (and a protocol 12 node refuses theirs).
+The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, `"plan"` for the
+planning call of a distributed query, which qod-node answers with its analysis instead of running it.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
@@ -224,7 +226,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 11).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 12).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs

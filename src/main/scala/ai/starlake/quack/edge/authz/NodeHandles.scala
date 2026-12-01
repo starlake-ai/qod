@@ -14,6 +14,17 @@ import javax.crypto.spec.SecretKeySpec
   */
 final case class MintedHandle(text: String, nonce: String, expiresAt: Long)
 
+/** What the manager sends a handle for (node protocol 12), as the handle's `task` carries it: an
+  * ordinary statement, or the planning call of a distributed query, which qod-node answers with its
+  * analysis of the statement instead of running it (native/qod-node/src/split_plan.hpp).
+  */
+enum NodeTask(val wire: String):
+  case Statement extends NodeTask("")
+  case Plan      extends NodeTask("plan")
+
+object NodeTask:
+  def fromWire(wire: String): Option[NodeTask] = NodeTask.values.find(_.wire == wire)
+
 /** A handle this manager minted, as [[NodeHandles.verify]] reads it back for a node's call. */
 final case class VerifiedHandle(
     node: String,
@@ -28,7 +39,8 @@ final case class VerifiedHandle(
     readOnly: List[String],
     rowPolicies: List[NodeRowPolicy] = Nil,
     columnPolicies: List[NodeColumnPolicy] = Nil,
-    policyBundle: String = ""
+    policyBundle: String = "",
+    task: NodeTask = NodeTask.Statement
 )
 
 /** Session handles: who a statement on a node runs for, vouched for by the manager (design:
@@ -37,7 +49,7 @@ final case class VerifiedHandle(
   * The manager sends one as [[prelude]], its own PREPARE right before every statement on a node
   * connection; qod-node verifies it and installs the principal on that connection. A handle is
   * `<base64url(payload)>.<hex HMAC-SHA256(node key, payload bytes)>`, the payload a JSON object
-  * (`v`, `node`, `replica`, `principal`, `pool`, `policyVersion`, `ctx`, `creds`, `path`,
+  * (`v`, `node`, `replica`, `principal`, `pool`, `policyVersion`, `ctx`, `creds`, `path`, `task`,
   * `readOnly`, `rowPolicies`, `policyBundle`, `columnPolicies`, `nonce`, `exp`): the MAC covers the
   * bytes as sent, so the two sides never have to agree on a canonical form.
   * native/qod-node/src/handle.cpp reads it; a nonce makes it single-use and `exp` bounds it to
@@ -60,11 +72,14 @@ object NodeHandles:
     * table's grant could cover it: review M1). Version 4 is protocol 6's, without native RLS.
     * Version 7 requires signed row-policy snapshots; version 8 also requires native CLS. Version 9
     * is node protocol 11's: an older node neither refuses DuckLake's `filename` (a data file's URL,
-    * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists. This
-    * keeps an older node unhealthy and never routed to on every backend (Kubernetes pods and fleet
-    * servers are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+    * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
+    * Version 10 is node protocol 12's: a required `task` ([[NodeTask]]), so an older node, which
+    * would run a planning call as an ordinary statement (the whole query, on the coordinator), never
+    * serves. This keeps an older node unhealthy and never routed to on every backend (Kubernetes
+    * pods and fleet servers are not checked by
+    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 9
+  val Version: Int = 10
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024
@@ -179,7 +194,8 @@ object NodeHandles:
       rowPolicies: List[NodeRowPolicy] = Nil,
       columnPolicies: List[NodeColumnPolicy] = Nil,
       preparedPolicies: Option[NodePolicySnapshot] = None,
-      policyBundle: String = ""
+      policyBundle: String = "",
+      task: NodeTask = NodeTask.Statement
   ): MintedHandle =
     require(principal.id.nonEmpty, "no principal is bound to this statement")
     require(policyVersion >= 0L, "a policy version is never negative")
@@ -219,6 +235,7 @@ object NodeHandles:
         "ctx"            -> Json.fromString(ctx),
         "creds"          -> Json.fromString(creds),
         "path"           -> Json.fromString(path),
+        "task"           -> Json.fromString(task.wire),
         "readOnly"       -> Json.arr(readOnly.toList.sorted.map(Json.fromString)*),
         "rowPolicies"    -> policies.rowJson,
         "columnPolicies" -> policies.columnJson,
@@ -341,6 +358,8 @@ object NodeHandles:
               _ <- Either.cond(ContextDigestPattern.matches(ctx), (), "malformed handle payload")
               creds    <- field[String](c, "creds")
               _        <- Either.cond(CredsPattern.matches(creds), (), "malformed handle payload")
+              taskWire <- field[String](c, "task")
+              task     <- NodeTask.fromWire(taskWire).toRight("malformed handle payload")
               readOnly <- field[List[String]](c, "readOnly")
               _        <- Either.cond(wellFormedReadOnly(readOnly), (), "malformed handle payload")
               bundle   <- field[String](c, "policyBundle")
@@ -380,7 +399,8 @@ object NodeHandles:
               readOnly,
               rows,
               columns,
-              bundle
+              bundle,
+              task
             )
         }
 

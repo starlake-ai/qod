@@ -68,6 +68,9 @@ struct Installed {
 	std::vector<std::string> read_only;
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
+	//! The handle's task (node protocol 12): "plan" answers the next statement's analysis instead of
+	//! running it (split_plan.hpp); "" runs it.
+	std::string task;
 };
 
 //! What one verdict admitted: the plan it was taken for and the session it holds for.

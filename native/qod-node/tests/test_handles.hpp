@@ -34,6 +34,8 @@ struct MintSpec {
 	std::string creds;
 	//! The session default path the manager expects (CONTRACT Addendum 4 item 22); empty: none.
 	std::string path;
+	//! The handle's task (node protocol 12): "" an ordinary statement, "plan" the planning call.
+	std::string task;
 	//! The pool's read-only catalogs (decision 24), sorted as the manager writes them; empty: none.
 	std::vector<std::string> read_only;
 	std::vector<qod::RowPolicy> row_policies;
@@ -66,13 +68,13 @@ inline std::string MintWith(const MintSpec &spec) {
 		    {"schema", qod::JsonString(p.schema)}, {"table", qod::JsonString(p.table)},
 		    {"column", qod::JsonString(p.column)}, {"action", qod::JsonString(p.action)}, {"sql", qod::JsonString(p.sql)}}));
 	}
-	auto payload = std::string("{\"v\":9,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
+	auto payload = std::string("{\"v\":10,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
 				   "\",\"principal\":{\"id\":\"" + spec.principal_id + "\",\"name\":\"" + spec.principal_id +
 				   "\",\"tenant\":" + (spec.superuser ? "null" : "\"acme\"") +
 				   ",\"superuser\":" + (spec.superuser ? "true" : "false") +
 				   ",\"system\":" + (spec.system ? "true" : "false") + "}," +
 				   "\"pool\":\"acme/acme_db/bi\",\"policyVersion\":" + std::to_string(spec.policy_version) +
-				   ",\"ctx\":\"" + spec.ctx + "\",\"creds\":\"" + spec.creds + "\",\"path\":\"" + spec.path +
+				   ",\"ctx\":\"" + spec.ctx + "\",\"creds\":\"" + spec.creds + "\",\"path\":\"" + spec.path + "\",\"task\":\"" + spec.task +
 				   "\",\"readOnly\":" + ReadOnlyJson(spec.read_only) +
 				   ",\"rowPolicies\":" + qod::CanonicalJson(qod::JsonArray(policies)) + ",\"columnPolicies\":" + qod::CanonicalJson(qod::JsonArray(columns)) + ",\"policyBundle\":\"" +
 				   spec.policy_bundle + "\",\"nonce\":\"" + nonce + "\",\"exp\":" + std::to_string(spec.exp) + "}";

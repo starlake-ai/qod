@@ -10,6 +10,7 @@
 #include "locations.hpp"
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
+#include "split_plan.hpp"
 
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -31,7 +32,9 @@
 #include "duckdb/planner/expression/bound_subquery_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/planner_extension.hpp"
@@ -117,7 +120,8 @@ public:
 		                      handle.path,
 		                      handle.read_only,
 		                      handle.row_policies,
-		                      handle.column_policies};
+		                      handle.column_policies,
+		                      handle.task};
 		installed_ = true;
 		authz_ = &authz;
 	}
@@ -273,16 +277,30 @@ public:
 		return true;
 	}
 
+	//! The plan a planning call answers with (AnswerInstead): pre_optimize leaves it alone, since it
+	//! reads nothing and the statement it replaced was already decided.
+	void RecordAnswer(const LogicalOperator *answer) {
+		std::lock_guard<std::mutex> guard(lock_);
+		answer_ = answer;
+	}
+
+	bool IsAnswer(const LogicalOperator *plan) {
+		std::lock_guard<std::mutex> guard(lock_);
+		return plan && plan == answer_;
+	}
+
 	void QueryBegin(ClientContext &context) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = true;
 		pending_.reset();
+		answer_ = nullptr;
 	}
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = false;
 		pending_.reset();
+		answer_ = nullptr;
 	}
 
 	//! A statement that failed to bind, for a principal that is neither superuser nor system: the
@@ -371,6 +389,8 @@ private:
 	//! The node's checks (its clock), set at the first install; outlives the connection.
 	NodeAuthz *authz_ = nullptr;
 	bool query_active_ = false;
+	//! The current statement's planning-call answer, if it is one (RecordAnswer).
+	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
 	std::map<const PreparedStatementData *, Stored> prepared_;
 	//! The digest the user credential secrets were last made from, their prints (UserSecretPrints)
@@ -979,6 +999,25 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 	session->Admit(Decide(gate, installed, described), plan);
 }
 
+//! Replaces `statement` with one row holding `answer` under the column kSplitPlanColumn: what a planning
+//! call answers instead of running the statement (split_plan.hpp).
+void AnswerInstead(PlannerExtensionInput &input, BoundStatement &statement, const std::string &answer,
+                   SessionState &session) {
+	auto &context = input.context;
+	vector<LogicalType> types {LogicalType::VARCHAR};
+	auto collection = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
+	DataChunk chunk;
+	chunk.Initialize(Allocator::Get(context), types);
+	chunk.SetValue(0, 0, Value(answer));
+	chunk.SetCardinality(1);
+	collection->Append(chunk);
+	auto get = make_uniq<LogicalColumnDataGet>(input.binder.GenerateTableIndex(), types, std::move(collection));
+	session.RecordAnswer(get.get());
+	statement.plan = std::move(get);
+	statement.types = types;
+	statement.names = {Identifier(kSplitPlanColumn)};
+}
+
 void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &context = input.context;
 	if (!IsQuackSession(context)) {
@@ -993,7 +1032,21 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		return;
 	}
 	Installed installed;
-	if (SessionSnapshot(context, gate.authz->Now(), installed) && !IsPrelude(*statement.plan)) {
+	auto current = SessionSnapshot(context, gate.authz->Now(), installed);
+	// A planning call (the handle's task, node protocol 12): its analysis is taken from the caller's own
+	// plan, before the node's policy boundaries go in, and answered only once the statement below is
+	// decided like any other, so nothing leaves the node for a statement the caller may not run.
+	auto plan_task = current && installed.task == "plan" && !IsPrelude(*statement.plan);
+	std::string answer;
+	if (plan_task) {
+		auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
+		auto text = session ? session->StatementText(context) : std::nullopt;
+		if (!text) {
+			throw PermissionException("QoD: a planning call needs its statement's text");
+		}
+		answer = AnalyzeSplit(context, *statement.plan, statement.types, statement.names, *text, installed);
+	}
+	if (current && !IsPrelude(*statement.plan)) {
 		auto privileged = installed.principal.superuser || installed.principal.system;
 		// Placement errors happen before Enforce's description/verification boundary. Count
 		// them here, and leave later refusals to Enforce so every refusal increments once.
@@ -1028,6 +1081,9 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (!ReadsLocations(context, *gate.authz)) {
 		HideScanLocations(*statement.plan);
 	}
+	if (plan_task) {
+		AnswerInstead(input, statement, answer, *context.registered_state->Get<SessionState>(SessionState::kKey));
+	}
 }
 
 //! Extensions loaded after qod-node may register a post_bind of their own that changes the plan
@@ -1035,6 +1091,10 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 	if (!plan || !IsQuackSession(context)) {
+		return;
+	}
+	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
+	if (session && session->IsAnswer(plan.get())) {
 		return;
 	}
 	Enforce(context, *static_cast<GateOptimizerInfo &>(*input.info).gate, *plan);

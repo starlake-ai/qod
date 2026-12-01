@@ -57,6 +57,10 @@ struct Handle {
 	//! target of the USE prelude the router sends before the pool's statements, empty when it sends
 	//! none. Required, as a string, since node protocol 3 (CONTRACT Addendum 4 item 22).
 	std::string path;
+	//! What the manager sends this handle for (node protocol 12): "" for an ordinary statement, "plan"
+	//! for the planning call of a distributed query, which the node answers with its analysis instead
+	//! of running it (split_plan.hpp). Required; any other value refuses the handle.
+	std::string task;
 	//! The pool's read-only federated catalogs (decision 24): lowercased aliases of 1 to 128 characters
 	//! of [a-z0-9_], sorted ascending, none repeated, empty for none. Every principal's write, DDL,
 	//! ATTACH and DETACH into one is refused, the system's included. Required since node protocol 5.
@@ -82,7 +86,9 @@ struct Handle {
 //! Version 7 requires signed row-policy snapshots; version 8 adds native column policies. Version 9 is
 //! protocol 11's: a node that reads version 8 neither refuses DuckLake's `filename` (each data file's
 //! URL, the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
-constexpr int64_t kHandleVersion = 9;
+//! Version 10 is protocol 12's: a required `task`, so a node that would run a planning call as an
+//! ordinary statement (the whole query, on the coordinator) never serves.
+constexpr int64_t kHandleVersion = 10;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it
