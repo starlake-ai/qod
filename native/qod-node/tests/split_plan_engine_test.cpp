@@ -430,6 +430,11 @@ int main() {
 	denied.column_policies.push_back(qod::ColumnPolicy {"cp-1", "memory", "main", "t", "v", "deny", ""});
 	ExpectMember(TableFacts(alice, denied, "SELECT k, count(*) FROM t GROUP BY k", 0), "masked", {R"("v")"},
 	             "a column the caller's policy covers");
+	MintSpec masked_v = plain;
+	masked_v.column_policies.push_back(qod::ColumnPolicy {"cp-2", "memory", "main", "t", "v", "mask", "CAST(0 AS DECIMAL(21, 1))"});
+	ExpectMember(TableFacts(alice, masked_v, "SELECT count(*) FROM t WHERE v > 3 AND k < 50", 0), "filters",
+	             {R"({"column":"k","op":"<","type":"INTEGER","value":"50"})"},
+	             "a filter on a masked column is not reported: it compares masked values, files hold raw ones");
 
 	// ---- the plan's shape: joins, aggregate and groups, windows, ORDER BY, LIMIT
 	auto q1 = "SELECT k, d, sum(v), avg(v), count(*) FROM t WHERE d <= DATE '2021-09-02' GROUP BY k, d ORDER BY k, d";

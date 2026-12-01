@@ -960,13 +960,6 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 			auto &candidates = scans_of[&table];
 			auto index = taken[&table]++;
 			LogicalGet *get = index < candidates.size() ? candidates[index] : nullptr;
-			if (get) {
-				ref_of[get] = static_cast<int64_t>(i);
-				for (auto &filter : scans[get].filters) {
-					facts_of.filters.push_back(SplitFilter {filter.origin.column, filter.op, std::move(filter.constants)});
-				}
-				facts_of.keys.assign(scans[get].keys.begin(), scans[get].keys.end());
-			}
 			std::set<std::string> masked;
 			for (auto &policy : installed.column_policies) {
 				if (ColumnPolicyMatches(policy, facts_of.catalog, facts_of.schema, facts_of.table)) {
@@ -974,6 +967,27 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 				}
 			}
 			facts_of.masked.assign(masked.begin(), masked.end());
+			auto is_masked = [&](const std::string &column) {
+				for (auto &name : masked) {
+					if (StringUtil::CIEquals(name, column)) {
+						return true;
+					}
+				}
+				return false;
+			};
+			if (get) {
+				ref_of[get] = static_cast<int64_t>(i);
+				// A filter on a masked column compares the caller's constant with the masked value, while
+				// the manager prunes files by the raw column's statistics: it is never reported, else a file
+				// holding rows that match could be skipped.
+				for (auto &filter : scans[get].filters) {
+					if (!is_masked(filter.origin.column)) {
+						facts_of.filters.push_back(
+						    SplitFilter {filter.origin.column, filter.op, std::move(filter.constants)});
+					}
+				}
+				facts_of.keys.assign(scans[get].keys.begin(), scans[get].keys.end());
+			}
 			analysis->tables.push_back(std::move(facts_of));
 		}
 		ShapeCollector shape(bindings, ref_of);
