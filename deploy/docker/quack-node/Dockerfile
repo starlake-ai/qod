@@ -83,13 +83,27 @@ install -m 0755 "/tmp/qod-node-binaries/$PLATFORM/qod-node" /opt/qod-node/bin/qo
 /opt/qod-node/bin/qod-node --build-info
 /opt/qod-node/bin/qod-node --build-info | grep -q "qod-node-build-info:protocol=${QOD_NODE_PROTOCOL};duckdb=v${DUCKDB_VERSION};" \
   || { echo "the vendored qod-node is not node protocol ${QOD_NODE_PROTOCOL}: run scripts/release/refresh-qod-node-binaries.sh" >&2; exit 1; }
-# Pre-install the runtime extensions so the pod needs no outbound internet on first ATTACH.
+# Pre-install every extension a node's init SQL INSTALLs, since the pod's root filesystem is
+# read-only and may have no outbound network: ducklake, postgres, quack, httpfs and aws; avro, which
+# the spawn script INSTALLs at every node start; azure for an Azure data path; iceberg (with avro)
+# for an iceberg_rest source and mysql for a mysql source. One statement per line: the CLI skips the
+# rest of a line after a failing statement. The check below fails the build on a missing one.
 mkdir -p /opt/duckdb-extensions
-HOME=/opt/duckdb-extensions duckdb -c "INSTALL ducklake; INSTALL postgres; INSTALL quack; INSTALL httpfs; INSTALL aws;"
-# azure on its own: an Azure data path loads it at node start, where the root filesystem is read-only.
-HOME=/opt/duckdb-extensions duckdb -c "INSTALL azure;"
-HOME=/opt/duckdb-extensions duckdb -noheader -list -c "SELECT extension_name FROM duckdb_extensions() WHERE installed AND extension_name = 'azure'" | grep -qx azure \
-  || { echo "extension azure is not installed" >&2; exit 1; }
+HOME=/opt/duckdb-extensions duckdb <<'SQL'
+INSTALL ducklake;
+INSTALL postgres;
+INSTALL quack;
+INSTALL httpfs;
+INSTALL aws;
+INSTALL avro;
+INSTALL azure;
+INSTALL iceberg;
+INSTALL mysql;
+SQL
+installed="$(HOME=/opt/duckdb-extensions duckdb -noheader -list -c "SELECT extension_name FROM duckdb_extensions() WHERE installed AND install_mode <> 'STATICALLY_LINKED' ORDER BY 1")"
+for e in avro aws azure ducklake httpfs iceberg mysql_scanner postgres_scanner quack; do
+  echo "$installed" | grep -qx "$e" || { echo "extension $e is not installed" >&2; exit 1; }
+done
 chmod -R a+rX /opt/duckdb-extensions
 EOF
 

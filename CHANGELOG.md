@@ -55,6 +55,12 @@
 
 ### Fixed
 
+- **Iceberg and MySQL sources work on the Kubernetes node image and the one image.** Neither image
+  pre-installed `iceberg` or `mysql`, nor the node image `avro`, so a node downloaded them at start,
+  which fails on a read-only root filesystem (every Kubernetes node pod has one) or with no outbound
+  network: every such node logged a failed `INSTALL avro`, and an `iceberg_rest` or `mysql` source
+  did not attach. Both images now pre-install all three, and the build fails when one is missing.
+
 - **A Kubernetes node pod deleted on its own comes back.** A `kubectl delete pod`, an eviction or a
   node drain leaves the pod's Service, and the respawn rewrote that Service with an update the
   chart's Role does not grant (it grants `patch`), so every respawn failed and rolled its new pod
