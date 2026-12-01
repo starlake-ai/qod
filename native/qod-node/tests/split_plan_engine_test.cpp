@@ -229,6 +229,27 @@ qod::JsonValue TableFacts(duckdb::Connection &con, MintSpec spec, const std::str
 	return qod::JsonValue();
 }
 
+//! `member` of the analysis of `sql`, as canonical JSON, under a planning handle `spec`.
+void ExpectShape(duckdb::Connection &con, MintSpec spec, const std::string &sql, const std::string &member,
+                 const std::string &expected) {
+	spec.task = "plan";
+	spec.exp = now_ms + 60000;
+	ExpectQuery(con, Prelude(MintWith(spec)), "", sql + ": the prelude");
+	auto answer = Run(con, sql);
+	if (!answer.error.empty() || answer.first_row.size() != 1) {
+		std::cerr << "FAIL: " << sql << ": " << answer.error << std::endl;
+		failures++;
+		return;
+	}
+	auto plan = qod::ParseJson(answer.first_row[0]);
+	auto found = plan.object.find(member);
+	auto got = found == plan.object.end() ? std::string("<absent>") : qod::CanonicalJson(found->second);
+	if (got != expected) {
+		std::cerr << "FAIL: " << sql << ": " << member << " is " << got << ", expected " << expected << std::endl;
+		failures++;
+	}
+}
+
 //! Each element of `array`, as canonical JSON.
 std::vector<std::string> Canonical(const qod::JsonValue &table, const std::string &member) {
 	std::vector<std::string> out;
@@ -410,6 +431,40 @@ int main() {
 	ExpectMember(TableFacts(alice, denied, "SELECT k, count(*) FROM t GROUP BY k", 0), "masked", {R"("v")"},
 	             "a column the caller's policy covers");
 
+	// ---- the plan's shape: joins, aggregate and groups, windows, ORDER BY, LIMIT
+	auto q1 = "SELECT k, d, sum(v), avg(v), count(*) FROM t WHERE d <= DATE '2021-09-02' GROUP BY k, d ORDER BY k, d";
+	ExpectShape(alice, plain, q1, "aggregate", R"("decomposable")");
+	ExpectShape(alice, plain, q1, "groups", R"([{"column":"k","ref":0},{"column":"d","ref":0}])");
+	ExpectShape(alice, plain, q1, "orderBy", "true");
+	ExpectShape(alice, plain, q1, "limit", "false");
+	ExpectShape(alice, plain, q1, "joins", "[]");
+	ExpectShape(alice, plain, q1, "windows", R"("none")");
+	auto key = R"({"left":[0,"k"],"right":[1,"k"],"type":"INTEGER"})";
+	ExpectShape(alice, plain, "SELECT * FROM t WHERE k IN (SELECT k FROM u)", "joins",
+	            std::string(R"([{"keys":[)") + key + R"(],"left":[0],"right":[1],"type":"mark"}])");
+	ExpectShape(alice, plain, "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k)", "joins",
+	            std::string(R"([{"keys":[)") + key + R"(],"left":[0],"right":[1],"type":"mark"}])");
+	ExpectShape(alice, plain, "SELECT * FROM t LEFT JOIN u ON t.k = u.k", "joins",
+	            std::string(R"([{"keys":[)") + key + R"(],"left":[0],"right":[1],"type":"left"}])");
+	// The binder turns a RIGHT JOIN into a LEFT JOIN with its sides swapped: the refs say which is which.
+	ExpectShape(alice, plain, "SELECT * FROM u RIGHT JOIN t ON t.k = u.k", "joins",
+	            R"([{"keys":[{"left":[1,"k"],"right":[0,"k"],"type":"INTEGER"}],"left":[1],"right":[0],"type":"left"}])");
+	ExpectShape(alice, plain, "SELECT * FROM t, u", "joins", R"([{"keys":[],"left":[0],"right":[1],"type":"cross"}])");
+	auto window = "SELECT k, sum(v) OVER (PARTITION BY k) FROM t";
+	ExpectShape(alice, plain, window, "windows", R"("partitioned")");
+	ExpectShape(alice, plain, window, "windowPartitions", R"([[{"column":"k","ref":0}]])");
+	ExpectMember(TableFacts(alice, plain, window, 0), "keys", {R"("k")"}, "a window's partition is a key");
+	auto topk = "SELECT * FROM t ORDER BY d LIMIT 10";
+	ExpectShape(alice, plain, topk, "orderBy", "true");
+	ExpectShape(alice, plain, topk, "limit", "true");
+	ExpectShape(alice, plain, topk, "aggregate", R"("none")");
+	ExpectShape(alice, plain, "SELECT count(DISTINCT k) FROM t", "aggregate", R"("other")");
+	ExpectShape(alice, plain, "SELECT count(DISTINCT k) FROM t", "countDistinct", "true");
+	ExpectShape(alice, plain, "SELECT date_trunc('month', d), count(*) FROM t GROUP BY 1", "groups",
+	            R"([{"column":"","ref":-1}])");
+	ExpectShape(alice, plain, "SELECT k, string_agg(d::VARCHAR, ',') FROM t GROUP BY k", "aggregate", R"("other")");
+	ExpectShape(alice, plain, "SELECT * FROM vw", "joins", "<absent>");
+
 	// QOD_SPLIT_PRINT=1 prints these analyses, to read them while writing the cases below.
 	if (std::getenv("QOD_SPLIT_PRINT")) {
 		for (auto sql : {"SELECT sum(v * k) AS revenue FROM t WHERE d >= DATE '2020-01-01' AND d < DATE '2020-03-01' "
@@ -417,7 +472,12 @@ int main() {
 		                 "SELECT u.w, sum(t.v) FROM t JOIN u ON t.k = u.k WHERE u.w IN (1, 2) GROUP BY u.w",
 		                 "SELECT * FROM t a JOIN t b ON a.k = b.k WHERE a.k > 5",
 		                 "WITH c AS (SELECT * FROM t WHERE k > 3) SELECT d, sum(v) FROM c GROUP BY d",
-		                 "SELECT * FROM (SELECT k, sum(v) OVER (PARTITION BY k) AS s, d FROM t) WHERE d > DATE '2020-02-01'"}) {
+		                 "SELECT * FROM (SELECT k, sum(v) OVER (PARTITION BY k) AS s, d FROM t) WHERE d > DATE '2020-02-01'",
+		                 "SELECT k, d, sum(v), avg(v), count(*) FROM t WHERE d <= DATE '2021-09-02' GROUP BY k, d ORDER BY k, d",
+		                 "SELECT * FROM t WHERE k IN (SELECT k FROM u)", "SELECT * FROM t LEFT JOIN u ON t.k = u.k",
+		                 "SELECT k, sum(v) OVER (PARTITION BY k) FROM t", "SELECT * FROM t ORDER BY d LIMIT 10",
+		                 "SELECT count(DISTINCT k) FROM t", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k)",
+		                 "SELECT date_trunc('month', d), count(*) FROM t GROUP BY 1"}) {
 			ExpectQuery(alice, Prelude(HandleFor("u-alice", "plan")), "", "print");
 			auto answer = Run(alice, sql);
 			std::cout << sql << "\n  " << (answer.error.empty() ? answer.first_row[0] : answer.error) << std::endl;

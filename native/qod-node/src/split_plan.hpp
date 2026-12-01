@@ -14,7 +14,9 @@
 #include "duckdb.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "json.hpp"
 
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -59,6 +61,9 @@ struct SplitAnalysis {
 	std::vector<std::pair<std::string, std::string>> schema;
 	//! One per reference, in walk order; empty when refused.
 	std::vector<SplitTable> tables;
+	//! The joins, the aggregate and its groups, the windows, ORDER BY and LIMIT: facts about the plan's
+	//! shape that hold no value of the statement's, rendered as they are; empty when refused.
+	std::map<std::string, JsonValue> shape;
 };
 
 //! The analysis of `plan` (the caller's statement as DuckDB bound it, before the node applies the

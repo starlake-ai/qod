@@ -58,6 +58,9 @@ struct PlanFacts {
 	bool unpartitioned_window = false;
 	//! An ORDER BY on the top chain with no LIMIT above it.
 	bool order_without_limit = false;
+	//! An ORDER BY, a LIMIT on the top chain.
+	bool order_by = false;
+	bool limit = false;
 	//! The one aggregate's group count, and whether each of its aggregates decomposes.
 	idx_t groups = 0;
 	bool all_decomposable = true;
@@ -119,8 +122,12 @@ public:
 		case LogicalOperatorType::LOGICAL_ORDER_BY:
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			Expressions(op);
-			if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY && !limit_above) {
-				order_on_top_ = true;
+			if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+				facts_.order_by = true;
+				order_on_top_ = order_on_top_ || !limit_above;
+			}
+			if (op.type == LogicalOperatorType::LOGICAL_LIMIT) {
+				facts_.limit = true;
 			}
 			if (op.children.size() != 1) {
 				facts_.unsupported = true;
@@ -568,6 +575,18 @@ void CollectScanFacts(const Bindings &bindings, LogicalOperator &op, std::map<Lo
 				out[origin.get].keys.insert(origin.column);
 			}
 		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+				continue;
+			}
+			for (auto &key : expr->Cast<BoundWindowExpression>().Partitions()) {
+				auto origin = bindings.Resolve(*key);
+				if (origin.get) {
+					out[origin.get].keys.insert(origin.column);
+				}
+			}
+		}
 	} else if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		for (auto &condition : op.Cast<LogicalComparisonJoin>().conditions) {
 			if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
@@ -631,6 +650,201 @@ optional_ptr<TableCatalogEntry> ResolveRef(ClientContext &context, const AstRef 
 	}
 	return &entry->Cast<TableCatalogEntry>();
 }
+
+std::string JoinTypeText(JoinType type) {
+	switch (type) {
+	case JoinType::LEFT:
+		return "left";
+	case JoinType::RIGHT:
+		return "right";
+	case JoinType::INNER:
+		return "inner";
+	case JoinType::OUTER:
+		return "full";
+	case JoinType::SEMI:
+		return "semi";
+	case JoinType::ANTI:
+		return "anti";
+	case JoinType::MARK:
+		return "mark";
+	case JoinType::SINGLE:
+		return "single";
+	case JoinType::RIGHT_SEMI:
+		return "right_semi";
+	case JoinType::RIGHT_ANTI:
+		return "right_anti";
+	default:
+		return "other";
+	}
+}
+
+//! The plan's shape: its joins, its aggregate's groups, its windows' partitions (Task 6 of plan D).
+class ShapeCollector {
+public:
+	ShapeCollector(const Bindings &bindings, const std::map<LogicalGet *, int64_t> &ref_of)
+	    : bindings_(bindings), ref_of_(ref_of) {
+	}
+
+	void Walk(LogicalOperator &op) {
+		for (auto &child : op.children) {
+			Walk(*child);
+		}
+		switch (op.type) {
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_ANY_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			Join(op);
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+			for (auto &group : op.Cast<LogicalAggregate>().groups) {
+				groups.push_back(ColumnJson(bindings_.Resolve(*group)));
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_WINDOW:
+			for (auto &expr : op.expressions) {
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+					continue;
+				}
+				std::vector<JsonValue> partition;
+				for (auto &key : expr->Cast<BoundWindowExpression>().Partitions()) {
+					partition.push_back(ColumnJson(bindings_.Resolve(*key)));
+				}
+				windows.push_back(JsonArray(std::move(partition)));
+			}
+			break;
+		default:
+			break;
+		}
+	}
+
+	std::vector<JsonValue> joins;
+	std::vector<JsonValue> groups;
+	std::vector<JsonValue> windows;
+
+private:
+	//! {"ref": r, "column": c} for a column of a reference's scan, {"ref": -1, "column": ""} otherwise.
+	JsonValue ColumnJson(const ColumnOrigin &origin) const {
+		auto found = origin.get ? ref_of_.find(origin.get) : ref_of_.end();
+		if (found == ref_of_.end()) {
+			return JsonObject({{"ref", JsonInt(-1)}, {"column", JsonString("")}});
+		}
+		return JsonObject({{"ref", JsonInt(found->second)}, {"column", JsonString(origin.column)}});
+	}
+
+	void RefsUnder(LogicalOperator &op, std::set<int64_t> &out) const {
+		if (op.type == LogicalOperatorType::LOGICAL_GET) {
+			auto found = ref_of_.find(&op.Cast<LogicalGet>());
+			if (found != ref_of_.end()) {
+				out.insert(found->second);
+			}
+		} else if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+			auto body = bindings_.Body(op.Cast<LogicalCTERef>().cte_index.index);
+			if (body) {
+				RefsUnder(*body, out);
+			}
+		}
+		for (auto &child : op.children) {
+			RefsUnder(*child, out);
+		}
+	}
+
+	//! `a = b` between a column of a reference on the left and one on the right, oriented left to right.
+	void Key(const duckdb::Expression &a, const duckdb::Expression &b, const std::set<int64_t> &left,
+	         const std::set<int64_t> &right, std::vector<JsonValue> &keys) const {
+		auto first = bindings_.Resolve(a);
+		auto second = bindings_.Resolve(b);
+		auto first_ref = first.get && ref_of_.count(first.get) ? ref_of_.at(first.get) : -1;
+		auto second_ref = second.get && ref_of_.count(second.get) ? ref_of_.at(second.get) : -1;
+		if (first_ref < 0 || second_ref < 0) {
+			return;
+		}
+		auto type = a.GetReturnType().ToString();
+		if (left.count(first_ref) && right.count(second_ref)) {
+			keys.push_back(JsonObject({{"left", JsonArray({JsonInt(first_ref), JsonString(first.column)})},
+			                           {"right", JsonArray({JsonInt(second_ref), JsonString(second.column)})},
+			                           {"type", JsonString(type)}}));
+		} else if (left.count(second_ref) && right.count(first_ref)) {
+			keys.push_back(JsonObject({{"left", JsonArray({JsonInt(second_ref), JsonString(second.column)})},
+			                           {"right", JsonArray({JsonInt(first_ref), JsonString(first.column)})},
+			                           {"type", JsonString(type)}}));
+		}
+	}
+
+	//! The equality conjuncts of `expr` between the two sides.
+	void Equalities(const duckdb::Expression &expr, const std::set<int64_t> &left, const std::set<int64_t> &right,
+	                std::vector<JsonValue> &keys) const {
+		if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+				Equalities(*child, left, right, keys);
+			}
+			return;
+		}
+		if (expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
+		    expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		    BoundComparisonExpression::IsComparison(expr)) {
+			auto &comparison = expr.Cast<BoundFunctionExpression>();
+			Key(BoundComparisonExpression::Left(comparison), BoundComparisonExpression::Right(comparison), left, right,
+			    keys);
+		}
+	}
+
+	//! A correlated subquery's correlation: the equality conjuncts of the filters under its right side.
+	void CorrelatedEqualities(LogicalOperator &op, const std::set<int64_t> &left, const std::set<int64_t> &right,
+	                          std::vector<JsonValue> &keys) const {
+		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+			for (auto &expr : op.expressions) {
+				Equalities(*expr, left, right, keys);
+			}
+		}
+		for (auto &child : op.children) {
+			CorrelatedEqualities(*child, left, right, keys);
+		}
+	}
+
+	void Join(LogicalOperator &op) {
+		if (op.children.size() != 2) {
+			return;
+		}
+		std::set<int64_t> left, right;
+		RefsUnder(*op.children[0], left);
+		RefsUnder(*op.children[1], right);
+		std::vector<JsonValue> keys;
+		std::string type = "cross";
+		if (op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+			type = JoinTypeText(op.Cast<LogicalJoin>().join_type);
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		    op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+			for (auto &condition : op.Cast<LogicalComparisonJoin>().conditions) {
+				if (condition.IsComparison() && condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+					Key(condition.GetLHS(), condition.GetRHS(), left, right, keys);
+				}
+			}
+		} else if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+			auto &dependent = op.Cast<LogicalDependentJoin>();
+			if (dependent.condition) {
+				Equalities(*dependent.condition, left, right, keys);
+			}
+			CorrelatedEqualities(*op.children[1], left, right, keys);
+		}
+		std::vector<JsonValue> left_refs, right_refs;
+		for (auto ref : left) {
+			left_refs.push_back(JsonInt(ref));
+		}
+		for (auto ref : right) {
+			right_refs.push_back(JsonInt(ref));
+		}
+		joins.push_back(JsonObject({{"type", JsonString(type)},
+		                            {"left", JsonArray(std::move(left_refs))},
+		                            {"right", JsonArray(std::move(right_refs))},
+		                            {"keys", JsonArray(std::move(keys))}}));
+	}
+
+	const Bindings &bindings_;
+	const std::map<LogicalGet *, int64_t> &ref_of_;
+};
 
 } // namespace
 
@@ -734,6 +948,7 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 			scans_of[&*get->GetTable()].push_back(get);
 		}
 		std::map<TableCatalogEntry *, idx_t> taken;
+		std::map<LogicalGet *, int64_t> ref_of;
 		for (idx_t i = 0; i < walk.refs.size(); i++) {
 			auto &table = *resolved[i];
 			SplitTable facts_of;
@@ -746,6 +961,7 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 			auto index = taken[&table]++;
 			LogicalGet *get = index < candidates.size() ? candidates[index] : nullptr;
 			if (get) {
+				ref_of[get] = static_cast<int64_t>(i);
 				for (auto &filter : scans[get].filters) {
 					facts_of.filters.push_back(SplitFilter {filter.origin.column, filter.op, std::move(filter.constants)});
 				}
@@ -760,6 +976,17 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 			facts_of.masked.assign(masked.begin(), masked.end());
 			analysis->tables.push_back(std::move(facts_of));
 		}
+		ShapeCollector shape(bindings, ref_of);
+		shape.Walk(plan);
+		analysis->shape["joins"] = JsonArray(std::move(shape.joins));
+		analysis->shape["aggregate"] =
+		    JsonString(facts.aggregates == 0 ? "none" : (facts.all_decomposable ? "decomposable" : "other"));
+		analysis->shape["groups"] = JsonArray(std::move(shape.groups));
+		analysis->shape["countDistinct"] = JsonBool(facts.lone_count_distinct);
+		analysis->shape["windows"] = JsonString(shape.windows.empty() ? "none" : "partitioned");
+		analysis->shape["windowPartitions"] = JsonArray(std::move(shape.windows));
+		analysis->shape["orderBy"] = JsonBool(facts.order_by);
+		analysis->shape["limit"] = JsonBool(facts.limit);
 	}
 	return analysis;
 }
@@ -795,10 +1022,12 @@ std::string AnswerSplit(ClientContext &context, SplitAnalysis &analysis) {
 		                             {"filters", JsonArray(std::move(filters))},
 		                             {"keys", JsonArray(std::move(keys))}}));
 	}
-	return CanonicalJson(JsonObject({{"v", JsonInt(kSplitPlanVersion)},
-	                                 {"refusal", JsonString(analysis.refusal)},
-	                                 {"schema", JsonArray(std::move(schema))},
-	                                 {"tables", JsonArray(std::move(tables))}}));
+	std::map<std::string, JsonValue> members = analysis.shape;
+	members["v"] = JsonInt(kSplitPlanVersion);
+	members["refusal"] = JsonString(analysis.refusal);
+	members["schema"] = JsonArray(std::move(schema));
+	members["tables"] = JsonArray(std::move(tables));
+	return CanonicalJson(JsonObject(std::move(members)));
 }
 
 } // namespace qod
