@@ -262,11 +262,9 @@ void ExpectFragmentsRun(duckdb::Connection &user, const Written &written, const 
 
 //! Splits `sql` on `cut` in `mode`, runs the fragments into qod_partials and the combine over it, on
 //! `con`, and compares the combine's answer with the single run's.
-void ExpectCombined(duckdb::Connection &system, duckdb::Connection &con, const std::string &sql, JsonValue cut,
-                    const std::string &mode, bool ordered, const std::string &what) {
-	auto fragments = static_cast<int64_t>(cut.Get("ranges", JsonValue::Kind::ARRAY).array.size());
-	std::vector<JsonValue> cuts;
-	cuts.push_back(std::move(cut));
+void ExpectCombined(duckdb::Connection &system, duckdb::Connection &con, const std::string &sql,
+                    std::vector<JsonValue> cuts, const std::string &mode, bool ordered, const std::string &what) {
+	auto fragments = static_cast<int64_t>(cuts[0].Get("ranges", JsonValue::Kind::ARRAY).array.size());
 	auto written = Write(system, Spec(sql, fragments, std::move(cuts), -1, mode, SchemaOf(con, sql)));
 	if (!written.error.empty()) {
 		std::cerr << "FAIL: " << what << ": " << written.error << std::endl;
@@ -278,6 +276,13 @@ void ExpectCombined(duckdb::Connection &system, duckdb::Connection &con, const s
 	}
 	ExpectOk(con, "CREATE OR REPLACE TEMP TABLE qod_partials AS " + UnionAll(written.fragments), what + ": the partials");
 	ExpectSameAnswer(con, written.combine, sql, ordered, what + " (combine: " + written.combine + ")");
+}
+
+void ExpectCombined(duckdb::Connection &system, duckdb::Connection &con, const std::string &sql, JsonValue cut,
+                    const std::string &mode, bool ordered, const std::string &what) {
+	std::vector<JsonValue> cuts;
+	cuts.push_back(std::move(cut));
+	ExpectCombined(system, con, sql, std::move(cuts), mode, ordered, what);
 }
 
 void ExpectRefused(duckdb::Connection &system, const std::string &spec, const std::string &needle,
@@ -404,6 +409,35 @@ int main() {
 	               true, "the top rows");
 	ExpectCombined(system, internal, "SELECT k, v FROM big WHERE v > 20", by_d, "concatenate", false, "plain rows");
 
+	// ---- co-partitioned cuts: both sides of a join cut on its key with the same ranges, so every pair that
+	// joins lies in one fragment, and every row that joins none in exactly one
+	ExpectOk(internal,
+	         "CREATE TABLE w AS SELECT (range * 3)::INTEGER AS k, range % 4 AS z FROM range(4000) "
+	         "UNION ALL SELECT NULL, 1 FROM range(10)",
+	         "table w, with NULL keys");
+	std::vector<R> by_key = {{nullptr, "2500", true}, {"2500", "7000", false}, {"7000", nullptr, false}};
+	auto both = [&]() {
+		return std::vector<JsonValue> {Cut(0, "k", "INTEGER", by_key), Cut(1, "k", "INTEGER", by_key)};
+	};
+	ExpectCombined(system, internal, "SELECT big.n, count(*) AS c, sum(w.z) AS s FROM big JOIN w ON big.k = w.k GROUP BY big.n",
+	               both(), "reaggregate", false, "an inner join, co-partitioned");
+	ExpectCombined(system, internal,
+	               "SELECT big.n, count(w.z) AS c, count(*) AS cs FROM big LEFT JOIN w ON big.k = w.k GROUP BY big.n", both(),
+	               "reaggregate", false, "a left join, co-partitioned");
+	ExpectCombined(system, internal,
+	               "SELECT count(*) AS c, count(big.k) AS ck, count(w.k) AS cw, sum(w.z) AS s FROM big FULL JOIN w ON big.k = w.k",
+	               both(), "reaggregate", false, "a full join, co-partitioned, NULL keys unmatched");
+	ExpectCombined(system, internal, "SELECT big.k, w.z FROM big JOIN w USING (k) WHERE w.z = 2", both(), "concatenate", false,
+	               "a co-partitioned join's rows concatenate");
+	written = Write(system, Spec("SELECT big.n, count(*) AS c FROM big JOIN w ON big.k = w.k GROUP BY big.n", 3, both()));
+	for (auto &fragment : written.fragments) {
+		Expect(fragment.find("FROM big WHERE") != std::string::npos && fragment.find("FROM w WHERE") != std::string::npos,
+		       "both sides cut: " + fragment);
+	}
+	ExpectRefused(system, Spec("SELECT * FROM big JOIN w ON big.k = w.k", 3,
+	                           {Cut(0, "k", "INTEGER", by_key), Cut(0, "k", "INTEGER", by_key)}),
+	              "cut twice", "one reference cut twice");
+
 	// The fragments and the combine pass the node's screen as an ordinary user, the partials in a temp table.
 	auto user_sql = "SELECT n, sum(v) AS s, count(*) AS c FROM big GROUP BY n HAVING sum(v) > 0 ORDER BY n LIMIT 4";
 	written = Write(system, Spec(user_sql, 3, {by_d}, -1, "reaggregate", SchemaOf(internal, user_sql)));
@@ -442,8 +476,11 @@ int main() {
 	           std::string::npos,
 	       "a superuser is refused");
 	ExpectOk(alice, Prelude(HandleFor("u-alice")), "a user's prelude");
-	Expect(Run(alice, "FROM system.main.qod_split_write('{}')").error.find("qod_split_write") != std::string::npos,
-	       "a user is refused");
+	// On a real quack connection the parse screen refuses it first (it is classed superuser); these
+	// connections run no screen, so the bind's own refusal answers.
+	auto user_error = Run(alice, "FROM system.main.qod_split_write('{}')").error;
+	Expect(user_error.find("QoD: function qod_split_write is internal") != std::string::npos,
+	       "a user is refused: " + user_error);
 	Expect(Run(internal, "FROM system.main.qod_split_write('{}')").error.find("QoD: function qod_split_write is internal") !=
 	           std::string::npos,
 	       "a connection that is no quack session is refused");
