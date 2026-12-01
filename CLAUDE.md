@@ -185,8 +185,8 @@ every statement on a quack connection without one. A refused handle drops the co
 (retryable). The health probe's canary runs a handle-less `SELECT 1`: a node that answers it is
 unhealthy and never routed to. A node started before session handles does not know `qod_session` and
 is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 8 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 10), and such a node
-refuses every handle of another version, the probe's included (and a protocol 10 node refuses theirs).
+`v` is 9 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 11), and such a node
+refuses every handle of another version, the probe's included (and a protocol 11 node refuses theirs).
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
@@ -224,7 +224,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 10).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 11).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs
@@ -760,6 +760,8 @@ The legacy `file` mode (single JSON blob) was dropped 2026-06-12 along with the 
 
 A DuckLake database can be created with `managedStorage: true` (REST `database/create`, CLI `qod database create --managed-storage`, admin UI storage mode "Managed (QoD-provisioned)") instead of a caller-supplied `dataPath`/`objectStore`. The manager then resolves `dataPath = s3://<bucket>/<tenant>_<dbname>-<id8>/` (`ManagedPrefix` in `ondemand/storage/`, `id8` = first 8 chars of the tenant-db surrogate id, so recreating a deleted name lands on a fresh empty prefix) and fills the database's `objectStore` map from the `quack-on-demand.managedObjectStore` config block (`QOD_MANAGED_STORE_ENABLED / _ENDPOINT / _REGION / _BUCKET / _ACCESS_KEY_ID / _SECRET_ACCESS_KEY / _URL_STYLE / _RETAIN_DAYS / _PURGE_SWEEP_SEC`, disabled by default), so every downstream mechanism (node `CREATE SECRET`, `SecretKeys` redaction, spawn env, manifest export) applies unchanged. `managedStorage` is exclusive with `dataPath`/`objectStore`, requires `kind=ducklake`, and 400s naming the env when the block is off; `database/update` has no `managedStorage` field, so there is no BYO-to-managed migration.
 
+**A caller who is not a superuser never reads the managed bucket.** `ManagedBucketMask` (`ondemand/storage/`, `PoolSupervisor.managedBucketMask`, a no-op with managed storage off) has two forms. `mask` (strict) rewrites only the managed bucket with its own endpoint: `s3://`, `s3a://`, `s3n://`, `r2://`, `gcs://`, `gs://<bucket>`, path style `<endpoint>/<bucket>` (scheme optional), virtual-hosted `<bucket>.<endpoint host>`, the AWS hosts counting as the endpoint only when the store is on AWS; it never rewrites a bare host or a path-style URL on another host, so a tenant's own store on the same provider reads as written. `maskError` (broad, error text only, which nobody re-saves) adds path style on any host, the endpoint alone (`host[:port]`, and the bare host of a `host:port` endpoint unless loopback; never `*.amazonaws.com` / `*.googleapis.com`), `arn:aws:s3:::<bucket>`, S3 XML `<BucketName>` / `<Resource>`, a quoted bucket, `/<bucket>/<managed prefix>`, URL-encoded URLs and `X-Amz-Credential`. Both check with a plain `contains` before any regex. Neither confirms a guess: both take `said`, what the caller wrote (its statement at `FlightSqlRouter.shownTo`, the PREPARE text at the front door, an MCP call's arguments, a REST request's target and body, `ManagerServer.requestText`), and leave a match whose whole token appears there, so the echo of a correct guess reads like a wrong one; the system's own text around it (a data file URL, the endpoint) is still masked. `maskBody` masks a JSON body's error fields (`ManagedBucketMask.ErrorKeys`: `error`, `message`, `statusDetail`, `reason`, `detail`, ...) broadly and every other value strictly, and leaves `CallerTextKeys` (`sql`, `initSql`: also `said` for the error fields beside them) and `ResultKeys` holding no object (`rows`, `values`: query results) as they are. The bucket matches whole, so `s3://<bucket>-x/` stays. `displayBucket` is `quack-on-demand.managedObjectStore.displayBucket` (`QOD_MANAGED_STORE_DISPLAY_BUCKET`, default `managed-storage`), an S3 bucket name other than `bucket` or the manager refuses to start. The mask hides the location; it does not keep a guessable bucket name secret from a tenant whose statements reach that bucket (the store's own answer differs), so operators who need that use a name and host with a random part. Superusers read the real values; everyone else (tenant admins, tenant users, staff, their PATs and MCP tokens) reads the display bucket: strict in `TenantDbHandlers.toResponse` (`dataPath`, `effectiveDataPath`, metastore values, an `initSql` a superuser or the manager wrote, `initSqlTrusted`; a tenant's reads as written; a managed row's `objectStore` comes back empty, `PoolSupervisor.isManagedRow`), `PoolHandlers.respond` (`metastore`, a trusted `initSql`; `statusDetail` broad) and `CatalogHandlers` (`folder`, `dataFiles[].path`); `ManagerServer.withManagedBucketMasked` on every guarded answer (`maskBody`, a 4xx/5xx broad throughout; HEAD, no or a non-textual Content-Type and `text/event-stream` left byte for byte; the charset kept); every MCP tool result (`maskBody`) and error (`maskError`) in `McpRoutes`; a SQL failure at `FlightSqlRouter.executeWith` and the admin dialect (`shownTo`, broad), and a node ERROR_RESPONSE the native Quack front door relays (`QuackFrontDoor.shownToSession`, broad). Writes: a tenant admin's `database/update` metastore, objectStore and initSql values and `pool/set-init-sql` text that equal how the stored value is shown keep the stored value (`TenantDbHandlers.shownWrittenBack`, `ManagedBucketMask.writtenBack`), and a value that newly names `s3://<displayBucket>` (on update or create) is refused `400 masked_location`. Query results are not masked; the node keeps the location out of them: qod-node (protocol 11) refuses to anyone but a superuser or the system principal a statement that uses a table scan's `filename` virtual column (each row's data file URL), decided after the whole plan is walked (`Walker::LocationReads`), so a reference from a correlated subquery, a LATERAL or an `unnest` counts; an UPDATE, DELETE or MERGE references it once as a DuckLake row id (`Walker::RowIds`: a DELETE's expressions, the projection under an UPDATE past the columns it writes, a MERGE's from `row_id_start`), which is allowed; any other reference is a read. A superuser's description carries it as `"virtual":["filename"]`, which `AuthzDecider.alwaysOnObject` also refuses. For anyone but a superuser every scan's profiling metrics lose the entries that name files (`Filename(s)`, any URL: `node_hooks.cpp` `HideScanLocations`, at post_bind and after the optimizers), so EXPLAIN ANALYZE runs without them. The other routes to a data path were superuser-only already: `__ducklake_metadata_*`, `ducklake_list_files`, `duckdb_secrets()`, `duckdb_databases()` (its tags carry `data_path`), `current_setting()`, `duckdb_settings()`.
+
 Every managed create writes a tombstone row in `qodstate_managed_prefix` (Liquibase `0027`); `database/delete` stamps `deleted_at` + `purge_eligible_at` (`+retainDays`, or now with `purgeManagedData: true` / `--purge-managed-data`). `ManagedStoreWiring` (in `boot/`) sweeps due rows every `purgeSweepSec` (60s floor), HA-leader-gated inside `IO.defer`, listing and batch-deleting objects in bounded batches per prefix per tick and stamping `purged_at` when a listing comes back empty; the retained window doubles as the undrop window. The root bucket is created if missing by a boot probe that only ever WARNs. **The managed bucket must have versioning OFF**: on a versioned bucket deletes write delete markers, listings go empty, and the worker stamps a prefix purged while non-current versions keep billing.
 
 ### Encryption at rest (create-time, per tenant-db)
@@ -1195,14 +1197,14 @@ its admins). `AuthHandlers.mintSessionFor` accepts a DB-mode `Tenant(t)` login f
 principal holding a grant on `t`, not just an admin, and mints a non-admin, profile-only
 session (`LoginResponse.admin = false`). `ManagerServer.apiKeyGuard` demotes such sessions (and
 a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
-`/api/auth/logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, the
-caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
+`/api/auth/logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
+`/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
 `/api/profile/s3/{list,add,remove}`, and `/api/auth/sso/ticket` when the
 Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
 `/api/branch/tenant/<t>/database/<d>/branches[/<b>[/changes|/diff|/schema-diff]]`, matched on method and
 whole segments, never a prefix, which also skip the guard's URL-tenant check since `BranchHandlers.gate`
 decides) and answers `403 admin_required` on everything else; the UI mounts
-only the `/profile` route (own password change; own usage/statements; own S3 credentials) for them.
+only Quick Connect (`/connect`, their landing) and the Profile sections for them.
 `GET /api/profile/pools` (`qod profile pools`) answers
 `{"pools":[{"tenant":...,"tenantDb":...,"pool":...,"status":...}]}` (the field names and
 `status` values of `/api/pool/list`, `ready`, `disabled` or `blocked`, nothing else) for the pools of the
@@ -1212,6 +1214,29 @@ FlightSQL handshake's own `PoolSupervisor.authorizeHandshakeDetailed` for the re
 pool is omitted, and an unavailable decision (the tenant's OPA unreachable) answers
 `503 authz_unavailable`. Starflow lists pools through it with the user's own session (a
 starlake-api change), so it holds no QoD credential of its own.
+`GET /api/profile/databases` (`qod profile databases`) answers
+`{"databases":[{"tenant":...,"tenantDb":...,"tableCount":...,"branchOf":...}]}`: the databases of
+exactly the pools `/api/profile/pools` lists (`ProfileHandlers.connectable`, one decision for both),
+each once, so a database the caller holds no pool grant on is never named; `tableCount` is the
+database list's (`TenantDbHandlers.tableCountFor`, read only for the listed rows), `branchOf` the
+parent's id on a branch (`TenantDbResponse` carries it too). It exists for Quick Connect, since a tenant
+user cannot read `/api/database/list`.
+
+**Quick Connect** (`/ui/connect`, `ui/src/pages/QuickConnect.tsx`, `ui/src/components/ConnectCard.tsx`,
+pure helpers in `ui/src/connect/quickConnect.ts` and `ui/src/nav/quickConnectNav.ts`): the first
+sidebar entry, above the module links, of a tenant admin and a tenant user (`QUICK_CONNECT_NAV`,
+rules `notStaff` and `notSuperuser`), and their landing: the profile layout's catch-all and the
+admin layout's bare `/` (with or without `?tenant=`) and unknown paths go there (`adminCatchAll`;
+old bookmarks still map through `legacyRedirect`); a superuser keeps the dashboard and staff their
+first page. One card: a database select (always shown; `name (N tables)`, `(1 table)`, `(no tables
+yet)`, the bare name when the count is unknown or -1; branches hidden), read from
+`/api/database/list` for a tenant admin and `/api/profile/databases` for anyone else; a pool select
+of that database's pools from `/api/profile/pools` (a database change selects its first pool);
+Read only (default, `verbCeiling: 'RO'`) or Read and write; Create token mints one PAT scoped to
+the database, named `<db> · <YYYY-MM-DD>`, expiring in 90 days, `dropAdmin: false` as the Access
+tokens form defaults. Changing the database or the access hides the token; changing the pool only
+updates the setups (`ConnectTabs` with a fixed `pool`, and the dbt read-only note). A "Manage
+access tokens" link opens Profile > Access tokens.
 
 ### Account lockout, SMTP, and self-service password reset
 
@@ -1435,6 +1460,10 @@ links; each opens a console panel at `/ui/link/<module>/<id>` (`ui/src/modules/L
 frames the page in the content area, the sidebar kept; a link the session
 may not see redirects to its landing page. The page is same-origin, so the session cookie rides, and
 it must not forbid framing (no `X-Frame-Options` / `frame-ancestors` on the module's mount).
+A link takes an optional `group: ConsoleLinkGroup` (`Top` by default, or `Audit`; wire `top` /
+`audit`, `group` on each `consoleLinks` entry): `Audit` puts it under the Audit group, after its own
+entries, so it shows to tenant admins on a deployment with telemetry like that group
+(`groupedLinkItems` / `withGroupLinks` in `consoleLinks.ts`); the panel route serves it all the same.
 
 **Manifest.** A top-level `platformRoles` section (`name`, `description`, `permissions`) and each
 tenant-less user's `platformRoles`. Import upserts the listed roles by name, ignoring case, and
