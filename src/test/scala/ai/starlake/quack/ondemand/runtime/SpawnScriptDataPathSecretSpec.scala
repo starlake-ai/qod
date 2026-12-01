@@ -264,6 +264,36 @@ private trait SpawnScriptDataPathSecretCases extends Matchers with SpawnScriptTe
         withClue(path)(secret(sql, "quack_azure").get should include("PROVIDER credential_chain"))
       }
 
+    // A memory database's initSql reads its store while it runs (`qod serve` of a remote prefix
+    // creates views there, which list the prefix when created), so it follows the storage secrets;
+    // a DuckLake or duckdb-file database's runs before them and before its catalog ATTACH.
+    it should "run a memory database's initSql after its storage secrets, any other kind's before" in {
+      val view = "CREATE VIEW qod_marker_view AS SELECT 1"
+      def positions(kind: String, path: String, extra: (String, String)*) =
+        val sql = initSql(path, (Seq("kind" -> kind, "tenantDbInitSqlTrusted" -> view) ++ extra)*)
+        (sql.indexOf("qod_marker_view"), sql.indexOf("CREATE OR REPLACE SECRET"))
+      val ownKeys = "objectStoreSql" -> ObjectStoreSecret.sql(OwnKeys, "s3://lake/served/", "memory")
+      List(
+        positions("memory", "s3://lake/served/"),
+        positions("memory", "s3://lake/served/", ownKeys),
+        positions(
+          "memory",
+          "az://acct.blob.core.windows.net/cont/served/",
+          "QOD_AZURE_CREDENTIAL_CHAIN" -> "workload_identity"
+        )
+      ).foreach { (viewAt, secretAt) =>
+        withClue(s"view at $viewAt, secret at $secretAt: ") {
+          secretAt should be >= 0
+          viewAt should be > secretAt
+        }
+      }
+      val (lakeView, lakeSecret) = positions("ducklake", "s3://lake/acme_lake/")
+      withClue(s"view at $lakeView, secret at $lakeSecret: ") {
+        lakeView should be >= 0
+        lakeView should be < lakeSecret
+      }
+    }
+
     it should "create no unscoped s3 secret, whatever signs the data path" in
       List(
         initSql("s3://lake/acme_lake"),

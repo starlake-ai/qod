@@ -763,9 +763,16 @@ INIT_SQL+=$'INSTALL httpfs;\nINSTALL avro;\n'
 # Per-database init SQL (the tenant-db's initSql). Runs before the catalog ATTACH, right after the
 # proxy and resource settings, and long before qod-node loads quack, so engine-level defaults
 # (SET memory_limit, extension INSTALLs) are already in effect when quack starts. The pool's
-# initSql and the federation SQL run further down.
-append_tenant_init_sql database "${tenantDbInitSqlTrusted:-}" trusted
-append_tenant_init_sql database "${tenantDbInitSql:-}" untrusted
+# initSql and the federation SQL run further down. A memory database has no catalog to ATTACH and
+# its initSql reads the store (`qod serve` of a remote prefix creates views there, which list the
+# prefix when created), so its initSql runs after the storage secrets instead, below.
+append_database_init_sql() {
+  append_tenant_init_sql database "${tenantDbInitSqlTrusted:-}" trusted
+  append_tenant_init_sql database "${tenantDbInitSql:-}" untrusted
+}
+if [[ "$kind" != "memory" ]]; then
+  append_database_init_sql
+fi
 
 # Per-database object-store secret (objectStoreSql env, authored by ObjectStoreSecret.scala).
 # A scoped CREATE SECRET for this database's own bucket/credentials, emitted for EVERY kind:
@@ -780,6 +787,11 @@ append_closed_sql "${objectStoreSql:-}"
 # ATTACH.
 if [[ -n "$STORAGE_SQL" ]]; then
   INIT_SQL+="$STORAGE_SQL"$'\n'
+fi
+
+# A memory database's initSql, now that its store's secrets exist (see above).
+if [[ "$kind" == "memory" ]]; then
+  append_database_init_sql
 fi
 
 # Encryption needs OpenSSL, which the httpfs extension provides. Without it DuckDB falls back to

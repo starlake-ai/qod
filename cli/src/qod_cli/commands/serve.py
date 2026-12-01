@@ -111,7 +111,7 @@ def _warn_if_no_credentials(out: dict, scheme: str) -> None:
     if not out:
         typer.echo(
             f"note: no object-store credentials given for {scheme}; relying on public "
-            "access or the engine's ambient credential chain",
+            "access or the store credentials the manager gives its nodes",
             err=True,
         )
 

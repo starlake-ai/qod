@@ -801,10 +801,15 @@ Add-ClosedSql $sb $env:resourceSql
 # loading, httpfs and avro. Mirrors spawn-quack-node.sh.
 [void]$sb.AppendLine("INSTALL httpfs;")
 [void]$sb.AppendLine("INSTALL avro;")
-foreach ($section in @((Format-TenantInitSql 'database' $tenantDbInitSqlTrusted $true),
-                       (Format-TenantInitSql 'database' $tenantDbInitSql $false))) {
-  if (-not [string]::IsNullOrEmpty($section)) { [void]$sb.AppendLine($section) }
+# The tenant-db's initSql, before the catalog ATTACH; a memory database's after the storage
+# secrets instead, as its initSql reads the store (mirrors spawn-quack-node.sh).
+function Add-DatabaseInitSql($sb) {
+  foreach ($section in @((Format-TenantInitSql 'database' $tenantDbInitSqlTrusted $true),
+                         (Format-TenantInitSql 'database' $tenantDbInitSql $false))) {
+    if (-not [string]::IsNullOrEmpty($section)) { [void]$sb.AppendLine($section) }
+  }
 }
+if ($kind -cne 'memory') { Add-DatabaseInitSql $sb }
 
 # Per-database object-store secret, emitted for EVERY kind: a `memory` or `duckdb-file`
 # database may carry an objectStore (TenantDb.validate permits it), and a `memory` database
@@ -813,6 +818,8 @@ Add-ClosedSql $sb $objectStoreSql
 # The data path's storage secret and extensions, for every kind, before any ATTACH (mirrors
 # spawn-quack-node.sh).
 if (-not [string]::IsNullOrEmpty($storageSql)) { [void]$sb.AppendLine($storageSql) }
+# A memory database's initSql, now that its store's secrets exist (see above).
+if ($kind -ceq 'memory') { Add-DatabaseInitSql $sb }
 
 # Encryption needs OpenSSL, which the httpfs extension provides. Without it DuckDB falls back to
 # mbedtls, where 1.4.1+ REFUSES WRITES to an encrypted database file, and the symptom is a silently

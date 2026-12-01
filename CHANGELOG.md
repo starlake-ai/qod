@@ -64,6 +64,14 @@
   DuckDB client writes to, or that a superuser's init SQL changed, and only such a client can remove
   it.
 
+- **`qod serve` of a private bucket or container shows its tables.** A `memory` database's init SQL
+  now runs after its storage secrets (the database's own keys, the manager's store keys or the
+  instance's credential chain), on Unix and Windows nodes alike. It ran before them, so the views
+  `qod serve` creates over a remote prefix listed it unsigned, a private store refused, and the
+  database came up with no table while provisioning reported success. A DuckLake or duckdb-file
+  database's init SQL still runs before its storage secrets and catalog ATTACH. Existing databases
+  are fixed at their nodes' next start.
+
 - **qod-node refuses a remote path that holds a `.` or `..` segment.** A node now refuses, for every
   principal, any read, write, listing or glob of an `az://`, `azure://`, `abfs://`, `abfss://`,
   `s3://`, `s3a://`, `s3n://`, `r2://`, `gs://`, `gcs://`, `http://` or `https://` URL whose path
