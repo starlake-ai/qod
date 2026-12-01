@@ -52,7 +52,7 @@ public:
 		case QueryNodeType::SELECT_NODE: {
 			auto &select = node.Cast<SelectNode>();
 			if (select.from_table) {
-				Ref(*select.from_table);
+				Ref(select.from_table);
 			}
 			if (select.where_clause) {
 				Expr(*select.where_clause);
@@ -125,7 +125,8 @@ private:
 		return false;
 	}
 
-	void Ref(TableRef &ref) {
+	void Ref(unique_ptr<TableRef> &slot) {
+		auto &ref = *slot;
 		switch (ref.type) {
 		case TableReferenceType::BASE_TABLE: {
 			auto &base = ref.Cast<BaseTableRef>();
@@ -133,8 +134,8 @@ private:
 				break;
 			}
 			auto &name = base.GetQualifiedName();
-			out_.refs.push_back(AstRef {&base, name.Catalog().GetIdentifierName(), name.Schema().GetIdentifierName(),
-			                            name.Name().GetIdentifierName()});
+			out_.refs.push_back(AstRef {&base, &slot, name.Catalog().GetIdentifierName(),
+			                            name.Schema().GetIdentifierName(), name.Name().GetIdentifierName()});
 			if (base.at_clause) {
 				out_.time_travel = true;
 			}
@@ -153,10 +154,10 @@ private:
 				break;
 			}
 			if (join.left) {
-				Ref(*join.left);
+				Ref(join.left);
 			}
 			if (join.right) {
-				Ref(*join.right);
+				Ref(join.right);
 			}
 			if (join.condition) {
 				Expr(*join.condition);

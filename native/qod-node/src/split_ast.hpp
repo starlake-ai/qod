@@ -17,6 +17,8 @@ namespace qod {
 //! One base-table reference as the statement writes it (a CTE reference is not one).
 struct AstRef {
 	duckdb::BaseTableRef *ref = nullptr;
+	//! The slot that owns it, for the writer to replace it.
+	duckdb::unique_ptr<duckdb::TableRef> *slot = nullptr;
 	//! The parts as written, empty when absent: `t` has only `table`, `s.t` has `schema` and `table`
 	//! (DuckDB may still read the first part as a catalog), `c.s.t` all three.
 	std::string catalog;

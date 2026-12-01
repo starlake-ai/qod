@@ -11,6 +11,7 @@
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
 #include "split_plan.hpp"
+#include "split_write.hpp"
 
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -563,6 +564,67 @@ void StatsScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 	for (idx_t column = 0; column < state.values.size(); column++) {
 		output.data[column].Append(Value::BIGINT(state.values[column]));
 	}
+	output.CheckCardinality(1);
+}
+
+// ---- qod_split_write -----------------------------------------------------------------------------
+
+//! The refusal of qod_split_write() to every principal but the system's: the manager calls it on its
+//! own connection; a superuser has no use for it.
+constexpr const char *kSplitWriteRefused = "QoD: function qod_split_write is internal";
+
+struct SplitWriteBindData : public TableFunctionData {
+	explicit SplitWriteBindData(std::string answer_p) : answer(std::move(answer_p)) {
+	}
+	std::string answer;
+
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<SplitWriteBindData>(answer);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return answer == other.Cast<SplitWriteBindData>().answer;
+	}
+};
+
+struct SplitWriteScanState : public GlobalTableFunctionState {
+	bool done = false;
+};
+
+//! Writes at bind: the writer only parses and renders text (split_write.hpp), and its spec is a constant.
+unique_ptr<FunctionData> SplitWriteBind(ClientContext &context, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto authz = input.info->Cast<AuthzTableInfo>().authz;
+	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
+	Installed installed;
+	if (!IsQuackSession(context) || !session || !session->Snapshot(authz->Now(), installed) ||
+	    !installed.principal.system) {
+		throw PermissionException(kSplitWriteRefused);
+	}
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("QoD: qod_split_write needs a spec");
+	}
+	std::string answer;
+	try {
+		answer = WriteSplit(context, StringValue::Get(input.inputs[0]));
+	} catch (std::invalid_argument &error) {
+		throw InvalidInputException(std::string("QoD: qod_split_write: ") + error.what());
+	}
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back(kSplitWriteColumn);
+	return make_uniq<SplitWriteBindData>(std::move(answer));
+}
+
+unique_ptr<GlobalTableFunctionState> SplitWriteInit(ClientContext &context, TableFunctionInitInput &input) {
+	return make_uniq<SplitWriteScanState>();
+}
+
+void SplitWriteScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<SplitWriteScanState>();
+	if (state.done) {
+		return;
+	}
+	state.done = true;
+	output.data[0].Append(Value(input.bind_data->Cast<SplitWriteBindData>().answer));
 	output.CheckCardinality(1);
 }
 
@@ -1130,6 +1192,11 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 	TableFunction stats("qod_authz_stats", vector<LogicalType>(), StatsScan, StatsBind, StatsInit);
 	stats.function_info = make_shared_ptr<AuthzTableInfo>(authz);
 	loader.RegisterFunction(stats);
+
+	TableFunction split_write("qod_split_write", {LogicalType::VARCHAR}, SplitWriteScan, SplitWriteBind,
+	                          SplitWriteInit);
+	split_write.function_info = make_shared_ptr<AuthzTableInfo>(authz);
+	loader.RegisterFunction(split_write);
 
 	ScalarFunction screen("qod_screen", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                      ScreenFunction, nullptr, nullptr, nullptr, LogicalType(LogicalTypeId::INVALID),

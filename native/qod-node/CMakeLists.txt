@@ -200,6 +200,7 @@ set(QOD_NODE_CORE_SOURCES
   src/screen_rules.cpp
   src/split_ast.cpp
   src/split_plan.cpp
+  src/split_write.cpp
   src/secrets.cpp
   src/settings_list.cpp
   src/socket_compat.cpp
@@ -308,6 +309,8 @@ if(QOD_NODE_TESTS)
   add_test(NAME describer_extensions COMMAND describer_extension_test)
   qod_node_test(split_plan_engine_test)
   add_test(NAME split_plan_engine COMMAND split_plan_engine_test)
+  qod_node_test(split_write_engine_test)
+  add_test(NAME split_write_engine COMMAND split_write_engine_test)
   qod_node_test(written_catalogs_test)
   add_test(NAME written_catalogs COMMAND written_catalogs_test)
   set_tests_properties(describer_extensions PROPERTIES SKIP_RETURN_CODE 77)
