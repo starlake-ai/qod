@@ -536,12 +536,23 @@ final class KubernetesQuackBackend(
 
       val svc        = buildService(spec)
       val svcExisted = client.services.inNamespace(namespace).withName(spec.nodeId).get() != null
-      // Out-of-band pod death (e.g. an EC2 node-group replacement) leaves the Service
-      // behind even though the Pod is gone; a respawn on the same deterministic nodeId
-      // must not 409 on a Service that's still there, so this create is create-or-replace
-      // just like the ensure*Secret helpers above. Same reasoning as the token Secret: an
-      // overwritten pre-existing Service must survive cleanup (it may be an incumbent's).
-      client.services.inNamespace(namespace).resource(svc).createOr(o => o.update())
+      // Out-of-band pod death (a `kubectl delete pod`, an eviction, a node drain) leaves the
+      // Service behind even though the Pod is gone; a respawn on the same deterministic nodeId
+      // must not 409 on a Service that's still there, so this create falls back to a JSON merge
+      // patch of the existing one. A patch, never an update (a PUT): the chart's Role grants
+      // `patch` on services and not `update`, so an update was refused and every respawn of a
+      // pod deleted on its own failed, rolling its new pod back. A merge patch leaves what the
+      // API server filled in (clusterIP, ipFamilies) as it is. Same reasoning as the token
+      // Secret: a pre-existing Service must survive cleanup (it may be an incumbent's).
+      client.services
+        .inNamespace(namespace)
+        .resource(svc)
+        .createOr(o =>
+          o.patch(
+            io.fabric8.kubernetes.client.dsl.base.PatchContext
+              .of(io.fabric8.kubernetes.client.dsl.base.PatchType.JSON_MERGE)
+          )
+        )
       if !svcExisted then created.add("service")
       // This pod reads the new names: it may have been the last to read the old ones.
       try collectLegacySecrets(spec.poolKey, stopping = None)

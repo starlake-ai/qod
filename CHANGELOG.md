@@ -55,6 +55,14 @@
 
 ### Fixed
 
+- **A Kubernetes node pod deleted on its own comes back.** A `kubectl delete pod`, an eviction or a
+  node drain leaves the pod's Service, and the respawn rewrote that Service with an update the
+  chart's Role does not grant (it grants `patch`), so every respawn failed and rolled its new pod
+  back: the pool stayed without that node until `POST /api/node/restart`. The respawn now patches
+  the Service. A pool whose respawn fails no longer stops reconcile for the other pools, and at boot
+  no longer stops the manager, which crash-looped once such a pod was gone; the failure is logged at
+  ERROR, once while it repeats, and retried every pass.
+
 - **qod-node refuses history reads and drops that reach a nested schema.** QoD does not support
   nested schemas (DuckDB 2.0 and DuckLake 1.1), and the node already refused every statement on an
   entry of one. It now also refuses a read of a nested schema's table at a snapshot before the table

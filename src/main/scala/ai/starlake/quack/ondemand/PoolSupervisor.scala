@@ -1377,8 +1377,25 @@ final class PoolSupervisor(
         IO.delay(logger.warn(s"reconcile: reserving leftover node ports failed: ${t.getMessage}"))
       } *>
       runnable.foldLeft(IO.unit) { case (acc, (key, state)) =>
-        acc *> reconcilePool(key, state).void
+        acc *> reconcilePool(key, state).void.handleErrorWith(reportReconcileFailure(key, _))
       }
+  }
+
+  /** The last failure each pool's reconcile reported, so a pool that keeps failing the same way
+    * logs it at ERROR once, then at INFO each pass, until it heals or fails otherwise.
+    */
+  private val reconcileFailures = TrieMap.empty[PoolKey, String]
+
+  /** One pool's failed reconcile ends that pool's pass only: every other pool is still reconciled,
+    * and a boot's reconcile, which runs before the REST server binds, does not stop the manager.
+    * Logged at ERROR (the default level) when new, as nothing else says a pool cannot heal; the
+    * next pass tries again.
+    */
+  private def reportReconcileFailure(key: PoolKey, t: Throwable): IO[Unit] = IO.delay {
+    val reason = Option(t.getMessage).filter(_.nonEmpty).getOrElse(t.getClass.getName)
+    val msg    = s"reconcile: $key could not be reconciled, retried next pass: $reason"
+    if reconcileFailures.put(key, reason).contains(reason) then logger.info(msg)
+    else logger.error(msg, t)
   }
 
   /** Run [[reconcile]] forever, sleeping `interval` between passes, so a node that dies while the
@@ -1401,7 +1418,8 @@ final class PoolSupervisor(
   private def reconcilePool(key: PoolKey, state: PoolState): IO[PoolState] =
     lockFor(key, PoolSupervisor.OnBusy.Skip("reconcile")) {
       reconcilePoolUnlocked(key, state)
-    }.recover { case _: PoolSupervisor.PoolBusy => state }
+    }.flatTap(_ => IO.delay(reconcileFailures.remove(key)).void)
+      .recover { case _: PoolSupervisor.PoolBusy => state }
 
   /** Consecutive skips per (leader duty, pool), for [[lockFor]]'s bound. */
   private val leaderSkips = TrieMap.empty[(String, PoolKey), Int]

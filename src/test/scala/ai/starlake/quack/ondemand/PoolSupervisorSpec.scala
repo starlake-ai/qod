@@ -917,6 +917,46 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     b.specs.last.nodeId shouldBe ids.last
     sup.get(key).get.nodes.size shouldBe 2
 
+  // A pool whose respawn fails (on Kubernetes, a Service write the Role refused) must not stop
+  // reconcile: the other pools still heal, the pass does not raise (at boot a raised reconcile
+  // stopped the manager, which then crash-looped), and the failure reads at ERROR once, then at
+  // INFO while it repeats.
+  it should "reconcile every other pool when one pool's respawn fails, and not raise" in:
+    val (sup, b, _) = freshSupervisorWithStore()
+    b.spawnPid = None
+    val other = PoolKey("acme", "acme_default", "other")
+    sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    sup.createPool(other, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val failing = sup.get(key).get.nodes.head.nodeId
+    val healing = sup.get(other).get.nodes.head.nodeId
+    b.liveIds = Some(Set.empty) // both pods deleted
+    b.failStarts += failing
+    val spawnsBefore = b.specs.size
+    val name         = classOf[PoolSupervisor].getName
+    val (_, first)   =
+      ai.starlake.quack.ondemand.runtime.testkit.LogCapture.logged(name)(
+        sup.reconcile().unsafeRunSync()
+      )
+    b.specs.drop(spawnsBefore).map(_.nodeId) shouldBe List(healing)
+    def failures(events: List[ch.qos.logback.classic.spi.ILoggingEvent]) =
+      events.filter(_.getFormattedMessage.contains("could not be reconciled")).map(_.getLevel)
+    failures(first) shouldBe List(ch.qos.logback.classic.Level.ERROR)
+    val (_, second) =
+      ai.starlake.quack.ondemand.runtime.testkit.LogCapture.logged(name)(
+        sup.reconcile().unsafeRunSync()
+      )
+    failures(second) shouldBe List(ch.qos.logback.classic.Level.INFO)
+    b.failStarts -= failing
+    sup.reconcile().unsafeRunSync()
+    b.specs.last.nodeId shouldBe failing
+    b.failStarts += failing
+    b.liveIds = Some(Set(healing))
+    val (_, again) =
+      ai.starlake.quack.ondemand.runtime.testkit.LogCapture.logged(name)(
+        sup.reconcile().unsafeRunSync()
+      )
+    failures(again) shouldBe List(ch.qos.logback.classic.Level.ERROR)
+
   it should "prune rows beyond the target distribution" in:
     val (sup, b, st) = freshSupervisorWithStore()
     b.spawnPid = None
