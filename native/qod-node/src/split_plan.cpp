@@ -1,9 +1,19 @@
 #include "split_plan.hpp"
 
+#include "column_policies.hpp"
 #include "json_writer.hpp"
 #include "split_ast.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -282,6 +292,334 @@ private:
 	bool order_on_top_ = false;
 };
 
+//! Where a column binding comes from: a column of a table scan, traced down through projections and
+//! CTEs (never through an aggregate or a window, whose outputs are new values).
+struct ColumnOrigin {
+	LogicalGet *get = nullptr;
+	std::string column;
+};
+
+class Bindings {
+public:
+	void Build(LogicalOperator &op) {
+		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op.children.size() == 2) {
+			// The body first, its outputs registered, then the main query that reads them.
+			Build(*op.children[0]);
+			auto &cte = op.Cast<LogicalMaterializedCTE>();
+			bodies_[cte.table_index.index] = op.children[0].get();
+			std::vector<ColumnOrigin> outputs;
+			for (auto &binding : op.children[0]->GetColumnBindings()) {
+				outputs.push_back(Resolve(binding));
+			}
+			cte_outputs_[cte.table_index.index] = std::move(outputs);
+			Build(*op.children[1]);
+			return;
+		}
+		for (auto &child : op.children) {
+			Build(*child);
+		}
+		switch (op.type) {
+		case LogicalOperatorType::LOGICAL_GET: {
+			auto &get = op.Cast<LogicalGet>();
+			if (!get.GetTable()) {
+				break;
+			}
+			gets.push_back(&get);
+			auto &ids = get.GetColumnIds();
+			for (idx_t i = 0; i < ids.size(); i++) {
+				if (ids[i].IsRowIdColumn()) {
+					continue;
+				}
+				origins_[{get.table_index.index, i}] = ColumnOrigin {&get, get.GetColumnName(ids[i]).GetIdentifierName()};
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			auto &projection = op.Cast<LogicalProjection>();
+			for (idx_t i = 0; i < projection.expressions.size(); i++) {
+				auto origin = Resolve(*projection.expressions[i]);
+				if (origin.get) {
+					origins_[{projection.table_index.index, i}] = origin;
+				}
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_CTE_REF: {
+			auto &ref = op.Cast<LogicalCTERef>();
+			auto outputs = cte_outputs_.find(ref.cte_index.index);
+			if (outputs != cte_outputs_.end()) {
+				for (idx_t i = 0; i < outputs->second.size(); i++) {
+					if (outputs->second[i].get) {
+						origins_[{ref.table_index.index, i}] = outputs->second[i];
+					}
+				}
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	ColumnOrigin Resolve(const ColumnBinding &binding) const {
+		auto found = origins_.find({binding.table_index.index, binding.column_index.GetIndex()});
+		return found == origins_.end() ? ColumnOrigin() : found->second;
+	}
+
+	//! The origin of `expr` when it is a bare column reference.
+	ColumnOrigin Resolve(const duckdb::Expression &expr) const {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			return Resolve(expr.Cast<BoundColumnRefExpression>().Binding());
+		}
+		return ColumnOrigin();
+	}
+
+	//! The CTE body a CTE reference reads.
+	LogicalOperator *Body(idx_t cte_index) const {
+		auto found = bodies_.find(cte_index);
+		return found == bodies_.end() ? nullptr : found->second;
+	}
+
+	//! The table scans, in the order the walk met them (children first, left to right).
+	std::vector<LogicalGet *> gets;
+
+private:
+	std::map<std::pair<idx_t, idx_t>, ColumnOrigin> origins_;
+	std::map<idx_t, std::vector<ColumnOrigin>> cte_outputs_;
+	std::map<idx_t, LogicalOperator *> bodies_;
+};
+
+//! Whether `target` lies under `op`, and if so whether an aggregate or a window stands between them:
+//! a filter above one does not prune the rows it reads (a window over d, filtered on d after it, still
+//! reads every d).
+bool PathTo(const Bindings &bindings, LogicalOperator &op, LogicalGet *target, bool &crosses) {
+	if (&op == static_cast<LogicalOperator *>(target)) {
+		return true;
+	}
+	auto through = op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+	               op.type == LogicalOperatorType::LOGICAL_WINDOW;
+	std::vector<LogicalOperator *> next;
+	for (auto &child : op.children) {
+		next.push_back(child.get());
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		auto body = bindings.Body(op.Cast<LogicalCTERef>().cte_index.index);
+		if (body) {
+			next.push_back(body);
+		}
+	}
+	for (auto *child : next) {
+		bool below = false;
+		if (PathTo(bindings, *child, target, below)) {
+			crosses = below || through;
+			return true;
+		}
+	}
+	return false;
+}
+
+//! One conjunct that compares a column of one scan with constants: what the manager prunes files with.
+struct ColumnFilter {
+	ColumnOrigin origin;
+	std::string op;
+	std::vector<Value> values;
+};
+
+std::string ComparisonText(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return "=";
+	case ExpressionType::COMPARE_LESSTHAN:
+		return "<";
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return "<=";
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return ">";
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return ">=";
+	default:
+		return "";
+	}
+}
+
+ExpressionType Flipped(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_LESSTHAN:
+		return ExpressionType::COMPARE_GREATERTHAN;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return ExpressionType::COMPARE_LESSTHAN;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	default:
+		return type;
+	}
+}
+
+//! The value of a constant side, evaluated as DuckDB folds it (a cast, a date expression).
+bool Constant(ClientContext &context, const duckdb::Expression &expr, Value &value) {
+	if (!expr.IsFoldable()) {
+		return false;
+	}
+	try {
+		return ExpressionExecutor::TryEvaluateScalar(context, expr, value) && !value.IsNull();
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+std::vector<ColumnFilter> FiltersOf(ClientContext &context, const Bindings &bindings, const duckdb::Expression &expr) {
+	std::vector<ColumnFilter> out;
+	auto type = expr.GetExpressionType();
+	if (type == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			auto more = FiltersOf(context, bindings, *child);
+			out.insert(out.end(), more.begin(), more.end());
+		}
+		return out;
+	}
+	if (type == ExpressionType::COMPARE_BETWEEN && expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &between = expr.Cast<BoundFunctionExpression>();
+		auto origin = bindings.Resolve(BoundBetweenExpression::Input(between));
+		Value lower, upper;
+		if (origin.get && Constant(context, BoundBetweenExpression::LowerBound(between), lower) &&
+		    Constant(context, BoundBetweenExpression::UpperBound(between), upper)) {
+			out.push_back({origin, BoundBetweenExpression::LowerInclusive(between) ? ">=" : ">", {lower}});
+			out.push_back({origin, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<", {upper}});
+		}
+		return out;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && BoundComparisonExpression::IsComparison(expr)) {
+		auto &comparison = expr.Cast<BoundFunctionExpression>();
+		auto &left = BoundComparisonExpression::Left(comparison);
+		auto &right = BoundComparisonExpression::Right(comparison);
+		Value value;
+		auto origin = bindings.Resolve(left);
+		if (origin.get && Constant(context, right, value) && !ComparisonText(type).empty()) {
+			out.push_back({origin, ComparisonText(type), {value}});
+			return out;
+		}
+		origin = bindings.Resolve(right);
+		if (origin.get && Constant(context, left, value) && !ComparisonText(Flipped(type)).empty()) {
+			out.push_back({origin, ComparisonText(Flipped(type)), {value}});
+		}
+		return out;
+	}
+	if (type == ExpressionType::COMPARE_IN && expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		if (children.empty()) {
+			return out;
+		}
+		auto origin = bindings.Resolve(*children[0]);
+		if (!origin.get) {
+			return out;
+		}
+		ColumnFilter in {origin, "in", {}};
+		for (idx_t i = 1; i < children.size(); i++) {
+			Value value;
+			if (!Constant(context, *children[i], value)) {
+				return out;
+			}
+			in.values.push_back(value);
+		}
+		out.push_back(in);
+	}
+	return out;
+}
+
+//! Every column of a scan `expr` reads, through the bindings.
+void ColumnsOf(const Bindings &bindings, const duckdb::Expression &expr, std::vector<ColumnOrigin> &out) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto origin = bindings.Resolve(expr);
+		if (origin.get) {
+			out.push_back(origin);
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const duckdb::Expression &child) { ColumnsOf(bindings, child, out); });
+}
+
+//! Per scan: its filters and the columns its conditions use (WHERE, GROUP BY, equality joins).
+struct ScanFacts {
+	std::vector<ColumnFilter> filters;
+	std::set<std::string> keys;
+};
+
+void CollectScanFacts(ClientContext &context, const Bindings &bindings, LogicalOperator &op,
+                      std::map<LogicalGet *, ScanFacts> &out) {
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		for (auto &expr : op.expressions) {
+			std::vector<ColumnOrigin> used;
+			ColumnsOf(bindings, *expr, used);
+			for (auto &origin : used) {
+				out[origin.get].keys.insert(origin.column);
+			}
+			for (auto &filter : FiltersOf(context, bindings, *expr)) {
+				bool crosses = false;
+				if (PathTo(bindings, op, filter.origin.get, crosses) && !crosses) {
+					out[filter.origin.get].filters.push_back(filter);
+				}
+			}
+		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		for (auto &group : op.Cast<LogicalAggregate>().groups) {
+			auto origin = bindings.Resolve(*group);
+			if (origin.get) {
+				out[origin.get].keys.insert(origin.column);
+			}
+		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		for (auto &condition : op.Cast<LogicalComparisonJoin>().conditions) {
+			if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+				continue;
+			}
+			for (auto *side : {&condition.GetLHS(), &condition.GetRHS()}) {
+				auto origin = bindings.Resolve(*side);
+				if (origin.get) {
+					out[origin.get].keys.insert(origin.column);
+				}
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectScanFacts(context, bindings, *child, out);
+	}
+}
+
+JsonValue FilterJson(const ColumnFilter &filter) {
+	std::map<std::string, JsonValue> members = {{"column", JsonString(filter.origin.column)},
+	                                            {"op", JsonString(filter.op)}};
+	if (filter.op == "in") {
+		std::vector<JsonValue> values;
+		for (auto &value : filter.values) {
+			values.push_back(JsonString(value.ToString()));
+		}
+		members["values"] = JsonArray(std::move(values));
+		members["type"] = JsonString(filter.values.empty() ? "" : filter.values[0].type().ToString());
+	} else {
+		members["value"] = JsonString(filter.values[0].ToString());
+		members["type"] = JsonString(filter.values[0].type().ToString());
+	}
+	return JsonObject(std::move(members));
+}
+
+//! The table `ref` names, as the binder resolves it (the describer's Lookup): a table entry, or null for
+//! a view (`view` set) or a name that finds nothing.
+optional_ptr<TableCatalogEntry> ResolveRef(ClientContext &context, const AstRef &ref, bool &view) {
+	CatalogEntryRetriever retriever(context);
+	auto entry = retriever.GetEntry(
+	    EntryLookupInfo(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, ref.ref->GetQualifiedName())),
+	    OnEntryNotFound::RETURN_NULL);
+	if (entry && entry->type == CatalogType::VIEW_ENTRY) {
+		view = true;
+	}
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+		return nullptr;
+	}
+	return &entry->Cast<TableCatalogEntry>();
+}
+
 } // namespace
 
 std::string AnalyzeSplit(ClientContext &context, LogicalOperator &plan, const vector<LogicalType> &types,
@@ -309,19 +647,33 @@ std::string AnalyzeSplit(ClientContext &context, LogicalOperator &plan, const ve
 		}
 	}
 
-	// A table the plan reads that no reference of the statement names was reached through a view, a
-	// table macro or a stored expression: neither its range nor its snapshot pin can be written there.
-	std::set<std::string> written;
-	for (auto &ref : walk.refs) {
-		written.insert(FoldIdentifier(ref.table));
-	}
+	// Each reference resolved as the binder resolves it. A view named in the statement, or a table the
+	// plan reads that no reference names (a table macro, a stored expression), is out of reach of the
+	// writer: neither the range nor the snapshot pin can be written into a stored definition.
 	auto through_view = false;
+	std::vector<optional_ptr<TableCatalogEntry>> resolved;
+	std::map<std::array<std::string, 3>, idx_t> named;
+	for (auto &ref : walk.refs) {
+		bool view = false;
+		auto table = ResolveRef(context, ref, view);
+		through_view = through_view || view || !table;
+		resolved.push_back(table);
+		if (table) {
+			named[{table->ParentCatalog().GetName().GetIdentifierName(), table->ParentSchema().name.GetIdentifierName(),
+			       table->name.GetIdentifierName()}]++;
+		}
+	}
+	std::map<std::array<std::string, 3>, idx_t> read;
 	std::set<std::string> catalogs;
 	for (auto &table : facts.tables) {
-		if (!written.count(FoldIdentifier(table[2]))) {
+		read[table]++;
+		catalogs.insert(table[0]);
+	}
+	for (auto &entry : read) {
+		auto found = named.find(entry.first);
+		if (found == named.end() || found->second < entry.second) {
 			through_view = true;
 		}
-		catalogs.insert(table[0]);
 	}
 
 	auto repeated_cte = false;
@@ -355,9 +707,63 @@ std::string AnalyzeSplit(ClientContext &context, LogicalOperator &plan, const ve
 		refusal = "not_combinable";
 	}
 
+	// Per reference: its table, the filters on it, the columns its conditions use and the columns the
+	// caller's column policies cover. Only for a plan that qualifies: the filters evaluate constants.
+	std::vector<JsonValue> tables;
+	if (refusal.empty()) {
+		Bindings bindings;
+		bindings.Build(plan);
+		std::map<LogicalGet *, ScanFacts> scans;
+		CollectScanFacts(context, bindings, plan, scans);
+		// The n-th reference to a table takes the n-th scan of it, in walk order.
+		std::map<TableCatalogEntry *, std::vector<LogicalGet *>> scans_of;
+		for (auto *get : bindings.gets) {
+			scans_of[&*get->GetTable()].push_back(get);
+		}
+		std::map<TableCatalogEntry *, idx_t> taken;
+		for (idx_t i = 0; i < walk.refs.size(); i++) {
+			auto &table = *resolved[i];
+			auto catalog = table.ParentCatalog().GetName().GetIdentifierName();
+			auto schema_name = table.ParentSchema().name.GetIdentifierName();
+			auto name = table.name.GetIdentifierName();
+			auto &candidates = scans_of[&table];
+			auto index = taken[&table]++;
+			LogicalGet *get = index < candidates.size() ? candidates[index] : nullptr;
+			std::vector<JsonValue> filters;
+			std::vector<JsonValue> keys;
+			if (get) {
+				for (auto &filter : scans[get].filters) {
+					filters.push_back(FilterJson(filter));
+				}
+				for (auto &key : scans[get].keys) {
+					keys.push_back(JsonString(key));
+				}
+			}
+			std::set<std::string> masked_columns;
+			for (auto &policy : installed.column_policies) {
+				if (ColumnPolicyMatches(policy, catalog, schema_name, name)) {
+					masked_columns.insert(policy.column);
+				}
+			}
+			std::vector<JsonValue> masked;
+			for (auto &column : masked_columns) {
+				masked.push_back(JsonString(column));
+			}
+			tables.push_back(JsonObject({{"ref", JsonInt(static_cast<int64_t>(i))},
+			                             {"catalog", JsonString(catalog)},
+			                             {"schema", JsonString(schema_name)},
+			                             {"table", JsonString(name)},
+			                             {"kind", JsonString(table.ParentCatalog().GetCatalogType())},
+			                             {"masked", JsonArray(std::move(masked))},
+			                             {"filters", JsonArray(std::move(filters))},
+			                             {"keys", JsonArray(std::move(keys))}}));
+		}
+	}
+
 	return CanonicalJson(JsonObject({{"v", JsonInt(kSplitPlanVersion)},
 	                                 {"refusal", JsonString(refusal)},
-	                                 {"schema", JsonArray(std::move(schema))}}));
+	                                 {"schema", JsonArray(std::move(schema))},
+	                                 {"tables", JsonArray(std::move(tables))}}));
 }
 
 } // namespace qod

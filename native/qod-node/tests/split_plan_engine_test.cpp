@@ -15,6 +15,7 @@
 #include "split_plan.hpp"
 #include "test_handles.hpp"
 
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -206,6 +207,53 @@ std::string RefusalOf(duckdb::Connection &con, const std::string &sql) {
 	return plan.Get("refusal", qod::JsonValue::Kind::STRING).string;
 }
 
+//! The analysis's facts about reference `ref` of `sql`, under a planning handle `spec` (task set here).
+qod::JsonValue TableFacts(duckdb::Connection &con, MintSpec spec, const std::string &sql, int64_t ref) {
+	spec.task = "plan";
+	spec.exp = now_ms + 60000;
+	ExpectQuery(con, Prelude(MintWith(spec)), "", sql + ": the prelude");
+	auto answer = Run(con, sql);
+	if (!answer.error.empty() || answer.first_row.size() != 1) {
+		std::cerr << "FAIL: " << sql << ": " << answer.error << std::endl;
+		failures++;
+		return qod::JsonValue();
+	}
+	auto plan = qod::ParseJson(answer.first_row[0]);
+	for (auto &table : plan.Get("tables", qod::JsonValue::Kind::ARRAY).array) {
+		if (table.Get("ref", qod::JsonValue::Kind::INTEGER).integer == ref) {
+			return table;
+		}
+	}
+	std::cerr << "FAIL: " << sql << ": no table for ref " << ref << ": " << answer.first_row[0] << std::endl;
+	failures++;
+	return qod::JsonValue();
+}
+
+//! Each element of `array`, as canonical JSON.
+std::vector<std::string> Canonical(const qod::JsonValue &table, const std::string &member) {
+	std::vector<std::string> out;
+	if (table.kind != qod::JsonValue::Kind::OBJECT) {
+		return out;
+	}
+	for (auto &element : table.Get(member, qod::JsonValue::Kind::ARRAY).array) {
+		out.push_back(qod::CanonicalJson(element));
+	}
+	return out;
+}
+
+void ExpectMember(const qod::JsonValue &table, const std::string &member, std::vector<std::string> expected,
+                  const std::string &what) {
+	auto got = Canonical(table, member);
+	if (got != expected) {
+		std::string spelled;
+		for (auto &g : got) {
+			spelled += g + " ";
+		}
+		std::cerr << "FAIL: " << what << ": " << member << " is " << spelled << std::endl;
+		failures++;
+	}
+}
+
 void ExpectRefusal(duckdb::Connection &con, const std::string &sql, const std::string &refusal) {
 	auto got = RefusalOf(con, sql);
 	if (got != refusal) {
@@ -229,6 +277,8 @@ int main() {
 	ExpectQuery(internal, "CREATE TABLE u AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS w FROM range(50)", "",
 	            "table u");
 	ExpectQuery(internal, "CREATE VIEW vw AS SELECT * FROM t", "", "view vw");
+	ExpectQuery(internal, "CREATE SCHEMA s2", "", "schema s2");
+	ExpectQuery(internal, "CREATE VIEW s2.t AS SELECT * FROM main.t", "", "a view named like its table");
 	ExpectQuery(internal, "ATTACH ':memory:' AS other", "", "attach other");
 	ExpectQuery(internal, "CREATE TABLE other.main.o AS SELECT range::INTEGER AS k FROM range(5)", "", "table o");
 
@@ -283,6 +333,7 @@ int main() {
 	ExpectRefusal(alice, "SELECT * FROM range(3)", "unsupported_shape");
 	ExpectRefusal(alice, "SELECT (SELECT max(w) FROM u), sum(v) FROM t", "unsupported_shape");
 	ExpectRefusal(alice, "SELECT * FROM vw", "table_in_view");
+	ExpectRefusal(alice, "SELECT * FROM s2.t", "table_in_view");
 	ExpectRefusal(alice, "SELECT * FROM t JOIN other.main.o USING (k)", "multi_catalog");
 	ExpectRefusal(alice, "SELECT k, sum(v) FROM t GROUP BY ROLLUP (k)", "grouping_sets");
 	ExpectRefusal(alice, "SELECT k, sum(v) FROM t GROUP BY CUBE (k, d)", "grouping_sets");
@@ -315,6 +366,63 @@ int main() {
 	ExpectRefusal(alice, "WITH c AS (SELECT * FROM t) SELECT * FROM c a JOIN c b ON a.k = b.k", "table_repeated");
 	ExpectRefusal(alice, "SELECT u.w, sum(t.v) FROM t JOIN u ON t.k = u.k GROUP BY u.w", "");
 	ExpectRefusal(alice, "SELECT * FROM t LEFT JOIN u ON t.k = u.k", "");
+
+	// ---- per reference: its table, the filters the manager prunes files with, its key columns, its masks
+	MintSpec plain;
+	plain.principal_id = "u-alice";
+	auto q6 = TableFacts(alice, plain,
+	                     "SELECT sum(v * k) AS revenue FROM t WHERE d >= DATE '2020-01-01' AND d < DATE '2020-03-01' "
+	                     "AND k BETWEEN 1 AND 30",
+	                     0);
+	if (q6.kind == qod::JsonValue::Kind::OBJECT) {
+		Expect(q6.Get("catalog", qod::JsonValue::Kind::STRING).string == "memory" &&
+		           q6.Get("schema", qod::JsonValue::Kind::STRING).string == "main" &&
+		           q6.Get("table", qod::JsonValue::Kind::STRING).string == "t",
+		       "the table's identity");
+		Expect(q6.Get("kind", qod::JsonValue::Kind::STRING).string == "duckdb", "a native table's kind");
+	}
+	ExpectMember(q6, "filters",
+	             {R"({"column":"d","op":">=","type":"DATE","value":"2020-01-01"})",
+	              R"({"column":"d","op":"<","type":"DATE","value":"2020-03-01"})",
+	              R"({"column":"k","op":">=","type":"INTEGER","value":"1"})",
+	              R"({"column":"k","op":"<=","type":"INTEGER","value":"30"})"},
+	             "range filters, BETWEEN as two");
+	ExpectMember(q6, "keys", {R"("d")", R"("k")"}, "the filtered columns");
+	ExpectMember(q6, "masked", {}, "no column policy");
+	auto join_sql = "SELECT u.w, sum(t.v) FROM t JOIN u ON t.k = u.k WHERE u.w IN (1, 2) GROUP BY u.w";
+	ExpectMember(TableFacts(alice, plain, join_sql, 0), "keys", {R"("k")"}, "the join key of t");
+	auto u_facts = TableFacts(alice, plain, join_sql, 1);
+	ExpectMember(u_facts, "filters", {R"({"column":"w","op":"in","type":"INTEGER","values":["1","2"]})"},
+	             "an IN list");
+	ExpectMember(u_facts, "keys", {R"("k")", R"("w")"}, "u's join, filter and group key");
+	auto self_sql = "SELECT * FROM t a JOIN t b ON a.k = b.k WHERE a.k > 5";
+	ExpectMember(TableFacts(alice, plain, self_sql, 0), "filters",
+	             {R"({"column":"k","op":">","type":"INTEGER","value":"5"})"}, "a self join's first reference");
+	ExpectMember(TableFacts(alice, plain, self_sql, 1), "filters", {}, "and its second");
+	auto cte = TableFacts(alice, plain, "WITH c AS (SELECT * FROM t WHERE k > 3) SELECT d, sum(v) FROM c GROUP BY d", 0);
+	ExpectMember(cte, "filters", {R"({"column":"k","op":">","type":"INTEGER","value":"3"})"}, "a filter in a CTE");
+	ExpectMember(cte, "keys", {R"("d")", R"("k")"}, "a group key read through a CTE");
+	auto windowed = TableFacts(
+	    alice, plain, "SELECT * FROM (SELECT k, sum(v) OVER (PARTITION BY k) AS s, d FROM t) WHERE d > DATE '2020-02-01'", 0);
+	ExpectMember(windowed, "filters", {}, "a filter above a window does not prune what the window reads");
+	MintSpec denied = plain;
+	denied.column_policies.push_back(qod::ColumnPolicy {"cp-1", "memory", "main", "t", "v", "deny", ""});
+	ExpectMember(TableFacts(alice, denied, "SELECT k, count(*) FROM t GROUP BY k", 0), "masked", {R"("v")"},
+	             "a column the caller's policy covers");
+
+	// QOD_SPLIT_PRINT=1 prints these analyses, to read them while writing the cases below.
+	if (std::getenv("QOD_SPLIT_PRINT")) {
+		for (auto sql : {"SELECT sum(v * k) AS revenue FROM t WHERE d >= DATE '2020-01-01' AND d < DATE '2020-03-01' "
+		                 "AND k BETWEEN 1 AND 30",
+		                 "SELECT u.w, sum(t.v) FROM t JOIN u ON t.k = u.k WHERE u.w IN (1, 2) GROUP BY u.w",
+		                 "SELECT * FROM t a JOIN t b ON a.k = b.k WHERE a.k > 5",
+		                 "WITH c AS (SELECT * FROM t WHERE k > 3) SELECT d, sum(v) FROM c GROUP BY d",
+		                 "SELECT * FROM (SELECT k, sum(v) OVER (PARTITION BY k) AS s, d FROM t) WHERE d > DATE '2020-02-01'"}) {
+			ExpectQuery(alice, Prelude(HandleFor("u-alice", "plan")), "", "print");
+			auto answer = Run(alice, sql);
+			std::cout << sql << "\n  " << (answer.error.empty() ? answer.first_row[0] : answer.error) << std::endl;
+		}
+	}
 
 	// ---- the walk over the parse tree the planning call and the writer share
 	auto &ctx = *internal.context;
