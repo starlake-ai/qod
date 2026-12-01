@@ -422,8 +422,15 @@ bool PathTo(const Bindings &bindings, LogicalOperator &op, LogicalGet *target, b
 struct ColumnFilter {
 	ColumnOrigin origin;
 	std::string op;
-	std::vector<Value> values;
+	//! Copies of the constant sides, evaluated only by AnswerSplit.
+	std::vector<unique_ptr<duckdb::Expression>> constants;
 };
+
+ColumnFilter MakeFilter(const ColumnOrigin &origin, std::string op, const duckdb::Expression &constant) {
+	ColumnFilter filter {origin, std::move(op), {}};
+	filter.constants.push_back(constant.Copy());
+	return filter;
+}
 
 std::string ComparisonText(ExpressionType type) {
 	switch (type) {
@@ -457,36 +464,31 @@ ExpressionType Flipped(ExpressionType type) {
 	}
 }
 
-//! The value of a constant side, evaluated as DuckDB folds it (a cast, a date expression).
-bool Constant(ClientContext &context, const duckdb::Expression &expr, Value &value) {
-	if (!expr.IsFoldable()) {
-		return false;
-	}
-	try {
-		return ExpressionExecutor::TryEvaluateScalar(context, expr, value) && !value.IsNull();
-	} catch (std::exception &) {
-		return false;
-	}
+//! A side DuckDB can fold into a constant (a literal, a cast, a date expression): no column, nothing
+//! volatile. Evaluated later, by AnswerSplit, never here.
+bool IsConstant(const duckdb::Expression &expr) {
+	return expr.IsFoldable();
 }
 
-std::vector<ColumnFilter> FiltersOf(ClientContext &context, const Bindings &bindings, const duckdb::Expression &expr) {
+std::vector<ColumnFilter> FiltersOf(const Bindings &bindings, const duckdb::Expression &expr) {
 	std::vector<ColumnFilter> out;
 	auto type = expr.GetExpressionType();
 	if (type == ExpressionType::CONJUNCTION_AND) {
 		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-			auto more = FiltersOf(context, bindings, *child);
-			out.insert(out.end(), more.begin(), more.end());
+			for (auto &filter : FiltersOf(bindings, *child)) {
+				out.push_back(std::move(filter));
+			}
 		}
 		return out;
 	}
 	if (type == ExpressionType::COMPARE_BETWEEN && expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &between = expr.Cast<BoundFunctionExpression>();
 		auto origin = bindings.Resolve(BoundBetweenExpression::Input(between));
-		Value lower, upper;
-		if (origin.get && Constant(context, BoundBetweenExpression::LowerBound(between), lower) &&
-		    Constant(context, BoundBetweenExpression::UpperBound(between), upper)) {
-			out.push_back({origin, BoundBetweenExpression::LowerInclusive(between) ? ">=" : ">", {lower}});
-			out.push_back({origin, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<", {upper}});
+		auto &lower = BoundBetweenExpression::LowerBound(between);
+		auto &upper = BoundBetweenExpression::UpperBound(between);
+		if (origin.get && IsConstant(lower) && IsConstant(upper)) {
+			out.push_back(MakeFilter(origin, BoundBetweenExpression::LowerInclusive(between) ? ">=" : ">", lower));
+			out.push_back(MakeFilter(origin, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<", upper));
 		}
 		return out;
 	}
@@ -494,15 +496,14 @@ std::vector<ColumnFilter> FiltersOf(ClientContext &context, const Bindings &bind
 		auto &comparison = expr.Cast<BoundFunctionExpression>();
 		auto &left = BoundComparisonExpression::Left(comparison);
 		auto &right = BoundComparisonExpression::Right(comparison);
-		Value value;
 		auto origin = bindings.Resolve(left);
-		if (origin.get && Constant(context, right, value) && !ComparisonText(type).empty()) {
-			out.push_back({origin, ComparisonText(type), {value}});
+		if (origin.get && IsConstant(right) && !ComparisonText(type).empty()) {
+			out.push_back(MakeFilter(origin, ComparisonText(type), right));
 			return out;
 		}
 		origin = bindings.Resolve(right);
-		if (origin.get && Constant(context, left, value) && !ComparisonText(Flipped(type)).empty()) {
-			out.push_back({origin, ComparisonText(Flipped(type)), {value}});
+		if (origin.get && IsConstant(left) && !ComparisonText(Flipped(type)).empty()) {
+			out.push_back(MakeFilter(origin, ComparisonText(Flipped(type)), left));
 		}
 		return out;
 	}
@@ -517,13 +518,12 @@ std::vector<ColumnFilter> FiltersOf(ClientContext &context, const Bindings &bind
 		}
 		ColumnFilter in {origin, "in", {}};
 		for (idx_t i = 1; i < children.size(); i++) {
-			Value value;
-			if (!Constant(context, *children[i], value)) {
+			if (!IsConstant(*children[i])) {
 				return out;
 			}
-			in.values.push_back(value);
+			in.constants.push_back(children[i]->Copy());
 		}
-		out.push_back(in);
+		out.push_back(std::move(in));
 	}
 	return out;
 }
@@ -546,8 +546,7 @@ struct ScanFacts {
 	std::set<std::string> keys;
 };
 
-void CollectScanFacts(ClientContext &context, const Bindings &bindings, LogicalOperator &op,
-                      std::map<LogicalGet *, ScanFacts> &out) {
+void CollectScanFacts(const Bindings &bindings, LogicalOperator &op, std::map<LogicalGet *, ScanFacts> &out) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		for (auto &expr : op.expressions) {
 			std::vector<ColumnOrigin> used;
@@ -555,10 +554,10 @@ void CollectScanFacts(ClientContext &context, const Bindings &bindings, LogicalO
 			for (auto &origin : used) {
 				out[origin.get].keys.insert(origin.column);
 			}
-			for (auto &filter : FiltersOf(context, bindings, *expr)) {
+			for (auto &filter : FiltersOf(bindings, *expr)) {
 				bool crosses = false;
 				if (PathTo(bindings, op, filter.origin.get, crosses) && !crosses) {
-					out[filter.origin.get].filters.push_back(filter);
+					out[filter.origin.get].filters.push_back(std::move(filter));
 				}
 			}
 		}
@@ -583,25 +582,38 @@ void CollectScanFacts(ClientContext &context, const Bindings &bindings, LogicalO
 		}
 	}
 	for (auto &child : op.children) {
-		CollectScanFacts(context, bindings, *child, out);
+		CollectScanFacts(bindings, *child, out);
 	}
 }
 
-JsonValue FilterJson(const ColumnFilter &filter) {
-	std::map<std::string, JsonValue> members = {{"column", JsonString(filter.origin.column)},
-	                                            {"op", JsonString(filter.op)}};
-	if (filter.op == "in") {
-		std::vector<JsonValue> values;
-		for (auto &value : filter.values) {
-			values.push_back(JsonString(value.ToString()));
+//! `filter` with its constants evaluated, or false when one does not evaluate to a non-NULL value (the
+//! filter is then left out: it only narrows the files the manager reads).
+bool FilterJson(ClientContext &context, const SplitFilter &filter, JsonValue &out) {
+	std::vector<Value> values;
+	for (auto &constant : filter.constants) {
+		Value value;
+		if (!ExpressionExecutor::TryEvaluateScalar(context, *constant, value) || value.IsNull()) {
+			return false;
 		}
-		members["values"] = JsonArray(std::move(values));
-		members["type"] = JsonString(filter.values.empty() ? "" : filter.values[0].type().ToString());
-	} else {
-		members["value"] = JsonString(filter.values[0].ToString());
-		members["type"] = JsonString(filter.values[0].type().ToString());
+		values.push_back(value);
 	}
-	return JsonObject(std::move(members));
+	if (values.empty()) {
+		return false;
+	}
+	std::map<std::string, JsonValue> members = {{"column", JsonString(filter.column)},
+	                                            {"op", JsonString(filter.op)},
+	                                            {"type", JsonString(values[0].type().ToString())}};
+	if (filter.op == "in") {
+		std::vector<JsonValue> texts;
+		for (auto &value : values) {
+			texts.push_back(JsonString(value.ToString()));
+		}
+		members["values"] = JsonArray(std::move(texts));
+	} else {
+		members["value"] = JsonString(values[0].ToString());
+	}
+	out = JsonObject(std::move(members));
+	return true;
 }
 
 //! The table `ref` names, as the binder resolves it (the describer's Lookup): a table entry, or null for
@@ -622,12 +634,13 @@ optional_ptr<TableCatalogEntry> ResolveRef(ClientContext &context, const AstRef 
 
 } // namespace
 
-std::string AnalyzeSplit(ClientContext &context, LogicalOperator &plan, const vector<LogicalType> &types,
-                         const vector<Identifier> &names, const std::string &sql, const Installed &installed) {
-	std::vector<JsonValue> schema;
+std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOperator &plan,
+                                            const vector<LogicalType> &types, const vector<Identifier> &names,
+                                            const std::string &sql, const Installed &installed) {
+	auto analysis = std::make_unique<SplitAnalysis>();
 	for (idx_t i = 0; i < types.size(); i++) {
 		auto name = i < names.size() ? names[i].GetIdentifierName() : std::string();
-		schema.push_back(JsonObject({{"name", JsonString(name)}, {"type", JsonString(types[i].ToString())}}));
+		analysis->schema.emplace_back(name, types[i].ToString());
 	}
 
 	AstWalk walk;
@@ -707,14 +720,14 @@ std::string AnalyzeSplit(ClientContext &context, LogicalOperator &plan, const ve
 		refusal = "not_combinable";
 	}
 
+	analysis->refusal = refusal;
 	// Per reference: its table, the filters on it, the columns its conditions use and the columns the
-	// caller's column policies cover. Only for a plan that qualifies: the filters evaluate constants.
-	std::vector<JsonValue> tables;
+	// caller's column policies cover; only for a plan that qualifies.
 	if (refusal.empty()) {
 		Bindings bindings;
 		bindings.Build(plan);
 		std::map<LogicalGet *, ScanFacts> scans;
-		CollectScanFacts(context, bindings, plan, scans);
+		CollectScanFacts(bindings, plan, scans);
 		// The n-th reference to a table takes the n-th scan of it, in walk order.
 		std::map<TableCatalogEntry *, std::vector<LogicalGet *>> scans_of;
 		for (auto *get : bindings.gets) {
@@ -723,45 +736,67 @@ std::string AnalyzeSplit(ClientContext &context, LogicalOperator &plan, const ve
 		std::map<TableCatalogEntry *, idx_t> taken;
 		for (idx_t i = 0; i < walk.refs.size(); i++) {
 			auto &table = *resolved[i];
-			auto catalog = table.ParentCatalog().GetName().GetIdentifierName();
-			auto schema_name = table.ParentSchema().name.GetIdentifierName();
-			auto name = table.name.GetIdentifierName();
+			SplitTable facts_of;
+			facts_of.ref = static_cast<int64_t>(i);
+			facts_of.catalog = table.ParentCatalog().GetName().GetIdentifierName();
+			facts_of.schema = table.ParentSchema().name.GetIdentifierName();
+			facts_of.table = table.name.GetIdentifierName();
+			facts_of.kind = table.ParentCatalog().GetCatalogType();
 			auto &candidates = scans_of[&table];
 			auto index = taken[&table]++;
 			LogicalGet *get = index < candidates.size() ? candidates[index] : nullptr;
-			std::vector<JsonValue> filters;
-			std::vector<JsonValue> keys;
 			if (get) {
 				for (auto &filter : scans[get].filters) {
-					filters.push_back(FilterJson(filter));
+					facts_of.filters.push_back(SplitFilter {filter.origin.column, filter.op, std::move(filter.constants)});
 				}
-				for (auto &key : scans[get].keys) {
-					keys.push_back(JsonString(key));
-				}
+				facts_of.keys.assign(scans[get].keys.begin(), scans[get].keys.end());
 			}
-			std::set<std::string> masked_columns;
+			std::set<std::string> masked;
 			for (auto &policy : installed.column_policies) {
-				if (ColumnPolicyMatches(policy, catalog, schema_name, name)) {
-					masked_columns.insert(policy.column);
+				if (ColumnPolicyMatches(policy, facts_of.catalog, facts_of.schema, facts_of.table)) {
+					masked.insert(policy.column);
 				}
 			}
-			std::vector<JsonValue> masked;
-			for (auto &column : masked_columns) {
-				masked.push_back(JsonString(column));
-			}
-			tables.push_back(JsonObject({{"ref", JsonInt(static_cast<int64_t>(i))},
-			                             {"catalog", JsonString(catalog)},
-			                             {"schema", JsonString(schema_name)},
-			                             {"table", JsonString(name)},
-			                             {"kind", JsonString(table.ParentCatalog().GetCatalogType())},
-			                             {"masked", JsonArray(std::move(masked))},
-			                             {"filters", JsonArray(std::move(filters))},
-			                             {"keys", JsonArray(std::move(keys))}}));
+			facts_of.masked.assign(masked.begin(), masked.end());
+			analysis->tables.push_back(std::move(facts_of));
 		}
 	}
+	return analysis;
+}
 
+std::string AnswerSplit(ClientContext &context, SplitAnalysis &analysis) {
+	std::vector<JsonValue> schema;
+	for (auto &column : analysis.schema) {
+		schema.push_back(JsonObject({{"name", JsonString(column.first)}, {"type", JsonString(column.second)}}));
+	}
+	std::vector<JsonValue> tables;
+	for (auto &table : analysis.tables) {
+		std::vector<JsonValue> filters;
+		for (auto &filter : table.filters) {
+			JsonValue rendered;
+			if (FilterJson(context, filter, rendered)) {
+				filters.push_back(std::move(rendered));
+			}
+		}
+		std::vector<JsonValue> keys;
+		for (auto &key : table.keys) {
+			keys.push_back(JsonString(key));
+		}
+		std::vector<JsonValue> masked;
+		for (auto &column : table.masked) {
+			masked.push_back(JsonString(column));
+		}
+		tables.push_back(JsonObject({{"ref", JsonInt(table.ref)},
+		                             {"catalog", JsonString(table.catalog)},
+		                             {"schema", JsonString(table.schema)},
+		                             {"table", JsonString(table.table)},
+		                             {"kind", JsonString(table.kind)},
+		                             {"masked", JsonArray(std::move(masked))},
+		                             {"filters", JsonArray(std::move(filters))},
+		                             {"keys", JsonArray(std::move(keys))}}));
+	}
 	return CanonicalJson(JsonObject({{"v", JsonInt(kSplitPlanVersion)},
-	                                 {"refusal", JsonString(refusal)},
+	                                 {"refusal", JsonString(analysis.refusal)},
 	                                 {"schema", JsonArray(std::move(schema))},
 	                                 {"tables", JsonArray(std::move(tables))}}));
 }

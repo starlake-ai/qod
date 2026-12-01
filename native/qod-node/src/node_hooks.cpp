@@ -1035,16 +1035,17 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto current = SessionSnapshot(context, gate.authz->Now(), installed);
 	// A planning call (the handle's task, node protocol 12): its analysis is taken from the caller's own
 	// plan, before the node's policy boundaries go in, and answered only once the statement below is
-	// decided like any other, so nothing leaves the node for a statement the caller may not run.
+	// decided like any other, so nothing leaves the node for a statement the caller may not run, and
+	// nothing the statement names (the constants its filters compare with) is evaluated before then.
 	auto plan_task = current && installed.task == "plan" && !IsPrelude(*statement.plan);
-	std::string answer;
+	std::unique_ptr<SplitAnalysis> analysis;
 	if (plan_task) {
 		auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
 		auto text = session ? session->StatementText(context) : std::nullopt;
 		if (!text) {
 			throw PermissionException("QoD: a planning call needs its statement's text");
 		}
-		answer = AnalyzeSplit(context, *statement.plan, statement.types, statement.names, *text, installed);
+		analysis = AnalyzeSplit(context, *statement.plan, statement.types, statement.names, *text, installed);
 	}
 	if (current && !IsPrelude(*statement.plan)) {
 		auto privileged = installed.principal.superuser || installed.principal.system;
@@ -1082,7 +1083,8 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		HideScanLocations(*statement.plan);
 	}
 	if (plan_task) {
-		AnswerInstead(input, statement, answer, *context.registered_state->Get<SessionState>(SessionState::kKey));
+		AnswerInstead(input, statement, AnswerSplit(context, *analysis),
+		              *context.registered_state->Get<SessionState>(SessionState::kKey));
 	}
 }
 
