@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { ConsoleLinkView } from '../api/types';
-import { consoleLinkItems, linkViewer } from './consoleLinks';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import LinkPanel from '../modules/LinkPanel';
+import { consoleLinkItems, linkFor, linkPanelPath, linksFor, linkViewer } from './consoleLinks';
 import { visibleNav, type NavCtx } from './navModel';
 
 const links: ConsoleLinkView[] = [
@@ -29,18 +33,47 @@ describe('consoleLinkItems', () => {
     expect(consoleLinkItems([], 'tenant')).toEqual([]);
   });
 
-  it('resolves to enabled top-level entries that leave the console for their href', () => {
+  it('resolves to enabled top-level entries that open the link in a console panel', () => {
     const [portal] = visibleNav(consoleLinkItems(links, 'tenant'), ctx);
     expect(portal).toEqual({
       id: 'link-hosted-portal',
       label: 'Portal',
       icon: 'link',
-      to: null,
-      external: 'href',
-      href: '/portal/',
+      to: '/link/hosted/portal',
       disabled: false,
       disabledReason: null,
       children: [],
     });
+  });
+});
+
+describe('linkPanelPath / linksFor', () => {
+  it('puts each link under /link/<module>/<id>', () => {
+    expect(linkPanelPath(links[0])).toBe('/link/hosted/portal');
+  });
+  it("keeps only the viewer's links and everyone's", () => {
+    expect(linksFor(links, 'tenant').map(l => l.id)).toEqual(['portal', 'help']);
+  });
+});
+
+describe('linkFor', () => {
+  it('finds the link a panel URL names, and nothing for another', () => {
+    expect(linkFor(links, 'hosted', 'portal')?.label).toBe('Portal');
+    expect(linkFor(linksFor(links, 'tenant'), 'hosted', 'ops')).toBeUndefined();
+    expect(linkFor(links, undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe('LinkPanel', () => {
+  it("shows the link's page in a frame, and nothing that leaves the console", () => {
+    const html = renderToStaticMarkup(
+      createElement(MemoryRouter, { initialEntries: ['/link/hosted/portal'] },
+        createElement(Routes, null,
+          createElement(Route, { path: '/link/:module/:id', element: createElement(LinkPanel, { links, landing: '/' }) }))),
+    );
+    expect(html).toContain('<h2>Portal</h2>');
+    expect(html).toContain('<iframe class="link-panel-frame" src="/portal/" title="Portal"></iframe>');
+    expect(html).not.toContain('target="_blank"');
+    expect(html).not.toContain('new tab');
   });
 });

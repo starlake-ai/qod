@@ -32,7 +32,8 @@ enum ConsoleLinkAudience:
 /** A link a module adds to the admin console's sidebar, to one of its own pages outside the console
   * (a tenant portal at `/portal/`, say), shown to `audience`. `id` is `[a-z0-9-]+`, once per
   * module; `href` is an origin-relative path under one of the module's own `staticMounts`, the root
-  * mount included, and the console opens it in the same tab. The links reach the console through
+  * mount included, and the console shows it in a panel of its own (framed, the sidebar kept). The
+  * page must not forbid framing. The links reach the console through
   * the open client config (`GET /api/config/client`), so anyone can read them: never put a secret
   * in one, and gate the page itself.
   */

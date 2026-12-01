@@ -142,6 +142,14 @@ em { color: var(--text-mute); font-style: normal; }
   .app-shell main { padding: 1rem; max-width: none; }
 }
 
+/* ----- Module link panel: a module's page framed in the content area ----- */
+.link-panel { display: flex; flex-direction: column; height: calc(100vh - 2.5rem); }
+.link-panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+.link-panel-frame {
+  flex: 1; width: 100%; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg);
+}
+
 /* ----- Page container ----- */
 h1, h2, h3 { margin: .5rem 0; }
 h1 { font-size: 1.5rem; }
@@ -948,3 +956,6 @@ tbody tr.cred-inactive td { opacity: .6; }
   border-bottom: 1px solid var(--border);
   font-size: .85em;
 }
+.connect-tabs { margin-top: 12px; }
+.connect-snip { margin-bottom: 12px; }
+.connect-snip pre { margin: 4px 0 0; padding: 8px; overflow-x: auto; user-select: all; }

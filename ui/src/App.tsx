@@ -79,14 +79,27 @@ import SidebarLayout from './nav/SidebarLayout';
 import TenantSwitcher from './nav/TenantSwitcher';
 import { NAV, visibleNav } from './nav/navModel';
 import { landingPath, layoutFor, platformNavItems, staffNavCtx } from './nav/platformNav';
-import { consoleLinkItems, linkViewer } from './nav/consoleLinks';
+import { consoleLinkItems, linksFor, linkViewer } from './nav/consoleLinks';
+import LinkPanel from './modules/LinkPanel';
 import { useConsolePages } from './modules/useConsolePages';
 import ModulePage from './modules/ModulePage';
 import { legacyRedirect } from './nav/legacy';
 import Config from './pages/Config';
 import Profile from './pages/Profile';
+import { DEFAULT_PROFILE_SECTION, profileSectionPath } from './pages/profileSections';
 import SecurityAudit from './pages/SecurityAudit';
 import Staff from './pages/Staff';
+
+/** The Profile page, one section per route (`/settings/profile/<section>`); the bare path opens the
+ *  first section. Shared by every layout. */
+function profileRoutes() {
+  return (
+    <>
+      <Route path="/settings/profile" element={<Navigate to={profileSectionPath(DEFAULT_PROFILE_SECTION)} replace />} />
+      <Route path="/settings/profile/:section" element={<Profile />} />
+    </>
+  );
+}
 
 // Regular (non-admin) session: the server only lets this token reach
 // /api/auth/{whoami,logout} and /api/profile/{usage,statements}, so the
@@ -102,7 +115,8 @@ function ProfileShell() {
   return (
     <SidebarLayout items={items} switcher={() => null}>
       <Routes>
-        <Route path="/settings/profile" element={<Profile />} />
+        {profileRoutes()}
+        <Route path="/link/:module/:id" element={<LinkPanel links={linksFor(consoleLinks, 'tenant')} landing="/settings/profile" />} />
         <Route path="*" element={<Navigate to="/settings/profile" replace />} />
       </Routes>
     </SidebarLayout>
@@ -126,7 +140,8 @@ function StaffShell() {
     <SidebarLayout items={items} switcher={() => null}>
       <Routes>
         <Route path="/x/:module/:page/*" element={<ModulePage pages={pages} landing={landing} />} />
-        <Route path="/settings/profile" element={<Profile />} />
+        <Route path="/link/:module/:id" element={<LinkPanel links={linksFor(consoleLinks, 'staff')} landing={landing} />} />
+        {profileRoutes()}
         <Route path="*" element={<Navigate to={landing} replace />} />
       </Routes>
     </SidebarLayout>
@@ -219,7 +234,11 @@ function Shell() {
             element={<ModulePage pages={pages} landing={landingPath(pages)} loading={pagesLoading} />}
           />
         )}
-        <Route path="/settings/profile" element={<Profile />} />
+        <Route
+          path="/link/:module/:id"
+          element={<LinkPanel links={linksFor(consoleLinks, linkViewer({ superuser: isSuperuser, staff: false }))} landing="/" />}
+        />
+        {profileRoutes()}
         <Route path="*" element={<LegacyRedirect />} />
       </Routes>
     </SidebarLayout>

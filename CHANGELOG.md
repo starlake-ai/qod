@@ -36,7 +36,8 @@
 - **Modules can link the admin console to their own pages.** `ManagerModule.consoleLinks` (empty
   by default) lists `ConsoleLink(id, label, href, audience)`: the console shows each link at the
   top of its sidebar to its audience (`Tenant`, a tenant's admins and users; `Staff`, platform
-  staff and superusers; or `Everyone`) and opens it in the same tab. Boot refuses a link whose id
+  staff and superusers; or `Everyone`) and shows its page in a panel inside the console (the sidebar
+  kept). Boot refuses a link whose id
   is not `[a-z0-9-]+` or is declared twice by its module, whose label is blank, or whose `href` is
   not an origin-relative path under one of the module's own static mounts (the root mount
   included). The links reach the console through `GET /api/config/client` (`consoleLinks`, each
@@ -52,6 +53,17 @@
   included, cannot manage users, roles or grants over FlightSQL. A token restricted to MCP tools, a
   row cap or a statement timeout is refused on FlightSQL, and so is a superuser's or staff member's
   token.
+
+### Changed
+
+- **The console sidebar is simpler.** The Catalog entry is gone (the catalog stays inside
+  Databases, and its links still work), and so is the Starlake Workbench link. "Settings" is now
+  "Profile", with one entry per Profile section (Account, Change password, Access tokens, S3
+  credentials, Recover tables, Usage, Recent statements), each at `/ui/settings/profile/<section>`
+  and shown on its own; staff see Account, Change password and Access tokens, superusers no Recover
+  tables. `/ui/settings/profile` opens Account. Config, Security audit and Staff stay in the group
+  for superusers. Under Tenant, "Auth Provider" is now "Authentication" and "Access Control" is
+  "Authorization" (their addresses are unchanged).
 
 ### Fixed
 
