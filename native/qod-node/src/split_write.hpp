@@ -30,11 +30,13 @@ constexpr int64_t kMaxSplitFragments = 256;
 
 //! The fragments and the combine of `spec_json`:
 //!   {"v":1, "sql":"...", "snapshot":4812 | null, "fragments":N,
+//!    "combine":"" | "concatenate" | "reaggregate", "schema":[{"name":..,"type":..}] (the planning call's),
 //!    "cuts":[{"ref":0, "column":"d", "type":"DATE",
 //!             "ranges":[{"lo":null, "hi":"2020-06-01", "nulls":true}, ...N]}]}
-//! answered as canonical JSON {"v":1,"fragments":["...", ...N],"combine":""}. A range holds lo <= x < hi
-//! (an absent bound is open) and, with "nulls", the rows where x is NULL. Throws std::invalid_argument
-//! naming the member at fault.
+//! answered as canonical JSON {"v":1,"fragments":["...", ...N],"combine":"..."}, the combine empty when
+//! the spec names none (split_combine.hpp says what each mode writes). A range holds lo <= x < hi (an
+//! absent bound is open) and, with "nulls", the rows where x is NULL. Throws std::invalid_argument naming
+//! the member at fault.
 std::string WriteSplit(duckdb::ClientContext &context, const std::string &spec_json);
 
 } // namespace qod

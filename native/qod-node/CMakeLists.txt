@@ -199,6 +199,7 @@ set(QOD_NODE_CORE_SOURCES
   src/options.cpp
   src/screen_rules.cpp
   src/split_ast.cpp
+  src/split_combine.cpp
   src/split_plan.cpp
   src/split_write.cpp
   src/secrets.cpp

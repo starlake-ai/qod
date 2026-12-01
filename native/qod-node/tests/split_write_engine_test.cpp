@@ -14,6 +14,9 @@
 #include "split_write.hpp"
 #include "test_handles.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -127,12 +130,77 @@ JsonValue Cut(int64_t ref, const std::string &column, const std::string &type, c
 	                        {"ranges", qod::JsonArray(std::move(out))}});
 }
 
-std::string Spec(const std::string &sql, int64_t fragments, std::vector<JsonValue> cuts, int64_t snapshot = -1) {
+std::string Spec(const std::string &sql, int64_t fragments, std::vector<JsonValue> cuts, int64_t snapshot = -1,
+                 const std::string &combine = "", std::vector<JsonValue> schema = {}) {
 	return qod::CanonicalJson(qod::JsonObject({{"v", qod::JsonInt(1)},
 	                                           {"sql", qod::JsonString(sql)},
 	                                           {"fragments", qod::JsonInt(fragments)},
 	                                           {"snapshot", snapshot < 0 ? qod::JsonNull() : qod::JsonInt(snapshot)},
+	                                           {"combine", qod::JsonString(combine)},
+	                                           {"schema", qod::JsonArray(std::move(schema))},
 	                                           {"cuts", qod::JsonArray(std::move(cuts))}}));
+}
+
+//! The result columns of `sql`, as the planning call reports them.
+std::vector<JsonValue> SchemaOf(duckdb::Connection &con, const std::string &sql) {
+	std::vector<JsonValue> schema;
+	for (auto &row : Run(con, "DESCRIBE " + sql).rows) {
+		schema.push_back(qod::JsonObject({{"name", qod::JsonString(row[0])}, {"type", qod::JsonString(row[1])}}));
+	}
+	return schema;
+}
+
+//! Whether two cells agree: the same text, or two numbers within 1e-9 of each other, relatively.
+bool Close(const std::string &a, const std::string &b) {
+	if (a == b) {
+		return true;
+	}
+	try {
+		size_t used_a = 0, used_b = 0;
+		auto x = std::stod(a, &used_a);
+		auto y = std::stod(b, &used_b);
+		if (used_a != a.size() || used_b != b.size()) {
+			return false;
+		}
+		auto scale = std::max({1.0, std::abs(x), std::abs(y)});
+		return std::abs(x - y) <= 1e-9 * scale;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+void ExpectSameAnswer(duckdb::Connection &con, const std::string &got, const std::string &want, bool ordered,
+                      const std::string &what) {
+	auto wrap = [&](const std::string &sql) { return ordered ? sql : "SELECT * FROM (" + sql + ") ORDER BY ALL"; };
+	auto a = Run(con, wrap(got));
+	auto b = Run(con, wrap(want));
+	if (!a.error.empty() || !b.error.empty()) {
+		std::cerr << "FAIL: " << what << ": " << a.error << b.error << std::endl;
+		failures++;
+		return;
+	}
+	auto same = a.rows.size() == b.rows.size();
+	for (size_t r = 0; same && r < a.rows.size(); r++) {
+		same = a.rows[r].size() == b.rows[r].size();
+		for (size_t c = 0; same && c < a.rows[r].size(); c++) {
+			same = Close(a.rows[r][c], b.rows[r][c]);
+		}
+	}
+	if (!same) {
+		std::cerr << "FAIL: " << what << ": " << a.rows.size() << " rows against " << b.rows.size();
+		for (size_t r = 0; r < std::min<size_t>(3, std::min(a.rows.size(), b.rows.size())); r++) {
+			std::cerr << "\n  ";
+			for (auto &cell : a.rows[r]) {
+				std::cerr << cell << " ";
+			}
+			std::cerr << "| ";
+			for (auto &cell : b.rows[r]) {
+				std::cerr << cell << " ";
+			}
+		}
+		std::cerr << std::endl;
+		failures++;
+	}
 }
 
 //! What the writer answers `spec` with, as the system principal; its error otherwise.
@@ -190,6 +258,26 @@ void ExpectFragmentsRun(duckdb::Connection &user, const Written &written, const 
 		ExpectOk(user, Prelude(HandleFor("u-alice")), what + ": the prelude");
 		ExpectOk(user, fragment, what + ": " + fragment);
 	}
+}
+
+//! Splits `sql` on `cut` in `mode`, runs the fragments into qod_partials and the combine over it, on
+//! `con`, and compares the combine's answer with the single run's.
+void ExpectCombined(duckdb::Connection &system, duckdb::Connection &con, const std::string &sql, JsonValue cut,
+                    const std::string &mode, bool ordered, const std::string &what) {
+	auto fragments = static_cast<int64_t>(cut.Get("ranges", JsonValue::Kind::ARRAY).array.size());
+	std::vector<JsonValue> cuts;
+	cuts.push_back(std::move(cut));
+	auto written = Write(system, Spec(sql, fragments, std::move(cuts), -1, mode, SchemaOf(con, sql)));
+	if (!written.error.empty()) {
+		std::cerr << "FAIL: " << what << ": " << written.error << std::endl;
+		failures++;
+		return;
+	}
+	if (std::getenv("QOD_SPLIT_PRINT")) {
+		std::cout << what << "\n  fragment: " << written.fragments[0] << "\n  combine: " << written.combine << std::endl;
+	}
+	ExpectOk(con, "CREATE OR REPLACE TEMP TABLE qod_partials AS " + UnionAll(written.fragments), what + ": the partials");
+	ExpectSameAnswer(con, written.combine, sql, ordered, what + " (combine: " + written.combine + ")");
 }
 
 void ExpectRefused(duckdb::Connection &system, const std::string &spec, const std::string &needle,
@@ -278,6 +366,73 @@ int main() {
 		}
 		Expect(pins == 3, "three references, three pins: " + fragment);
 	}
+
+	// ---- partial aggregates and the combine
+	ExpectOk(internal,
+	         "CREATE TABLE big AS SELECT range::INTEGER AS k, DATE '2020-01-01' + (range % 400)::INTEGER AS d, "
+	         "(range % 97) * 0.25 AS v, (range % 13)::DOUBLE / 7 AS x, range % 2 = 0 AS b, "
+	         "CASE WHEN range % 11 = 0 THEN NULL ELSE range % 5 END AS n FROM range(10000)",
+	         "table big");
+	auto by_d = Cut(0, "d", "DATE", {{nullptr, "2020-04-01", true}, {"2020-04-01", "2020-09-15", false}, {"2020-09-15", nullptr, false}});
+	auto by_k = Cut(0, "k", "INTEGER", {{nullptr, "2500", true}, {"2500", "7000", false}, {"7000", nullptr, false}});
+	ExpectCombined(system, internal,
+	               "SELECT k % 7 AS g, sum(v) AS s, count(*) AS c, count(n) AS cn, min(v) AS mn, max(d) AS mx, "
+	               "avg(v) AS a, avg(x) AS ax, bool_and(b) AS ba, bool_or(b) AS bo FROM big GROUP BY k % 7",
+	               by_d, "reaggregate", false, "every decomposable aggregate");
+	ExpectCombined(system, internal, "SELECT n, sum(v) / count(*) AS r, sum(v) * 2 + 1 AS t2, count(*) // 3 AS q FROM big GROUP BY n",
+	               by_d, "reaggregate", false, "expressions over aggregates, a NULL group");
+	ExpectCombined(system, internal,
+	               "SELECT n, count(*) AS c FROM big GROUP BY n HAVING count(*) > 100 ORDER BY c DESC, n LIMIT 3", by_d,
+	               "reaggregate", true, "HAVING, ORDER BY, LIMIT");
+	ExpectCombined(system, internal, "SELECT date_trunc('month', d) AS m, count(*) AS c, sum(v) AS s FROM big GROUP BY 1",
+	               by_k, "reaggregate", false, "a group key by ordinal");
+	ExpectCombined(system, internal, "SELECT date_trunc('month', d) AS m, count(*) AS c FROM big GROUP BY m", by_k,
+	               "reaggregate", false, "a group key by its alias");
+	ExpectCombined(system, internal, "SELECT k % 3 AS k, count(*) AS c FROM big GROUP BY k", by_d, "reaggregate", false,
+	               "a GROUP BY name that is a column and an alias groups by the column");
+	ExpectCombined(system, internal, "SELECT n, b, sum(v) AS s FROM big GROUP BY ALL", by_d, "reaggregate", false,
+	               "GROUP BY ALL");
+	ExpectCombined(system, internal, "SELECT count(*) AS c, sum(v) AS s, avg(x) AS a, min(k) AS mn FROM big", by_d,
+	               "reaggregate", false, "a global aggregate");
+	ExpectCombined(system, internal, "SELECT big.n, sum(big.v) AS s, avg(u.w) AS a FROM big JOIN u ON big.k = u.k GROUP BY big.n",
+	               by_d, "reaggregate", false, "a join, the small side read whole");
+	ExpectCombined(system, internal, "SELECT count(DISTINCT k) AS dk FROM big", by_k, "reaggregate", false,
+	               "count(DISTINCT) on the cut column");
+	ExpectCombined(system, internal, "SELECT d, count(*) AS c, avg(v) AS a FROM big GROUP BY d ORDER BY c DESC, d LIMIT 5",
+	               by_d, "concatenate", true, "groups within one fragment concatenate");
+	ExpectCombined(system, internal, "SELECT k, d, v FROM big ORDER BY v DESC, k LIMIT 7 OFFSET 2", by_d, "concatenate",
+	               true, "the top rows");
+	ExpectCombined(system, internal, "SELECT k, v FROM big WHERE v > 20", by_d, "concatenate", false, "plain rows");
+
+	// The fragments and the combine pass the node's screen as an ordinary user, the partials in a temp table.
+	auto user_sql = "SELECT n, sum(v) AS s, count(*) AS c FROM big GROUP BY n HAVING sum(v) > 0 ORDER BY n LIMIT 4";
+	written = Write(system, Spec(user_sql, 3, {by_d}, -1, "reaggregate", SchemaOf(internal, user_sql)));
+	Expect(written.error.empty(), "the user's statement is written: " + written.error);
+	ExpectOk(alice, Prelude(HandleFor("u-alice")), "the partials' prelude");
+	ExpectOk(alice, "CREATE OR REPLACE TEMP TABLE qod_partials AS " + UnionAll(written.fragments), "the user's partials");
+	ExpectOk(alice, Prelude(HandleFor("u-alice")), "the combine's prelude");
+	auto combined = Run(alice, written.combine);
+	auto single = Run(internal, user_sql);
+	Expect(combined.error.empty() && combined.rows == single.rows, "the user's combine answers the single run: " + combined.error);
+
+	auto refused = [&](const std::string &sql, JsonValue cut, const std::string &mode, const std::string &needle,
+	                   const std::string &what) {
+		ExpectRefused(system, Spec(sql, 3, {std::move(cut)}, -1, mode, SchemaOf(internal, sql)), needle, what);
+	};
+	refused("SELECT n, string_agg(k::VARCHAR, ',') AS s FROM big GROUP BY n", by_d, "reaggregate",
+	        "combine: string_agg does not combine", "an aggregate that does not combine");
+	refused("SELECT count(DISTINCT n) AS dn FROM big", by_d, "reaggregate", "on anything but a cut column",
+	        "count(DISTINCT) off the cut column");
+	refused("SELECT n, sum(v) OVER (PARTITION BY n) AS s FROM big", by_d, "reaggregate", "a window function",
+	        "a window in the select list");
+	refused("SELECT count(*) AS c FROM big", by_d, "concatenate", "one row per fragment",
+	        "a global aggregate does not concatenate");
+	refused("SELECT k FROM big ORDER BY v LIMIT 3", by_d, "concatenate", "does not output",
+	        "an ORDER BY on a column the statement does not output");
+	refused("SELECT x % 3 AS m, count(*) AS c FROM (SELECT k AS x FROM big) GROUP BY m", by_d, "reaggregate",
+	        "may name a column or a select alias", "a GROUP BY name the writer cannot place");
+	refused("SELECT n, sum(v) AS s FROM big GROUP BY n", by_d, "sideways", "neither concatenate nor reaggregate",
+	        "an unknown mode");
 
 	// ---- the writer is the manager's: refused to anyone else
 	duckdb::Connection root(db);

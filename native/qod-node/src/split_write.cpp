@@ -1,6 +1,7 @@
 #include "split_write.hpp"
 
 #include "json.hpp"
+#include "split_combine.hpp"
 #include "json_writer.hpp"
 #include "split_ast.hpp"
 
@@ -208,6 +209,17 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		Refuse("sql", "a shape the planning call refuses");
 	}
 
+	std::string mode;
+	if (auto combine = spec.GetOptional("combine", Kind::STRING)) {
+		mode = combine->string;
+	}
+	std::vector<SplitColumn> schema;
+	if (auto columns = spec.GetOptional("schema", Kind::ARRAY)) {
+		for (auto &column : columns->array) {
+			schema.push_back({column.Get("name", Kind::STRING).string, column.Get("type", Kind::STRING).string});
+		}
+	}
+
 	std::vector<Cut> cuts;
 	std::set<idx_t> cut_refs;
 	auto &specified = spec.Get("cuts", Kind::ARRAY).array;
@@ -216,6 +228,17 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		if (!cut_refs.insert(cuts.back().ref).second) {
 			Refuse("cuts[" + std::to_string(i) + "].ref", "cut twice");
 		}
+	}
+
+	std::unique_ptr<SplitCombine> combine;
+	if (!mode.empty()) {
+		std::vector<CutColumn> cut_columns;
+		for (auto &cut : cuts) {
+			auto &base = *probe.refs[cut.ref].ref;
+			auto binding = base.alias.empty() ? base.GetQualifiedName().Name() : base.alias;
+			cut_columns.push_back({binding.GetIdentifierName(), cut.column});
+		}
+		combine = MakeSplitCombine(context, mode, probe.statements[0]->Cast<SelectStatement>(), schema, cut_columns);
 	}
 
 	std::vector<JsonValue> written;
@@ -231,11 +254,14 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		for (auto &cut : cuts) {
 			Wrap(*walk.refs[cut.ref].slot, cut, cut.ranges[static_cast<idx_t>(f)]);
 		}
+		if (combine) {
+			combine->Fragment(walk.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>());
+		}
 		written.push_back(JsonString(walk.statements[0]->ToString()));
 	}
 	return CanonicalJson(JsonObject({{"v", JsonInt(kSplitWriteVersion)},
 	                                 {"fragments", JsonArray(std::move(written))},
-	                                 {"combine", JsonString("")}}));
+	                                 {"combine", JsonString(combine ? combine->Combine() : std::string())}}));
 }
 
 } // namespace qod
