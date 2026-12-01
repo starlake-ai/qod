@@ -198,6 +198,7 @@ set(QOD_NODE_CORE_SOURCES
   src/remote_path_guard.cpp
   src/options.cpp
   src/screen_rules.cpp
+  src/split_ast.cpp
   src/split_plan.cpp
   src/secrets.cpp
   src/settings_list.cpp

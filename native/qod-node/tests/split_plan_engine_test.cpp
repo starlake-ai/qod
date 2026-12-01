@@ -11,10 +11,12 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "json.hpp"
 #include "node_hooks.hpp"
+#include "split_ast.hpp"
 #include "split_plan.hpp"
 #include "test_handles.hpp"
 
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -143,6 +145,58 @@ qod::JsonValue PlanOf(duckdb::Connection &con, const std::string &principal_id, 
 	}
 }
 
+//! The refs `sql` walks to, as "catalog.schema.table" with empty parts left out.
+std::vector<std::string> RefsOf(qod::AstWalk &walk) {
+	std::vector<std::string> refs;
+	for (auto &ref : walk.refs) {
+		std::string spelled;
+		for (auto *part : {&ref.catalog, &ref.schema, &ref.table}) {
+			if (!part->empty()) {
+				spelled += (spelled.empty() ? "" : ".") + *part;
+			}
+		}
+		refs.push_back(spelled);
+	}
+	return refs;
+}
+
+void ExpectWalk(duckdb::ClientContext &context, const std::string &sql, std::vector<std::string> refs,
+                const std::string &flag) {
+	qod::AstWalk walk;
+	try {
+		walk = qod::WalkSelect(context, sql);
+	} catch (std::exception &error) {
+		std::cerr << "FAIL: the walk of " << sql << " threw: " << error.what() << std::endl;
+		failures++;
+		return;
+	}
+	auto got = RefsOf(walk);
+	if (got != refs) {
+		std::string spelled;
+		for (auto &r : got) {
+			spelled += r + " ";
+		}
+		std::cerr << "FAIL: the refs of " << sql << ": " << spelled << std::endl;
+		failures++;
+	}
+	std::map<std::string, bool> flags = {{"lone_select", walk.lone_select},
+	                                     {"set_operation", walk.set_operation},
+	                                     {"recursive_cte", walk.recursive_cte},
+	                                     {"time_travel", walk.time_travel},
+	                                     {"table_function", walk.table_function},
+	                                     {"positional_or_asof", walk.positional_or_asof},
+	                                     {"unknown", walk.unknown}};
+	for (auto &entry : flags) {
+		// Every flag is off but `flag`, and lone_select is on unless `flag` says otherwise.
+		auto expected = entry.first == flag || (entry.first == "lone_select" && flag != "not_lone_select");
+		if (entry.second != expected) {
+			std::cerr << "FAIL: " << sql << ": " << entry.first << " is " << (entry.second ? "on" : "off")
+			          << std::endl;
+			failures++;
+		}
+	}
+}
+
 } // namespace
 
 int main() {
@@ -197,6 +251,25 @@ int main() {
 	auto root_plan = PlanOf(root, "u-root", "SELECT x FROM secret", "a superuser's planning call", true);
 	Expect(root_plan.kind == qod::JsonValue::Kind::OBJECT, "a superuser's analysis");
 	Expect(decide_calls == before, "a superuser's planning call asks no decision");
+
+	// ---- the walk over the parse tree the planning call and the writer share
+	auto &ctx = *internal.context;
+	ExpectWalk(ctx, "SELECT 1 FROM t", {"t"}, "");
+	ExpectWalk(ctx, "SELECT 1 FROM a JOIN main.b ON a.k = b.k", {"a", "main.b"}, "");
+	ExpectWalk(ctx, "WITH c AS (SELECT * FROM t) SELECT * FROM c JOIN u ON true", {"t", "u"}, "");
+	ExpectWalk(ctx, "WITH c AS (SELECT * FROM t), d AS (SELECT * FROM c) SELECT * FROM d", {"t"}, "");
+	ExpectWalk(ctx, "SELECT * FROM t WHERE k IN (SELECT k FROM u)", {"t", "u"}, "");
+	ExpectWalk(ctx, "SELECT (SELECT max(k) FROM u), k FROM t", {"t", "u"}, "");
+	ExpectWalk(ctx, "SELECT * FROM (SELECT * FROM t) s, memory.main.u", {"t", "memory.main.u"}, "");
+	ExpectWalk(ctx, "SELECT * FROM lake.main.t AT (VERSION => 3)", {"lake.main.t"}, "time_travel");
+	ExpectWalk(ctx, "SELECT k FROM t UNION SELECT k FROM u", {"t", "u"}, "set_operation");
+	ExpectWalk(ctx, "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r", {},
+	           "recursive_cte");
+	ExpectWalk(ctx, "SELECT * FROM read_parquet('x.parquet')", {}, "table_function");
+	ExpectWalk(ctx, "SELECT * FROM a POSITIONAL JOIN b", {"a", "b"}, "positional_or_asof");
+	ExpectWalk(ctx, "SELECT * FROM a ASOF JOIN b ON a.k >= b.k", {"a", "b"}, "positional_or_asof");
+	ExpectWalk(ctx, "INSERT INTO t VALUES (1, NULL, 1)", {}, "not_lone_select");
+	ExpectWalk(ctx, "SELECT 1; SELECT 2", {}, "not_lone_select");
 
 	if (failures > 0) {
 		std::cerr << failures << " failure(s)" << std::endl;
