@@ -76,13 +76,22 @@ final class NodeKeys(
   /** A fresh handle for one statement of `principal` on `node`: the node's tenant's current policy
     * version, the digest of the principal's session context and of its S3 credentials, and the
     * pool's read-only catalogs (none for the system principal: the manager's own statements).
+    * `task` [[NodeTask.Plan]] asks the node for the planning call's analysis instead of the rows.
     */
-  def handle(node: RunningNode, principal: NodePrincipal): String = mint(node, principal).text
+  def handle(
+      node: RunningNode,
+      principal: NodePrincipal,
+      task: NodeTask = NodeTask.Statement
+  ): String = mint(node, principal, task).text
 
   /** [[handle]] with its nonce and expiry: what the OPA dry run collects to find what the decision
     * endpoint recorded for its statement (decision 25).
     */
-  def mint(node: RunningNode, principal: NodePrincipal): MintedHandle =
+  def mint(
+      node: RunningNode,
+      principal: NodePrincipal,
+      task: NodeTask = NodeTask.Statement
+  ): MintedHandle =
     val ctx = principal.context.fold(NodeHandles.contextDigest(None))(c =>
       contextDigests.get(c, _ => NodeHandles.contextDigest(Some(c)))
     )
@@ -102,7 +111,8 @@ final class NodeKeys(
       path = paths(node.poolKey),
       readOnly = if principal.system then Set.empty else readOnlyCatalogs.of(node.poolKey),
       nowMs = clock(),
-      policyBundle = bundle
+      policyBundle = bundle,
+      task = task
     )
     if bundle.nonEmpty then policyBundles.authorize(m)
     // The statement's own record of its nonces: what its "authorization unavailable" marker is
@@ -145,8 +155,12 @@ final class NodeKeys(
       case None => false
 
   /** [[handle]] as the prelude statement the node runs before the statement itself. */
-  def prelude(node: RunningNode, principal: NodePrincipal): String =
-    NodeHandles.prelude(handle(node, principal))
+  def prelude(
+      node: RunningNode,
+      principal: NodePrincipal,
+      task: NodeTask = NodeTask.Statement
+  ): String =
+    NodeHandles.prelude(handle(node, principal, task))
 
 object NodeKeys:
 
