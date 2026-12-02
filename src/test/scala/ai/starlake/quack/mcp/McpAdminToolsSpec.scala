@@ -3,7 +3,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.edge.{ActiveStatementRegistry, StatementHistoryStore}
-import ai.starlake.quack.model.{PoolKey, RoleDistribution, Tenant, TenantDbKind}
+import ai.starlake.quack.model.{PoolKey, RoleDistribution, SplitSettings, Tenant, TenantDbKind}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   ActiveStatementHandlers,
@@ -13,6 +13,7 @@ import ai.starlake.quack.ondemand.api.{
   PoolHandlers,
   SessionTokenStore,
   SetPoolAutoscaleRequest,
+  SetPoolSplitRequest,
   TagHandlers,
   TenantDbHandlers
 }
@@ -149,6 +150,41 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
       "dual"     -> Json.fromInt(5)
     )
     out.swap.toOption.get should include("outside_band")
+  }
+
+  "set_pool_split" should "turn distributed queries on for a pool, keeping what it leaves out" in {
+    val f = new Fixture
+    f.pools
+      .setPoolSplit(
+        SetPoolSplitRequest(Tenant0, TenantDb, Pool, splitCopartition = Some(false)),
+        Some(McpSuperuserPat.Token)
+      )(f.scopeOf)
+      .unsafeRunSync()
+      .isRight shouldBe true
+    val out = f.call(
+      "set_pool_split",
+      McpSuperuserPat.principal,
+      "tenant"      -> Json.fromString(Tenant0),
+      "database"    -> Json.fromString(TenantDb),
+      "pool"        -> Json.fromString(Pool),
+      "split"       -> Json.True,
+      "copartition" -> Json.True,
+      "shuffle"     -> Json.False
+    )
+    out.isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe
+      Some(SplitSettings(enabled = true, copartition = true, shuffle = false))
+    // a call naming only split keeps what it leaves out
+    f.call(
+      "set_pool_split",
+      McpSuperuserPat.principal,
+      "tenant"   -> Json.fromString(Tenant0),
+      "database" -> Json.fromString(TenantDb),
+      "pool"     -> Json.fromString(Pool),
+      "split"    -> Json.False
+    ).isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe
+      Some(SplitSettings(enabled = false, copartition = true, shuffle = false))
   }
 
   // ------------------------------------------------------------------
@@ -358,6 +394,24 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     )
     out.isRight shouldBe true
     f.sup.get(PoolKey(Tenant0, TenantDb, "etl")).isDefined shouldBe true
+  }
+
+  it should "create a pool with the split settings it names" in {
+    val f   = new Fixture
+    val out = f.call(
+      "create_pool",
+      McpSuperuserPat.principal,
+      "tenant"            -> Json.fromString(Tenant0),
+      "database"          -> Json.fromString(TenantDb),
+      "pool"              -> Json.fromString("etl"),
+      "dual"              -> Json.fromInt(1),
+      "split"             -> Json.True,
+      "split_copartition" -> Json.False,
+      "split_shuffle"     -> Json.False
+    )
+    out.isRight shouldBe true
+    f.sup.splitSettings(PoolKey(Tenant0, TenantDb, "etl")) shouldBe
+      Some(SplitSettings(enabled = true, copartition = false, shuffle = false))
   }
 
   it should "refuse a name the rule refuses, an internal one included, and a read-alike sibling" in {

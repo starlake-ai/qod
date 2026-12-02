@@ -7054,6 +7054,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/pool/setSplit:
+    post:
+      operationId: postApiPoolSetsplit
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetPoolSplitRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/pool/stop:
     post:
       operationId: postApiPoolStop
@@ -9240,6 +9280,9 @@ components:
       - cpu
       - memory
       - podTemplateYaml
+      - split
+      - splitCopartition
+      - splitShuffle
       properties:
         tenant:
           type: string
@@ -9280,6 +9323,12 @@ components:
         maxNodes:
           type: integer
           format: int32
+        split:
+          type: boolean
+        splitCopartition:
+          type: boolean
+        splitShuffle:
+          type: boolean
     CreateRowPolicyRequest:
       title: CreateRowPolicyRequest
       type: object
@@ -11066,6 +11115,9 @@ components:
       - memory
       - pending
       - initSqlTrusted
+      - split
+      - splitCopartition
+      - splitShuffle
       properties:
         tenant:
           type: string
@@ -11116,6 +11168,12 @@ components:
           type: string
         statusDetail:
           type: string
+        split:
+          type: boolean
+        splitCopartition:
+          type: boolean
+        splitShuffle:
+          type: boolean
     PreviewColumn:
       title: PreviewColumn
       type: object
@@ -11778,6 +11836,26 @@ components:
           type: string
         memory:
           type: string
+    SetPoolSplitRequest:
+      title: SetPoolSplitRequest
+      type: object
+      required:
+      - tenant
+      - tenantDb
+      - pool
+      properties:
+        tenant:
+          type: string
+        tenantDb:
+          type: string
+        pool:
+          type: string
+        split:
+          type: boolean
+        splitCopartition:
+          type: boolean
+        splitShuffle:
+          type: boolean
     SetPoolTemplateRequest:
       title: SetPoolTemplateRequest
       type: object

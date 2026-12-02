@@ -1134,6 +1134,7 @@ final class ManagerServer(
       PoolEndpoints.setPoolResources.scoped(pools.setResources(_, _)),
       PoolEndpoints.setPoolTemplate.scoped(pools.setPodTemplate(_, _)),
       PoolEndpoints.setPoolAutoscale.scoped(pools.setPoolAutoscale(_, _)),
+      PoolEndpoints.setPoolSplit.scoped(pools.setPoolSplit(_, _)),
       NodeEndpoints.setMaxConcurrent.scoped(nodes.setMaxConcurrent(_, _)),
       NodeEndpoints.quarantineNode.scoped(nodes.quarantineNode(_, _)),
       NodeEndpoints.unquarantineNode.scoped(nodes.unquarantineNode(_, _)),

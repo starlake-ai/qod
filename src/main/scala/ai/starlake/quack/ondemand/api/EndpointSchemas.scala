@@ -22,6 +22,7 @@ object EndpointSchemas:
   given Schema[SetPoolInitSqlRequest]    = Schema.derived
   given Schema[SetPoolTemplateRequest]   = Schema.derived
   given Schema[SetPoolAutoscaleRequest]  = Schema.derived
+  given Schema[SetPoolSplitRequest]      = Schema.derived
   given Schema[ActiveStatementInfo]      = Schema.derived
   given Schema[ActiveStatementsResponse] = Schema.derived
   given Schema[KillStatementRequest]     = Schema.derived

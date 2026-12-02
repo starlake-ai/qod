@@ -13,6 +13,7 @@ import ai.starlake.quack.model.{
   Pool,
   PoolCohort,
   RoleDistribution,
+  SplitSettings,
   Tenant,
   TenantAcl,
   TenantDb,
@@ -980,9 +981,16 @@ object ManifestImporter extends LazyLogging:
               memory = mp.memory,
               podTemplateYaml = mp.podTemplateYaml,
               minNodes = mp.minNodes,
-              maxNodes = mp.maxNodes
+              maxNodes = mp.maxNodes,
+              split = SplitSettings(
+                enabled = mp.split,
+                copartition = mp.splitCopartition,
+                shuffle = mp.splitShuffle
+              )
             )
             store.upsertPool(upserted)
+            // upsertPool leaves the split columns of an existing pool alone.
+            store.setPoolSplit(upserted.id, upserted.split)
             localPools.put(mp.name, upserted)
         }
       }

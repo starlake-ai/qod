@@ -172,6 +172,22 @@ CASES = [
         },
     ),
     (
+        [
+            "pool", "create", "--tenant", "acme", "--db", "tpch1", "--pool", "bi",
+            "--size", "2", "--split", "--no-split-copartition", "--split-shuffle",
+        ],
+        "POST",
+        "/api/pool/create",
+        {},
+        {
+            "tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "size": 2,
+            "roleDistribution": {"writeonly": 0, "readonly": 0, "dual": 0},
+            "idleTimeoutSec": -1, "maxConcurrentPerNode": 0, "disabled": False,
+            "cpu": "", "memory": "", "podTemplateYaml": "", "startSuspended": False,
+            "split": True, "splitCopartition": False, "splitShuffle": True,
+        },
+    ),
+    (
         ["pool", "suspend", "--tenant", "acme", "--db", "tpch1", "--pool", "bi"],
         "POST", "/api/pool/suspend", {},
         {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi"},
@@ -229,6 +245,16 @@ CASES = [
         ["pool", "set-autoscale", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--min-nodes", "0", "--max-nodes", "4"],
         "POST", "/api/pool/setAutoscale", {},
         {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "minNodes": 0, "maxNodes": 4},
+    ),
+    (
+        ["pool", "set-split", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--split", "--no-copartition", "--no-shuffle"],
+        "POST", "/api/pool/setSplit", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": True, "splitCopartition": False, "splitShuffle": False},
+    ),
+    (
+        ["pool", "set-split", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--no-split"],
+        "POST", "/api/pool/setSplit", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": False},
     ),
     (
         ["pool", "permission", "list", "--tenant", "acme"],

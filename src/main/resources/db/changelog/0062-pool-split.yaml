@@ -1,0 +1,13 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0062-qodstate-pool-split
+      author: quack-on-demand
+      changes:
+        # A pool's distributed-query settings: split off by default; co-partitioned joins and the
+        # shuffle allowed once it is on. Every replica reads them from the row.
+        - addColumn:
+            tableName: qodstate_pool
+            columns:
+              - column: { name: split,             type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }
+              - column: { name: split_copartition, type: BOOLEAN, defaultValueBoolean: true,  constraints: { nullable: false } }
+              - column: { name: split_shuffle,     type: BOOLEAN, defaultValueBoolean: true,  constraints: { nullable: false } }
