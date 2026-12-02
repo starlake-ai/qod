@@ -353,6 +353,10 @@ int main() {
 	ExpectRefusal(alice, "SELECT * FROM t POSITIONAL JOIN u", "unsupported_shape");
 	ExpectRefusal(alice, "SELECT * FROM range(3)", "unsupported_shape");
 	ExpectRefusal(alice, "SELECT (SELECT max(w) FROM u), sum(v) FROM t", "unsupported_shape");
+	// Read by the table's layout, which a cut reference narrowed to the columns read does not keep.
+	ExpectRefusal(alice, "SELECT #1 AS first FROM t", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT * EXCLUDE (v) FROM t", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT * REPLACE (k + 1 AS k) FROM t", "unsupported_shape");
 	ExpectRefusal(alice, "SELECT * FROM vw", "table_in_view");
 	ExpectRefusal(alice, "SELECT * FROM s2.t", "table_in_view");
 	ExpectRefusal(alice, "SELECT * FROM t JOIN other.main.o USING (k)", "multi_catalog");

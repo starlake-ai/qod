@@ -1,5 +1,6 @@
 #include "split_ast.hpp"
 
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -216,6 +217,15 @@ private:
 	}
 
 	void Expr(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::POSITIONAL_REFERENCE) {
+			out_.layout_dependent = true;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
+			auto &star = expr.Cast<StarExpression>();
+			if (!star.ExcludeList().empty() || !star.ReplaceList().empty() || !star.RenameList().empty()) {
+				out_.layout_dependent = true;
+			}
+		}
 		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			auto &subquery = expr.Cast<SubqueryExpression>();
 			if (subquery.Subquery() && subquery.Subquery()->node) {

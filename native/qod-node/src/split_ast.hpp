@@ -52,6 +52,10 @@ struct AstWalk {
 	bool unused_cte = false;
 	//! An ORDER BY, LIMIT or DISTINCT on a query nested in the statement (a CTE body, a subquery).
 	bool nested_modifiers = false;
+	//! A column named by its position (`#2`) or a `*` with EXCLUDE, REPLACE or RENAME: both read the
+	//! columns of a reference by its layout, which a cut reference, narrowed to the columns the
+	//! statement reads, does not keep.
+	bool layout_dependent = false;
 };
 
 //! Parses `sql` with DuckDB's parser on `context` and walks it. Throws what the parser throws.

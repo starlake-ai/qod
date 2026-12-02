@@ -516,6 +516,28 @@ int main() {
 		Expect(!Run(bob, wide.fragments[0]).error.empty(), "a fragment selecting every column reads the denied one");
 	}
 
+	// A cut whose statement reads none of its columns (count(*)) selects the cut column alone, never
+	// every column.
+	auto counted = "SELECT count(*) AS c FROM big";
+	auto no_columns = Cut(0, "d", "DATE", {{nullptr, "2020-04-01", true}, {"2020-04-01", "2020-09-15", false}, {"2020-09-15", nullptr, false}});
+	no_columns.object["columns"] = qod::JsonArray({});
+	auto none_read = Write(system, Spec(counted, 3, {no_columns}));
+	Expect(none_read.error.empty(), "count(*) is written: " + none_read.error);
+	for (auto &fragment : none_read.fragments) {
+		Expect(fragment.find("(SELECT d FROM big WHERE") != std::string::npos, "the cut column alone: " + fragment);
+		ExpectOk(bob, Prelude(MintWith(deny_x)), "bob's prelude");
+		ExpectOk(bob, fragment, "a fragment reading no column of the statement's: " + fragment);
+	}
+	ExpectSameRows(internal, "SELECT sum(c) FROM (" + UnionAll(none_read.fragments) + ")", counted,
+	               "the counts add up");
+
+	// A statement that reads a reference by its layout is refused: narrowed, `#4` would name another
+	// column and EXCLUDE one that is no longer there.
+	ExpectRefused(system, Spec("SELECT #4 AS p FROM big JOIN u ON big.k = u.k", 3, {two_columns}), "sql",
+	              "a positional reference");
+	ExpectRefused(system, Spec("SELECT * EXCLUDE (x) FROM big", 3, {two_columns}), "sql", "a * EXCLUDE");
+	ExpectRefused(system, Spec("SELECT * RENAME (x AS y) FROM big", 3, {two_columns}), "sql", "a * RENAME");
+
 	// ---- the writer is the manager's: refused to anyone else
 	duckdb::Connection root(db);
 	TagAsQuackSession(root);

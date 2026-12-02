@@ -881,7 +881,7 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 	if (!parsed || !walk.lone_select) {
 		refusal = "not_a_lone_select";
 	} else if (walk.set_operation || walk.recursive_cte || walk.table_function || walk.positional_or_asof ||
-	           walk.unknown || walk.unused_cte || walk.nested_modifiers) {
+	           walk.unknown || walk.unused_cte || walk.nested_modifiers || walk.layout_dependent) {
 		refusal = "unsupported_shape";
 	} else if (walk.time_travel) {
 		refusal = "caller_time_travel";

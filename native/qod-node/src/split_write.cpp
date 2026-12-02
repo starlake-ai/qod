@@ -43,7 +43,8 @@ struct Cut {
 	std::string column;
 	LogicalType type;
 	std::vector<Range> ranges;
-	//! The columns the subquery selects (the planning call's "columns"); empty: all of them.
+	//! The columns the subquery selects (the planning call's "columns"), when the spec names them.
+	bool has_columns = false;
 	std::vector<std::string> columns;
 };
 
@@ -78,6 +79,7 @@ Cut ReadCut(ClientContext &context, const JsonValue &cut, idx_t index, idx_t ref
 		Refuse(member + ".type", "not a type");
 	}
 	if (auto columns = cut.GetOptional("columns", Kind::ARRAY)) {
+		out.has_columns = true;
 		for (idx_t i = 0; i < columns->array.size(); i++) {
 			auto &column = columns->array[i];
 			if (column.kind != Kind::STRING || column.string.empty()) {
@@ -160,8 +162,10 @@ unique_ptr<ParsedExpression> RangePredicate(const Cut &cut, const Range &range) 
 
 //! `(SELECT <columns> FROM <ref> WHERE <range>) AS <ref's alias or table name>(<ref's column aliases>)`:
 //! the outer statement sees the same name and columns, and the range reads the table's own column names.
-//! The columns are the cut's (the ones the statement reads, in the table's order), else `*`, and `*`
-//! whenever the reference renames columns, since its aliases apply by position.
+//! The columns are the cut's (the ones the statement reads, in the table's order; the cut column alone
+//! when it reads none, as count(*) does), `*` when the spec names none, and `*` whenever the reference
+//! renames columns, since its aliases apply by position. A statement that reads a reference by its
+//! layout (`#2`, `* EXCLUDE (...)`) is refused before this (AstWalk::layout_dependent).
 void Wrap(unique_ptr<TableRef> &slot, const Cut &cut, const Range &range) {
 	auto predicate = RangePredicate(cut, range);
 	if (!predicate) {
@@ -173,8 +177,10 @@ void Wrap(unique_ptr<TableRef> &slot, const Cut &cut, const Range &range) {
 	base.alias = Identifier();
 	base.column_name_alias.clear();
 	auto select = make_uniq<SelectNode>();
-	if (cut.columns.empty() || !column_aliases.empty()) {
+	if (!cut.has_columns || !column_aliases.empty()) {
 		select->select_list.push_back(make_uniq<StarExpression>());
+	} else if (cut.columns.empty()) {
+		select->select_list.push_back(Column(cut));
 	} else {
 		for (auto &column : cut.columns) {
 			select->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(column)));
@@ -224,7 +230,7 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		Refuse("sql", "not a lone SELECT");
 	}
 	if (probe.set_operation || probe.recursive_cte || probe.table_function || probe.positional_or_asof ||
-	    probe.unknown || probe.time_travel || probe.unused_cte || probe.nested_modifiers) {
+	    probe.unknown || probe.time_travel || probe.unused_cte || probe.nested_modifiers || probe.layout_dependent) {
 		Refuse("sql", "a shape the planning call refuses");
 	}
 
