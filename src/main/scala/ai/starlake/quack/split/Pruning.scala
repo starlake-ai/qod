@@ -1,0 +1,60 @@
+package ai.starlake.quack.split
+
+/** A filter of the planning call on a candidate column, its constants as keys of the column's type.
+  */
+final case class KeyFilter(op: String, values: List[BigDecimal])
+
+object Pruning:
+
+  private val Ops = Set("=", "<", "<=", ">", ">=", "in")
+
+  /** The filter as keys of `splitType`; None when its operator is not one the planning call reports
+    * or a constant does not read as a key (a constant of another type), which then prunes nothing.
+    */
+  def keyed(filter: TableFilter, splitType: SplitType): Option[KeyFilter] =
+    val keys = filter.values.map(splitType.key)
+    Option.when(Ops(filter.op) && keys.nonEmpty && keys.forall(_.isDefined))(
+      KeyFilter(filter.op, keys.flatten)
+    )
+
+  /** Whether a file whose values lie in [least, greatest] may hold a row the filter keeps. */
+  def mayMatch(least: BigDecimal, greatest: BigDecimal, filter: KeyFilter): Boolean =
+    filter.op match
+      case "=" | "in" => filter.values.exists(v => least <= v && v <= greatest)
+      case "<"        => filter.values.forall(v => least < v)
+      case "<="       => filter.values.forall(v => least <= v)
+      case ">"        => filter.values.forall(v => greatest > v)
+      case ">="       => filter.values.forall(v => greatest >= v)
+      case _          => true
+
+  /** The files every filter may match; each filter comes with the files seen through its column. A
+    * file without known values under a filter's column stays.
+    */
+  def prune(
+      files: List[DataFileInfo],
+      filters: List[(Map[Long, FileSpan], KeyFilter)]
+  ): List[DataFileInfo] =
+    files.filter { file =>
+      filters.forall { (spans, filter) =>
+        spans
+          .get(file.id)
+          .flatMap(s => s.lo.zip(s.hi))
+          .forall((least, greatest) => mayMatch(least.key, greatest.key, filter))
+      }
+    }
+
+  /** The bytes a query reads of a table: the files its filters leave, plus the rows inlined in the
+    * catalog (the table's count less its files' rows) at the files' average bytes per row. An
+    * estimate and an upper bound: inlined rows are never pruned.
+    */
+  def bytesRead(
+      all: List[DataFileInfo],
+      kept: List[DataFileInfo],
+      stats: Option[TableStats]
+  ): Long =
+    val fileRows     = all.map(_.recordCount).sum
+    val fileBytes    = all.map(_.sizeBytes).sum
+    val inlined      = stats.map(_.recordCount - fileRows).filter(_ > 0).getOrElse(0L)
+    val inlinedBytes =
+      if fileRows > 0 then (BigDecimal(inlined) * fileBytes / fileRows).toLong else 0L
+    kept.map(_.sizeBytes).sum + inlinedBytes

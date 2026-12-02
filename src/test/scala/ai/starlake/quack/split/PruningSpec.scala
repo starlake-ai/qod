@@ -1,0 +1,62 @@
+package ai.starlake.quack.split
+
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+
+class PruningSpec extends AnyFlatSpec with Matchers:
+
+  private val Int64 = SplitType.of("int64").get
+
+  private val Files =
+    List(DataFileInfo(0, 1000, 100), DataFileInfo(1, 1000, 100), DataFileInfo(2, 1000, 100))
+
+  private val Spans = FileSpan
+    .of(
+      Files,
+      List(
+        FileStat(0, Some("0"), Some("199"), exact = true),
+        FileStat(1, Some("200"), Some("399"), exact = true),
+        FileStat(2, Some("400"), Some("599"), exact = true)
+      ),
+      Int64
+    )
+    .map(s => s.fileId -> s)
+    .toMap
+
+  private def kept(op: String, values: String*): List[Long] =
+    val filter = Pruning.keyed(TableFilter("k", op, "BIGINT", values.toList), Int64).get
+    Pruning.prune(Files, List((Spans, filter))).map(_.id)
+
+  "Pruning.prune" should "keep the files a comparison may match" in {
+    kept("<", "200") shouldBe List(0L)
+    kept("<=", "200") shouldBe List(0L, 1L)
+    kept(">", "399") shouldBe List(2L)
+    kept(">=", "200") shouldBe List(1L, 2L)
+    kept("=", "250") shouldBe List(1L)
+    kept("in", "5", "450") shouldBe List(0L, 2L)
+    kept("=", "1000") shouldBe Nil
+  }
+
+  it should "keep a file whose values are unknown" in {
+    val unknown = DataFileInfo(3, 1000, 100)
+    val filter  = Pruning.keyed(TableFilter("k", "=", "BIGINT", List("1000")), Int64).get
+    Pruning.prune(unknown :: Files, List((Spans, filter))).map(_.id) shouldBe List(3L)
+  }
+
+  it should "apply every filter" in {
+    val low  = Pruning.keyed(TableFilter("k", ">=", "BIGINT", List("100")), Int64).get
+    val high = Pruning.keyed(TableFilter("k", "<", "BIGINT", List("300")), Int64).get
+    Pruning.prune(Files, List((Spans, low), (Spans, high))).map(_.id) shouldBe List(0L, 1L)
+  }
+
+  "Pruning.keyed" should "prune nothing with a constant of another type" in {
+    Pruning.keyed(TableFilter("k", "<", "DECIMAL(4,1)", List("2.5")), Int64) shouldBe None
+    Pruning.keyed(TableFilter("k", "<>", "BIGINT", List("2")), Int64) shouldBe None
+  }
+
+  "Pruning.bytesRead" should "add the kept files and the inlined rows at the files' bytes per row" in {
+    // 300 rows in files of 3000 bytes: 10 bytes a row; 10 inlined rows add 100 bytes.
+    Pruning.bytesRead(Files, Files.take(1), Some(TableStats(310, 3000))) shouldBe 1100L
+    Pruning.bytesRead(Files, Files, None) shouldBe 3000L
+    Pruning.bytesRead(Nil, Nil, Some(TableStats(5, 0))) shouldBe 0L
+  }
