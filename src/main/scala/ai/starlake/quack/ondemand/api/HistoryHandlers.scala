@@ -126,7 +126,10 @@ final class HistoryHandlers(store: TelemetryStore):
             runMode = r.event.runMode,
             fragments = r.event.fragments,
             bytesRead = r.event.bytesRead,
-            splitReason = r.event.splitReason
+            splitReason = r.event.splitReason,
+            tasks =
+              r.event.tasks.map(t => StatementTaskEntry(t.node, t.mode, t.durationMs, t.status)),
+            computeMs = r.event.computeMs
           )
         ),
         nextAfter = afterId.map(a => rows.lastOption.map(_.id).getOrElse(a).toString),

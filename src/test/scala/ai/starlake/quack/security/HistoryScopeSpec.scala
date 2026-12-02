@@ -1,7 +1,7 @@
 // src/test/scala/ai/starlake/quack/security/HistoryScopeSpec.scala
 package ai.starlake.quack.security
 
-import ai.starlake.quack.ondemand.telemetry.StatementEvent
+import ai.starlake.quack.ondemand.telemetry.{StatementEvent, StatementTask}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.security.SecurityFixtures.GlobexTenantId
 import io.circe.parser._
@@ -291,6 +291,46 @@ class HistoryScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
         plain should have size 4
         plain.map(_.hcursor.get[String]("runMode")).distinct shouldBe List(Right("one_node"))
         plain.map(shapeOf).distinct shouldBe List(None)
+      }
+    } finally h.shutdown()
+  }
+
+  it should "carry a distributed run's tasks and compute time, and no task's SQL" in {
+    val (h, _, store) = bootHarness()
+    try {
+      store.appendStatements(
+        List(
+          S1.copy(
+            ts = BaseTs.plusSeconds(10),
+            shape = Some("cd34"),
+            runMode = "split_scan",
+            fragments = Some(2),
+            tasks = List(
+              StatementTask("n1", StatementTask.Fragment, 120L, "ok"),
+              StatementTask("n2", StatementTask.Fragment, 140L, "ok"),
+              StatementTask("n1", StatementTask.Combine, 15L, "ok")
+            ),
+            computeMs = Some(275L)
+          )
+        )
+      )
+      val token = h.mintToken(SecurityFixtures.RootUsername, SecurityFixtures.RootPassword)
+      val resp  = get(h.httpClient, s"${h.baseUrl}/api/history/statements", apiKey = Some(token))
+      withClue(s"statements body: ${resp.body()}") {
+        resp.statusCode() shouldBe 200
+        val run = statementsOf(resp.body())
+          .find(_.hcursor.get[Option[String]]("shape").toOption.flatten.contains("cd34"))
+          .get
+          .hcursor
+        run.get[String]("runMode") shouldBe Right("split_scan")
+        run.get[Option[Long]]("computeMs") shouldBe Right(Some(275L))
+        val tasks = run.downField("tasks").focus.flatMap(_.asArray).get
+        tasks
+          .map(_.hcursor.get[String]("node")) shouldBe Vector(Right("n1"), Right("n2"), Right("n1"))
+        tasks.map(_.hcursor.get[String]("mode")) shouldBe
+          Vector(Right("fragment"), Right("fragment"), Right("combine"))
+        tasks.flatMap(_.asObject).flatMap(_.keys).toSet shouldBe
+          Set("node", "mode", "durationMs", "status")
       }
     } finally h.shutdown()
   }

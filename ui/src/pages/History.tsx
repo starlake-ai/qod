@@ -16,6 +16,7 @@ import type { TrendBucketEntry, StatementHistoryRowEntry } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { useTenantScope } from '../nav/TenantScope';
 import SqlHighlight from '../components/SqlHighlight';
+import { splitLine } from '../history/splitLine';
 
 // Granularity thresholds: ranges <= 48 h use per-hour buckets, else per-day.
 type Range = '1h' | '24h' | '7d' | '30d';
@@ -515,6 +516,17 @@ export default function History() {
                         prep {h.prepareMs} ms
                       </div>
                     )}
+                    {(() => {
+                      const line = splitLine(h);
+                      if (!line) return null;
+                      return (
+                        <div style={{ fontSize: '.78em', opacity: 0.75, textAlign: 'left' }}>
+                          <div>{line.summary}</div>
+                          {isOpen && line.tasks.map((t, i) => <div key={i}>{t}</div>)}
+                          {line.rerun && <div>{line.rerun}</div>}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td><StmtStatusBadge status={h.status} /></td>
                   <td>

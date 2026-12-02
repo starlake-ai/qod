@@ -32,6 +32,7 @@ object EndpointSchemas:
   given Schema[AuditActionsResponse]     = Schema.derived
   given Schema[TrendBucketEntry]         = Schema.derived
   given Schema[TrendsResponse]           = Schema.derived
+  given Schema[StatementTaskEntry]       = Schema.derived
   given Schema[StatementHistoryRowEntry] = Schema.derived
   given Schema[StatementSearchResponse]  = Schema.derived
   given Schema[UsageDayEntry]            = Schema.derived
