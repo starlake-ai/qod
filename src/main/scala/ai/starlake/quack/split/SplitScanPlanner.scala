@@ -127,50 +127,53 @@ object SplitScanPlanner:
         .toInt
       if n < 2 then Left("one_fragment")
       else
-        combineNeeds(analysis, table.facts.ref).flatMap { needed =>
-          val chosen = ColumnChoice.choose(
-            candidates(table, analysis, catalog, snapshot, needed),
-            n,
-            settings.maxOverlap
-          )
-          chosen match
-            case None      => Left("no_split_column")
-            case Some(cut) =>
-              val ranges   = Cutting.ranges(cut.bounds)
-              val groupKey = analysis.groups.exists(g =>
-                g.ref == table.facts.ref && IdentifierFold.same(g.column, cut.column.name)
-              )
-              val combine =
-                if needed.isDefined || analysis.aggregate == "none" || groupKey then "concatenate"
-                else "reaggregate"
-              val others = tables.filterNot(_ eq table).map(_.bytes).sum
-              // The writer refuses a spec whose fragments differ from its cuts' ranges, so the count
-              // is the cut's (bounds + 1), never N: a column whose values run out cuts into fewer.
-              val spec = WriterSpec(
-                sql,
-                Some(snapshot),
-                cut.fragments,
-                combine,
-                analysis.schema,
-                List(
-                  WriterCut(
-                    table.facts.ref,
-                    cut.column.name,
-                    cut.splitType.duckdb,
-                    table.facts.columns,
-                    ranges
+        combineNeeds(analysis, table.facts.ref)
+          .flatMap(needed => joinRefusal(analysis.joins, table.facts.ref).toLeft(needed))
+          .flatMap { needed =>
+            val chosen = ColumnChoice.choose(
+              candidates(table, analysis, catalog, snapshot, needed),
+              n,
+              settings.maxOverlap
+            )
+            chosen match
+              case None      => Left("no_split_column")
+              case Some(cut) =>
+                val ranges   = Cutting.ranges(cut.bounds)
+                val groupKey = analysis.groups.exists(g =>
+                  g.ref == table.facts.ref && IdentifierFold.same(g.column, cut.column.name)
+                )
+                val combine =
+                  if needed.isDefined || analysis.aggregate == "none" || groupKey then "concatenate"
+                  else "reaggregate"
+                val others = tables.filterNot(_ eq table).map(_.bytes).sum
+                // The writer refuses a spec whose fragments differ from its cuts' ranges, so the
+                // count is the cut's (bounds + 1), never N: a column whose values run out cuts into
+                // fewer.
+                val spec = WriterSpec(
+                  sql,
+                  Some(snapshot),
+                  cut.fragments,
+                  combine,
+                  analysis.schema,
+                  List(
+                    WriterCut(
+                      table.facts.ref,
+                      cut.column.name,
+                      cut.splitType.duckdb,
+                      table.facts.columns,
+                      ranges
+                    )
                   )
                 )
-              )
-              Right(
-                ScanPlan(
-                  spec,
-                  table.facts,
-                  cut,
-                  ranges.map(r => Cutting.bytesIn(cut.files, r) + others)
+                Right(
+                  ScanPlan(
+                    spec,
+                    table.facts,
+                    cut,
+                    ranges.map(r => Cutting.bytesIn(cut.files, r) + others)
+                  )
                 )
-              )
-        }
+          }
 
   /** What the combine needs of the cut column: Right(None) any column (plain rows or a
     * re-aggregate), Right(Some(columns)) one of these (groups or window partitions that must stay
@@ -199,6 +202,28 @@ object SplitScanPlanner:
           if analysis.groups.isEmpty then Left("not_combinable")
           else if groups.isEmpty then Left("shuffle_unavailable")
           else Right(Some(groups))
+
+  /** `shuffle_unavailable` when a join holds the cut reference where a slice of it would add or
+    * lose rows (spec, "Shapes allowed with only the big table cut"): on the optional side of an
+    * outer join, whose other side would gain NULL-extended rows in every fragment, or inside the
+    * IN, EXISTS or scalar subquery a semi, anti, mark or single join tests, which would see one
+    * slice. Each join lists every reference under each side, so judging each join on its own covers
+    * nesting; a join the cut reference is not under holds small tables only, which every fragment
+    * reads whole. The types are those qod-node writes (split_plan.cpp, `JoinTypeText` and the cross
+    * product): "inner", "cross", "left", "right", "full", "semi", "anti", "mark", "single",
+    * "right_semi", "right_anti", and "other" for any other join; a type not named here refuses.
+    */
+  private def joinRefusal(joins: List[JoinFacts], ref: Int): Option[String] =
+    val unsafe = joins.exists { join =>
+      val onLeft  = join.left.contains(ref)
+      val onRight = join.right.contains(ref)
+      join.joinType match
+        case "inner" | "cross"                            => false
+        case "left" | "semi" | "anti" | "mark" | "single" => onRight
+        case "right" | "right_semi" | "right_anti"        => onLeft
+        case _                                            => onLeft || onRight
+    }
+    Option.when(unsafe)("shuffle_unavailable")
 
   /** The big table's candidates, in the spec's order: partition columns, sort keys, then the
     * columns the statement's conditions use; never a column the caller's policies cover, only

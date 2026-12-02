@@ -82,12 +82,13 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
       aggregate: String = "decomposable",
       groups: List[RefColumn] = Nil,
       countDistinct: Boolean = false,
-      windowPartitions: List[List[RefColumn]] = Nil
+      windowPartitions: List[List[RefColumn]] = Nil,
+      joins: List[JoinFacts] = Nil
   ) = SplitAnalysis(
     "",
     List(ResultColumn("s", "DOUBLE")),
     tables,
-    Nil,
+    joins,
     aggregate,
     groups,
     countDistinct,
@@ -260,4 +261,66 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     val unpartitioned =
       analysis(List(ref(0, "facts")), aggregate = "none", windowPartitions = List(Nil))
     plan(unpartitioned, Four).outcome shouldBe Left("shuffle_unavailable")
+  }
+
+  private val WithDims =
+    new Fake(Map(("main", "facts") -> facts(1, 4), ("main", "dims") -> dims(2)))
+
+  /** facts (ref 0, big) and dims (ref 1, small) under one join of `joinType`, facts on the left
+    * side or the right one: the combine mode of the split scan, or the reason there is none.
+    */
+  private def joined(joinType: String, factsLeft: Boolean): Either[String, String] =
+    val (left, right) = if factsLeft then (List(0), List(1)) else (List(1), List(0))
+    val tables        = List(ref(0, "facts"), ref(1, "dims", keys = List("k")))
+    val join          = JoinFacts(joinType, left, right, Nil)
+    plan(analysis(tables, joins = List(join)), WithDims).outcome.map(_.spec.combine)
+
+  it should "send a big table to the shuffle on a join side where a slice adds or loses rows" in {
+    // dims LEFT JOIN facts: each fragment would add the dims rows its slice does not match.
+    joined("left", factsLeft = false) shouldBe Left("shuffle_unavailable")
+    // facts LEFT JOIN dims: each unmatched fact keeps its NULLs once, on its own node.
+    joined("left", factsLeft = true) shouldBe Right("reaggregate")
+    for joinType <- List("semi", "anti", "mark", "single") do
+      withClue(joinType) {
+        joined(joinType, factsLeft = false) shouldBe Left("shuffle_unavailable")
+        joined(joinType, factsLeft = true) shouldBe Right("reaggregate")
+      }
+    for joinType <- List("right", "right_semi", "right_anti") do
+      withClue(joinType) {
+        joined(joinType, factsLeft = true) shouldBe Left("shuffle_unavailable")
+        joined(joinType, factsLeft = false) shouldBe Right("reaggregate")
+      }
+    joined("full", factsLeft = true) shouldBe Left("shuffle_unavailable")
+    joined("full", factsLeft = false) shouldBe Left("shuffle_unavailable")
+    for joinType <- List("inner", "cross"); factsLeft <- List(true, false) do
+      withClue(s"$joinType $factsLeft") {
+        joined(joinType, factsLeft) shouldBe Right("reaggregate")
+      }
+    // A type the planner does not name: qod-node's "other" for a join type it does not know, or a
+    // type a later qod-node adds.
+    joined("other", factsLeft = true) shouldBe Left("shuffle_unavailable")
+    joined("asof", factsLeft = false) shouldBe Left("shuffle_unavailable")
+  }
+
+  it should "judge every join the big table is under, whatever its depth" in {
+    val catalog = new Fake(
+      Map(
+        ("main", "facts") -> facts(1, 4),
+        ("main", "dims")  -> dims(2),
+        ("main", "more")  -> dims(3)
+      )
+    )
+    val tables =
+      List(ref(0, "facts"), ref(1, "dims", keys = List("k")), ref(2, "more", keys = List("k")))
+    // more LEFT JOIN (facts JOIN dims): facts is on the optional side of the outer join.
+    val outer =
+      List(JoinFacts("inner", List(0), List(1), Nil), JoinFacts("left", List(2), List(0, 1), Nil))
+    plan(analysis(tables, joins = outer), catalog).outcome shouldBe Left("shuffle_unavailable")
+    // facts JOIN (dims FULL JOIN more): the outer join holds small tables only, read whole by every
+    // fragment.
+    val inner =
+      List(JoinFacts("full", List(1), List(2), Nil), JoinFacts("inner", List(0), List(1, 2), Nil))
+    val scan = plan(analysis(tables, joins = inner), catalog).outcome.fold(r => fail(r), identity)
+    scan.spec.combine shouldBe "reaggregate"
+    scan.fragmentBytes shouldBe Vector(1200L, 1200L, 1200L, 1200L)
   }
