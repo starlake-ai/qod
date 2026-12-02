@@ -1,6 +1,6 @@
 package ai.starlake.quack.split
 
-import io.circe.{Decoder, Json}
+import io.circe.{Decoder, HCursor, Json}
 
 /** A column of one table reference of the statement: `ref` is the reference's position in the walk
   * over the statement's text (qod-node split_ast.hpp), -1 for anything that is not a plain column
@@ -108,23 +108,32 @@ object SplitAnalysis:
   def parse(text: String): Either[String, SplitAnalysis] =
     io.circe.parser.parse(text).left.map(e => s"not JSON: ${e.message}").flatMap(decode)
 
+  /** Reads a member of the shape: required of an accepted analysis, `empty` for a refused one. */
+  private final class Member(c: HCursor, refused: Boolean):
+    def get[A: Decoder](name: String, empty: A): Decoder.Result[A] =
+      if refused then c.getOrElse[A](name)(empty) else c.get[A](name)
+
   def decode(json: Json): Either[String, SplitAnalysis] =
     val c = json.hcursor
     c.get[Int]("v").left.map(_.getMessage).flatMap { v =>
       if v != Version then Left(s"analysis version $v, this manager reads version $Version")
       else
         (for
-          refusal       <- c.get[String]("refusal")
+          refusal <- c.get[String]("refusal")
+          // An accepted analysis carries every member of its shape (qod-node writes them all), so a
+          // missing one is an error: a default would read as "no LIMIT, no join, ...". A refusal
+          // carries `v`, `refusal`, `schema` and `tables` only, so its shape reads as empty.
+          member = new Member(c, refusal.nonEmpty)
           schema        <- c.get[List[ResultColumn]]("schema")
-          tables        <- c.getOrElse[List[TableFacts]]("tables")(Nil)
-          joins         <- c.getOrElse[List[JoinFacts]]("joins")(Nil)
-          aggregate     <- c.getOrElse[String]("aggregate")("none")
-          groups        <- c.getOrElse[List[RefColumn]]("groups")(Nil)
-          countDistinct <- c.getOrElse[Boolean]("countDistinct")(false)
-          windows       <- c.getOrElse[String]("windows")("none")
-          partitions    <- c.getOrElse[List[List[RefColumn]]]("windowPartitions")(Nil)
-          orderBy       <- c.getOrElse[Boolean]("orderBy")(false)
-          limit         <- c.getOrElse[Boolean]("limit")(false)
+          tables        <- member.get[List[TableFacts]]("tables", Nil)
+          joins         <- member.get[List[JoinFacts]]("joins", Nil)
+          aggregate     <- member.get[String]("aggregate", "none")
+          groups        <- member.get[List[RefColumn]]("groups", Nil)
+          countDistinct <- member.get[Boolean]("countDistinct", false)
+          windows       <- member.get[String]("windows", "none")
+          partitions    <- member.get[List[List[RefColumn]]]("windowPartitions", Nil)
+          orderBy       <- member.get[Boolean]("orderBy", false)
+          limit         <- member.get[Boolean]("limit", false)
         yield SplitAnalysis(
           refusal,
           schema,

@@ -1,9 +1,10 @@
 package ai.starlake.quack.split
 
+import org.scalatest.EitherValues
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-class SplitAnalysisSpec extends AnyFlatSpec with Matchers:
+class SplitAnalysisSpec extends AnyFlatSpec with Matchers with EitherValues:
 
   // The shape of a planning call's canonical answer (qod-node split_plan.cpp, AnswerSplit).
   private val Answer =
@@ -21,14 +22,23 @@ class SplitAnalysisSpec extends AnyFlatSpec with Matchers:
     val a = SplitAnalysis.parse(Answer).fold(e => fail(e), identity)
     a.refused shouldBe false
     a.schema shouldBe List(ResultColumn("g", "INTEGER"), ResultColumn("s", "DOUBLE"))
-    a.tables.map(_.table) shouldBe List("t", "u")
-    a.tables.head.filters shouldBe List(
-      TableFilter("k", "<", "INTEGER", List("2800")),
-      TableFilter("g", "in", "INTEGER", List("1", "2"))
+    a.tables shouldBe List(
+      TableFacts(
+        0,
+        "lake",
+        "main",
+        "t",
+        "ducklake",
+        List("v"),
+        List(
+          TableFilter("k", "<", "INTEGER", List("2800")),
+          TableFilter("g", "in", "INTEGER", List("1", "2"))
+        ),
+        List("g", "k"),
+        List("g", "k", "v")
+      ),
+      TableFacts(1, "lake", "main", "u", "ducklake", Nil, Nil, List("k"), List("k"))
     )
-    a.tables.head.masked shouldBe List("v")
-    a.tables.head.keys shouldBe List("g", "k")
-    a.tables.head.columns shouldBe List("g", "k", "v")
     a.joins shouldBe List(
       JoinFacts(
         "inner",
@@ -61,10 +71,15 @@ class SplitAnalysisSpec extends AnyFlatSpec with Matchers:
     SplitAnalysis
       .parse("""{"refusal":"","schema":[],"tables":[],"v":2}""")
       .left
-      .toOption
-      .get should include("version 2")
+      .value should include("version 2")
   }
 
   it should "refuse what is not JSON" in {
-    SplitAnalysis.parse("{").left.toOption.get should startWith("not JSON")
+    SplitAnalysis.parse("{").left.value should startWith("not JSON")
+  }
+
+  it should "refuse an accepted analysis missing a member of its shape" in {
+    val without = Answer.replace("\"limit\":false,", "")
+    without should not include "\"limit\""
+    SplitAnalysis.parse(without).left.value should include("limit")
   }
