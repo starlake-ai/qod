@@ -555,7 +555,7 @@ final class AdminStatementExecutor(
           case Left(f)  => IO.pure(Left(f))
           case Right(r) =>
             supervisor.listColumnPoliciesByRole(r.id).flatMap { existing =>
-              // As for row policies: found by folded names, and a replace leaves exactly one.
+              // Found by folded names, and a replace leaves exactly one.
               PolicyScope.matchingColumns(existing, ref.catalog, ref.schema, ref.table, col) match
                 case p :: others if orReplace =>
                   inOrder(

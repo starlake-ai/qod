@@ -501,7 +501,7 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     ).isRight shouldBe true
 
   // DuckDB folds ASCII identifier case, and the node ORs every row policy whose names fold to the
-  // table's: a replace spelled in another case must rewrite the one policy, never add a second.
+  // table's: an ALTER or DROP spelled in another case must act on the one named policy.
   it should "alter and drop the policy whose names fold to the statement's" in:
     val (sup, _, exec) = setup()
     run(exec, sup, "CREATE ROLE analyst").isRight shouldBe true
@@ -1076,6 +1076,11 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     go("CREATE ROW POLICY A ON t TO mgr USING (x = 3)").left.map(_.getClass.getSimpleName) shouldBe
       Left("AlreadyExists")
     go("ALTER ROW POLICY a ON t TO mgr USING (x = 4)").isRight shouldBe true
+    val mgrId = sup.listRoles(tenantId(sup)).find(_.name == "mgr").get.id
+    sup.listRowPoliciesByRole(mgrId).unsafeRunSync().map(p => (p.name, p.predicateSql)) shouldBe
+      List(("a", "x = 4"))
+    go("ALTER ROW POLICY missing ON t USING (x = 1)").left.map(_.reason) shouldBe
+      Left("not_found: row policy missing on *.*.t")
     go("ALTER ROW POLICY a ON t RENAME TO b").left.map(_.getClass.getSimpleName) shouldBe
       Left("AlreadyExists")
     go("ALTER ROW POLICY a ON t RENAME TO c").isRight shouldBe true

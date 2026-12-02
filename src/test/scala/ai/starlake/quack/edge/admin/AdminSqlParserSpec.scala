@@ -101,11 +101,8 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
       Left("OR REPLACE is not supported for ROLE")
 
   it should "reject a quoted \"OR\" keyword lookalike (not OR REPLACE)" in:
-    AdminSqlParser
-      .parse(
-        "CREATE \"OR\" REPLACE ROW POLICY p ON t TO r USING (1=1)"
-      )
-      .isLeft shouldBe true
+    AdminSqlParser.parse("CREATE \"OR\" REPLACE COLUMN POLICY ON t COLUMN c TO r DENY") shouldBe
+      Left("expected ROW POLICY or COLUMN POLICY after CREATE")
 
   it should "name only reachable options in the CREATE fallback error" in:
     AdminSqlParser.parse("CREATE FOO") shouldBe
@@ -232,11 +229,9 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
       Right(AdminCommand.DropRowPolicy("p", TableRef("*", "*", "t"), ifExists = true))
 
   it should "reject quoted \"IF\" \"EXISTS\" keyword lookalikes in DROP ROW POLICY" in:
-    AdminSqlParser
-      .parse(
-        "DROP ROW POLICY \"IF\" \"EXISTS\" ON t"
-      )
-      .isLeft shouldBe true
+    AdminSqlParser.parse("DROP ROW POLICY \"IF\" ON t") shouldBe
+      Right(AdminCommand.DropRowPolicy("IF", TableRef("*", "*", "t"), false))
+    AdminSqlParser.parse("DROP ROW POLICY \"IF\" \"EXISTS\" ON t").isLeft shouldBe true
 
   it should "reject unbalanced or empty predicates" in:
     AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r USING (a = (1)").isLeft shouldBe true
@@ -764,6 +759,10 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
     AdminSqlParser.parse("CREATE ROW POLICY ON t TO r USING (1=1)") shouldBe
       Left(AdminSqlParser.UnnamedRowRefusal)
     AdminSqlParser.parse("DROP ROW POLICY ON t") shouldBe Left(AdminSqlParser.UnnamedRowRefusal)
+    AdminSqlParser.parse("DROP ROW POLICY p ON t FOR ROLE r") shouldBe
+      Left(AdminSqlParser.ForRoleRefusal("ROW"))
+    AdminSqlParser.parse("ALTER ROW POLICY p ON t FOR ROLE r USING (1=1)") shouldBe
+      Left(AdminSqlParser.ForRoleRefusal("ROW"))
   }
 
   it should "refuse an unknown command and a create with neither clause" in {

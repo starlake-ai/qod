@@ -815,6 +815,7 @@ object AdminSqlParser:
           _ <- kw("POLICY")
           ifE = ifExistsOpt()
           target <- namedRowTarget()
+          _      <- if forRoleAhead then Left(ForRoleRefusal("ROW")) else Right(())
           out    <- end(AdminCommand.DropRowPolicy(target._1, target._2, ifE))
         yield out
       else if optKw("COLUMN") then
@@ -861,6 +862,7 @@ object AdminSqlParser:
         for
           _      <- kw("POLICY")
           target <- namedRowTarget()
+          _      <- if forRoleAhead then Left(ForRoleRefusal("ROW")) else Right(())
           change <-
             if peek() == "RENAME" && !peekQuoted then
               for
