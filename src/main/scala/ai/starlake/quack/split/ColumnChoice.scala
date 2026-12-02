@@ -37,13 +37,19 @@ object ColumnChoice:
     * None when no candidate cuts well at any N.
     */
   def choose(candidates: List[Candidate], n: Int, maxOverlap: Double): Option[CutChoice] =
+    // Each candidate's files sorted once, for every N tried.
+    val sorted = candidates.take(MaxCandidates).map(c => c -> Cutting.sortedKnown(c.files))
     (n to 2 by -1).iterator
-      .map(chooseAt(candidates, _, maxOverlap))
+      .map(chooseAt(sorted, _, maxOverlap))
       .collectFirst { case Some(cut) => cut }
 
-  private def chooseAt(candidates: List[Candidate], n: Int, maxOverlap: Double): Option[CutChoice] =
-    val well = candidates.take(MaxCandidates).flatMap { c =>
-      val bounds = Cutting.cut(c.files, n)
+  private def chooseAt(
+      candidates: List[(Candidate, Cutting.Known)],
+      n: Int,
+      maxOverlap: Double
+  ): Option[CutChoice] =
+    val well = candidates.flatMap { (c, known) =>
+      val bounds = Cutting.cutSorted(known, n)
       val score  = Cutting.score(c.files, bounds)
       Option.when(bounds.nonEmpty && Cutting.cutsWell(score, bounds.size + 1, maxOverlap))(
         (c, CutChoice(c.column, c.splitType, c.files, bounds, score, ""))

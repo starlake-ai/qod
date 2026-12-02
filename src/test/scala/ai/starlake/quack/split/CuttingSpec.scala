@@ -36,6 +36,20 @@ class CuttingSpec extends AnyFlatSpec with Matchers:
     Cutting.cut(unknown :: Disjoint, 4).map(_.text) shouldBe Vector("100", "200", "300")
   }
 
+  it should "cut a column's files sorted once as it cuts them, at every N" in {
+    val unknown = FileSpan(9, 1000, None, None, mayHoldNulls = true)
+    val columns = List(
+      Disjoint.reverse,
+      unknown :: Disjoint,
+      spans((300, 399), (0, 99), (0, 50), (200, 299), (100, 199)),
+      spans((1, 50), (1, 50), (1, 50)),
+      List(unknown),
+      Nil
+    )
+    for files <- columns; n <- 1 to 5 do
+      Cutting.cutSorted(Cutting.sortedKnown(files), n) shouldBe Cutting.cut(files, n)
+  }
+
   "Cutting.ranges" should "open both ends and put the NULLs in the first range" in {
     Cutting.ranges(Vector(b(100), b(200))) shouldBe Vector(
       CutRange(None, Some(b(100)), nulls = true),

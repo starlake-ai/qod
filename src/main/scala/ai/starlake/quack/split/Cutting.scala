@@ -59,8 +59,17 @@ object Cutting:
     * strictly increase and exceed the least value of all, so there are fewer than n - 1 when the
     * values run out, and none when every file starts at the same value.
     */
-  def cut(files: List[FileSpan], n: Int): Vector[Bound] =
-    val known = files.filter(_.known).sortBy(_.lo.get.key)
+  def cut(files: List[FileSpan], n: Int): Vector[Bound] = cutSorted(sortedKnown(files), n)
+
+  /** The files [[cut]] cuts: the known ones, sorted by their least value. */
+  private[split] opaque type Known = List[FileSpan]
+
+  /** The known files of a column sorted, once for every N its caller cuts them into. */
+  private[split] def sortedKnown(files: List[FileSpan]): Known =
+    files.filter(_.known).sortBy(_.lo.get.key)
+
+  /** [[cut]] of the files [[sortedKnown]] kept. */
+  private[split] def cutSorted(known: Known, n: Int): Vector[Bound] =
     if n < 2 || known.size < 2 then Vector.empty
     else
       val total = BigDecimal(known.map(_.sizeBytes).sum)
