@@ -15,6 +15,7 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -22,6 +23,7 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/binder.hpp"
 
 #include <map>
 #include <set>
@@ -570,6 +572,36 @@ private:
 	std::vector<std::map<std::string, Placed>> scopes_;
 };
 
+//! The result columns of `statement` as DuckDB binds it on `context`: the binder alone, so no planner
+//! hook or optimizer runs and nothing executes. Refuses `member` when it does not bind, without the
+//! binder's message, which may name what only the system principal reaches.
+void Bind(ClientContext &context, const SQLStatement &statement, const std::string &member, const std::string &what,
+          vector<LogicalType> &types, vector<Identifier> &names) {
+	auto copy = statement.Copy();
+	try {
+		auto binder = Binder::CreateBinder(context);
+		auto bound = binder->Bind(*copy);
+		types = bound.types;
+		names = bound.names;
+	} catch (std::exception &) {
+		Refuse(member, what + " does not bind");
+	}
+}
+
+//! Refuses `member` unless the columns bound are the planning call's, by name and type.
+void Compare(const vector<LogicalType> &types, const vector<Identifier> &names, const std::vector<SplitColumn> &schema,
+             const std::vector<LogicalType> &planned, const std::string &member, const std::string &what) {
+	if (types.size() != schema.size()) {
+		Refuse(member, what + " answers " + std::to_string(types.size()) + " columns, the planning call " +
+		                   std::to_string(schema.size()));
+	}
+	for (idx_t i = 0; i < types.size(); i++) {
+		if (names[i].GetIdentifierName() != schema[i].name || types[i] != planned[i]) {
+			Refuse(member, what + "'s column " + std::to_string(i + 1) + " is not the planning call's");
+		}
+	}
+}
+
 } // namespace
 
 std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
@@ -666,11 +698,11 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		combine = MakeSplitCombine(context, mode, statement, schema, cut_columns);
 	}
 
-	std::vector<JsonValue> written;
-	for (int64_t f = 0; f < fragments; f++) {
-		// A fresh parse per fragment: the same text walks to the same references.
+	// Fragment f; `pin` sets the snapshot's AT clauses. A fresh parse each time: the same text walks to the
+	// same references.
+	auto build = [&](int64_t f, bool pin) {
 		auto walk = WalkSelect(context, sql);
-		if (snapshot) {
+		if (pin && snapshot) {
 			for (auto &ref : walk.refs) {
 				ref.ref->at_clause =
 				    make_uniq<AtClause>(Identifier("version"), ConstantExpression::Integer(snapshot->integer));
@@ -682,11 +714,60 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		if (combine) {
 			combine->Fragment(walk.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>());
 		}
-		written.push_back(JsonString(walk.statements[0]->ToString()));
+		return walk;
+	};
+	std::vector<JsonValue> written;
+	for (int64_t f = 0; f < fragments; f++) {
+		written.push_back(JsonString(build(f, true).statements[0]->ToString()));
 	}
+	auto combined = combine ? combine->Combine() : std::string();
+
+	// Every statement written binds, with the planning call's result columns (spec, step 3): a fragment
+	// as written but for its AT pins, which only a DuckLake table takes and which a worker binds anyway;
+	// the combine over the first fragment's rows as qod_partials. Fragments differ only in their bounds,
+	// so one of each shape of range (which bounds, whether it holds the NULLs) stands for the others.
+	std::vector<LogicalType> planned;
+	for (idx_t i = 0; i < schema.size(); i++) {
+		try {
+			planned.push_back(TransformStringToLogicalType(schema[i].type, context));
+		} catch (std::exception &) {
+			Refuse("schema[" + std::to_string(i) + "].type", "not a type");
+		}
+	}
+	std::set<std::string> shapes;
+	for (int64_t f = 0; f < fragments; f++) {
+		std::string shape;
+		for (auto &cut : cuts) {
+			auto &range = cut.ranges[static_cast<idx_t>(f)];
+			shape += std::string(range.has_lo ? "l" : "-") + (range.has_hi ? "h" : "-") + (range.nulls ? "n" : "-");
+		}
+		if (!shapes.insert(shape).second) {
+			continue;
+		}
+		auto walk = build(f, false);
+		auto &fragment = *walk.statements[0];
+		auto what = "fragment " + std::to_string(f);
+		vector<LogicalType> types;
+		vector<Identifier> names;
+		Bind(context, fragment, "fragments", what, types, names);
+		if (mode != "reaggregate" && !schema.empty()) {
+			Compare(types, names, schema, planned, "fragments", what);
+		}
+		if (combine && f == 0) {
+			Parser parser(context);
+			parser.ParseQuery(combined);
+			auto &select = parser.statements[0]->Cast<SelectStatement>();
+			auto partials = make_uniq<CommonTableExpressionInfo>();
+			partials->query_node = fragment.Cast<SelectStatement>().node->Copy();
+			select.node->cte_map.map.insert(Identifier(kSplitPartials), std::move(partials));
+			Bind(context, select, "combine", "the combine", types, names);
+			Compare(types, names, schema, planned, "combine", "the combine");
+		}
+	}
+
 	return CanonicalJson(JsonObject({{"v", JsonInt(kSplitWriteVersion)},
 	                                 {"fragments", JsonArray(std::move(written))},
-	                                 {"combine", JsonString(combine ? combine->Combine() : std::string())}}));
+	                                 {"combine", JsonString(combined)}}));
 }
 
 } // namespace qod

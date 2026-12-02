@@ -489,6 +489,23 @@ int main() {
 	ExpectCombined(system, internal, "WITH x AS (SELECT d, v FROM big) SELECT d, count(*) AS c, sum(v) AS s FROM x GROUP BY d",
 	               by_d, "concatenate", false, "groups on the cut column a CTE passes through concatenate");
 
+	// Every statement written binds with the planning call's columns, or the writer refuses: a cut on a
+	// column the table lacks, a column qualified by its schema on a cut table (now a subquery), a schema
+	// other than the one the statement answers.
+	ExpectRefused(system, Spec("SELECT count(*) AS c FROM big", 3, {Cut(0, "nope", "INTEGER", by_key)}),
+	              "fragment 0 does not bind", "a cut on no column of the table");
+	ExpectRefused(system, Spec("SELECT main.big.k AS k FROM big WHERE k < 5", 3, {by_d}), "does not bind",
+	              "a schema-qualified column of a cut table");
+	auto plain_rows = "SELECT k, v FROM big WHERE v > 20";
+	auto other_schema = SchemaOf(internal, plain_rows);
+	other_schema[1].object["type"] = qod::JsonString("VARCHAR");
+	ExpectRefused(system, Spec(plain_rows, 3, {by_d}, -1, "concatenate", other_schema),
+	              "column 2 is not the planning call's", "a fragment answering other types than planned");
+	auto renamed = SchemaOf(internal, plain_rows);
+	renamed[0].object["name"] = qod::JsonString("kk");
+	ExpectRefused(system, Spec(plain_rows, 3, {by_d}, -1, "", renamed), "column 1 is not the planning call's",
+	              "a fragment answering other names than planned");
+
 	// The fragments and the combine pass the node's screen as an ordinary user, the partials in a temp table.
 	auto user_sql = "SELECT n, sum(v) AS s, count(*) AS c FROM big GROUP BY n HAVING sum(v) > 0 ORDER BY n LIMIT 4";
 	written = Write(system, Spec(user_sql, 3, {by_d}, -1, "reaggregate", SchemaOf(internal, user_sql)));
