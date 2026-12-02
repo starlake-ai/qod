@@ -21,8 +21,10 @@ import scala.util.Try
   * [[SplitExecutionE2ESpec.SplitHocon]]), a pool `split` of three dual qod-node processes with
   * `split` on and a pool `one` of one node with it off, both on one DuckLake database. Every answer
   * of `split` equals the answer of `one` at the same snapshot: exact for integer, DECIMAL, date and
-  * text cells, DOUBLE within 1e-9 times the sum of the absolute values the statement adds,
-  * multisets unless the statement orders its rows.
+  * text cells, DOUBLE within 1e-9 times the sum of the absolute values the statement adds (a cell
+  * pair is compared as DOUBLE only when one of them reads as no integer or DECIMAL can: an exponent
+  * or more fractional digits than [[SplitExecutionE2ESpec.DecimalScale]]), multisets unless the
+  * statement orders its rows.
   *
   * Environment gate: every test CANCELS (never fails, never aborts the suite) on Windows (the stack
   * spawns nodes through the bash script and freezes them with kill), without the test Postgres
@@ -276,16 +278,25 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
 
   // ---------- history and comparison ----------
 
-  /** The pool's statement history rows of exactly `sql`, newest first. */
+  /** The pool's statement history rows of exactly `sql`, newest first: every page of the search
+    * (rows holding `sql`, [[HistoryPage]] a page, following `nextBefore`), so a count never stops
+    * at a page however many rows of the pool hold the text.
+    */
   private def history(pool: String, sql: String): List[Json] =
     val q = URLEncoder.encode(sql, StandardCharsets.UTF_8)
-    stack
-      .get(s"/api/history/statements?tenant=$Acme&pool=$pool&q=$q&limit=50")
-      .hcursor
-      .downField("statements")
-      .as[List[Json]]
-      .getOrElse(Nil)
-      .filter(_.hcursor.get[String]("sql").contains(sql))
+    @scala.annotation.tailrec
+    def pages(before: Option[String], read: List[Json]): List[Json] =
+      val page = stack
+        .get(
+          s"/api/history/statements?tenant=$Acme&pool=$pool&q=$q&limit=$HistoryPage" +
+            before.fold("")(b => s"&before=$b")
+        )
+        .hcursor
+      val rows = page.downField("statements").as[List[Json]].getOrElse(Nil)
+      val all  = read ++ rows
+      val next = page.get[Option[String]]("nextBefore").toOption.flatten
+      if rows.size < HistoryPage || next.isEmpty then all else pages(next, all)
+    pages(None, Nil).filter(_.hcursor.get[String]("sql").contains(sql))
 
   /** The row `sql` added on `pool` past the `before` rows it had: history is written after the
     * answer, and the journal flushes every 500 ms.
@@ -314,8 +325,11 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       .getOrElse(Nil)
       .flatMap(_.hcursor.get[String]("node").toOption)
 
-  /** `split` equals `one`: cell by cell, a DOUBLE within [[tolerance]], rows in order or as
-    * multisets (sorted as text: every unordered case's first cell is an exact group key).
+  /** `split` equals `one`: cell by cell, a DOUBLE within [[tolerance]] and every other cell
+    * exactly, rows in order or as multisets (sorted as text: every unordered case's first cell is
+    * an exact group key). A pair is a DOUBLE's when one of its cells reads as only a DOUBLE does
+    * (an exponent, or more fractional digits than [[DecimalScale]]): an integer prints no point and
+    * a DECIMAL of the data exactly its scale's digits, so neither ever takes the tolerance.
     */
   private def same(split: List[String], one: List[String], ordered: Boolean): Unit =
     val (a, b) = if ordered then (split, one) else (split.sorted, one.sorted)
@@ -328,8 +342,9 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         xs.zip(ys).foreach { (p, q) =>
           if p != q then
             (p.toDoubleOption, q.toDoubleOption) match
-              case (Some(u), Some(w)) => math.abs(u - w) should be <= tolerance
-              case _                  => p shouldBe q
+              case (Some(u), Some(w)) if onlyDouble(p) || onlyDouble(q) =>
+                math.abs(u - w) should be <= tolerance
+              case _ => p shouldBe q
         }
       }
     }
@@ -398,6 +413,18 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     same(answer, alice("one", sql), ordered = false)
     runMode(row) shouldBe "one_node"
+    // The planner's join rule: either side of a full join can lose rows (SplitScanPlanner).
+    reason(row) shouldBe Some("shuffle_unavailable")
+  }
+
+  it should "run rows ordered with no LIMIT on one node, as no combine sorts every row" in {
+    // The analysis refuses an ORDER BY over rows with no LIMIT (order_without_limit).
+    val sql           = "SELECT k, v FROM facts WHERE k % 1000 = 3 ORDER BY k"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    same(answer, alice("one", sql), ordered = true)
+    answer should not be empty
+    runMode(row) shouldBe "one_node"
+    reason(row) shouldBe Some("distributed_sort")
   }
 
   it should "run duplicate output names on one node, answered under the names the client wrote" in {
@@ -433,6 +460,22 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     answer should have size 500
     runMode(row) shouldBe "one_node"
     reason(row) shouldBe Some("shuffle_unavailable")
+  }
+
+  it should "never write a partial column that loses its collation" in {
+    // Rows in order under a LIMIT, which the planner admits. The key's type is VARCHAR COLLATE
+    // nocase, which prints VARCHAR: a partial table declared by that name would hold the key
+    // without its collation and the combine would sort it case-sensitively (every upper-cased key
+    // first). The writer binds fragment 0, finds the type does not survive its name and refuses
+    // (plan_refused); the statement runs on one node.
+    val sql =
+      "SELECT (CASE WHEN k % 3 = 0 THEN upper(label) ELSE label END) COLLATE nocase AS key, k " +
+        "FROM facts WHERE k % 100 = 1 ORDER BY key, k LIMIT 50"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    same(answer, alice("one", sql), ordered = true)
+    answer should have size 50
+    runMode(row) shouldBe "one_node"
+    reason(row) shouldBe Some("plan_refused")
   }
 
   it should "run on one node a policy holder's statement whose fragments would time-travel a renamed table" in {
@@ -480,6 +523,22 @@ object SplitExecutionE2ESpec:
       |  planTimeoutMs = 10000
       |}
       |healthCheckIntervalSec = 30""".stripMargin
+
+  /** The scale of every DECIMAL the data holds (`facts.d`, `events.amount`) and of their sums and
+    * extremes, which keep it. A data change adding a larger scale raises it.
+    */
+  val DecimalScale = 2
+
+  /** A history search page: the endpoint's largest. */
+  val HistoryPage = 500
+
+  /** A cell only a DOUBLE prints: a number with an exponent or more fractional digits than
+    * [[DecimalScale]]. An integer prints no point and a DECIMAL exactly its scale's digits.
+    */
+  def onlyDouble(cell: String): Boolean =
+    val point = cell.indexOf('.')
+    cell.toDoubleOption.isDefined &&
+    (cell.exists(c => c == 'E' || c == 'e') || point >= 0 && cell.length - point - 1 > DecimalScale)
 
   /** The rows of `facts` for `k` in [from, to). */
   def factsRows(from: Long, to: Long): String =
