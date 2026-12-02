@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.adapter
 
 import cats.effect.unsafe.implicits.global
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -15,9 +16,14 @@ import scala.concurrent.duration.*
   * blob, never joined in memory, and a request that ends when its caller is cancelled, so a kill
   * never waits for a node that does not answer. Against a local HTTP server, no node.
   */
-class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers:
+class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
-  private val transport = new QuackProtocol.JdkHttpTransport(HttpClient.newHttpClient())
+  private val client    = HttpClient.newHttpClient()
+  private val transport = new QuackProtocol.JdkHttpTransport(client)
+
+  override protected def afterAll(): Unit =
+    client.close()
+    super.afterAll()
 
   private def serving(handle: HttpExchange => Unit)(test: URI => Unit): Unit =
     val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
@@ -85,4 +91,36 @@ class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers:
         .toOption
         .get shouldBe
         a[QuackWireError.Permanent]
+    }
+
+  it should "read a refused port as CannotConnect, as post does" in:
+    val port = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress)
+    val free = port.getLocalPort
+    port.close()
+    val e = transport
+      .send(URI.create(s"http://127.0.0.1:$free/quack"), Array[Byte](1), Array.emptyByteArray, 0)
+      .attempt
+      .unsafeRunSync()
+      .left
+      .toOption
+      .get
+    e shouldBe QuackWireError.Transient(QuackProtocol.CannotConnect)
+
+  it should "send the head alone when from is the blob's length, and refuse a from outside it" in:
+    val got = new AtomicReference[Array[Byte]]()
+    serving { e =>
+      got.set(e.getRequestBody.readAllBytes())
+      answer(e, 200, Array[Byte](1))
+    } { uri =>
+      transport.send(uri, Array[Byte](1, 2), Array[Byte](9, 9), 2).unsafeRunSync()
+      got.get().toSeq shouldBe Seq[Byte](1, 2)
+      Seq(3, -1).foreach { from =>
+        transport
+          .send(uri, Array[Byte](1), Array[Byte](9, 9), from)
+          .attempt
+          .unsafeRunSync()
+          .left
+          .toOption
+          .get shouldBe a[IllegalArgumentException]
+      }
     }

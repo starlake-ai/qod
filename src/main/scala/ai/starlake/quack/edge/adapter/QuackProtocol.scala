@@ -63,11 +63,24 @@ trait QuackTransport:
     * ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`) calls it.
     */
   def send(uri: URI, head: Array[Byte], blob: Array[Byte], from: Int): IO[Array[Byte]] =
-    post(
-      uri,
-      if from >= blob.length then head
-      else head ++ java.util.Arrays.copyOfRange(blob, from, blob.length)
+    IO.defer(post(uri, QuackTransport.joined(head, blob, from)))
+
+object QuackTransport:
+
+  /** The one contract of a request in two parts: `0 <= from <= blob.length`, and `from ==
+    * blob.length` sends `head` alone. Anything else is an `IllegalArgumentException`.
+    */
+  def checkRange(blob: Array[Byte], from: Int): Unit =
+    require(
+      from >= 0 && from <= blob.length,
+      s"a request's blob offset $from is outside 0..${blob.length}"
     )
+
+  /** `head` followed by `blob` from `from` as one array (the one join rule, [[checkRange]]). */
+  def joined(head: Array[Byte], blob: Array[Byte], from: Int): Array[Byte] =
+    checkRange(blob, from)
+    if from == blob.length then head
+    else head ++ java.util.Arrays.copyOfRange(blob, from, blob.length)
 
 /** Owns Quack connection lifecycle over an injectable [[QuackTransport]] and produces a lazy
   * chained `ArrowReader` for callers.
@@ -293,10 +306,16 @@ object QuackProtocol:
       * connection), so a kill or a cancel never waits for a FETCH in flight (plan E, decision 10).
       */
     override def send(uri: URI, head: Array[Byte], blob: Array[Byte], from: Int): IO[Array[Byte]] =
-      val body = HttpRequest.BodyPublishers.concat(
-        HttpRequest.BodyPublishers.ofByteArray(head),
-        HttpRequest.BodyPublishers.ofByteArray(blob, from, blob.length - from)
-      )
+      IO.defer {
+        QuackTransport.checkRange(blob, from)
+        val body = HttpRequest.BodyPublishers.concat(
+          HttpRequest.BodyPublishers.ofByteArray(head),
+          HttpRequest.BodyPublishers.ofByteArray(blob, from, blob.length - from)
+        )
+        sendBody(uri, body)
+      }
+
+    private def sendBody(uri: URI, body: HttpRequest.BodyPublisher): IO[Array[Byte]] =
       IO.async[HttpResponse[Array[Byte]]] { cb =>
         IO {
           val cf = http.sendAsync(request(uri, body), HttpResponse.BodyHandlers.ofByteArray())

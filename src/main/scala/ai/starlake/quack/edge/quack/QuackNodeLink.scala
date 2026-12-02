@@ -84,7 +84,8 @@ final class QuackNodeLink(
 
   /** POST already-framed bytes and return the node's response bytes. Private on purpose: it is the
     * one way to put a PREPARE on the link with no session handle in front of it, so the only ways
-    * out are [[forward]] (which refuses a PREPARE), [[prepare]] and [[runDiscard]].
+    * out are [[forward]] (which refuses a PREPARE), [[prepare]], [[runDiscard]] and, for plan E,
+    * [[start]]. `relayParts` checks `stillServes`; `sent` does not, like [[close]] and [[cancel]].
     */
   private def relay(bytes: Array[Byte]): IO[Either[LinkFailure, Array[Byte]]] =
     relayParts(bytes, Array.emptyByteArray, 0)
@@ -108,9 +109,10 @@ final class QuackNodeLink(
       blob: Array[Byte],
       from: Int
   ): IO[Either[LinkFailure, Array[Byte]]] =
-    val request =
+    val request = IO.defer(
       if cancelable then transport.send(url, head, blob, from)
-      else transport.post(url, if from >= blob.length then head else head ++ blob.drop(from))
+      else transport.post(url, QuackTransport.joined(head, blob, from))
+    )
     request.attempt.map {
       case Right(resp)                       => Right(resp)
       case Left(e: QuackWireError.Transient) => Left(LinkFailure.Transient(e.msg))
@@ -240,7 +242,7 @@ final class QuackNodeLink(
       sql: String,
       clientQueryId: Long
   ): IO[Either[LinkFailure, Either[String, QuackWire.Hugeint]]] =
-    authorized(clientQueryId).flatMap {
+    needsCancelable(authorized(clientQueryId).flatMap {
       case Left(f)   => IO.pure(Left(f))
       case Right(()) =>
         val uuid = QuackNodeLink.randomUuid()
@@ -260,7 +262,7 @@ final class QuackNodeLink(
               case other =>
                 Left(LinkFailure.Permanent(s"unexpected response type $other after PREPARE"))
         }
-    }
+    })
 
   /** Batch `batch` (1-based) of the result `uuid`, as the node sent it: a FETCH_RESPONSE, carrying
     * chunks or terminal ([[QuackWire.isTerminalFetch]]), or the node's ERROR_RESPONSE.
@@ -270,7 +272,9 @@ final class QuackNodeLink(
       batch: Long,
       clientQueryId: Long
   ): IO[Either[LinkFailure, Array[Byte]]] =
-    relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, uuid, batch))
+    needsCancelable(
+      relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, uuid, batch))
+    )
 
   /** One batch of the load stream `streamId`: the chunk blob of `fetch` (`payload` read it), under
     * `batchIndex`, dense from 1. The node's ERROR_RESPONSE is `Permanent(message)`.
@@ -282,17 +286,19 @@ final class QuackNodeLink(
       fetch: Array[Byte],
       payload: QuackWire.FetchPayload
   ): IO[Either[LinkFailure, Unit]] =
-    acknowledgedParts(
-      QuackWire.encodeSendDataHead(
-        nodeConnectionId,
-        clientQueryId,
-        streamId,
-        payload.chunkCount,
-        None,
-        Some(batchIndex)
-      ),
-      fetch,
-      payload.blobStart
+    needsCancelable(
+      acknowledgedParts(
+        QuackWire.encodeSendDataHead(
+          nodeConnectionId,
+          clientQueryId,
+          streamId,
+          payload.chunkCount,
+          None,
+          Some(batchIndex)
+        ),
+        fetch,
+        payload.blobStart
+      )
     )
 
   /** The end of the load stream `streamId`: `totalBatches` batches were sent. */
@@ -301,16 +307,18 @@ final class QuackNodeLink(
       streamId: String,
       totalBatches: Long
   ): IO[Either[LinkFailure, Unit]] =
-    acknowledged(
-      QuackWire.encodeSendData(
-        nodeConnectionId,
-        clientQueryId,
-        streamId,
-        0L,
-        Some(totalBatches),
-        None,
-        Array.emptyByteArray,
-        0
+    needsCancelable(
+      acknowledged(
+        QuackWire.encodeSendData(
+          nodeConnectionId,
+          clientQueryId,
+          streamId,
+          0L,
+          Some(totalBatches),
+          None,
+          Array.emptyByteArray,
+          0
+        )
       )
     )
 
@@ -318,13 +326,13 @@ final class QuackNodeLink(
     * `Permanent(message)`.
     */
   def finish(uuid: QuackWire.Hugeint, clientQueryId: Long): IO[Either[LinkFailure, Unit]] =
-    drain(uuid, clientQueryId, 1L)
+    needsCancelable(drain(uuid, clientQueryId, 1L))
 
   /** Renew the connection's lease while a statement runs: the node checks the lease when the next
     * message arrives, so a FETCH that waits past it would fail without one (decision 19).
     */
   def heartbeat(): IO[Either[LinkFailure, Unit]] =
-    acknowledged(QuackWire.encodeHeartbeat(nodeConnectionId))
+    needsCancelable(acknowledged(QuackWire.encodeHeartbeat(nodeConnectionId)))
 
   /** Cancel every query of this connection (CANCEL_REQUEST, the wildcard uuid): the node aborts a
     * statement in flight at once, where a DISCONNECT waits for the FETCH that holds the connection
@@ -333,9 +341,22 @@ final class QuackNodeLink(
     * DISCONNECT, as it carries no statement.
     */
   def cancel(within: FiniteDuration): IO[Unit] =
-    sent(QuackWire.encodeCancel(nodeConnectionId), Array.emptyByteArray, 0).void
-      .timeoutTo(within, IO.unit)
-      .handleError(_ => ())
+    if !cancelable then IO(logger.error(s"cancel: ${QuackNodeLink.NeedsCancelable}"))
+    else
+      sent(QuackWire.encodeCancel(nodeConnectionId), Array.emptyByteArray, 0)
+        .flatMap {
+          case Left(f)  => IO(logger.debug(s"CANCEL for $nodeConnectionId failed (ignored): $f"))
+          case Right(_) => IO.unit
+        }
+        .timeoutTo(within, IO.unit)
+        .handleError(_ => ())
+
+  /** The plan E calls need a link whose requests a caller's cancel can end and whose batches go as
+    * parts: on any other the call is refused, and sends nothing.
+    */
+  private def needsCancelable[A](call: => IO[Either[LinkFailure, A]]): IO[Either[LinkFailure, A]] =
+    if cancelable then call
+    else IO.pure(Left(LinkFailure.Permanent(QuackNodeLink.NeedsCancelable)))
 
   private def acknowledged(bytes: Array[Byte]): IO[Either[LinkFailure, Unit]] =
     acknowledgedParts(bytes, Array.emptyByteArray, 0)
@@ -440,7 +461,12 @@ final class QuackNodeLink(
     */
   def close(): IO[Unit] =
     (IO(hold.release()) *>
-      sent(QuackWire.encodeDisconnect(nodeConnectionId), Array.emptyByteArray, 0).void
+      sent(QuackWire.encodeDisconnect(nodeConnectionId), Array.emptyByteArray, 0)
+        .flatMap {
+          case Left(f) =>
+            IO(logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${f.message}"))
+          case Right(_) => IO.unit
+        }
         .handleError { e =>
           logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${e.getMessage}")
         }).guarantee(IO(hold.release()))
@@ -448,6 +474,9 @@ final class QuackNodeLink(
 object QuackNodeLink:
 
   private val MaxDrainRounds = 1_000_000L
+
+  /** Why a plan E call sent nothing: the link was not opened `cancelable`. */
+  val NeedsCancelable: String = "plan E link calls need a cancelable link"
 
   /** The most response bytes [[QuackNodeLink.collect]] keeps. */
   val MaxCollectBytes: Long = 16L << 20

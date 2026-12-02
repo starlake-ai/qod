@@ -512,11 +512,56 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
 
   private def opened(t: FakeTransport): QuackNodeLink =
     QuackNodeLink
+      .open(
+        t,
+        node,
+        hello,
+        5L,
+        authorize,
+        NodeHold.none,
+        QuackNodeLink.AlwaysServes,
+        cancelable = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+
+  /** A link as the native front door opens it: not cancelable. */
+  private def openedPlain(t: FakeTransport): QuackNodeLink =
+    QuackNodeLink
       .open(t, node, hello, 5L, authorize, NodeHold.none, QuackNodeLink.AlwaysServes)
       .unsafeRunSync()
       .toOption
       .get
       ._1
+
+  private val refused  = Left(LinkFailure.Permanent(QuackNodeLink.NeedsCancelable))
+  private val someUuid = QuackWire.Hugeint(0L, 77L)
+
+  "a link that is not cancelable" should "refuse start and fetchRaw, sending nothing" in:
+    val t    = new FakeTransport(connResp("NODE1"))
+    val link = openedPlain(t)
+    link.start("SELECT 1", 6L).unsafeRunSync() shouldBe refused
+    link.fetchRaw(someUuid, 1L, 6L).unsafeRunSync().map(_.toSeq) shouldBe refused
+    t.posted should have size 1
+
+  it should "refuse sendData, endData, finish and heartbeat, sending nothing" in:
+    val fetch = fetchResp(true)
+    val t     = new FakeTransport(connResp("NODE1"))
+    val link  = openedPlain(t)
+    val p     = QuackWire.fetchPayload(fetch).toOption.get
+    link.sendData(6L, "p_r_0", 1L, fetch, p).unsafeRunSync() shouldBe refused
+    link.endData(6L, "p_r_0", 1L).unsafeRunSync() shouldBe refused
+    link.finish(someUuid, 6L).unsafeRunSync() shouldBe refused
+    link.heartbeat().unsafeRunSync() shouldBe refused
+    t.posted should have size 1
+
+  it should "send nothing on cancel, and never fail its caller" in:
+    val t    = new FakeTransport(connResp("NODE1"))
+    val link = openedPlain(t)
+    link.cancel(1.second).attempt.unsafeRunSync() shouldBe Right(())
+    t.posted should have size 1
 
   "start" should "send the statement after its handle, with no inline rows, and answer its uuid" in:
     val t    = new FakeTransport(connResp("NODE1"), prepareResp(false), prepareResp(true))
@@ -560,6 +605,10 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
     t.posted(1)._2.takeRight(fetch.length - p.blobStart).toSeq shouldBe
       fetch.drop(p.blobStart).toSeq
     frame(t.posted(2)._2).toOption.get.header.msgType shouldBe Type.DataRequest
+    // the terminal SEND_DATA: the total, no batch index, no chunk
+    t.posted(2)._2.toSeq shouldBe QuackWire
+      .encodeSendData("NODE1", 6L, "p_r_0", 0L, Some(1L), None, Array.emptyByteArray, 0)
+      .toSeq
 
   it should "answer the node's error as Permanent" in:
     val t    = new FakeTransport(connResp("NODE1"), errorResp("No active data stream 'p_r_0'"))
@@ -592,6 +641,32 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
     val t    = new FakeTransport(connResp("NODE1"), new java.io.IOException("gone"))
     val link = opened(t)
     link.cancel(1.second).attempt.unsafeRunSync() shouldBe Right(())
+
+  it should "return within its bound on a link whose transport never answers" in:
+    final class Silent extends QuackTransport:
+      private val first = new java.util.concurrent.atomic.AtomicBoolean(true)
+      def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+        IO.raiseError(new IllegalStateException)
+      override def send(u: URI, h: Array[Byte], b: Array[Byte], f: Int): IO[Array[Byte]] =
+        if first.getAndSet(false) then IO.pure(connResp("NODE1")) else IO.never
+    val link = QuackNodeLink
+      .open(
+        new Silent,
+        node,
+        hello,
+        5L,
+        authorize,
+        NodeHold.none,
+        QuackNodeLink.AlwaysServes,
+        cancelable = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+    val started = System.nanoTime()
+    link.cancel(200.millis).timeout(5.seconds).unsafeRunSync()
+    (System.nanoTime() - started).nanos should be < 3.seconds
 
   /** A transport that records the parts each `send` receives. */
   private final class PartsTransport(script: Array[Byte]*) extends QuackTransport:
