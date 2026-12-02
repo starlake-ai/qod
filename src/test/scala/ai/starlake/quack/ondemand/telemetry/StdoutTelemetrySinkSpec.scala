@@ -354,3 +354,34 @@ class StdoutTelemetrySinkSpec extends AnyFlatSpec with Matchers:
     TelemetryConfig.validate("none", 7, "stdout").isLeft shouldBe true
     TelemetryConfig.validate("none", 7) shouldBe Right(())
   }
+
+  it should "carry a statement's shape and split fields on its line" in {
+    val f = new Fixture
+    f.sink.appendStatements(
+      List(
+        stmt(1).copy(
+          tenantDb = Some("tpch"),
+          shape = Some("ab12"),
+          bytesRead = Some(4096L),
+          splitReason = Some("not_worth_it")
+        )
+      )
+    )
+    val json = js(f.flushed().head)
+    json.get[String]("tenantDb") shouldBe Right("tpch")
+    json.get[String]("shape") shouldBe Right("ab12")
+    json.get[String]("runMode") shouldBe Right("one_node")
+    json.get[Long]("bytesRead") shouldBe Right(4096L)
+    json.get[String]("splitReason") shouldBe Right("not_worth_it")
+    json.downField("fragments").succeeded shouldBe false
+  }
+
+  it should "read measured runs from the store it wraps" in {
+    val run   = MeasuredRun("acme", "tpch", "bi", "ab12", 2000L, 1L << 30)
+    val inner = new RecordingTelemetryStore {
+      override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] = List(run)
+    }
+    val sink = new StdoutTelemetrySink(inner, out = _ => ())
+    try sink.recentMeasuredRuns(20, 100) shouldBe List(run)
+    finally sink.close()
+  }

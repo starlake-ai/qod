@@ -230,8 +230,9 @@ final class PostgresTelemetryStore(
       serializedAppend(PostgresTelemetryStore.StatementAppendLock) { c =>
         val ps = c.prepareStatement(
           "INSERT INTO qodstate_stmt_history" +
-            " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id)" +
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id," +
+            " tenant_db, shape, run_mode, fragments, bytes_read, split_reason)" +
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         try
           events.foreach { e =>
@@ -250,6 +251,20 @@ final class PostgresTelemetryStore(
             )
             ps.setString(10, e.error.orNull)
             ps.setString(11, e.patId.orNull)
+            ps.setString(12, e.tenantDb.orNull)
+            ps.setString(13, e.shape.orNull)
+            ps.setString(14, e.runMode)
+            ps.setObject(
+              15,
+              e.fragments.map(java.lang.Integer.valueOf).orNull,
+              java.sql.Types.INTEGER
+            )
+            ps.setObject(
+              16,
+              e.bytesRead.map(java.lang.Long.valueOf).orNull,
+              java.sql.Types.BIGINT
+            )
+            ps.setString(17, e.splitReason.orNull)
             ps.addBatch()
           }
           ps.executeBatch()
@@ -298,7 +313,8 @@ final class PostgresTelemetryStore(
       val limitVal = math.max(1, math.min(q.limit, 500))
       val sql      =
         "SELECT id, ts, username, tenant, pool, node_id, sql," +
-          " status, duration_ms, prepare_ms, error, pat_id" +
+          " status, duration_ms, prepare_ms, error, pat_id," +
+          " tenant_db, shape, run_mode, fragments, bytes_read, split_reason" +
           s" FROM qodstate_stmt_history$whereSql ORDER BY id ${orderOf(q.afterId)} LIMIT $limitVal"
       val ps = c.prepareStatement(sql)
       try
@@ -308,6 +324,14 @@ final class PostgresTelemetryStore(
         while rs.next() do
           val prepMs = {
             val v = rs.getLong("prepare_ms")
+            if rs.wasNull() then None else Some(v)
+          }
+          val fragments = {
+            val v = rs.getInt("fragments")
+            if rs.wasNull() then None else Some(v)
+          }
+          val bytesRead = {
+            val v = rs.getLong("bytes_read")
             if rs.wasNull() then None else Some(v)
           }
           out += StatementRow(
@@ -323,10 +347,48 @@ final class PostgresTelemetryStore(
               prepMs,
               rs.getString("status"),
               Option(rs.getString("error")),
-              Option(rs.getString("pat_id"))
+              Option(rs.getString("pat_id")),
+              tenantDb = Option(rs.getString("tenant_db")),
+              shape = Option(rs.getString("shape")),
+              runMode = rs.getString("run_mode"),
+              fragments = fragments,
+              bytesRead = bytesRead,
+              splitReason = Option(rs.getString("split_reason"))
             )
           )
         out.toList
+      finally ps.close()
+    }
+
+  override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
+    withConn { c =>
+      // The partial index idx_qodstate_stmt_history_measured (0063) holds exactly these rows. The
+      // window runs over all of them before the LIMIT (bounded by history retention); the timeout
+      // keeps a slow control plane from holding the boot, whose caller then starts empty.
+      val ps = c.prepareStatement(
+        "SELECT tenant, tenant_db, pool, shape, duration_ms, bytes_read FROM (" +
+          "SELECT tenant, tenant_db, pool, shape, duration_ms, bytes_read, ts, id, row_number() OVER" +
+          " (PARTITION BY tenant, tenant_db, pool, shape ORDER BY ts DESC, id DESC) AS n" +
+          " FROM qodstate_stmt_history WHERE bytes_read > 0 AND run_mode = 'one_node'" +
+          " AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL) r" +
+          " WHERE n <= ? ORDER BY ts DESC, id DESC LIMIT ?"
+      )
+      try
+        ps.setQueryTimeout(PostgresTelemetryStore.MeasuredRunsTimeoutSec)
+        ps.setInt(1, perShape)
+        ps.setInt(2, limit)
+        val rs  = ps.executeQuery()
+        val out = ListBuffer.empty[MeasuredRun]
+        while rs.next() do
+          out += MeasuredRun(
+            rs.getString(1),
+            rs.getString(2),
+            rs.getString(3),
+            rs.getString(4),
+            rs.getLong(5),
+            rs.getLong(6)
+          )
+        out.toList.reverse
       finally ps.close()
     }
 
@@ -626,6 +688,9 @@ final class PostgresTelemetryStore(
   override def close(): Unit = if !dataSource.isClosed then dataSource.close()
 
 object PostgresTelemetryStore:
+
+  /** The boot load's bound: past it the query fails and the shape statistics start empty. */
+  val MeasuredRunsTimeoutSec = 30
 
   /** Class of the append locks, in the two-int advisory key space (see `PatStore.LockClass`). */
   val AppendLockClass: Int = 0x51544c4d // "QTLM"

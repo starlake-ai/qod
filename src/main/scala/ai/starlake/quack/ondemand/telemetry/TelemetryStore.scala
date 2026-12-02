@@ -1,5 +1,7 @@
 package ai.starlake.quack.ondemand.telemetry
 
+import ai.starlake.quack.model.PoolKey
+
 import java.util.Locale
 import java.time.Instant
 
@@ -75,8 +77,37 @@ final case class StatementEvent(
     /** The `qodstate_pat` id of the token that ran the statement, when the caller authenticated
       * with a personal access token. `None` for session-authenticated callers.
       */
-    patId: Option[String] = None
+    patId: Option[String] = None,
+    /** The pool's tenant-db (`PoolKey.tenantDb`), so that two databases' pools of one name stay
+      * apart; None on rows before 0063 and for events no pool records.
+      */
+    tenantDb: Option[String] = None,
+    /** The statement's shape ([[ai.starlake.quack.split.ShapeFingerprint]]): None for a statement
+      * the admin dialect claims, a text past the fingerprint's bound, and rows before 0063.
+      */
+    shape: Option[String] = None,
+    /** How it ran: `one_node`, the only mode until plan E runs fragments. */
+    runMode: String = "one_node",
+    /** Fragments of a distributed run; None for a run on one node. */
+    fragments: Option[Int] = None,
+    /** The bytes the split decision measured it reads after pruning, when it measured them. */
+    bytesRead: Option[Long] = None,
+    /** The split decision's reason (`would_split` for a split decision until plan E runs it), on a
+      * statement of a pool whose `split` is on.
+      */
+    splitReason: Option[String] = None
 )
+
+/** One measured one-node run, as the shape statistics learn from it at boot. */
+final case class MeasuredRun(
+    tenant: String,
+    tenantDb: String,
+    pool: String,
+    shape: String,
+    durationMs: Long,
+    bytesRead: Long
+):
+  def poolKey: PoolKey = PoolKey(tenant, tenantDb, pool)
 
 /** Keyset-pageable filter for [[TelemetryStore.searchStatements]].
   *
@@ -217,6 +248,13 @@ trait TelemetryStore:
 
   /** Delete statement rows with ts < olderThan; returns the number of rows deleted. */
   def purgeStatements(olderThan: Instant): Int
+
+  /** The latest measured one-node runs, for the shape statistics' boot load: per tenant, tenant-db,
+    * pool and shape at most `perShape`, at most `limit` in all, the newest kept, answered oldest
+    * first. A run is measured when the split decision measured its bytes (`bytesRead` > 0) and it
+    * ended `ok`; a row with no tenant-db is never one. Nothing for a store that keeps no history.
+    */
+  def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] = Nil
 
   // --- Rollups ------------------------------------------------------------ //
 
