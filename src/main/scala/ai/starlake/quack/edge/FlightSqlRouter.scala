@@ -1263,10 +1263,10 @@ final class FlightSqlRouter(
           )
 
     // Whether the split decision is asked of this statement (plan C's rule): never for a probe, the
-    // manager's own reads, a dry run or the system principal, nor on a pool whose split is off. Such a
-    // statement, outside a client transaction, holds its slot on its node from the pick (plan E).
-    // Read once per statement, so the slot, the registration and the decision agree; a `wants` that
-    // throws is no decision, as plan C's guard reads it.
+    // manager's own reads, a dry run or the system principal, nor on a pool whose split is off.
+    // Such a statement, outside a client transaction, holds its slot on its node from the pick
+    // (plan E). Read once per statement, so the slot, the registration and the decision agree; a
+    // `wants` that throws is no decision, as plan C's guard reads it.
     lazy val splitAsked: Boolean =
       recordExecution && !internal && purpose == DecidePurpose.Live && !principal.system &&
         scala.util.Try(splitDecisions.wants(poolKey)).getOrElse(false)
@@ -1370,8 +1370,20 @@ final class FlightSqlRouter(
             id,
             () => killed.complete(()).void.unsafeRunAndForget()(cats.effect.unsafe.implicits.global)
           )
-          IO.race(killed.get, decision).guarantee(IO(registry.deregister(id)))
+          IO.race(killed.get, decision)
+            .map {
+              // A kill landing as the decision answered signalled a race already over: the
+              // entry it removed says so.
+              case Right(_) if !registry.isRegistered(id) => Left(())
+              case other                                  => other
+            }
+            .guarantee(IO(registry.deregister(id)))
         }
+
+    // The close of a split run's answer once built (plan E), until it leaves this call: a cancel
+    // taking effect on its way out (the slot's bracket, the event below) drops the answer, so the
+    // cancel closes it, giving the caller and the partials back.
+    val handedOut = new java.util.concurrent.atomic.AtomicReference[Option[() => Unit]](None)
 
     // A distributed run (plan E) of a statement the decision splits, `node` (the router's pick)
     // its coordinator, on the statement's slot there. Registered from its start, so an admin kill
@@ -1418,62 +1430,94 @@ final class FlightSqlRouter(
             )
         val killedAnswer: FlightSqlRouter.SplitAnswer[A] =
           Right(Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)))
-        splitRunner
-          .run(request, combine)
-          .onCancel(IO(registry.deregister(stmtId)))
-          .flatMap {
-            case SplitRunResult.Answered(value, close, coordinator, _, run) =>
-              val ran = Some(FlightSqlRouter.SplitRan(SplitRun.RunMode, run))
-              val ms  = elapsedMs()
-              if !registry.isRegistered(stmtId) then
-                // Killed while the combine ran: its answer goes no further.
-                close()
-                maybeRecord(
-                  coordinator.nodeId,
-                  ms,
-                  "permanent",
-                  Some(FlightSqlRouter.KilledReason),
-                  split = Some(decision),
-                  ran = ran
-                )
-                IO.pure(killedAnswer)
-              else
-                // Idempotent close, as for a statement on one node: an admin kill and the door
-                // fire the same close; the second is a no-op.
-                val closedOnce            = new java.util.concurrent.atomic.AtomicBoolean(false)
-                val closeOnce: () => Unit =
-                  () => if closedOnce.compareAndSet(false, true) then close()
-                registry.attachCancel(stmtId, closeOnce)
-                val closeAndDeregister: () => Unit = () => {
-                  registry.deregister(stmtId)
-                  closeOnce()
-                }
-                sessions.onStatement(connectionId, kind, coordinator.nodeId)
-                maybeRecord(coordinator.nodeId, ms, "ok", None, split = Some(decision), ran = ran)
-                IO.pure[FlightSqlRouter.SplitAnswer[A]](
-                  Right(Right(Routed(value, closeAndDeregister, coordinator.nodeId, ms)))
-                )
-            case SplitRunResult.Rerun(reason, run) =>
-              IO(registry.deregister(stmtId)).as[FlightSqlRouter.SplitAnswer[A]](
-                Left((reason, Some(FlightSqlRouter.SplitRan(SplitRun.RerunMode, run))))
+        // The statement answered as killed, nothing sent for it: recorded with its run when that
+        // run launched fragments, else as run on one node (decision 12), as a kill at the writer.
+        def killedRun(
+            split: SplitDecision,
+            run: Option[SplitRecord]
+        ): FlightSqlRouter.SplitAnswer[A] =
+          registry.deregister(stmtId)
+          maybeRecord(
+            node.nodeId,
+            elapsedMs(),
+            "permanent",
+            Some(FlightSqlRouter.KilledReason),
+            split = Some(split),
+            ran = run.filter(_.tasks.nonEmpty).map(FlightSqlRouter.SplitRan(SplitRun.RunMode, _))
+          )
+          killedAnswer
+        // What the run's end answers. A run ended for a kill that reached it too late (during the
+        // cap's check, a rerun's drops or a failed combine) or after it (a refusal of the guard's,
+        // a failed pin) is the statement's kill all the same: it never reruns on one node.
+        def ended(result: SplitRunResult[A]): FlightSqlRouter.SplitAnswer[A] = result match
+          case SplitRunResult.Answered(value, close, coordinator, _, run) =>
+            val ran = Some(FlightSqlRouter.SplitRan(SplitRun.RunMode, run))
+            val ms  = elapsedMs()
+            // Idempotent close, as for a statement on one node: an admin kill and the door fire
+            // the same close; the second is a no-op.
+            val closedOnce            = new java.util.concurrent.atomic.AtomicBoolean(false)
+            val closeOnce: () => Unit =
+              () => if closedOnce.compareAndSet(false, true) then close()
+            // The kill's handle first, then the check: a kill landing between the two closes the
+            // answer itself.
+            registry.attachCancel(stmtId, closeOnce)
+            if !registry.isRegistered(stmtId) then
+              // Killed while the combine ran: its answer goes no further.
+              closeOnce()
+              maybeRecord(
+                coordinator.nodeId,
+                ms,
+                "permanent",
+                Some(FlightSqlRouter.KilledReason),
+                split = Some(decision),
+                ran = ran
               )
-            case SplitRunResult.NotStarted(reason) =>
-              IO(registry.deregister(stmtId))
-                .as[FlightSqlRouter.SplitAnswer[A]](Left((reason, None)))
-            case SplitRunResult.Killed(run) =>
-              IO {
+              killedAnswer
+            else
+              val closeAndDeregister: () => Unit = () => {
                 registry.deregister(stmtId)
-                maybeRecord(
-                  node.nodeId,
-                  elapsedMs(),
-                  "permanent",
-                  Some(FlightSqlRouter.KilledReason),
-                  split = Some(decision),
-                  ran = Some(FlightSqlRouter.SplitRan(SplitRun.RunMode, run))
-                )
-                killedAnswer
+                closeOnce()
               }
+              sessions.onStatement(connectionId, kind, coordinator.nodeId)
+              maybeRecord(coordinator.nodeId, ms, "ok", None, split = Some(decision), ran = ran)
+              // Closed by `executeGuarded` should a cancel drop it before it reaches the door.
+              handedOut.set(Some(closeAndDeregister))
+              Right(Right(Routed(value, closeAndDeregister, coordinator.nodeId, ms)))
+          case SplitRunResult.Rerun(reason, run) =>
+            if !registry.isRegistered(stmtId) then
+              killedRun(decision.copy(reason = reason), Some(run))
+            else
+              registry.deregister(stmtId)
+              Left((reason, Some(FlightSqlRouter.SplitRan(SplitRun.RerunMode, run))))
+          case SplitRunResult.NotStarted(reason) =>
+            if !registry.isRegistered(stmtId) then killedRun(decision.copy(reason = reason), None)
+            else
+              registry.deregister(stmtId)
+              Left((reason, None))
+          case SplitRunResult.Killed(run) => killedRun(decision, Some(run))
+        // The run's own answer, whatever ends it: a run is never cancelled, as a cancel taking
+        // effect where the run returns would drop an answer it had made. A cancel of the statement
+        // reaches the run as its kill instead; the run then ends, and an answer it made anyway is
+        // closed here, so the caller and the partials are given back.
+        def closeAnswered(
+            outcome: cats.effect.Outcome[IO, Throwable, SplitRunResult[A]]
+        ): IO[Unit] = outcome match
+          case cats.effect.Outcome.Succeeded(result) =>
+            result.flatMap {
+              case SplitRunResult.Answered(_, close, _, _, _) => IO(close())
+              case _                                          => IO.unit
+            }
+          case _ => IO.unit
+        IO.uncancelable { poll =>
+          splitRunner.run(request, combine).start.flatMap { run =>
+            poll(run.joinWithNever)
+              .onCancel(
+                killed.complete(()).void *> run.join.flatMap(closeAnswered) *>
+                  IO(registry.deregister(stmtId))
+              )
+              .flatMap(result => IO(ended(result)))
           }
+        }
       }
 
     // The node enforces signed column and row policies on bound source scans. The gateway
@@ -1703,16 +1747,17 @@ final class FlightSqlRouter(
                                 Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
                               }
                             case Right(decided) =>
-                              // The statement on `node`, as written (a rerun never reuses a fragment's
-                              // text): `split` is the decision its history row records and its shape
-                              // learns, `ran` the run it reruns after, if any.
+                              // The statement on `node`, as written (a rerun never reuses a
+                              // fragment's text): `split` is the decision its history row records
+                              // and its shape learns, `ran` the run it reruns after, if any.
                               def onNode(
                                   split: Option[SplitDecision],
                                   ran: Option[FlightSqlRouter.SplitRan]
                               ): IO[Either[RouterFailure, Routed[A]]] = {
-                                // Register before the send so the statement is visible (and killable) from
-                                // the first wire byte. Known race: a kill between register and attachCancel
-                                // evicts the entry but does not interrupt the stream; accepted best-effort.
+                                // Register before the send so the statement is visible (and
+                                // killable) from the first wire byte. Known race: a kill between
+                                // register and attachCancel evicts the entry but does not interrupt
+                                // the stream; accepted best-effort.
                                 val stmtId =
                                   if recordExecution || internal then
                                     Some(
@@ -1727,10 +1772,11 @@ final class FlightSqlRouter(
                                         )
                                     )
                                   else None
-                                // Locality + placement are computed from `refs` (pre-rewrite `sql`, NOT
-                                // finalSql: per-principal RLS rewrites would defeat memoization).
-                                // placement.record runs for pinned statements too: the statement really
-                                // lands on nodeId, so the directory must learn it either way.
+                                // Locality + placement are computed from `refs` (pre-rewrite `sql`,
+                                // NOT finalSql: per-principal RLS rewrites would defeat
+                                // memoization). placement.record runs for pinned statements too:
+                                // the statement really lands on nodeId, so the directory must learn
+                                // it either way.
                                 if recordExecution then
                                   val outcome =
                                     if !cacheAwareRouting then "flag-off"
@@ -1783,10 +1829,10 @@ final class FlightSqlRouter(
                                     case NodeOutcome.Ok(_, _, close)
                                         if internal && stmtId
                                           .exists(id => !registry.isRegistered(id)) =>
-                                      // Killed while the node ran it (a PAT revoked mid-evaluation): its
-                                      // entry had no cancel to fire, so the kill only evicted it. The value
-                                      // must not feed the statement that follows, which would register anew
-                                      // and run.
+                                      // Killed while the node ran it (a PAT revoked
+                                      // mid-evaluation): its entry had no cancel to fire, so the
+                                      // kill only evicted it. The value must not feed the statement
+                                      // that follows, which would register anew and run.
                                       close()
                                       IO.pure(
                                         Left(
@@ -1795,8 +1841,8 @@ final class FlightSqlRouter(
                                       )
 
                                     case NodeOutcome.Ok(reader, latency, close) =>
-                                      // Idempotent close: an admin kill and the Flight producer fire the
-                                      // same close; the second invocation must be a no-op.
+                                      // Idempotent close: an admin kill and the Flight producer
+                                      // fire the same close; the second invocation must be a no-op.
                                       val closedOnce =
                                         new java.util.concurrent.atomic.AtomicBoolean(false)
                                       val closeOnce: () => Unit =
@@ -1830,13 +1876,14 @@ final class FlightSqlRouter(
                                         ran = ran
                                       )
                                       if s.txOpen then
-                                        // Only the client's own statement drops the transaction's pin. A
-                                        // statement that records nothing fails alone and keeps it: the
-                                        // manager's own read (`internal`: a SUMMARIZE's columns, a computed
-                                        // location) and the FlightSQL Prepare-time schema probe
-                                        // (FlightProducerImpl runs it with recordExecution = false), whose
-                                        // statement the client then executes on the pinned node, where it
-                                        // is answered (Phase C review D-m7).
+                                        // Only the client's own statement drops the transaction's
+                                        // pin. A statement that records nothing fails alone and
+                                        // keeps it: the manager's own read (`internal`: a
+                                        // SUMMARIZE's columns, a computed location) and the
+                                        // FlightSQL Prepare-time schema probe (FlightProducerImpl
+                                        // runs it with recordExecution = false), whose statement
+                                        // the client then executes on the pinned node, where it is
+                                        // answered (Phase C review D-m7).
                                         if recordExecution then sessions.invalidatePin(connectionId)
                                         IO.pure(
                                           Left(
@@ -1851,14 +1898,16 @@ final class FlightSqlRouter(
                                           finalSql
                                         )
                                       then
-                                        // It may have run (committed, for a write or a whole BEGIN ... COMMIT
-                                        // batch) before its answer was lost: sending it again could run it
-                                        // twice, so the client is told the outcome is unknown.
+                                        // It may have run (committed, for a write or a whole BEGIN
+                                        // ... COMMIT batch) before its answer was lost: sending it
+                                        // again could run it twice, so the client is told the
+                                        // outcome is unknown.
                                         IO.pure(Left(FlightSqlRouter.outcomeUnknown(m)))
                                       else
-                                        // Retry MUST send finalSql (CLS + RLS + metadata filter applied):
-                                        // retrying the caller's text would return rows the row policy
-                                        // should filter and catalog rows the metadata filter should hide.
+                                        // Retry MUST send finalSql (CLS + RLS + metadata filter
+                                        // applied): retrying the caller's text would return rows
+                                        // the row policy should filter and catalog rows the
+                                        // metadata filter should hide.
                                         retryOnce(
                                           connectionId,
                                           user,
@@ -1883,7 +1932,8 @@ final class FlightSqlRouter(
                                       stmtId.foreach(registry.deregister)
                                       val (unavailable, m) =
                                         readNodeError(nodeId, principal, raw, excerptWithheld)
-                                      // The node's own refusal is a denial, journaled like the gateway's.
+                                      // The node's own refusal is a denial, journaled like the
+                                      // gateway's.
                                       maybeRecord(
                                         nodeId,
                                         latency,
@@ -1918,23 +1968,27 @@ final class FlightSqlRouter(
 
     val startedAtNanos = System.nanoTime()
     // Probes must not emit the module StatementExecuted event either.
-    if recordExecution then
-      resultIO.flatTap { r =>
-        IO(
-          events.emit(
-            ManagerEvent.StatementExecuted(
-              tenant = poolKey.tenant,
-              tenantDb = poolKey.tenantDb,
-              pool = poolKey.pool,
-              kind = kind.toString,
-              user = user,
-              durationMs = (System.nanoTime() - startedAtNanos) / 1000000L,
-              ok = r.isRight
+    val answered =
+      if recordExecution then
+        resultIO.flatTap { r =>
+          IO(
+            events.emit(
+              ManagerEvent.StatementExecuted(
+                tenant = poolKey.tenant,
+                tenantDb = poolKey.tenantDb,
+                pool = poolKey.pool,
+                kind = kind.toString,
+                user = user,
+                durationMs = (System.nanoTime() - startedAtNanos) / 1000000L,
+                ok = r.isRight
+              )
             )
           )
-        )
-      }
-    else resultIO
+        }
+      else resultIO
+    // A split run's answer a cancel dropped on its way out is closed (`handedOut`). Past this
+    // frame the answer is the caller's: every step to it is a plain continuation.
+    answered.onCancel(IO(handedOut.getAndSet(None).foreach(close => close())))
 
   /** Prepend `USE <dbName>.<schema>;` so unqualified and 2-part names resolve in the remote
     * session, where `schema` is the tenant-db's `defaultSchema` when set and its metastore

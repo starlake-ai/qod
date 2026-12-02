@@ -11,10 +11,17 @@ import org.apache.arrow.vector.ipc.ArrowReader
   * the manager's too; decision 29): a node's error past the first byte reaches the caller without
   * DuckDB's excerpt of the statement ([[StatementExcerpt.strip]]), whoever the caller; every batch
   * as the node sent it. Delegation mirrors [[StampedCommitArrowReader]]: the parent class's
-  * `ensureInitialized` machinery is never engaged, so its allocator never allocates.
+  * `ensureInitialized` machinery is never engaged, so its allocator never allocates. A stamped
+  * write it wraps is still disarmed through it ([[CommitOnClose]]), so a caller abandoning the
+  * answer after a timeout (`QueryResults.abandon`) rolls the write back.
   */
 final class ExcerptWithheldReader(underlying: ArrowReader)
-    extends ArrowReader(ExcerptWithheldReader.NoAllocation):
+    extends ArrowReader(ExcerptWithheldReader.NoAllocation)
+    with CommitOnClose:
+
+  def disarm(): Unit = underlying match
+    case c: CommitOnClose => c.disarm()
+    case _                => ()
 
   override def loadNextBatch(): Boolean =
     try underlying.loadNextBatch()

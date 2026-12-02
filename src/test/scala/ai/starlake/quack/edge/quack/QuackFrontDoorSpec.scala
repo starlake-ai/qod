@@ -1606,6 +1606,36 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.sessions.get(connId).get.current.get() shouldBe None
     fx.transport.types.last shouldBe Type.Disconnect
 
+  it should "close the router's answer, so the statement leaves the active registry" in:
+    val armed   = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val entered = new java.util.concurrent.CountDownLatch(1)
+    val gate    = new java.util.concurrent.CountDownLatch(1)
+    val fx      = setup(onEvent = {
+      case _: ManagerEvent.StatementExecuted if armed.get() =>
+        entered.countDown()
+        gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        ()
+      case _ => ()
+    })
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    armed.set(true)
+    val f = fx.door
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 1", None, None)))
+      .start
+      .unsafeRunSync()
+    entered.await(3, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    // The router answered: the statement is registered, its close not yet any statement's.
+    fx.router.registry.list() should have size 1
+    val cancel = f.cancel.start.unsafeRunSync()
+    armed.set(false)
+    gate.countDown()
+    cancel.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    // Its close ran (a split run's would also give its caller and partials back, plan E).
+    fx.router.registry.list() shouldBe empty
+    held(fx) shouldBe 0
+    fx.sessions.get(connId).get.current.get() shouldBe None
+
   "the evaluation of a value on a fresh link" should "be refused Transient by a draining node, sending nothing" in:
     val fx     = setup()
     val connId = connect(fx)
