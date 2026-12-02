@@ -95,14 +95,18 @@ object SplitScanPlanner:
   ): MeasuredTable =
     val columns = catalog.columns(tableId, snapshot)
     val files   = catalog.files(tableId, snapshot)
-    val filters = facts.filters.flatMap { filter =>
+    val keyed   = facts.filters.flatMap { filter =>
       for
         column    <- columns.find(c => IdentifierFold.same(c.name, filter.column))
         splitType <- SplitType.of(column.ducklakeType)
-        keyed     <- Pruning.keyed(filter, splitType)
-      yield
-        val spans = FileSpan.of(files, catalog.columnStats(tableId, column.id, snapshot), splitType)
-        (spans.map(s => s.fileId -> s).toMap, keyed)
+        key       <- Pruning.keyed(filter, splitType)
+      yield (column, splitType, key)
+    }
+    // Every filter column's statistics in one read.
+    val stats   = catalog.columnStats(tableId, keyed.map(_._1.id), files)
+    val filters = keyed.map { (column, splitType, key) =>
+      val spans = FileSpan.of(files, stats.getOrElse(column.id, Nil), splitType)
+      (spans.map(s => s.fileId -> s).toMap, key)
     }
     val kept  = Pruning.prune(files, filters)
     val bytes = Pruning.bytesRead(files, kept, catalog.tableStats(tableId), columns.size)
@@ -255,23 +259,25 @@ object SplitScanPlanner:
     val groupNames = analysis.groups.filter(_.ref == facts.ref).map(_.column)
     def named(names: List[String]): List[CatalogColumn] =
       names.flatMap(n => table.columns.find(c => IdentifierFold.same(c.name, n)))
-    (table.columns.filter(c => partitions(c.id)) ++ named(sortNames) ++ named(facts.keys))
-      .distinctBy(_.id)
-      .filterNot(c => facts.masked.exists(IdentifierFold.same(_, c.name)))
-      .filter(c => needed.forall(_.exists(IdentifierFold.same(_, c.name))))
-      .flatMap(c => SplitType.of(c.ducklakeType).map(c -> _))
-      .take(ColumnChoice.MaxCandidates)
-      .map { (column, splitType) =>
-        Candidate(
-          column,
-          splitType,
-          FileSpan
-            .of(table.kept, catalog.columnStats(table.tableId, column.id, snapshot), splitType),
-          partition = partitions(column.id),
-          sortKey = sortNames.exists(IdentifierFold.same(_, column.name)),
-          groupKey = groupNames.exists(IdentifierFold.same(_, column.name))
-        )
-      }
+    val chosen =
+      (table.columns.filter(c => partitions(c.id)) ++ named(sortNames) ++ named(facts.keys))
+        .distinctBy(_.id)
+        .filterNot(c => facts.masked.exists(IdentifierFold.same(_, c.name)))
+        .filter(c => needed.forall(_.exists(IdentifierFold.same(_, c.name))))
+        .flatMap(c => SplitType.of(c.ducklakeType).map(c -> _))
+        .take(ColumnChoice.MaxCandidates)
+    // Every candidate's statistics of the files left, in one read.
+    val stats = catalog.columnStats(table.tableId, chosen.map(_._1.id), table.kept)
+    chosen.map { (column, splitType) =>
+      Candidate(
+        column,
+        splitType,
+        FileSpan.of(table.kept, stats.getOrElse(column.id, Nil), splitType),
+        partition = partitions(column.id),
+        sortKey = sortNames.exists(IdentifierFold.same(_, column.name)),
+        groupKey = groupNames.exists(IdentifierFold.same(_, column.name))
+      )
+    }
 
   /** A sort expression as a column name: `"d"` reads as d; anything else as written. */
   private def unquote(expression: String): String =

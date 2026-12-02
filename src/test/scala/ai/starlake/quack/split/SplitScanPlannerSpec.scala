@@ -22,8 +22,12 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     def tableStats(tableId: Long)              = Some(TableStats(byId(tableId).rows, 0))
     def columns(tableId: Long, snapshot: Long) = byId(tableId).columns
     def files(tableId: Long, snapshot: Long)   = byId(tableId).files
-    def columnStats(tableId: Long, columnId: Long, snapshot: Long) =
-      byId(tableId).stats.getOrElse(columnId, Nil)
+    def columnStats(tableId: Long, columnIds: List[Long], files: List[DataFileInfo]) =
+      columnIds
+        .map(c =>
+          c -> byId(tableId).stats.getOrElse(c, Nil).filter(s => files.exists(_.id == s.fileId))
+        )
+        .toMap
     def partitionColumns(tableId: Long, snapshot: Long) = byId(tableId).partitions
     def sortExpressions(tableId: Long, snapshot: Long)  = byId(tableId).sort
 

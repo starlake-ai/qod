@@ -47,6 +47,10 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
   private def kBounds(stats: List[FileStat]) =
     stats.map(s => (s.min, s.max, s.exact)).sortBy(_._1.map(_.toLong))
 
+  /** One column's statistics of the files visible at the snapshot. */
+  private def statsAt(catalog: SplitCatalog, table: Long, column: Long, snapshot: Long) =
+    catalog.columnStats(table, List(column), catalog.files(table, snapshot))(column)
+
   "SplitCatalog" should "find a table and read its columns, files and statistics" in
     withCatalog("split", Seed) { (reader, _) =>
       val catalog  = new SplitCatalog(reader.dataSource)
@@ -60,7 +64,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       files.map(_.recordCount).sum shouldBe 600L
       catalog.tableStats(facts).map(_.recordCount) shouldBe Some(601L)
       val k = catalog.columns(facts, snapshot).find(_.name == "k").get
-      kBounds(catalog.columnStats(facts, k.id, snapshot)) shouldBe KBounds
+      kBounds(statsAt(catalog, facts, k.id, snapshot)) shouldBe KBounds
     }
 
   it should "read each file's NULL count as DuckLake stores it" in
@@ -70,13 +74,13 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       val facts    = catalog.tableId("tpch1", "facts", snapshot).get
       val k        = catalog.columns(facts, snapshot).find(_.name == "k").get
       // The seed's NULL row is inlined, so no file of `facts` holds one.
-      catalog.columnStats(facts, k.id, snapshot).map(_.nullCount) shouldBe List.fill(3)(Some(0L))
+      statsAt(catalog, facts, k.id, snapshot).map(_.nullCount) shouldBe List.fill(3)(Some(0L))
       val holes = catalog.tableId("tpch1", "holes", snapshot).get
       val hk    = catalog.columns(holes, snapshot).find(_.name == "k").get
-      catalog.columnStats(holes, hk.id, snapshot).map(_.nullCount) shouldBe List(Some(20L))
+      statsAt(catalog, holes, hk.id, snapshot).map(_.nullCount) shouldBe List(Some(20L))
       val spans = FileSpan.of(
         catalog.files(holes, snapshot),
-        catalog.columnStats(holes, hk.id, snapshot),
+        statsAt(catalog, holes, hk.id, snapshot),
         SplitType.of("int64").get
       )
       spans.map(_.mayHoldNulls) shouldBe List(true)
@@ -127,9 +131,9 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       catalog.columns(facts, before).map(_.name) shouldBe List("k", "d", "r", "v")
       catalog.columns(facts, after).map(_.name) shouldBe List("k", "d", "r", "v", "extra")
       catalog.files(facts, before).map(_.recordCount) shouldBe List(200L, 200L, 200L)
-      kBounds(catalog.columnStats(facts, k.id, before)) shouldBe KBounds
+      kBounds(statsAt(catalog, facts, k.id, before)) shouldBe KBounds
       catalog.files(facts, after) should have size 4
-      catalog.columnStats(facts, k.id, after) should have size 4
+      statsAt(catalog, facts, k.id, after) should have size 4
       catalog.tableId("tpch1", "later", before) shouldBe None
       catalog.tableId("tpch1", "later", after) shouldBe defined
     }
@@ -141,36 +145,46 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       val facts   = catalog.tableId("tpch1", "facts", s).get
       val k       = catalog.columns(facts, s).find(_.name == "k").get
       catalog.files(facts, s) should have size 3
-      catalog.columnStats(facts, k.id, s) should have size 3
+      statsAt(catalog, facts, k.id, s) should have size 3
       // Merges the three files into one backdated to the first one's snapshot, hard-deleting their
       // rows (DuckLake 1.1's defaults merge files this small).
       runSqlOnCatalog("CALL ducklake_merge_adjacent_files('lake');")
       val files = catalog.files(facts, s)
-      val stats = catalog.columnStats(facts, k.id, s)
+      val stats = statsAt(catalog, facts, k.id, s)
       files.map(_.recordCount) shouldBe List(600L)
       stats.map(_.fileId) shouldBe files.map(_.id)
       kBounds(stats) shouldBe List((Some("0"), Some("599"), true))
     }
 
-  it should "read a file's statistics once and its file list at every call" in
+  it should "read every missing statistic of a table in one statement, and each only once" in
     withCatalog("split", Seed) { (reader, _) =>
-      val recording = Recording(reader.dataSource)
-      val catalog   = new SplitCatalog(recording)
-      val s         = catalog.currentSnapshot().get
-      val facts     = catalog.tableId("tpch1", "facts", s).get
-      val k         = catalog.columns(facts, s).find(_.name == "k").get
-      val start     = recording.statements
-      catalog.columnStats(facts, k.id, s) should have size 3
-      recording.statements - start shouldBe 2 // the files, then their statistics
-      catalog.columnStats(facts, k.id, s) should have size 3
-      recording.statements - start shouldBe 3 // the files only
+      runSqlOnCatalog("ALTER TABLE lake.tpch1.facts ADD COLUMN e BIGINT;")
+      val recording        = Recording(reader.dataSource)
+      val catalog          = new SplitCatalog(recording)
+      val s                = catalog.currentSnapshot().get
+      val facts            = catalog.tableId("tpch1", "facts", s).get
+      val columns          = catalog.columns(facts, s)
+      def id(name: String) = columns.find(_.name == name).get.id
+      val files            = catalog.files(facts, s)
+      val start            = recording.statements
+      val stats            = catalog.columnStats(facts, List(id("k"), id("d"), id("e")), files)
+      recording.statements - start shouldBe 1
+      kBounds(stats(id("k"))) shouldBe KBounds
+      stats(id("d")).map(_.fileId) shouldBe files.map(_.id)
+      // e was added after the files were written: none holds a statistics row for it.
+      stats(id("e")) shouldBe Nil
+      catalog.columnStats(facts, List(id("k"), id("d"), id("e")), files) shouldBe stats
+      recording.statements - start shouldBe 1 // nothing read, e's absence included
       runSqlOnCatalog(
-        "INSERT INTO lake.tpch1.facts SELECT i, DATE '2020-03-01', 0, 0 FROM range(600, 800) r(i);"
+        "INSERT INTO lake.tpch1.facts SELECT i, DATE '2020-03-01', 0, 0, i FROM range(600, 800) r(i);"
       )
       val after = catalog.currentSnapshot().get
+      val more  = catalog.files(facts, after)
       val mark  = recording.statements
-      catalog.columnStats(facts, k.id, after) should have size 4
-      recording.statements - mark shouldBe 2 // the files, then the new file's statistics
+      val now   = catalog.columnStats(facts, List(id("k"), id("e")), more)
+      recording.statements - mark shouldBe 1 // the new file's statistics only
+      now(id("k")) should have size 4
+      now(id("e")) should have size 1
     }
 
   it should "bound every read as the catalog reader does" in
@@ -183,7 +197,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       val k         = catalog.columns(facts, s).find(_.name == "k").get
       catalog.tableStats(facts) shouldBe defined
       catalog.files(facts, s) should have size 3
-      catalog.columnStats(facts, k.id, s) should have size 3
+      statsAt(catalog, facts, k.id, s) should have size 3
       catalog.partitionColumns(parts, s) should have size 1
       catalog.sortExpressions(parts, s) shouldBe Nil
       val logs = recording.connections
@@ -215,6 +229,67 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
         Try(conn.close())
     }
 
+  /** facts (ref 0) with these filters and keys, as a planning call answers it. */
+  private def factsAnalysis(filters: List[TableFilter], keys: List[String]) = SplitAnalysis(
+    "",
+    List(ResultColumn("s", "DOUBLE")),
+    List(TableFacts(0, "lake", "tpch1", "facts", "ducklake", Nil, filters, keys, List("k", "v"))),
+    Nil,
+    "decomposable",
+    Nil,
+    countDistinct = false,
+    "none",
+    Nil,
+    orderBy = false,
+    limit = false
+  )
+
+  private val AllKept = List(
+    TableFilter("k", "<", "BIGINT", List("10000")),
+    TableFilter("d", "<", "DATE", List("2030-01-01")),
+    TableFilter("r", "<", "INTEGER", List("100000"))
+  )
+
+  // A plan over one table issues: the table's id, its columns, its files, the filter columns'
+  // statistics (one statement for them all, when a filter keys), its table stats, its partition
+  // columns, its sort keys, then the candidates' statistics on the files left (one statement for
+  // those not cached yet): at most 8 statements, at most 2 of them statistics reads, whatever the
+  // number of filter and candidate columns.
+  "SplitScanPlanner on SplitCatalog" should "plan in a few catalog statements and read no statistics twice" in
+    withCatalog("split", Seed) { (reader, _) =>
+      // e is added after the files were written: no file holds a statistics row for it.
+      runSqlOnCatalog("ALTER TABLE lake.tpch1.facts ADD COLUMN e BIGINT;")
+      val recording = Recording(reader.dataSource)
+      val s         = new SplitCatalog(recording).currentSnapshot().get
+      def run(catalog: SplitCatalog, filters: List[TableFilter], keys: List[String]): (Int, Int) =
+        val (statements, stats) = (recording.statements, recording.statsReads)
+        val out                 = SplitScanPlanner.plan(
+          "SELECT sum(v) AS s FROM facts",
+          factsAnalysis(filters, keys),
+          catalog,
+          "lake",
+          s,
+          idleNodes = 2,
+          PlannerSettings(smallTableBytes = 1, bytesPerFragment = 1)
+        )
+        // The plan reached the candidates: a split, or none of them cuts well.
+        out.outcome.left.toOption.filterNot(_ == "no_split_column") shouldBe None
+        (recording.statements - statements, recording.statsReads - stats)
+      // No filter, one candidate.
+      run(new SplitCatalog(recording), Nil, List("k")) shouldBe ((7, 1))
+      // Three filters keeping every file, four candidates (e among them).
+      val warm = new SplitCatalog(recording)
+      run(warm, AllKept, List("k", "d", "r", "e")) shouldBe ((8, 2))
+      // Every statistic is cached, e's absence included.
+      run(warm, AllKept, List("k", "d", "r", "e")) shouldBe ((6, 0))
+      // k < 400 leaves the first two files: d is read on those two only.
+      val pruned = new SplitCatalog(recording)
+      val below  = List(TableFilter("k", "<", "BIGINT", List("400")))
+      run(pruned, below, List("k", "d")) shouldBe ((8, 2))
+      run(pruned, Nil, List("d")) shouldBe ((7, 1)) // the third file's d
+      run(pruned, Nil, List("d")) shouldBe ((6, 0))
+    }
+
   "SplitCatalog.entryBytes" should "weigh a cached statistic by its bounds' text, under 16 MiB" in {
     SplitCatalog.MaxCacheBytes shouldBe 16L * 1024 * 1024
     val none  = FileStat(1, None, None, exact = false, nullCount = None)
@@ -235,14 +310,18 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
   }
 
   /** A data source over `underlying` whose connections log, per connection, the network timeouts
-    * set and the statements prepared on them.
+    * set and the statements prepared on them, and the text of every statement.
     */
   private final class Recording(underlying: DataSource) extends Forwarding:
-    private val logs = new ConcurrentLinkedQueue[ConcurrentLinkedQueue[String]]()
+    private val logs  = new ConcurrentLinkedQueue[ConcurrentLinkedQueue[String]]()
+    private val texts = new ConcurrentLinkedQueue[String]()
 
     def connections: List[List[String]] = logs.asScala.toList.map(_.asScala.toList)
 
     def statements: Int = connections.map(_.count(_ == "prepare")).sum
+
+    /** The statements that read file column statistics. */
+    def statsReads: Int = texts.asScala.count(_.contains("ducklake_file_column_stats"))
 
     def getConnection(): Connection =
       val log = new ConcurrentLinkedQueue[String]()
@@ -250,8 +329,10 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       proxied(underlying.getConnection()) { (m, args) =>
         m.getName match
           case "setNetworkTimeout" => log.add(s"network ${args(1)}")
-          case "prepareStatement"  => log.add("prepare")
-          case _                   => ()
+          case "prepareStatement"  =>
+            log.add("prepare")
+            texts.add(String.valueOf(args(0)))
+          case _ => ()
         true
       }
 
