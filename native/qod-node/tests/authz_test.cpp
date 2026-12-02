@@ -171,6 +171,13 @@ int main(int argc, char **argv) {
 	stale = stored;
 	stale.ctx = std::string(64, 'b');
 	Expect(qod::RebindRequired(&stale, session, now_ms), "another session context");
+	stale = stored;
+	stale.task = "plan";
+	Expect(qod::RebindRequired(&stale, session, now_ms), "a planning call's verdict, executed as a statement");
+	session.task = "plan";
+	Expect(qod::RebindRequired(&stored, session, now_ms), "a statement's verdict, executed as a planning call");
+	Expect(!qod::RebindRequired(&stale, session, now_ms), "a planning call's verdict, planning again");
+	session.task = "";
 	Expect(qod::RebindRequired(&stored, session, now_ms + 1000), "an expired verdict");
 	// T10-N2: a verdict of this session whose time ran out during planning is decided again.
 	Expect(qod::ExpiredInPlanning(&stored, session, now_ms + 1000), "a verdict that ran out");

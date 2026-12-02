@@ -260,7 +260,8 @@ public:
 		                     kNeverExpires,
 		                     current_.read_only,
 		                     current_.row_policies,
-		                     current_.column_policies};
+		                     current_.column_policies,
+		                     current_.task};
 	}
 
 	//! True when the current statement already runs under a verdict for the plan `fingerprint`
@@ -934,7 +935,8 @@ std::string RefusalMessage(const DecideResult &decided, const NodeAuthz &authz, 
 Admitted Decide(Gate &gate, const Installed &installed, const Described &described) {
 	Admitted admitted {
 	    described.fingerprint, installed.principal.id, installed.policy_version, installed.ctx,
-	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies};
+	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies,
+	    installed.task};
 	if (installed.principal.superuser || installed.principal.system) {
 		return admitted;
 	}

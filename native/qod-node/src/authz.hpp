@@ -86,6 +86,9 @@ struct Admitted {
 	std::vector<std::string> read_only;
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
+	//! The handle's task (node protocol 12): a statement prepared as a planning call answers its
+	//! analysis, an ordinary one runs, so neither is executed under the other's handle without a rebind.
+	std::string task;
 };
 
 constexpr int64_t kNeverExpires = std::numeric_limits<int64_t>::max();
@@ -106,8 +109,8 @@ bool ExpiredInPlanning(const Admitted *pending, const Installed &current, int64_
 
 //! True when a prepared statement must be bound (described and decided) again before it executes:
 //! no verdict is stored with it (`stored` null), or the stored one was taken for another principal,
-//! policy version, session context or set of read-only catalogs than `current`, or has expired at
-//! `now_ms`.
+//! policy version, session context, set of read-only catalogs, policies or task than `current`, or has
+//! expired at `now_ms`.
 bool RebindRequired(const Admitted *stored, const Installed &current, int64_t now_ms);
 
 //! Decision 24: empty to admit a statement whose plan writes into or targets `written` (lowercased
