@@ -4,7 +4,7 @@ import java.util.Locale
 import ai.starlake.quack.edge.adapter._
 import ai.starlake.quack.edge.authz.{DecidePurpose, NodeHandles, NodePrincipal}
 import ai.starlake.quack.edge.sql.{ComputedLocations, RefusedForms}
-import ai.starlake.quack.model.{PoolKey, SqlLiterals, StatementKind, TenantDb}
+import ai.starlake.quack.model.{PoolKey, RunningNode, SqlLiterals, StatementKind, TenantDb}
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditEvent, EventJournal, StatementEvent}
@@ -16,6 +16,7 @@ import ai.starlake.quack.route.{
   StatementClassifier
 }
 import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
+import ai.starlake.quack.split.{ShapeFingerprint, SplitDecision, SplitDecisions, SplitRequest}
 import ai.starlake.sql.{SqlCommentStripper, SqlTrivia, TooDeep}
 
 import ai.starlake.quack.observability.metrics.StatementInstruments
@@ -119,7 +120,13 @@ final class FlightSqlRouter(
       * the hold itself); a node that has not answered by then counts as not ready this round. It
       * also bounds each request the check sends, so a check the round stopped waiting for ends.
       */
-    val readinessTimeout: FiniteDuration = 5.seconds
+    val readinessTimeout: FiniteDuration = 5.seconds,
+    /** The distributed-query decision (plan C): asked for each recorded statement of a pool whose
+      * `split` is on, after the router picked its node and before it is registered and sent; its
+      * answer goes into history and the shape statistics. The statement runs on the picked node
+      * whatever it says, until plan E. [[SplitDecisions.Off]], the default, asks nothing.
+      */
+    val splitDecisions: SplitDecisions = SplitDecisions.Off
 ):
 
   /** Record a statement outcome into history, metrics, and (selectively) the audit journal:
@@ -157,7 +164,14 @@ final class FlightSqlRouter(
       /** What the manager put into the statement that ran, merged into its denial and write events
         * (the computed file locations it substituted, `locations`). Never a reserved key.
         */
-      detail: Map[String, String] = Map.empty
+      detail: Map[String, String] = Map.empty,
+      /** The split decision taken for it, on a pool whose `split` is on. */
+      split: Option[SplitDecision] = None,
+      /** The shape of `sql` when the caller computed it already (`executeUnguarded`'s, which the
+        * decision and `learn` use too), so that it is computed once per statement; None computes it
+        * here.
+        */
+      knownShape: Option[Option[String]] = None
   ): Unit =
     // A claim-shaped statement is redacted before it reaches ANY sink below, whether it was
     // ultimately admitted, denied, or (with the dialect off or adminDispatch=false) simply
@@ -181,6 +195,9 @@ final class FlightSqlRouter(
       else if systemPrincipal then
         error.map(ai.starlake.quack.ondemand.telemetry.StatementValueMask.error(_, sql))
       else error
+    // The statement's shape (plan C), from the client's own text, on every row this writes (the
+    // gateway's refusals included); none for a claimed statement, whose text is redacted.
+    val shape = if claimed then None else knownShape.getOrElse(ShapeFingerprint.of(sql))
     history.record(
       StatementRecord(
         ts = java.time.Instant.now(),
@@ -198,17 +215,22 @@ final class FlightSqlRouter(
     stmtInstruments.record(poolKey.tenant, poolKey.pool, status, durationMs)
     journal.offerStatement(
       StatementEvent(
-        java.time.Instant.now(),
-        user,
-        poolKey.tenant,
-        poolKey.pool,
-        nodeId,
-        recordedSql.take(500),
-        durationMs,
-        prepareDurationMs,
-        status,
-        recordedError.map(_.take(500)),
-        patId
+        ts = java.time.Instant.now(),
+        username = user,
+        tenant = poolKey.tenant,
+        pool = poolKey.pool,
+        nodeId = nodeId,
+        sql = recordedSql.take(500),
+        durationMs = durationMs,
+        prepareMs = prepareDurationMs,
+        status = status,
+        error = recordedError.map(_.take(500)),
+        patId = patId,
+        tenantDb = Some(poolKey.tenantDb),
+        shape = shape,
+        bytesRead = split.flatMap(_.bytesRead),
+        splitReason = split.map(_.reason),
+        pipelineBreaker = split.exists(_.pipelineBreaker)
       )
     )
     if status == "denied" then
@@ -1153,6 +1175,10 @@ final class FlightSqlRouter(
     val (defaultDb, defaultSchm) = defaultsOf(poolKey)
 
     val attachedCatalogs = attachedCatalogsOf(poolKey)
+    // The statement's shape (plan C), computed once: the decision rates by it, `record` writes it
+    // to history (`knownShape`) and `learn` teaches it. Lazy: a probe, which records nothing,
+    // never computes it.
+    lazy val stmtShape: Option[String] = ShapeFingerprint.of(clientSql)
     // No-op for probes.
     def maybeRecord(
         nodeId: String,
@@ -1161,7 +1187,9 @@ final class FlightSqlRouter(
         error: Option[String],
         prepMs: Option[Long] = prepareDurationMs,
         // Audit detail of this outcome only, beside the statement's own `detail`.
-        outcomeDetail: Map[String, String] = Map.empty
+        outcomeDetail: Map[String, String] = Map.empty,
+        // The split decision taken for the statement, recorded and taught with its outcome.
+        split: Option[SplitDecision] = None
     ): Unit =
       if recordExecution then
         val realm = if effectiveSet.exists(_.user.tenant.isEmpty) then "system" else "tenant"
@@ -1179,8 +1207,46 @@ final class FlightSqlRouter(
           prepMs,
           patId,
           source,
-          detail ++ outcomeDetail
+          detail ++ outcomeDetail,
+          split = split,
+          knownShape = Some(stmtShape)
         )
+        split.foreach(d => splitDecisions.learn(poolKey, stmtShape, status, durationMs, d))
+
+    // The distributed-query decision (plan C) for a statement about to go to `node`: never for a
+    // probe, the manager's own reads, a dry run or the system principal, nor on a pool whose split
+    // is off. A failing decision is no decision; either way the statement runs on `node`.
+    def decideSplit(
+        snap: PoolSnapshot,
+        node: RunningNode,
+        finalSql: String,
+        reads: Set[String],
+        txOpen: Boolean
+    ): IO[Option[SplitDecision]] =
+      if !recordExecution || internal || purpose != DecidePurpose.Live || principal.system ||
+        !splitDecisions.wants(poolKey)
+      then IO.pure(None)
+      else
+        IO.defer(
+          splitDecisions.decide(
+            SplitRequest(
+              poolKey = poolKey,
+              kindWire = kindWire,
+              alias = maybeState.flatMap(FlightSqlRouter.sessionPath).map(_.catalog),
+              use = maybeState.flatMap(FlightSqlRouter.usePath).map(p => s"USE $p"),
+              snapshot = snap,
+              node = node,
+              principal = principal,
+              user = user,
+              sql = finalSql,
+              reads = reads,
+              shape = stmtShape,
+              kind = kind,
+              txOpen = txOpen,
+              multiStatement = FlightSqlRouter.isMultiStatement(finalSql)
+            )
+          )
+        ).handleError(_ => None)
 
     // Table access, functions, settings, files and OPA are the node's to decide (spec decision 29).
     // What the gateway keeps: a client data scan only the native front door can feed, then the
@@ -1394,153 +1460,169 @@ final class FlightSqlRouter(
                     case None =>
                       IO.pure(Left(RouterFailure.Internal(s"node $nodeId not in snapshot")))
                     case Some(node) =>
-                      // Register before the send so the statement is visible (and killable) from
-                      // the first wire byte. Known race: a kill between register and attachCancel
-                      // evicts the entry but does not interrupt the stream; accepted best-effort.
-                      val stmtId =
-                        if recordExecution || internal then
-                          Some(
-                            registry
-                              .register(
-                                user,
-                                poolKey.tenant,
-                                poolKey.pool,
-                                nodeId,
-                                activeSql,
-                                patId
-                              )
-                          )
-                        else None
-                      // Locality + placement are computed from `refs` (pre-rewrite `sql`, NOT
-                      // finalSql: per-principal RLS rewrites would defeat memoization).
-                      // placement.record runs for pinned statements too: the statement really
-                      // lands on nodeId, so the directory must learn it either way.
-                      if recordExecution then
-                        val outcome =
-                          if !cacheAwareRouting then "flag-off"
-                          else if refs.all.isEmpty then "no-refs-fallback"
-                          else if !placementEligible then "not-eligible"
-                          else
-                            placement.record(
-                              poolKey,
-                              nodeId,
-                              refs,
-                              routableIds,
-                              System.currentTimeMillis(),
-                              pinned = pinned.isDefined
+                      // The distributed-query decision, taken before the statement is registered
+                      // and sent. In plan C the statement then runs on this node whatever it says.
+                      decideSplit(snap, node, finalSql, refs.reads, s.txOpen).flatMap { split =>
+                        // Register before the send so the statement is visible (and killable) from
+                        // the first wire byte. Known race: a kill between register and attachCancel
+                        // evicts the entry but does not interrupt the stream; accepted best-effort.
+                        val stmtId =
+                          if recordExecution || internal then
+                            Some(
+                              registry
+                                .register(
+                                  user,
+                                  poolKey.tenant,
+                                  poolKey.pool,
+                                  nodeId,
+                                  activeSql,
+                                  patId
+                                )
                             )
-                        routingInstruments.recordDecision(poolKey.tenant, poolKey.pool, outcome)
-                        // Pinned statements bypass the scorer, so an over-cap pinned node
-                        // is not a cap violation worth reporting.
-                        if placementEligible && pinned.isEmpty then
-                          val avg = math.max(
-                            1.0,
-                            routableIds.iterator.map(id => snap.loadOf(id).inFlight).sum.toDouble /
-                              routableIds.size
-                          )
-                          routingInstruments.recordLoadRatio(
-                            poolKey.tenant,
-                            poolKey.pool,
-                            snap.loadOf(nodeId).inFlight / avg
-                          )
-                        if refs.all.nonEmpty then
-                          val obs = locality.observe(poolKey, refs.all, nodeId)
-                          routingInstruments.recordLocality(
-                            poolKey.tenant,
-                            poolKey.pool,
-                            obs.newTables,
-                            obs.repeatTables,
-                            obs.stays,
-                            obs.switches
-                          )
-                      send(node, wrappedSql, prelude, recordExecution, principal)
-                        .flatMap {
-                          case NodeOutcome.Ok(_, _, close)
-                              if internal && stmtId.exists(id => !registry.isRegistered(id)) =>
-                            // Killed while the node ran it (a PAT revoked mid-evaluation): its
-                            // entry had no cancel to fire, so the kill only evicted it. The value
-                            // must not feed the statement that follows, which would register anew
-                            // and run.
-                            close()
-                            IO.pure(Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)))
+                          else None
+                        // Locality + placement are computed from `refs` (pre-rewrite `sql`, NOT
+                        // finalSql: per-principal RLS rewrites would defeat memoization).
+                        // placement.record runs for pinned statements too: the statement really
+                        // lands on nodeId, so the directory must learn it either way.
+                        if recordExecution then
+                          val outcome =
+                            if !cacheAwareRouting then "flag-off"
+                            else if refs.all.isEmpty then "no-refs-fallback"
+                            else if !placementEligible then "not-eligible"
+                            else
+                              placement.record(
+                                poolKey,
+                                nodeId,
+                                refs,
+                                routableIds,
+                                System.currentTimeMillis(),
+                                pinned = pinned.isDefined
+                              )
+                          routingInstruments.recordDecision(poolKey.tenant, poolKey.pool, outcome)
+                          // Pinned statements bypass the scorer, so an over-cap pinned node
+                          // is not a cap violation worth reporting.
+                          if placementEligible && pinned.isEmpty then
+                            val avg = math.max(
+                              1.0,
+                              routableIds.iterator
+                                .map(id => snap.loadOf(id).inFlight)
+                                .sum
+                                .toDouble /
+                                routableIds.size
+                            )
+                            routingInstruments.recordLoadRatio(
+                              poolKey.tenant,
+                              poolKey.pool,
+                              snap.loadOf(nodeId).inFlight / avg
+                            )
+                          if refs.all.nonEmpty then
+                            val obs = locality.observe(poolKey, refs.all, nodeId)
+                            routingInstruments.recordLocality(
+                              poolKey.tenant,
+                              poolKey.pool,
+                              obs.newTables,
+                              obs.repeatTables,
+                              obs.stays,
+                              obs.switches
+                            )
+                        send(node, wrappedSql, prelude, recordExecution, principal)
+                          .flatMap {
+                            case NodeOutcome.Ok(_, _, close)
+                                if internal && stmtId.exists(id => !registry.isRegistered(id)) =>
+                              // Killed while the node ran it (a PAT revoked mid-evaluation): its
+                              // entry had no cancel to fire, so the kill only evicted it. The value
+                              // must not feed the statement that follows, which would register anew
+                              // and run.
+                              close()
+                              IO.pure(
+                                Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
+                              )
 
-                          case NodeOutcome.Ok(reader, latency, close) =>
-                            // Idempotent close: an admin kill and the Flight producer fire the
-                            // same close; the second invocation must be a no-op.
-                            val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
-                            val closeOnce: () => Unit =
-                              () => if closedOnce.compareAndSet(false, true) then close()
-                            stmtId.foreach(registry.attachCancel(_, closeOnce))
-                            val closeAndDeregister: () => Unit = () => {
+                            case NodeOutcome.Ok(reader, latency, close) =>
+                              // Idempotent close: an admin kill and the Flight producer fire the
+                              // same close; the second invocation must be a no-op.
+                              val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
+                              val closeOnce: () => Unit =
+                                () => if closedOnce.compareAndSet(false, true) then close()
+                              stmtId.foreach(registry.attachCancel(_, closeOnce))
+                              val closeAndDeregister: () => Unit = () => {
+                                stmtId.foreach(registry.deregister)
+                                closeOnce()
+                              }
+                              sessions.onStatement(connectionId, kind, nodeId)
+                              maybeRecord(nodeId, latency, "ok", None, split = split)
+                              IO.pure(Right(Routed(reader, closeAndDeregister, nodeId, latency)))
+
+                            case NodeOutcome.Transient(m, latency, notSent) =>
                               stmtId.foreach(registry.deregister)
-                              closeOnce()
-                            }
-                            sessions.onStatement(connectionId, kind, nodeId)
-                            maybeRecord(nodeId, latency, "ok", None)
-                            IO.pure(Right(Routed(reader, closeAndDeregister, nodeId, latency)))
+                              maybeRecord(nodeId, latency, "transient", Some(m), split = split)
+                              if s.txOpen then
+                                // Only the client's own statement drops the transaction's pin. A
+                                // statement that records nothing fails alone and keeps it: the
+                                // manager's own read (`internal`: a SUMMARIZE's columns, a computed
+                                // location) and the FlightSQL Prepare-time schema probe
+                                // (FlightProducerImpl runs it with recordExecution = false), whose
+                                // statement the client then executes on the pinned node, where it
+                                // is answered (Phase C review D-m7).
+                                if recordExecution then sessions.invalidatePin(connectionId)
+                                IO.pure(
+                                  Left(
+                                    RouterFailure
+                                      .Unavailable(s"transient failure inside transaction: $m")
+                                  )
+                                )
+                              else if !notSent && !FlightSqlRouter.repeatable(kind, finalSql) then
+                                // It may have run (committed, for a write or a whole BEGIN ... COMMIT
+                                // batch) before its answer was lost: sending it again could run it
+                                // twice, so the client is told the outcome is unknown.
+                                IO.pure(Left(FlightSqlRouter.outcomeUnknown(m)))
+                              else
+                                // Retry MUST send finalSql (CLS + RLS + metadata filter applied):
+                                // retrying the caller's text would return rows the row policy
+                                // should filter and catalog rows the metadata filter should hide.
+                                retryOnce(
+                                  connectionId,
+                                  user,
+                                  poolKey,
+                                  kind,
+                                  finalSql,
+                                  clientSql = activeSql,
+                                  exclude = nodeId,
+                                  cause = m,
+                                  send = send,
+                                  principal = principal,
+                                  recordLoad = recordExecution,
+                                  internal = internal,
+                                  prelude = prelude,
+                                  patId = patId,
+                                  excerptWithheld = excerptWithheld,
+                                  recordOutcome =
+                                    (n, l, st, e) => maybeRecord(n, l, st, e, split = split)
+                                )
 
-                          case NodeOutcome.Transient(m, latency, notSent) =>
-                            stmtId.foreach(registry.deregister)
-                            maybeRecord(nodeId, latency, "transient", Some(m))
-                            if s.txOpen then
-                              // Only the client's own statement drops the transaction's pin. A
-                              // statement that records nothing fails alone and keeps it: the
-                              // manager's own read (`internal`: a SUMMARIZE's columns, a computed
-                              // location) and the FlightSQL Prepare-time schema probe
-                              // (FlightProducerImpl runs it with recordExecution = false), whose
-                              // statement the client then executes on the pinned node, where it
-                              // is answered (Phase C review D-m7).
-                              if recordExecution then sessions.invalidatePin(connectionId)
+                            case NodeOutcome.Permanent(raw, latency) =>
+                              stmtId.foreach(registry.deregister)
+                              val (unavailable, m) =
+                                readNodeError(nodeId, principal, raw, excerptWithheld)
+                              // The node's own refusal is a denial, journaled like the gateway's.
+                              maybeRecord(
+                                nodeId,
+                                latency,
+                                nodeErrorStatus(m, unavailable),
+                                Some(m),
+                                split = split
+                              )
                               IO.pure(
                                 Left(
-                                  RouterFailure
-                                    .Unavailable(s"transient failure inside transaction: $m")
+                                  classifyPermanent(
+                                    m,
+                                    FlightSqlRouter.isMultiStatement(finalSql),
+                                    unavailable
+                                  )
                                 )
                               )
-                            else if !notSent && !FlightSqlRouter.repeatable(kind, finalSql) then
-                              // It may have run (committed, for a write or a whole BEGIN ... COMMIT
-                              // batch) before its answer was lost: sending it again could run it
-                              // twice, so the client is told the outcome is unknown.
-                              IO.pure(Left(FlightSqlRouter.outcomeUnknown(m)))
-                            else
-                              // Retry MUST send finalSql (CLS + RLS + metadata filter applied):
-                              // retrying the caller's text would return rows the row policy
-                              // should filter and catalog rows the metadata filter should hide.
-                              retryOnce(
-                                connectionId,
-                                user,
-                                poolKey,
-                                kind,
-                                finalSql,
-                                clientSql = activeSql,
-                                exclude = nodeId,
-                                cause = m,
-                                send = send,
-                                principal = principal,
-                                recordLoad = recordExecution,
-                                internal = internal,
-                                prelude = prelude,
-                                patId = patId,
-                                excerptWithheld = excerptWithheld,
-                                recordOutcome = maybeRecord(_, _, _, _)
-                              )
-
-                          case NodeOutcome.Permanent(raw, latency) =>
-                            stmtId.foreach(registry.deregister)
-                            val (unavailable, m) =
-                              readNodeError(nodeId, principal, raw, excerptWithheld)
-                            // The node's own refusal is a denial, journaled like the gateway's.
-                            maybeRecord(nodeId, latency, nodeErrorStatus(m, unavailable), Some(m))
-                            IO.pure(
-                              Left(
-                                classifyPermanent(
-                                  m,
-                                  FlightSqlRouter.isMultiStatement(finalSql),
-                                  unavailable
-                                )
-                              )
-                            )
-                        }
+                          }
+                      }
           }
 
     val startedAtNanos = System.nanoTime()
