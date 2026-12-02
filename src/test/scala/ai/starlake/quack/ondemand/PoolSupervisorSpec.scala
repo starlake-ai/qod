@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
-import ai.starlake.quack.model.{Names, NodePlacement, NodeSpec, PoolCohort, PoolKey, Role, RoleDistribution, RunningNode, Tenant, TenantDb, TenantDbKind}
+import ai.starlake.quack.model.{Names, NodePlacement, NodeSpec, PoolCohort, PoolKey, Role, RoleDistribution, RunningNode, SplitSettings, Tenant, TenantDb, TenantDbKind}
 import ai.starlake.quack.ondemand.branch.BranchNames
 import ai.starlake.quack.ondemand.fleet.MissingSlots
 import ai.starlake.quack.ondemand.ha.PoolLocker
@@ -630,6 +630,31 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .setPoolAutoscale(PoolKey("no", "such", "pool"), Some((1, 2)))
       .unsafeRunSync()
       .isLeft shouldBe true
+
+  // ---- splitSettings / setPoolSplit: the pool's distributed-query settings ----
+
+  "PoolSupervisor.splitSettings" should "default to split off and persist a create's settings" in:
+    val sup = freshSupervisor()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
+    val other = PoolKey(key.tenant, key.tenantDb, "other")
+    sup
+      .createPool(other, RoleDistribution(0, 1, 0), split = SplitSettings(enabled = true, shuffle = false))
+      .unsafeRunSync()
+    sup.splitSettings(other) shouldBe Some(SplitSettings(enabled = true, copartition = true, shuffle = false))
+    sup.splitSettings(PoolKey("no", "such", "pool")) shouldBe None
+
+  "PoolSupervisor.setPoolSplit" should "apply an update to the stored settings" in:
+    val sup = freshSupervisor()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    sup.setPoolSplit(key, _.copy(enabled = true)).unsafeRunSync().map(_.split) shouldBe
+      Right(SplitSettings(enabled = true))
+    sup.setPoolSplit(key, _.copy(copartition = false)).unsafeRunSync().isRight shouldBe true
+    sup.splitSettings(key) shouldBe Some(SplitSettings(enabled = true, copartition = false, shuffle = true))
+
+  it should "return Left for an unknown pool" in:
+    val sup = freshSupervisor()
+    sup.setPoolSplit(PoolKey("no", "such", "pool"), identity).unsafeRunSync().isLeft shouldBe true
 
   // ---- initSql: free-form per-pool SQL, on its own beside the federation blob ----
   //

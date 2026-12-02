@@ -14,6 +14,7 @@ import ai.starlake.quack.model.{
   Role,
   RoleDistribution,
   RunningNode,
+  SplitSettings,
   SqlLiterals,
   Tenant,
   TenantDb,
@@ -3623,6 +3624,8 @@ final class PoolSupervisor(
       // manager-wide default; 0 = explicit opt-out; positive = idle window (5-minute floor
       // applied by the sweep).
       idleTimeoutSec: Option[Int] = None,
+      // Distributed-query settings, persisted at create time (off by default).
+      split: SplitSettings = SplitSettings.Default,
       gateBypass: Boolean = false,
       /** The manager's own name, made by its own path (a branch's pool, `__br_<id8>`): no naming
         * rule applies to it, and no other pool can read like it. Never from a request.
@@ -3721,7 +3724,8 @@ final class PoolSupervisor(
                   podTemplateYaml = podTemplateYaml,
                   minNodes = minNodes,
                   maxNodes = maxNodes,
-                  idleTimeoutSec = idleTimeoutSec
+                  idleTimeoutSec = idleTimeoutSec,
+                  split = split
                 )
                 IO.blocking(store.upsertPool(poolEntity)) *> IO.delay {
                   poolRows.put(poolEntity.id, poolEntity)
@@ -3849,6 +3853,42 @@ final class PoolSupervisor(
     */
   def autoscaleBand(key: PoolKey): Option[(Int, Int)] =
     poolIdByKey.get(key).flatMap(poolRows.get).flatMap(p => p.minNodes.zip(p.maxNodes))
+
+  /** The pool's distributed-query settings, from its row (like the band, outside PoolState). None
+    * when the pool is unknown.
+    */
+  def splitSettings(key: PoolKey): Option[SplitSettings] =
+    poolIdByKey.get(key).flatMap(poolRows.get).map(_.split)
+
+  /** Applies `update` to the pool's stored settings under the pool's advisory lock and publishes a
+    * topology change, so every replica reads the new settings from the pool's next statement.
+    */
+  def setPoolSplit(
+      key: PoolKey,
+      update: SplitSettings => SplitSettings
+  ): IO[Either[SupervisorError, Pool]] =
+    locks.withLock(key) {
+      IO.blocking {
+        withCacheRecovery("setPoolSplit") {
+          pools.get(key) match
+            case None    => Left(SupervisorError.NotFound(s"pool not found: $key"))
+            case Some(_) =>
+              poolIdByKey.get(key).flatMap(poolRows.get) match
+                case None =>
+                  Left(
+                    SupervisorError.Internal(
+                      s"pool entity missing for $key (control-plane out of sync)"
+                    )
+                  )
+                case Some(p) =>
+                  val updated = p.copy(split = update(p.split))
+                  store.upsertPool(updated)
+                  poolRows.put(updated.id, updated)
+                  publish.topologyChanged()
+                  Right(updated)
+        }
+      }
+    }
 
   /** The pool's hibernation override, resolved from the persisted row (stays out of PoolState on
     * purpose, like the band). None = pool unknown OR no override; 0 = explicit opt-out; a positive
