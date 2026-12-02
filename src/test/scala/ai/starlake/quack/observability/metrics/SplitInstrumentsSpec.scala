@@ -111,7 +111,9 @@ class SplitInstrumentsSpec extends AnyFlatSpec with Matchers:
     si.run("acme", "bi", "split_scan", "completed", 2, 1.0, 10L, Some(1.0))
     si.gain("acme", "bi", 2.0)
     si.writerRefusal("acme", "bi", "v")
+    si.dropFailure("acme", "bi")
     val lines = prom.scrape().linesIterator.toList
+    lines should contain("""qod_split_drop_failures_total{pool="bi",tenant="acme"} 1.0""")
     for prefix <- List(
         "qod_split_total{",
         "qod_split_gain_count{",

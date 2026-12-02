@@ -26,8 +26,9 @@ import scala.concurrent.duration.*
   *   5. the cap's check (`too_many_groups`); no policy check, as every handle signs the statement's
   *      start set (decision 20);
   *   6. the combine, through the door's call: its answer, or `task_failed`.
-  * A kill during the fragments, the check or the combine's call ends the run there (`Killed`):
-  * nothing of steps 5 and 6 starts after it. Every end gives the nodes back once the fragments end,
+  * A kill during the fragments or the check ends the run there (`Killed`): nothing of steps 5 and 6
+  * starts after it; a combine already sent runs to its answer, which is closed and recorded, and a
+  * killed run counts and teaches nothing. Every end gives the nodes back once the fragments end,
   * the pin with them, and the caller and the partial tables at the end of the run: on an answer,
   * when it is closed. Nothing of the writer's answer, a task's SQL or a node's error is logged or
   * returned. A failure the run did not expect (an exception, not a node's answer) is logged through
@@ -46,7 +47,15 @@ final class SplitRunner(
     failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run
 ) extends SplitRunning:
 
+  /** The writer's bound: `QOD_SPLIT_PLAN_TIMEOUT_MS`. */
   private val within: FiniteDuration = cfg.planTimeoutMs.millis
+
+  /** The bound of the run's other statements of the manager's own, the drops and the cap's check
+    * (decision 13): they run on a coordinator that just took every partial, so the plan timeout,
+    * tuned for the writer, would leave a partial behind or rerun exactly the large shapes split
+    * serves. At least [[SplitRunner.SystemFloor]], and the plan timeout when it is longer.
+    */
+  private val systemWithin: FiniteDuration = within.max(SplitRunner.SystemFloor)
 
   /** `f`, a throw of it logged under `step` without its message, never raised: the feedback and the
     * meters a run's end writes must not turn an answer into an error.
@@ -196,24 +205,32 @@ final class SplitRunner(
     private def record(extra: List[StatementTask] = Nil): SplitRecord =
       SplitRecord(n, (0 until n).toList.flatMap(i => Option(tasks.get(i))) ++ extra)
 
-    /** Every partial table dropped, once, each drop bounded; a failure leaves the table to the
-      * node's restart (the internal catalog is in memory).
+    /** Every partial table dropped, once, each drop bounded; a failure is counted
+      * ([[SplitInstruments.DropFailures]]) and leaves the table to the node's restart (the internal
+      * catalog is in memory).
       */
-    private val dropped           = new AtomicBoolean(false)
-    private val dropAll: IO[Unit] = IO.defer(
-      if dropped.compareAndSet(false, true) then
-        // Uncancelable: a cancel mid-traversal must not leave the rest of the tables behind (the
-        // CAS above keeps the cancel's own finalizer from running them again).
-        IO.uncancelable(_ =>
-          w.drop.toList.traverse_(sql =>
-            nodes
-              .system(coordinator, None, sql, within)
-              .void
-              .handleError(e => failureLog("drop", e))
-          )
+    private val dropped = new AtomicBoolean(false)
+    private val dropAll: IO[Unit] =
+      // The flag is taken inside the mask: a cancel landing between taking it and the drops would
+      // leave every table behind, the cancel's own finalizer finding the flag already taken. A
+      // cancel mid-traversal does not stop the rest either.
+      IO.uncancelable(_ =>
+        IO.defer(
+          if dropped.compareAndSet(false, true) then w.drop.toList.traverse_(drop)
+          else IO.unit
         )
-      else IO.unit
-    )
+      )
+
+    /** One partial table dropped: an answer of the node is a drop done, anything else a failure. */
+    private def drop(sql: String): IO[Unit] =
+      nodes.system(coordinator, None, sql, systemWithin).attempt.flatMap {
+        case Right(SystemAnswer.Answered(_)) => IO.unit
+        case Right(_)                        => IO(dropFailed())
+        case Left(e)                         => IO { failureLog("drop", e); dropFailed() }
+      }
+
+    private def dropFailed(): Unit =
+      quietly("metrics")(instruments.dropFailure(tenant, r.poolKey.pool))
 
     def run[A](
         releaseNodes: IO[Unit],
@@ -245,13 +262,21 @@ final class SplitRunner(
                 case Left(_)             => dropAll.as(SplitRunResult.Killed(record()))
                 case Right(Some(reason)) => dropAll.as(ended[A](reason, record()))
                 // A kill during the cap's check or before the combine's send ends the run there:
-                // neither starts after it (decision 11). An answer the race gave up is already in
-                // `answered`, so it is closed.
+                // neither starts after it (decision 11). A combine already sent runs to its
+                // answer, so a kill then waits for it: the answer is in `answered` and closed
+                // here, and its task recorded. How the run ended is counted and taught only on
+                // the race's other arm, so a killed run teaches nothing.
                 case Right(None) =>
-                  poll(IO.race(r.killed, checked(releaseCaller, answered, combine))).flatMap {
+                  val combineTask = new AtomicReference[Option[StatementTask]](None)
+                  poll(
+                    IO.race(r.killed, checked(releaseCaller, answered, combineTask, combine))
+                  ).flatMap {
                     case Left(_) =>
-                      closeAnswer(answered) *> dropAll.as(SplitRunResult.Killed(record()))
-                    case Right(result) => IO.pure(result)
+                      closeAnswer(answered) *>
+                        dropAll.as(SplitRunResult.Killed(record(combineTask.get.toList)))
+                    case Right(Right(answer)) =>
+                      IO { quietly("feedback")(completed(answer.record)); answer }
+                    case Right(Left((reason, rec))) => IO(ended[A](reason, rec))
                   }
               }
               // A failure the run did not expect past the pin: logged, the partials dropped, and
@@ -311,47 +336,48 @@ final class SplitRunner(
           .onCancel(task(StatementTask.Cancelled))
       }
 
-    /** The partial-row cap's check, then the combine. No policy check: every handle of the
-      * statement signs its start set (decision 20), so the answer is the start set's either way.
+    /** The partial-row cap's check, then the combine: the answer (Right), or the reason the run
+      * ends and its record (Left), neither yet counted nor taught. No policy check: every handle of
+      * the statement signs its start set (decision 20), so the answer is the start set's either
+      * way.
       */
     private def checked[A](
         releaseCaller: () => Unit,
         answered: AtomicReference[Option[() => Unit]],
+        combineTask: AtomicReference[Option[StatementTask]],
         combine: (RunningNode, String) => IO[NodeOutcome[A]]
-    ): IO[SplitRunResult[A]] =
+    ): IO[Either[(String, SplitRecord), SplitRunResult.Answered[A]]] =
       w.over
         .fold(IO.pure(Option(false)))(check =>
-          nodes.system(coordinator, None, check, within).map {
+          nodes.system(coordinator, None, check, systemWithin).map {
             case SystemAnswer.Answered(Some("true"))  => Some(true)
             case SystemAnswer.Answered(Some("false")) => Some(false)
             case _                                    => None
           }
         )
         .flatMap {
-          case Some(false) => combined(releaseCaller, answered, combine)
-          case Some(true)  => dropAll.as(ended(SplitRun.TooManyGroups, record()))
-          case None        => dropAll.as(ended(SplitRun.TaskFailed, record()))
+          case Some(false) => combined(releaseCaller, answered, combineTask, combine)
+          case Some(true)  => dropAll.as(Left(SplitRun.TooManyGroups -> record()))
+          case None        => dropAll.as(Left(SplitRun.TaskFailed -> record()))
         }
 
+    /** The combine, sent and answered as one step a kill does not cut (decision 11: it waits for
+      * the combine's answer): an answer is in `answered` and its task in `combineTask` before a
+      * kill can be seen, so the kill's arm closes the one and records the other.
+      */
     private def combined[A](
         releaseCaller: () => Unit,
         answered: AtomicReference[Option[() => Unit]],
+        combineTask: AtomicReference[Option[StatementTask]],
         combine: (RunningNode, String) => IO[NodeOutcome[A]]
-    ): IO[SplitRunResult[A]] =
-      IO.uncancelable { poll =>
+    ): IO[Either[(String, SplitRecord), SplitRunResult.Answered[A]]] =
+      IO.uncancelable { _ =>
         IO(clock()).flatMap { c0 =>
-          poll(combine(coordinator, w.combine)).attempt.flatMap {
+          combine(coordinator, w.combine).attempt.flatMap {
             case Right(NodeOutcome.Ok(value, latency, close)) =>
-              val rec = record(
-                List(
-                  StatementTask(
-                    coordinator.nodeId,
-                    StatementTask.Combine,
-                    latency,
-                    StatementTask.Ok
-                  )
-                )
-              )
+              val task =
+                StatementTask(coordinator.nodeId, StatementTask.Combine, latency, StatementTask.Ok)
+              combineTask.set(Some(task))
               val finished = new AtomicBoolean(false)
               // The door's close runs once, with the caller's release and the drops.
               val closeAll: () => Unit = () =>
@@ -363,21 +389,21 @@ final class SplitRunner(
                     releaseCaller()
                     dropAll.unsafeRunAndForget()(using cats.effect.unsafe.implicits.global)
               answered.set(Some(closeAll))
-              quietly("feedback")(completed(rec))
-              IO.pure(SplitRunResult.Answered(value, closeAll, coordinator, latency, rec))
-            case other =>
-              other.swap.foreach(e => failureLog("combine", e))
-              val rec = record(
-                List(
-                  StatementTask(
-                    coordinator.nodeId,
-                    StatementTask.Combine,
-                    clock() - c0,
-                    StatementTask.Failed
-                  )
+              IO.pure(
+                Right(
+                  SplitRunResult.Answered(value, closeAll, coordinator, latency, record(List(task)))
                 )
               )
-              dropAll.as(ended(SplitRun.TaskFailed, rec))
+            case other =>
+              other.swap.foreach(e => failureLog("combine", e))
+              val task = StatementTask(
+                coordinator.nodeId,
+                StatementTask.Combine,
+                clock() - c0,
+                StatementTask.Failed
+              )
+              combineTask.set(Some(task))
+              dropAll.as(Left(SplitRun.TaskFailed -> record(List(task))))
           }
         }
       }
@@ -427,6 +453,9 @@ final class SplitRunner(
     SplitRunResult.NotStarted(reason)
 
 object SplitRunner:
+
+  /** The least bound of the drops and the cap's check (decision 13). */
+  val SystemFloor: FiniteDuration = 10.seconds
 
   /** Ends the parallel fragments at the first that did not move, cancelling the others. */
   private final case class FragmentEnded(reason: String)

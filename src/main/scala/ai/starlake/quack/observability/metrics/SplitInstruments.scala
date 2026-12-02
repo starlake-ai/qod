@@ -9,9 +9,11 @@ import io.micrometer.core.instrument.{DistributionSummary, MeterRegistry}
   * its run ended; for each run whose fragments launched, `qod_split_total{mode, outcome}`
   * (`completed`, `rerun`), `qod_split_fragments`, `qod_split_seconds`,
   * `qod_split_small_table_bytes` and, where measured, `qod_split_bytes_read_ratio`;
-  * `qod_split_gain` for a completed run with a baseline; and
-  * `qod_split_writer_refusals_total{member}` for each spec the writer refused, by the spec member
-  * it named. Reasons and members arrive labelled, so the label sets stay bounded.
+  * `qod_split_gain` for a completed run with a baseline; `qod_split_writer_refusals_total{member}`
+  * for each spec the writer refused, by the spec member it named; and
+  * `qod_split_drop_failures_total` for each partial table a run could not drop, left on its
+  * coordinator until the node restarts. Reasons and members arrive labelled, so the label sets stay
+  * bounded.
   */
 final class SplitInstruments(registry: MeterRegistry):
 
@@ -72,6 +74,9 @@ final class SplitInstruments(registry: MeterRegistry):
       .counter(SplitInstruments.WriterRefusals, "tenant", tenant, "pool", pool, "member", label)
       .increment()
 
+  def dropFailure(tenant: String, pool: String): Unit =
+    registry.counter(SplitInstruments.DropFailures, "tenant", tenant, "pool", pool).increment()
+
   private def summary(name: String, tenant: String, pool: String): DistributionSummary =
     DistributionSummary.builder(name).tag("tenant", tenant).tag("pool", pool).register(registry)
 
@@ -85,6 +90,7 @@ object SplitInstruments:
   val BytesReadRatio  = "qod_split_bytes_read_ratio"
   val SmallTableBytes = "qod_split_small_table_bytes"
   val WriterRefusals  = "qod_split_writer_refusals_total"
+  val DropFailures    = "qod_split_drop_failures_total"
 
   /** The members of the writer's spec a refusal can name: the only values of the `member` label of
     * [[WriterRefusals]], any other text being recorded as `other`.

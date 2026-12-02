@@ -70,10 +70,12 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       over: IO[SystemAnswer],
       transfers: Map[Int, IO[TransferResult]],
       dropHook: String => IO[Unit] = _ => IO.unit,
-      claimThrows: Set[String] = Set.empty
+      claimThrows: Set[String] = Set.empty,
+      dropAnswers: Map[String, IO[SystemAnswer]] = Map.empty
   ) extends SplitNodes:
     val systemSql = new ConcurrentLinkedQueue[(String, String)]()
     val uses      = new ConcurrentLinkedQueue[(String, Option[String])]()
+    val bounds    = new ConcurrentLinkedQueue[(String, FiniteDuration)]()
     val moved     = new ConcurrentLinkedQueue[Transfer]()
     def claim(nodeId: String): Option[NodeHold] =
       if claimThrows(nodeId) then throw new IllegalStateException("secret_claim_text")
@@ -84,8 +86,11 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
         sql: String,
         within: FiniteDuration
     ): IO[SystemAnswer] =
-      IO { systemSql.add(node.nodeId -> sql); uses.add(node.nodeId -> use) } *>
-        (if sql.startsWith("D") then dropHook(sql).as(SystemAnswer.Answered(None))
+      IO {
+        systemSql.add(node.nodeId -> sql); uses.add(node.nodeId -> use); bounds.add(sql -> within)
+      } *>
+        (if sql.startsWith("D") then
+           dropHook(sql) *> dropAnswers.getOrElse(sql, IO.pure(SystemAnswer.Answered(None)))
          else if sql.startsWith("FROM system.main.qod_split_write(") then writer
          else if sql == "OVER" then over
          else IO.pure(SystemAnswer.Answered(None)))
@@ -105,10 +110,13 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
       dropHook: String => IO[Unit] = _ => IO.unit,
       claimThrows: Set[String] = Set.empty,
-      clock: () => Long = () => System.currentTimeMillis()
+      clock: () => Long = () => System.currentTimeMillis(),
+      dropAnswers: Map[String, IO[SystemAnswer]] = Map.empty,
+      cfg: SplitConfig = SplitConfig(maxPartialRows = 1000L)
   ):
-    val tracker     = new NodeLoadTracker
-    val nodes       = new Nodes(tracker, writer, over, transfers, dropHook, claimThrows)
+    val tracker = new NodeLoadTracker
+    val nodes   =
+      new Nodes(tracker, writer, over, transfers, dropHook, claimThrows, dropAnswers)
     val callers     = new SplitCallers
     val pins        = new InMemorySplitPinStore()
     val stats       = new ShapeStats()
@@ -116,7 +124,7 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
     val combineSent = new ConcurrentLinkedQueue[(String, String)]()
     val guarded     = new ConcurrentLinkedQueue[String]()
     val runner      = new SplitRunner(
-      cfg = SplitConfig(maxPartialRows = 1000L),
+      cfg = cfg,
       nodes = nodes,
       callers = callers,
       pins = pins,
@@ -568,6 +576,102 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
         close()
       case other => fail(s"not answered: $other")
     closes.get shouldBe 1
+  }
+
+  it should "close a combine's answer that arrives after a kill, record its task, and count or teach nothing" in {
+    val entered = Deferred.unsafe[IO, Unit]
+    // Completed by the kill itself, as its last step: the race has its winner once this is seen.
+    val killSeen = Deferred.unsafe[IO, Unit]
+    val answer   = Deferred.unsafe[IO, Unit]
+    val closes   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h        = new Harness()
+    val result   = (for
+      fiber <- h.runner
+        .run[String](
+          // Every earlier race of the run cancels this at `entered.get`: only the combine's
+          // race sees the kill.
+          request(h, killed = entered.get *> killSeen.complete(()).void),
+          // The door's call once its send went out: the node's answer cannot be cancelled away.
+          (n, sql) =>
+            IO.uncancelable(_ =>
+              IO(h.combineSent.add(n.nodeId -> sql)) *> entered.complete(()) *> answer.get.as(
+                NodeOutcome.Ok("rows", 4L, () => { closes.incrementAndGet(); () })
+              )
+            )
+        )
+        .start
+      _ <- killSeen.get
+      _ <- answer.complete(())
+      r <- fiber.joinWithNever
+    yield r).unsafeRunSync()
+    result match
+      case SplitRunResult.Killed(record) =>
+        record.tasks.map(t => (t.node, t.mode, t.status)) shouldBe List(
+          ("n0", StatementTask.Fragment, "ok"),
+          ("n1", StatementTask.Fragment, "ok"),
+          ("n0", StatementTask.Combine, "ok")
+        )
+      case other => fail(s"not killed: $other")
+    closes.get shouldBe 1
+    h.combineSent.asScala.toList shouldBe List("n0" -> "COMBINE")
+    h.runs("completed") shouldBe 0.0
+    h.registry.find(SplitInstruments.Gain).summary() shouldBe null
+    h.stats.rate(Key, Some("shape"), 1.0).basis shouldBe RateBasis.Default
+    h.stats.coolingDown(Key, "shape") shouldBe false
+    eventually(h.nodes.drops.sorted shouldBe List("D0", "D1"))
+    h.callers.busy("acme", "alice") shouldBe false
+    h.allReleased shouldBe true
+    h.pins.runIds shouldBe empty
+  }
+
+  it should "bound the drops and the cap's check at 10 s at least, and the writer by the plan timeout" in {
+    val h = new Harness(over = IO.pure(SystemAnswer.Answered(Some("true"))))
+    h.run().asInstanceOf[SplitRunResult.Rerun].reason shouldBe SplitRun.TooManyGroups
+    val bounds = h.nodes.bounds.asScala.toList
+    bounds
+      .collect { case (sql, d) if sql.startsWith("FROM system.main.qod_split_write(") => d }
+      .shouldBe(List(500.millis))
+    bounds
+      .collect { case (sql, d) if sql == "OVER" || sql.startsWith("D") => d }
+      .distinct
+      .shouldBe(List(10.seconds))
+    // A plan timeout above the floor bounds them too.
+    val slow = new Harness(
+      over = IO.pure(SystemAnswer.Answered(Some("true"))),
+      cfg = SplitConfig(maxPartialRows = 1000L, planTimeoutMs = 30000)
+    )
+    slow.run()
+    slow.nodes.bounds.asScala.toList.map(_._2).distinct shouldBe List(30.seconds)
+  }
+
+  it should "count every drop that fails, by tenant and pool, and still send the others" in {
+    val h = new Harness(
+      transfers = Map(1 -> IO.pure(TransferResult.Failed)),
+      dropAnswers = Map(
+        "D0" -> IO.pure(SystemAnswer.TimedOut),
+        "D1" -> IO.raiseError(new IllegalStateException("secret_drop_text"))
+      )
+    )
+    h.run().asInstanceOf[SplitRunResult.Rerun].reason shouldBe SplitRun.TaskFailed
+    h.nodes.drops.sorted shouldBe List("D0", "D1")
+    h.registry
+      .counter(SplitInstruments.DropFailures, "tenant", "acme", "pool", "bi")
+      .count() shouldBe 2.0
+    val refused = new Harness(
+      transfers = Map(1 -> IO.pure(TransferResult.Failed)),
+      dropAnswers = Map(
+        "D0" -> IO.pure(SystemAnswer.Refused("Catalog Error: secret")),
+        "D1" -> IO.pure(SystemAnswer.Failed)
+      )
+    )
+    refused.run()
+    refused.registry
+      .counter(SplitInstruments.DropFailures, "tenant", "acme", "pool", "bi")
+      .count() shouldBe 2.0
+    // A drop the node answered is no failure.
+    val clean = new Harness(transfers = Map(1 -> IO.pure(TransferResult.Failed)))
+    clean.run()
+    clean.registry.find(SplitInstruments.DropFailures).counter() shouldBe null
   }
 
   private def eventually(check: => Unit): Unit =
