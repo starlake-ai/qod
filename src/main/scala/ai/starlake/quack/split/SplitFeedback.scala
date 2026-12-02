@@ -5,10 +5,13 @@ import ai.starlake.quack.model.PoolKey
 
 /** What a distributed run teaches this replica's [[ShapeStats]] (spec: "Feedback"). A completed run
   * teaches its fragments' work rate (their durations summed over the bytes they read, as a one-node
-  * run's would be), and its gain over the shape's baseline judges it: under `QOD_SPLIT_MIN_GAIN`
-  * the shape runs on one node for `QOD_SPLIT_COOLDOWN_MIN`. A run that failed, hit the partial-row
-  * cap (no shuffle before plan G, decision 5) or whose spec the writer refused cools the shape down
-  * too; a refusal of the caller (a task or the time-travel check) and busy nodes or caller do not.
+  * run's would be), and its gain over a baseline judges it: the predicted one-node time from the
+  * shape's own rate as it stood before the run or, for a shape without one, the sum of the
+  * fragments' durations. Under `QOD_SPLIT_MIN_GAIN`, or with a baseline under
+  * `QOD_SPLIT_MIN_SECONDS`, the shape runs on one node for `QOD_SPLIT_COOLDOWN_MIN`. A run that
+  * failed, hit the partial-row cap (no shuffle before plan G, decision 5) or whose spec the writer
+  * refused cools the shape down too; a refusal of the caller (a task or the time-travel check) and
+  * busy nodes or caller do not.
   */
 final class SplitFeedback(
     stats: ShapeStats,
@@ -16,16 +19,20 @@ final class SplitFeedback(
     clock: () => Long = () => System.currentTimeMillis()
 ):
 
-  /** The predicted one-node seconds of a statement reading `bytesRead`, from the shape's rate as it
-    * stands before the run; None when nothing was measured.
+  /** The predicted one-node seconds of a statement reading `bytesRead`, from the shape's own rate
+    * as it stands before the run; None when the shape has none (a default or pool-wide rate is no
+    * baseline) or no bytes.
     */
   def baseline(pool: PoolKey, shape: Option[String], bytesRead: Long): Option[Double] =
-    Option.when(bytesRead > 0)(
-      stats.rate(pool, shape, cfg.defaultSecPerGib).secPerGib * bytesRead / ShapeStats.Gib
+    val rate = stats.rate(pool, shape, cfg.defaultSecPerGib)
+    Option.when(bytesRead > 0 && rate.basis == RateBasis.Shape)(
+      rate.secPerGib * bytesRead / ShapeStats.Gib
     )
 
-  /** A run whose combine answered `runMs` after the run started: the gain over `baselineSec`, when
-    * there is one. Teaches the shape the fragments' rate; cools it down under the minimum gain.
+  /** A run whose combine answered `runMs` after the run started: the gain over `baselineSec` (the
+    * shape's predicted one-node time) or, with none, over the fragments' summed durations, when
+    * either exists. Teaches the shape the fragments' rate; cools it down under the minimum gain or
+    * when the baseline is under the minimum seconds.
     */
   def completed(
       pool: PoolKey,
@@ -35,10 +42,11 @@ final class SplitFeedback(
       fragmentMs: Long,
       fragmentBytes: Long
   ): Option[Double] =
-    val gain = baselineSec.filter(_ > 0).map(b => b * 1000.0 / math.max(runMs, 1L).toDouble)
+    val base = baselineSec.filter(_ > 0).orElse(Option.when(fragmentMs > 0)(fragmentMs / 1000.0))
+    val gain = base.map(b => b * 1000.0 / math.max(runMs, 1L).toDouble)
     shape.foreach { s =>
       stats.learn(pool, s, fragmentMs, fragmentBytes)
-      if gain.exists(_ < cfg.minGain) then coolDown(pool, s)
+      if gain.exists(_ < cfg.minGain) || base.exists(_ < cfg.minSeconds) then coolDown(pool, s)
     }
     gain
 
