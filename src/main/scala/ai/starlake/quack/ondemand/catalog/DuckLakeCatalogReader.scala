@@ -89,6 +89,9 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     extends LazyLogging
     with ai.starlake.quack.ondemand.branch.ChangeSource:
 
+  /** The catalog's data source, for the split planner's own metadata reads (split.SplitCatalog). */
+  def dataSource: javax.sql.DataSource = ds
+
   def listSchemas(): List[CatalogSchemaEntry] =
     val sql =
       """SELECT s.schema_name,
