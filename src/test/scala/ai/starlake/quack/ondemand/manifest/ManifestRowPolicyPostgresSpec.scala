@@ -1,10 +1,10 @@
 package ai.starlake.quack.ondemand.manifest
 
+import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.state.{
   ControlPlaneStore,
   LiquibaseRunner,
   PostgresControlPlaneStore,
-  RbacRole,
   RoleRowPolicy,
   RowPolicyCommand
 }
@@ -132,30 +132,38 @@ class ManifestRowPolicyPostgresSpec extends AnyFlatSpec with Matchers:
       policiesOnDocs(store) shouldBe List((other, "x"))
     }
 
-  it should "make an interactive create wait until the import commits" in withStore { store =>
-    val other   = seedOther(store)
-    val started = new java.util.concurrent.atomic.AtomicBoolean(false)
-    val create  = new java.util.concurrent.FutureTask[Either[RoleRowPolicy, RoleRowPolicy]](() =>
-      store.insertRowPolicyIfNameFree(interactiveX(other), "acme")
-    )
-    // Once the import has written a role, an interactive create of the name starts on another
-    // connection, and the import goes on only when that create waits for the lock.
-    val pausing = new ControlPlaneStore:
-      export store.{upsertRole as _, *}
-      def upsertRole(r: RbacRole): Unit =
-        store.upsertRole(r)
-        if started.compareAndSet(false, true) then
-          new Thread(create).start()
-          TestPostgres.awaitAdvisoryLockWaiter(store.jdbcDataSource)
-    ManifestImporter.apply(
-      manifest(List(docs.copy(name = Some("x")))).copy(tenants = Nil),
-      pausing,
-      requireEncryption = false
-    ) shouldBe Right(())
-    create.get(30, java.util.concurrent.TimeUnit.SECONDS).left.map(_.name) shouldBe Left("x")
-    val analyst = store.listRoles("acme").find(_.name == "analyst").get.id
-    policiesOnDocs(store) shouldBe List((analyst, "x"))
-  }
+  it should "make an interactive create wait from the import's first write until it commits" in
+    withStore { store =>
+      val other   = seedOther(store)
+      val started = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val create  = new java.util.concurrent.FutureTask[Either[RoleRowPolicy, RoleRowPolicy]](() =>
+        store.insertRowPolicyIfNameFree(interactiveX(other), "acme")
+      )
+      // The tenant's update is the import's first write and holds the tenant's row, which the
+      // create's policy-version trigger updates. Once it is written, an interactive create of the
+      // name starts on another connection, and the import goes on only when that create waits for
+      // the name lock. Were the lock taken after that write, the create would hold the lock while
+      // waiting for the row, and the import would then wait for the lock: a deadlock.
+      val pausing = new ControlPlaneStore:
+        export store.{upsertTenant as _, *}
+        def upsertTenant(t: Tenant): Unit =
+          store.upsertTenant(t)
+          if started.compareAndSet(false, true) then
+            new Thread(create).start()
+            TestPostgres.awaitAdvisoryLockWaiter(store.jdbcDataSource)
+      ManifestImporter.apply(
+        manifest(List(docs.copy(name = Some("x")))).copy(
+          tenants = List(ManifestTenant(name = "acme", displayName = "Renamed"))
+        ),
+        pausing,
+        requireEncryption = false
+      ) shouldBe Right(())
+      started.get shouldBe true
+      create.get(30, java.util.concurrent.TimeUnit.SECONDS).left.map(_.name) shouldBe Left("x")
+      store.listTenants().find(_.id == "acme").map(_.displayName) shouldBe Some("Renamed")
+      val analyst = store.listRoles("acme").find(_.name == "analyst").get.id
+      policiesOnDocs(store) shouldBe List((analyst, "x"))
+    }
 
   "Rules 4 and 5" should "group a tenant named by its id and by its display name as one" in
     withStore { store =>
