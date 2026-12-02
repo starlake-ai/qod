@@ -558,6 +558,10 @@ object QuackWire:
   /** A SEND_DATA_REQUEST (upstream `SendDataRequestMessage`): field 1 the stream id, 2 the chunk
     * count (omitted when 0), 3 the total of batches (only on the terminal message), 4 the 1-based
     * batch index (omitted on the terminal message), then `blob` from `blobStart`, as it is.
+    *
+    * The reference form, joined into one array: the relay sends a batch as [[encodeSendDataHead]]
+    * followed by a slice of its FETCH answer, never through this (decision 28). Only the terminal
+    * message, which carries no blob, is sent in this form.
     */
   def encodeSendData(
       connectionId: String,

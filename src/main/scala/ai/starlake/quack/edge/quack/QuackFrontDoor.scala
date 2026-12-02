@@ -325,7 +325,9 @@ final class QuackFrontDoor(
     // The router's answer is taken over under a mask (`afterPrepare` stores its statement first),
     // with one point left where a cancel may land before then: there the answer itself is closed
     // (its registry entry, its link, and a split run's caller and partials: plan E), not only the
-    // link. Once stored, the statement owns that close. Everything else stays cancelable.
+    // link. Once stored, the statement owns that close. `afterPrepare`, and the `finishStatement`
+    // it runs for a statement served in full (its deferred COMMIT included), run masked: a cancel
+    // then waits for them. The router's call and the answer to a failure stay cancelable.
     IO.uncancelable { poll =>
       poll(
         router.executeWith[PrepareOutcome](

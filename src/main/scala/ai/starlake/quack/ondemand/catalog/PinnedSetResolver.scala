@@ -11,7 +11,8 @@ import ai.starlake.quack.ondemand.state.{ControlPlaneStore, SplitPinStore}
   * snapshot must outlive the branch). Spec 08 sharing is the remaining planned source.
   *
   * Beyond the pins, [[expiryFloor]] bounds a range: nothing at or after the oldest live branch's
-  * fork may expire, since a merge reads the parent's changes over `(fork, head]`.
+  * fork, or the oldest live split pin (plan E), may expire, since a merge reads the parent's
+  * changes over `(fork, head]` and a split scan's fragments read the snapshot it pinned.
   *
   * There are no file pins. A per-file pin set derived from the parent cannot protect a branch:
   * merge_adjacent_files deletes the rows of the files it merges away, so the files visible at the

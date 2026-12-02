@@ -417,8 +417,10 @@ object SplitDecider:
         EveryMs
       )
 
-    /** The run's (plan E): a failure ends the run, the nodes, the caller, the pin and the partial
-      * tables are given back, and before the answer's first byte the statement runs on one node.
+    /** The run's (plan E). A failure the run cannot go past (a claim, the pin, the writer, a
+      * fragment, the combine) ends it: the nodes, the caller, the pin and the partial tables are
+      * given back, and before the answer's first byte the statement runs on one node. One it goes
+      * past (a drop, the unpin, a renewal, a metric or the feedback) is only logged.
       */
     lazy val run: FailureLog =
       new FailureLog(

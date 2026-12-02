@@ -12,8 +12,9 @@ import io.micrometer.core.instrument.{DistributionSummary, MeterRegistry}
   * `qod_split_gain` for a completed run with a baseline; `qod_split_writer_refusals_total{member}`
   * for each spec the writer refused, by the spec member it named; and
   * `qod_split_drop_failures_total` for each partial table a run could not drop, left on its
-  * coordinator until the node restarts. Reasons and members arrive labelled, so the label sets stay
-  * bounded.
+  * coordinator until the node restarts. Reasons arrive labelled by their callers; the class bounds
+  * `member` itself ([[SplitInstruments.WriterMembers]], anything else recorded as `other`), so the
+  * label sets stay bounded.
   */
 final class SplitInstruments(registry: MeterRegistry):
 

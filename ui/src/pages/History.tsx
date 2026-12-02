@@ -520,7 +520,11 @@ export default function History() {
                       const line = splitLine(h);
                       if (!line) return null;
                       return (
-                        <div style={{ fontSize: '.78em', opacity: 0.75, textAlign: 'left' }}>
+                        <div
+                          style={{
+                            fontSize: '.78em', opacity: 0.75, textAlign: 'left', whiteSpace: 'normal',
+                          }}
+                        >
                           <div>{line.summary}</div>
                           {isOpen && line.tasks.map((t, i) => <div key={i}>{t}</div>)}
                           {line.rerun && <div>{line.rerun}</div>}

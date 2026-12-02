@@ -1142,12 +1142,12 @@ final case class StatementSearchResponse(
 
 // ----- Usage and accounting ------------------------------------------------
 
-/** Compute time (plan E): the admin usage's alone, absent from the JSON when None. */
 final case class UsageDayEntry(
     day: String,
     statements: Long,
     errors: Long,
     engineMs: Long,
+    /** Compute time (plan E): the admin usage's alone, absent from the JSON when None. */
     computeMs: Option[Long] = None
 )
 final case class UsageGroupEntry(
@@ -1159,6 +1159,7 @@ final case class UsageGroupEntry(
     denied: Long,
     engineMs: Long,
     days: List[UsageDayEntry],
+    /** Compute time (plan E): the admin usage's alone, absent from the JSON when None. */
     computeMs: Option[Long] = None
 )
 final case class UsageResponse(
