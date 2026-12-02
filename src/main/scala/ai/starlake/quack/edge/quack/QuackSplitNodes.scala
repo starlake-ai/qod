@@ -20,12 +20,13 @@ import scala.concurrent.duration.*
   * FETCH_RESPONSE's chunk blob goes to the coordinator's load as a SEND_DATA_REQUEST, its header
   * and a slice of the FETCH answer, byte for byte (decisions 3, 28): the manager reads headers and
   * batch counters only, and each relay step holds a step of `budget` from its FETCH to the
-  * coordinator's answer. Both links heartbeat every third of `nodeLeaseSec` while the move runs
-  * (decision 19); a heartbeat not answered within the lease, or refused, fails the move (decision
-  * 10). On every end but a clean one, a cancel included, each link sends a CANCEL_REQUEST, then
-  * closes with a DISCONNECT, each bounded by [[QuackSplitNodes.EndWithin]]; the open is bounded by
-  * the lease. Nothing of a node's error leaves this class but its class: refused (a `QoD: ` refusal
-  * of the caller's statement) or failed.
+  * coordinator's answer. Each link heartbeats on its own every third of `nodeLeaseSec` while the
+  * move runs (decision 19); a heartbeat not answered within the lease less that interval, or
+  * refused, fails the move (decision 10). On every end but a clean one, a cancel included, each
+  * link sends a CANCEL_REQUEST, then closes with a DISCONNECT, each bounded by
+  * [[QuackSplitNodes.EndWithin]]; the open is bounded by the lease. Nothing of a node's error
+  * leaves this class but its class: refused (a `QoD: ` refusal of the caller's statement) or
+  * failed.
   */
 final class QuackSplitNodes(
     tracker: NodeLoadTracker,
@@ -109,19 +110,24 @@ final class QuackSplitNodes(
       )
     )
 
-  /** The links' liveness while the move runs (decisions 10, 19): a heartbeat on each every third of
-    * the lease; the first not answered within the lease, or refused, ends the move as failed. It
-    * never ends otherwise: the move's end cancels it.
+  /** The links' liveness while the move runs (decisions 10, 19): each link beats on its own loop,
+    * `every` (a third of the lease, at least [[QuackSplitNodes.MinBeatEvery]]) after its previous
+    * beat answered, and each beat is bounded by the lease less `every`, so two beats of a link
+    * never arrive more than a lease apart and a slow beat on one link holds back no other. The
+    * first beat not answered within its bound, or refused, ends the move as failed. It never ends
+    * otherwise: the move's end cancels it.
     */
   private def heartbeats(worker: QuackNodeLink, loader: QuackNodeLink): IO[TransferResult] =
-    val every                               = math.max(1000L, nodeLeaseSec * 1000L / 3).millis
-    def beat(l: QuackNodeLink): IO[Boolean] =
-      l.heartbeat()
-        .timeoutTo(lease, IO.pure(Left(LinkFailure.Transient("no answer to a heartbeat"))))
-        .map(_.isRight)
-    (IO.sleep(every) *> (beat(worker), beat(loader)).parMapN(_ && _))
-      .iterateWhile(identity)
-      .as(TransferResult.Failed)
+    val every                                       = (lease / 3).max(QuackSplitNodes.MinBeatEvery)
+    val bound                                       = lease - every
+    def beats(l: QuackNodeLink): IO[TransferResult] =
+      (IO.sleep(every) *>
+        l.heartbeat()
+          .timeoutTo(bound, IO.pure(Left(LinkFailure.Transient("no answer to a heartbeat"))))
+          .map(_.isRight))
+        .iterateWhile(identity)
+        .as(TransferResult.Failed)
+    IO.race(beats(worker), beats(loader)).map(_.merge)
 
   private def move(t: Transfer, worker: QuackNodeLink, loader: QuackNodeLink): IO[TransferResult] =
     val used = t.use.fold(IO.pure[Either[LinkFailure, Unit]](Right(())))(worker.runDiscard(_, Cq))
@@ -196,6 +202,11 @@ final class QuackSplitNodes(
     case _                              => TransferResult.Failed
 
 object QuackSplitNodes:
+
+  /** The least interval between two heartbeats of a link: below any lease (whole seconds, at least
+    * one), so a beat always has time to answer within it.
+    */
+  val MinBeatEvery: FiniteDuration = 250.millis
 
   /** The most batches one fragment may send, as [[QuackNodeLink]] bounds a drain. */
   val MaxBatches: Long = 1_000_000L
