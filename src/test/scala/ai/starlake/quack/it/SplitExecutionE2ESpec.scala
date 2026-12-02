@@ -468,9 +468,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     // without its collation and the combine would sort it case-sensitively (every upper-cased key
     // first). The writer binds fragment 0, finds the type does not survive its name and refuses
     // (plan_refused); the statement runs on one node.
-    val sql =
-      "SELECT (CASE WHEN k % 3 = 0 THEN upper(label) ELSE label END) COLLATE nocase AS key, k " +
-        "FROM facts WHERE k % 100 = 1 ORDER BY key, k LIMIT 50"
+    val sql           = CollatedKeyRows
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     same(answer, alice("one", sql), ordered = true)
     answer should have size 50
@@ -506,6 +504,277 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     usage should not include "\"computeMs\""
   }
 
+  // ---------- every door ----------
+
+  it should "split a prepared statement" in {
+    val sql           = Corpus(2).sql
+    val held          = stack.heldFlight("alice", AlicePw, Acme, "split")
+    val (answer, row) =
+      try recorded("split", sql)(held.runPrepared(sql).fold(e => fail(e), identity))
+      finally held.close()
+    same(answer, alice("one", sql), ordered = false)
+    runMode(row) shouldBe "split_scan"
+  }
+
+  it should "split a statement of the native front door, its combine's bytes relayed" in {
+    assume(AuthzStack.cliPresent, "no DuckDB 2.0 CLI on PATH")
+    val sql           = Corpus(3).sql
+    val (answer, row) =
+      recorded("split", sql)(
+        stack.door(sql, "alice", AlicePw, Acme, "split").fold(e => fail(e), identity)
+      )
+    answer shouldBe stack.door(sql, "alice", AlicePw, Acme, "one").fold(e => fail(e), identity)
+    runMode(row) shouldBe "split_scan"
+  }
+
+  /** A personal access token of alice's, from her own session. */
+  private def alicePat(name: String): String =
+    val session = stack.login(Some(Acme), "alice", AlicePw)
+    stack
+      .post("/api/auth/pat/create", obj("name" -> s(s"$name-$run")), token = session)
+      .hcursor
+      .get[String]("token")
+      .fold(e => throw e, identity)
+
+  it should "cap MCP's combined answer, never a fragment" in {
+    val pat = alicePat("split-mcp")
+    // Rows in order under a LIMIT, which splits (an ORDER BY over rows with none runs on one node,
+    // distributed_sort). Each fragment returns its few rows of the 29, under the 200-row partial
+    // cap: only the combined answer is cut to MCP's max_rows.
+    val sql                      = "SELECT k FROM facts WHERE k % 1000 = 3 ORDER BY k LIMIT 100"
+    def call(pool: String): Json =
+      stack
+        .mcpTool(
+          pat,
+          "run_sql",
+          Json.obj(
+            "sql"      -> s(sql),
+            "database" -> s(lake),
+            "pool"     -> s(pool),
+            "max_rows" -> Json.fromInt(3)
+          )
+        )
+        .flatMap(text => parse(text).left.map(_.getMessage))
+        .fold(e => fail(e), identity)
+    val (answer, row) = recorded("split", sql)(call("split"))
+    answer.hcursor.get[Boolean]("truncated") shouldBe Right(true)
+    answer.hcursor.downField("rows").as[List[Json]].map(_.size) shouldBe Right(3)
+    answer.hcursor.downField("rows").focus shouldBe call("one").hcursor.downField("rows").focus
+    runMode(row) shouldBe "split_scan"
+  }
+
+  it should "split a page of the REST data edge" in {
+    val pat                        = alicePat("split-rest")
+    def page(pool: String): String =
+      val r = java.net.http.HttpClient
+        .newHttpClient()
+        .send(
+          java.net.http.HttpRequest
+            .newBuilder(
+              java.net.URI.create(
+                s"http://127.0.0.1:${stack.restPort}/data/v1/tenant/$Acme/database/$lake/schemas/main" +
+                  s"/tables/facts/rows?select=k&order=k&limit=5&pool=$pool&format=csv"
+              )
+            )
+            .timeout(java.time.Duration.ofSeconds(180))
+            .header("Authorization", s"Bearer $pat")
+            .GET()
+            .build(),
+          java.net.http.HttpResponse.BodyHandlers.ofString()
+        )
+      r.statusCode() shouldBe 200
+      r.body()
+    // The edge builds its own SELECT: the first row of the pool, newest first, that was not
+    // there before the page and names `facts` (`id`s, as the window holds at most 50 rows).
+    def rows(): List[Json] =
+      stack
+        .get(s"/api/history/statements?tenant=$Acme&pool=split&q=facts&limit=50")
+        .hcursor
+        .downField("statements")
+        .as[List[Json]]
+        .getOrElse(Nil)
+    def id(row: Json): String = row.hcursor.get[String]("id").getOrElse("")
+    val seen                  = rows().map(id).toSet
+    val body                  = page("split")
+    body shouldBe page("one")
+    body shouldBe "k\r\n1\r\n2\r\n3\r\n4\r\n5\r\n"
+    val row = stack.await("the REST edge's history row", 30.seconds) {
+      rows().find(r => !seen(id(r)) && r.hcursor.get[String]("username").contains("alice"))
+    }
+    runMode(row) shouldBe "split_scan"
+  }
+
+  // ---------- the partial-row cap ----------
+
+  it should "rerun on one node a run whose partials pass the cap" in {
+    val sql           = "SELECT label, count(*) FROM facts GROUP BY label"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    same(answer, alice("one", sql), ordered = false)
+    answer should have size 500
+    runMode(row) shouldBe "split_scan_rerun"
+    reason(row) shouldBe Some("too_many_groups")
+  }
+
+  // ---------- a concurrent writer ----------
+
+  it should "answer as of one snapshot while another client writes" in {
+    val sql            = "SELECT count(*), sum(k) FROM facts"
+    def latest(): Long =
+      admin("one", s"SELECT max(snapshot_id) FROM ducklake_snapshots('$lake')").head.toLong
+    val first   = latest()
+    val stop    = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val written = new java.util.concurrent.atomic.AtomicInteger()
+    val writer  = new Thread(() =>
+      var i = 0
+      while !stop.get() do
+        val from = 100000L + i * 50L
+        admin("one", s"INSERT INTO facts ${factsRows(from, from + 50)}")
+        written.incrementAndGet()
+        i += 1
+    )
+    writer.start()
+    // Each with its history row: every one split, so no answer here is a one-node read.
+    val runs =
+      try (1 to 5).toList.map(_ => recorded("split", sql)(alice("split", sql)))
+      finally
+        stop.set(true)
+        writer.join(60000)
+    written.get() should be > 0
+    val last     = latest()
+    val possible =
+      (first to last)
+        .map(v => admin("one", s"SELECT count(*), sum(k) FROM facts AT (VERSION => $v)"))
+        .toSet
+    runs.foreach { (answer, row) =>
+      possible should contain(answer)
+      runMode(row) shouldBe "split_scan"
+    }
+  }
+
+  // ---------- metrics ----------
+
+  @volatile private var scrapedAt = 0L
+
+  /** A `/metrics` scrape taken after this call: past [[ScrapeShared]] since the last one this spec
+    * read, so never the one the endpoint shares.
+    */
+  private def freshScrape(): String =
+    val wait = scrapedAt + ScrapeShared.toMillis - System.currentTimeMillis()
+    if wait > 0 then Thread.sleep(wait)
+    val (code, body) = stack.getStatus("/metrics", "none")
+    code shouldBe 200
+    scrapedAt = System.currentTimeMillis()
+    body
+
+  /** The sum of the samples of `name` whose labels hold every pair of `labels`; 0 with none. */
+  private def sampled(scrape: String, name: String, labels: (String, String)*): Double =
+    scrape.linesIterator
+      .filter(l => l.startsWith(s"$name{") && labels.forall((k, v) => l.contains(s"$k=\"$v\"")))
+      .map(l => l.substring(l.lastIndexOf(' ') + 1).toDouble)
+      .sum
+
+  it should "count completed runs, their fallbacks and the writer's refusals in the metrics" in {
+    // The collated case's refusal is the writer's own: one more refusal naming `schema`, the spec
+    // member it refused, across that one statement.
+    def refusals(scrape: String): Double =
+      sampled(
+        scrape,
+        "qod_split_writer_refusals_total",
+        "tenant" -> Acme,
+        "pool"   -> "split",
+        "member" -> "schema"
+      )
+    val before   = refusals(freshScrape())
+    val (_, row) = recorded("split", CollatedKeyRows)(alice("split", CollatedKeyRows))
+    reason(row) shouldBe Some("plan_refused")
+    val body = freshScrape()
+    refusals(body) shouldBe before + 1
+    val lines = body.linesIterator.toList
+    lines.exists(l =>
+      l.startsWith("qod_split_total{") && l.contains("mode=\"split_scan\"") &&
+        l.contains("outcome=\"completed\"") && l.contains(s"tenant=\"$Acme\"")
+    ) shouldBe true
+    lines.exists(l =>
+      l.startsWith("qod_split_fallback_total{") && l.contains("reason=\"too_many_groups\"")
+    ) shouldBe true
+    lines.exists(_.startsWith("qod_split_fragments")) shouldBe true
+  }
+
+  // ---------- failures (last: the kill takes a node away) ----------
+
+  /** The qod-node process of `nodeId` (its argv names it; the wrapper's does not). */
+  private def pidOf(nodeId: String): Long =
+    Process(Seq("pgrep", "-f", "--", s"--node-id $nodeId --parent-pid")).!!.trim.linesIterator
+      .next()
+      .toLong
+
+  private def signal(pid: Long, sig: String): Int =
+    Process(Seq("kill", s"-$sig", pid.toString)).!(ProcessLogger(_ => ()))
+
+  "a policy changed while a run is held" should "answer under the statement's own policy, never a mix" in {
+    val sql = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
+    // Every handle of a statement, its fragments' and its rerun's included, carries the policies
+    // the statement started with; a statement that starts after the change reads the new ones.
+    val reference = alice("one", sql)
+    reference.map(_.split(",")(0)) shouldBe List("0", "1", "2", "3", "4")
+    val frozen = pidOf(splitNodes().last)
+    val before = history("split", sql).size
+    var policy = ""
+    signal(frozen, "STOP") shouldBe 0
+    try
+      given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
+      val answer                              = scala.concurrent.Future(alice("split", sql))
+      Thread.sleep(1000)
+      policy = idOf(
+        stack.post(
+          "/api/role/row-policy/create",
+          obj(
+            "roleId"       -> s(readerRole),
+            "name"         -> s("facts_under_g3"),
+            "catalogName"  -> s(lake),
+            "schemaName"   -> s("main"),
+            "tableName"    -> s("facts"),
+            "predicateSql" -> s("g < 3")
+          )
+        )
+      )
+      Thread.sleep(500)
+      signal(frozen, "CONT") shouldBe 0
+      scala.concurrent.Await.result(answer, 120.seconds) shouldBe reference
+      alice("one", sql).map(_.split(",")(0)) shouldBe List("0", "1", "2")
+      // Every handle signs the statement's start set (decision 20), so the move ends no run: a
+      // frozen worker holds the run 1.5 s, well inside its lease, and it completes; a frozen
+      // picked node answers its planning call late, inside the planning bound. Either way the
+      // answer is the start set's, and a statement past its first byte is never rerun.
+      val row = awaitNewRow("split", sql, before)
+      runMode(row) shouldBe "split_scan"
+      reason(row) shouldBe None
+    finally
+      signal(frozen, "CONT")
+      if policy.nonEmpty then stack.post("/api/role/row-policy/delete", obj("id" -> s(policy)))
+  }
+
+  "a node killed while it runs a fragment" should "never cost the caller a wrong answer or an error" in {
+    val sql       = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
+    val reference = alice("one", sql)
+    val nodes     = splitNodes()
+    val victim    = pidOf(nodes.last)
+    val before    = history("split", sql).size
+    signal(victim, "STOP") shouldBe 0
+    given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
+    val answer                              = scala.concurrent.Future(alice("split", sql))
+    Thread.sleep(1000)
+    signal(victim, "KILL") shouldBe 0
+    scala.concurrent.Await.result(answer, 120.seconds) shouldBe reference
+    val row = awaitNewRow("split", sql, before)
+    // A worker killed: the run reruns (task_failed, or timeout past the statement's bound). The
+    // picked node killed: its planning call fails, the statement runs on one node and is retried
+    // on another.
+    Set("split_scan_rerun", "one_node") should contain(runMode(row))
+    if runMode(row) == "split_scan_rerun" then
+      Set(Some("task_failed"), Some("timeout")) should contain(reason(row))
+  }
+
 object SplitExecutionE2ESpec:
 
   /** `quack-on-demand` keys forcing the split: no size or time threshold, small tables under 4 KiB,
@@ -531,6 +800,18 @@ object SplitExecutionE2ESpec:
 
   /** A history search page: the endpoint's largest. */
   val HistoryPage = 500
+
+  /** Rows in order of a collated key under a LIMIT, which the planner admits and the writer refuses
+    * (`schema`: the key's type does not survive its name), so the statement runs on one node.
+    */
+  val CollatedKeyRows: String =
+    "SELECT (CASE WHEN k % 3 = 0 THEN upper(label) ELSE label END) COLLATE nocase AS key, k " +
+      "FROM facts WHERE k % 100 = 1 ORDER BY key, k LIMIT 50"
+
+  /** How long `/metrics` shares one scrape (`MetricsEndpoint.Ttl`, 4 s), with a margin: a scrape
+    * this long after the last one is taken afresh.
+    */
+  val ScrapeShared: FiniteDuration = 5.seconds
 
   /** A cell only a DOUBLE prints: a number with an exponent or more fractional digits than
     * [[DecimalScale]]. An integer prints no point and a DECIMAL exactly its scale's digits.
