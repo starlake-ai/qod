@@ -18,7 +18,6 @@ import ai.starlake.quack.ondemand.api.{
 }
 import ai.starlake.quack.ondemand.api.Dtos.given
 import ai.starlake.quack.ondemand.auth.SessionScope
-import ai.starlake.quack.ondemand.state.{RowPolicyCommand, RowPolicyName}
 import cats.effect.IO
 import io.circe.{Json, JsonObject}
 import io.circe.syntax._
@@ -241,35 +240,39 @@ final class McpAccessTools(
 
   private val createRowPolicyTool = McpToolDef(
     name = "create_row_policy",
-    description = "Attach a row-level security predicate to a role; only rows matching " +
+    description = "Attach a named row-level security predicate to a role; only rows matching " +
       "predicate_sql are visible to it.",
     inputSchema = objectSchema(
-      required = List("role_id", "predicate_sql"),
+      required = List("role_id", "name", "predicate_sql"),
       props = "role_id" -> strProp("Role id."),
-      "predicate_sql" -> strProp("SQL boolean predicate, e.g. \"segment = 'BUILDING'\"."),
-      "catalog"       -> strProp("Catalog name pattern (default *)."),
-      "schema"        -> strProp("Schema name pattern (default *)."),
-      "table"         -> strProp("Table name pattern (default *).")
+      "name"           -> strProp("Policy name, unique per tenant and table."),
+      "predicate_sql"  -> strProp("SQL boolean predicate, e.g. \"segment = 'BUILDING'\"."),
+      "catalog"        -> strProp("Catalog name pattern (default *)."),
+      "schema"         -> strProp("Schema name pattern (default *)."),
+      "table"          -> strProp("Table name pattern (default *)."),
+      "command"        -> strProp("ALL, SELECT, INSERT, UPDATE or DELETE (default ALL)."),
+      "with_check_sql" -> strProp("SQL boolean predicate every new row must pass (WITH CHECK).")
     ),
     adminOnly = true,
     run = (principal, args) =>
       (for
         roleId    <- required(args, "role_id")
+        name      <- required(args, "name")
         predicate <- required(args, "predicate_sql")
-      yield (roleId, predicate)) match
-        case Left(err)                  => IO.pure(Left(err))
-        case Right((roleId, predicate)) =>
+      yield (roleId, name, predicate)) match
+        case Left(err)                        => IO.pure(Left(err))
+        case Right((roleId, name, predicate)) =>
           rowPolicies
             .create(
               CreateRowPolicyRequest(
                 roleId = roleId,
-                // Interim until the tool takes a name: one generated name per role and table,
-                // as before named policies.
-                name = RowPolicyName.generated(roleId, RowPolicyCommand.All, _ => false),
+                name = name,
                 catalogName = str(args, "catalog").getOrElse("*"),
                 schemaName = str(args, "schema").getOrElse("*"),
                 tableName = str(args, "table").getOrElse("*"),
-                predicateSql = predicate
+                predicateSql = predicate,
+                command = str(args, "command").getOrElse("ALL"),
+                withCheckSql = str(args, "with_check_sql")
               ),
               keyOf(principal)
             )(scopeOf)
@@ -278,22 +281,31 @@ final class McpAccessTools(
 
   private val updateRowPolicyTool = McpToolDef(
     name = "update_row_policy",
-    description = "Replace a row policy's predicate by policy id.",
+    description = "Change a row policy by id: its predicate, name, role or WITH CHECK.",
     inputSchema = objectSchema(
-      required = List("id", "predicate_sql"),
+      required = List("id"),
       props = "id" -> strProp("Policy id (see list_row_policies)."),
-      "predicate_sql" -> strProp("New SQL boolean predicate.")
+      "predicate_sql"  -> strProp("New SQL boolean predicate."),
+      "name"           -> strProp("New policy name."),
+      "role_id"        -> strProp("Move the policy to this role id."),
+      "with_check_sql" -> strProp("New WITH CHECK predicate.")
     ),
     adminOnly = true,
     run = (principal, args) =>
-      (for
-        id        <- required(args, "id")
-        predicate <- required(args, "predicate_sql")
-      yield (id, predicate)) match
-        case Left(err)              => IO.pure(Left(err))
-        case Right((id, predicate)) =>
+      required(args, "id") match
+        case Left(err) => IO.pure(Left(err))
+        case Right(id) =>
           rowPolicies
-            .update(UpdateRowPolicyRequest(id, Some(predicate)), keyOf(principal))(scopeOf)
+            .update(
+              UpdateRowPolicyRequest(
+                id,
+                str(args, "predicate_sql"),
+                str(args, "name"),
+                str(args, "role_id"),
+                str(args, "with_check_sql")
+              ),
+              keyOf(principal)
+            )(scopeOf)
             .map(res => bridge(res).map(_ => Json.obj("updated" -> Json.fromString(id))))
   )
 

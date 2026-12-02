@@ -183,6 +183,7 @@ class McpAccessToolsSpec extends AnyFlatSpec with Matchers:
       "create_row_policy",
       McpSuperuserPat.principal,
       "role_id"       -> Json.fromString(roleId),
+      "name"          -> Json.fromString("p"),
       "predicate_sql" -> Json.fromString("c_mktsegment = 'BUILDING'")
     )
     created.isRight shouldBe true
@@ -203,6 +204,27 @@ class McpAccessToolsSpec extends AnyFlatSpec with Matchers:
       .size shouldBe 1
     f.call("delete_row_policy", McpSuperuserPat.principal, "id" -> Json.fromString(id))
       .isRight shouldBe true
+  }
+
+  it should "pass name and command of create_row_policy through, and rename by update" in {
+    val f       = new Fixture
+    val created = f.call(
+      "create_row_policy",
+      McpSuperuserPat.principal,
+      "role_id"       -> Json.fromString(f.newRoleId()),
+      "name"          -> Json.fromString("building"),
+      "table"         -> Json.fromString("customer"),
+      "predicate_sql" -> Json.fromString("c_mktsegment = 'BUILDING'"),
+      "command"       -> Json.fromString("select")
+    )
+    created.map(j => (j.hcursor.get[String]("name"), j.hcursor.get[String]("command"))) shouldBe
+      Right((Right("building"), Right("SELECT")))
+    f.call(
+      "update_row_policy",
+      McpSuperuserPat.principal,
+      "id"   -> Json.fromString(f.idOf(created)),
+      "name" -> Json.fromString("construction")
+    ).isRight shouldBe true
   }
 
   "grant_pool_permission" should "grant tenant-wide access to a user and list it" in {
