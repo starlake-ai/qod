@@ -1,0 +1,592 @@
+package ai.starlake.quack.it
+
+import ai.starlake.quack.it.authz.AuthzStack
+import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
+import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import io.circe.Json
+import io.circe.parser.parse
+import org.scalatest.BeforeAndAfterAll
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
+import scala.concurrent.duration.*
+import scala.sys.process.{Process, ProcessLogger}
+import scala.util.Try
+
+/** End-to-end spec of split execution (plan E): a real manager booted in-process ([[AuthzStack]])
+  * with the split forced by configuration (`quack-on-demand.split`, see
+  * [[SplitExecutionE2ESpec.SplitHocon]]), a pool `split` of three dual qod-node processes with
+  * `split` on and a pool `one` of one node with it off, both on one DuckLake database. Every answer
+  * of `split` equals the answer of `one` at the same snapshot: exact for integer, DECIMAL, date and
+  * text cells, DOUBLE within 1e-9 times the sum of the absolute values the statement adds,
+  * multisets unless the statement orders its rows.
+  *
+  * Environment gate: every test CANCELS (never fails, never aborts the suite) on Windows (the stack
+  * spawns nodes through the bash script and freezes them with kill), without the test Postgres
+  * (`SL_TEST_PG_*`), or without a qod-node build (`QOD_NODE_BIN`); the native front door case also
+  * without a DuckDB 2.0 CLI. A setup step that fails for any other reason FAILS every test.
+  */
+class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
+
+  import SplitExecutionE2ESpec.*
+
+  private val run = java.lang.Long.toHexString(System.nanoTime() & 0xffffffL)
+  // Tenant ids are letters and digits only.
+  private val Acme    = s"acmesplitx$run"
+  private val AlicePw = "alice-split-e2e-pw-1"
+  private val CarolPw = "carol-split-e2e-pw-1"
+
+  private lazy val missing: Option[String] =
+    if scala.util.Properties.isWin then Some("the bash spawn script and kill")
+    else if !TestPostgres.reachable then
+      Some(s"test Postgres not reachable at ${TestPostgres.pgHost}:${TestPostgres.pgPort}")
+    else if QodNodeTestBinary.path.isEmpty then Some("no qod-node build (QOD_NODE_BIN)")
+    else None
+
+  // The real path: the node resolves symlinks before judging (macOS /var is /private/var).
+  private lazy val work: Path = Files.createTempDirectory("qod-split-e2e").toRealPath()
+
+  private var stack: AuthzStack               = null
+  private var lake: String                    = "" // the DuckLake tenant-db, also its catalog
+  private var readerRole: String              = "" // alice's role
+  private var tolerance: Double               = 0.0
+  private var setupFailure: Option[Throwable] = None
+
+  // ---------- setup ----------
+
+  override def beforeAll(): Unit =
+    if missing.isEmpty then
+      try
+        stack = new AuthzStack(
+          "split_e2e",
+          restPort = 20957,
+          flightPort = 31381,
+          quackPort = 29481,
+          relayPort = 20959,
+          minNodePort = 23330,
+          maxNodePort = 23339,
+          filesRoot = work,
+          relayed = false,
+          stackPrefixes = List("acmesplitx"),
+          extraManagerConfig = SplitHocon,
+          extraConfig = """quack-data-edge {
+                          |  enabled = true
+                          |  stmtTimeoutSec = 120
+                          |}""".stripMargin
+        )
+        stack.boot()
+        provisionWorld()
+        provisionData()
+      catch case t: Throwable => setupFailure = Some(t)
+
+  override def afterAll(): Unit =
+    try if stack != null then stack.stop()
+    finally
+      Try {
+        val tree = Files.walk(work)
+        try tree.sorted(java.util.Comparator.reverseOrder()).forEach(p => Files.deleteIfExists(p))
+        finally tree.close()
+      }
+
+  /** Cancels without the environment, fails every test after a broken setup. */
+  override def withFixture(test: NoArgTest): org.scalatest.Outcome =
+    missing match
+      case Some(m) => org.scalatest.Canceled(s"split execution end-to-end needs $m")
+      case None    =>
+        setupFailure match
+          case Some(t) => org.scalatest.Failed(s"end-to-end setup failed: $t", t)
+          case None    => super.withFixture(test)
+
+  private def obj(fields: (String, Json)*): String = Json.obj(fields*).noSpaces
+  private def s(v: String): Json                   = Json.fromString(v)
+  private def idOf(j: Json): String = j.hcursor.get[String]("id").fold(e => throw e, identity)
+
+  private def createPool(pool: String, nodes: Int, split: Boolean): Unit =
+    stack.post(
+      "/api/pool/create",
+      s"""{"tenant":"$Acme","tenantDb":"$lake","pool":"$pool","size":$nodes,
+         |"roleDistribution":{"writeonly":0,"readonly":0,"dual":$nodes},
+         |"split":$split}""".stripMargin
+    )
+
+  private def grant(role: String, table: String): Unit =
+    stack.post(
+      "/api/role/permission/grant",
+      obj(
+        "roleId"  -> s(role),
+        "catalog" -> s(lake),
+        "schema"  -> s("main"),
+        "table"   -> s(table),
+        "verb"    -> s("RO")
+      )
+    )
+
+  private def user(name: String, pw: String, role: String): Unit =
+    stack.post(
+      "/api/user/create",
+      obj(
+        "tenant"   -> s(Acme),
+        "username" -> s(name),
+        "password" -> s(pw),
+        "roles"    -> Json.arr(s(role)),
+        "groups"   -> Json.arr(s("qod_all_pools"))
+      )
+    )
+
+  /** The tenant, the database, the pools `split` (3 nodes, split on) and `one` (1 node, split off);
+    * alice reads every table; carol reads `facts` under a row policy (no `g = 3`), `dim` under a
+    * mask on `name`, and `moved`.
+    */
+  private def provisionWorld(): Unit =
+    stack.post(
+      "/api/tenant/create",
+      obj("id" -> s(Acme), "displayName" -> s(Acme), "metastore" -> Json.obj())
+    )
+    lake = stack
+      .post(
+        "/api/database/create",
+        obj(
+          "tenant"   -> s(Acme),
+          "name"     -> s("lake"),
+          "kind"     -> s("ducklake"),
+          "dataPath" -> s(s"${work.resolve("lake")}/")
+        )
+      )
+      .hcursor
+      .get[String]("name")
+      .fold(e => throw e, identity)
+    stack.catalogDatabases += lake
+    createPool("split", nodes = 3, split = true)
+    createPool("one", nodes = 1, split = false)
+    readerRole = idOf(
+      stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_reader")))
+    )
+    List("facts", "dim", "tiny", "inl", "events", "nulls").foreach(grant(readerRole, _))
+    val carolRole = idOf(
+      stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_carol")))
+    )
+    List("facts", "dim", "moved").foreach(grant(carolRole, _))
+    stack.post(
+      "/api/role/row-policy/create",
+      obj(
+        "roleId"       -> s(carolRole),
+        "name"         -> s("facts_no_g3"),
+        "catalogName"  -> s(lake),
+        "schemaName"   -> s("main"),
+        "tableName"    -> s("facts"),
+        "predicateSql" -> s("g <> 3")
+      )
+    )
+    stack.post(
+      "/api/role/column-policy/create",
+      obj(
+        "roleId"       -> s(carolRole),
+        "catalogName"  -> s(lake),
+        "schemaName"   -> s("main"),
+        "tableName"    -> s("dim"),
+        "columnName"   -> s("name"),
+        "action"       -> s("mask"),
+        "transformSql" -> s("'***'")
+      )
+    )
+    user("alice", AlicePw, "split_reader")
+    user("carol", CarolPw, "split_carol")
+
+  /** `sql` as the seeded superuser on `pool` (FlightSQL). */
+  private def admin(pool: String, sql: String): List[String] =
+    stack
+      .flight(sql, "admin", "admin", Acme, pool, superuser = true)
+      .fold(err => throw new IllegalStateException(s"admin on $pool: $sql -> $err"), identity)
+
+  private def as(user: String, password: String)(pool: String, sql: String): List[String] =
+    stack
+      .flight(sql, user, password, Acme, pool)
+      .fold(err => fail(s"$user on $pool: $sql -> $err"), identity)
+
+  private def alice(pool: String, sql: String): List[String] = as("alice", AlicePw)(pool, sql)
+  private def carol(pool: String, sql: String): List[String] = as("carol", CarolPw)(pool, sql)
+
+  /** Until the pool's nodes serve (they are still starting right after the create). */
+  private def awaitPool(pool: String): Unit =
+    stack.await(s"pool $pool serving", 120.seconds) {
+      stack.flight("SELECT 1", "admin", "admin", Acme, pool, superuser = true).toOption
+    }
+
+  /** The tables, each big one sorted on its cut column and loaded as several files with disjoint
+    * ranges of it: `facts` (six files of 5,000 rows, one inlined row, delete files), `events` (a
+    * TIMESTAMPTZ cut, four files), `nulls` (a nullable cut, two files), `moved` (renamed after its
+    * load); the small `dim` (16 rows, no id 7) and `tiny` (20 rows); `inl` (three inlined rows).
+    */
+  private def provisionData(): Unit =
+    List("split", "one").foreach(awaitPool)
+    val c = s""""$lake"."main""""
+    admin("one", s"""CALL "$lake".set_option('data_inlining_row_limit', 10)""")
+    admin(
+      "one",
+      s"CREATE TABLE $c.facts (k BIGINT, g INTEGER, dim_id INTEGER, v DOUBLE, " +
+        "d DECIMAL(12,2), day DATE, label VARCHAR, n INTEGER, ts TIMESTAMPTZ)"
+    )
+    admin("one", s"ALTER TABLE $c.facts SET SORTED BY (k)")
+    (0 until 6).foreach(i =>
+      admin("one", s"INSERT INTO $c.facts ${factsRows(i * 5000L, (i + 1) * 5000L)}")
+    )
+    // One row under the inlining limit: inlined in the catalog, read by every fragment's cut.
+    admin("one", s"INSERT INTO $c.facts ${factsRows(30000L, 30001L)}")
+    admin("one", s"DELETE FROM $c.facts WHERE k % 97 = 0")
+    admin("one", s"CREATE TABLE $c.events (ts TIMESTAMPTZ, amount DECIMAL(12,2), cat VARCHAR)")
+    admin("one", s"ALTER TABLE $c.events SET SORTED BY (ts)")
+    (0 until 4).foreach { i =>
+      admin(
+        "one",
+        s"INSERT INTO $c.events SELECT TIMESTAMPTZ '2026-02-01 00:00:00+00' + " +
+          s"to_hours(${i * 2000} + j), (j % 100)::DECIMAL(12,2), 'c' || (j % 4) FROM range(0, 2000) t(j)"
+      )
+    }
+    admin("one", s"CREATE TABLE $c.nulls (c BIGINT, v BIGINT)")
+    admin("one", s"ALTER TABLE $c.nulls SET SORTED BY (c)")
+    List(0L, 3000L).foreach { from =>
+      admin(
+        "one",
+        s"INSERT INTO $c.nulls SELECT CASE WHEN i % 10 = 0 THEN NULL ELSE i END, (i * 7) % 100 " +
+          s"FROM range($from, ${from + 3000}) t(i)"
+      )
+    }
+    admin("one", s"CREATE TABLE $c.moved_first (k BIGINT, g INTEGER)")
+    admin("one", s"ALTER TABLE $c.moved_first SET SORTED BY (k)")
+    List(0L, 4000L).foreach { from =>
+      admin(
+        "one",
+        s"INSERT INTO $c.moved_first SELECT i, (i % 5)::INTEGER FROM range($from, ${from + 4000}) t(i)"
+      )
+    }
+    admin("one", s"ALTER TABLE $c.moved_first RENAME TO moved")
+    admin(
+      "one",
+      s"CREATE TABLE $c.dim AS SELECT i::INTEGER AS id, 'n' || i AS name, " +
+        "CASE WHEN i % 2 = 0 THEN 'eu' ELSE 'us' END AS region FROM range(0, 17) t(i) WHERE i <> 7"
+    )
+    admin("one", s"CREATE TABLE $c.tiny AS SELECT i::INTEGER AS x FROM range(0, 20) t(i)")
+    admin("one", s"CREATE TABLE $c.inl (x INTEGER)")
+    admin("one", s"INSERT INTO $c.inl VALUES (1), (2), (3)")
+    val sumAbs = admin("one", s"SELECT sum(abs(v)) FROM $c.facts").head.toDouble
+    tolerance = 1e-9 * math.max(1.0, sumAbs)
+
+  // ---------- history and comparison ----------
+
+  /** The pool's statement history rows of exactly `sql`, newest first. */
+  private def history(pool: String, sql: String): List[Json] =
+    val q = URLEncoder.encode(sql, StandardCharsets.UTF_8)
+    stack
+      .get(s"/api/history/statements?tenant=$Acme&pool=$pool&q=$q&limit=50")
+      .hcursor
+      .downField("statements")
+      .as[List[Json]]
+      .getOrElse(Nil)
+      .filter(_.hcursor.get[String]("sql").contains(sql))
+
+  /** The row `sql` added on `pool` past the `before` rows it had: history is written after the
+    * answer, and the journal flushes every 500 ms.
+    */
+  private def awaitNewRow(pool: String, sql: String, before: Int): Json =
+    stack.await(s"the history row of $sql on $pool", 30.seconds) {
+      val rows = history(pool, sql)
+      Option.when(rows.size > before)(rows.head)
+    }
+
+  /** `act`, and the history row it added for `sql` on `pool`. */
+  private def recorded[A](pool: String, sql: String)(act: => A): (A, Json) =
+    val before = history(pool, sql).size
+    val out    = act
+    (out, awaitNewRow(pool, sql, before))
+
+  private def runMode(row: Json): String        = row.hcursor.get[String]("runMode").getOrElse("")
+  private def reason(row: Json): Option[String] =
+    row.hcursor.get[Option[String]]("splitReason").toOption.flatten
+  private def fragments(row: Json): Option[Int] =
+    row.hcursor.get[Option[Int]]("fragments").toOption.flatten
+  private def taskNodes(row: Json): List[String] =
+    row.hcursor
+      .downField("tasks")
+      .as[List[Json]]
+      .getOrElse(Nil)
+      .flatMap(_.hcursor.get[String]("node").toOption)
+
+  /** `split` equals `one`: cell by cell, a DOUBLE within [[tolerance]], rows in order or as
+    * multisets (sorted as text: every unordered case's first cell is an exact group key).
+    */
+  private def same(split: List[String], one: List[String], ordered: Boolean): Unit =
+    val (a, b) = if ordered then (split, one) else (split.sorted, one.sorted)
+    a.size shouldBe b.size
+    a.zip(b).foreach { (x, y) =>
+      val xs = x.split(",", -1)
+      val ys = y.split(",", -1)
+      withClue(s"$x vs $y: ") {
+        xs.length shouldBe ys.length
+        xs.zip(ys).foreach { (p, q) =>
+          if p != q then
+            (p.toDoubleOption, q.toDoubleOption) match
+              case (Some(u), Some(w)) => math.abs(u - w) should be <= tolerance
+              case _                  => p shouldBe q
+        }
+      }
+    }
+
+  /** The nodes a split of the corpus's first case ran on: the pool's three. */
+  private def splitNodes(): List[String] =
+    val sql      = Corpus.head.sql
+    val (_, row) = recorded("split", sql)(alice("split", sql))
+    taskNodes(row).distinct
+
+  // ---------- the corpus ----------
+
+  "a split-on pool" should "answer every case of the corpus as one node does, split across its nodes" in
+    Corpus.foreach { c =>
+      withClue(s"${c.name}: ") {
+        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
+        same(answer, alice("one", c.sql), c.ordered)
+        runMode(row) shouldBe "split_scan"
+        reason(row) shouldBe None
+        val n = fragments(row).getOrElse(fail("no fragments"))
+        n should be >= 2
+        taskNodes(row) should have size (n + 1).toLong
+        taskNodes(row).distinct.size should be >= 2
+      }
+    }
+
+  it should "run on one node what reads no big table, with the planner's reason" in {
+    val sql           = "SELECT count(*), sum(x) FROM tiny"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    answer shouldBe alice("one", sql)
+    runMode(row) shouldBe "one_node"
+    reason(row) shouldBe Some("no_big_table")
+  }
+
+  it should "run on one node what reads only inlined rows" in {
+    val sql           = "SELECT count(*), sum(x) FROM inl"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    answer.map(_.split(",")(0)) shouldBe List("3")
+    answer shouldBe alice("one", sql)
+    runMode(row) shouldBe "one_node"
+    reason(row) should not be empty
+  }
+
+  // ---------- policies ----------
+
+  it should "split a row-policy holder's statement under the policy" in {
+    val sql           = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
+    val (answer, row) = recorded("split", sql)(carol("split", sql))
+    answer shouldBe carol("one", sql)
+    answer.map(_.split(",")(0)) shouldBe List("0", "1", "2", "4")
+    runMode(row) shouldBe "split_scan"
+  }
+
+  it should "split a join with a masked small table under the mask" in {
+    val sql =
+      "SELECT d.name, count(*), sum(f.d) FROM facts f JOIN dim d ON f.dim_id = d.id GROUP BY d.name"
+    val (answer, row) = recorded("split", sql)(carol("split", sql))
+    answer shouldBe carol("one", sql)
+    answer.map(_.split(",")(0)) shouldBe List("***")
+    runMode(row) shouldBe "split_scan"
+  }
+
+  it should "run a full outer join with a small table on one node, as no fragment can extend the small side" in {
+    val sql =
+      "SELECT d.region, count(*) FROM facts f FULL OUTER JOIN dim d ON f.dim_id = d.id GROUP BY d.region"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    same(answer, alice("one", sql), ordered = false)
+    runMode(row) shouldBe "one_node"
+  }
+
+  it should "run duplicate output names on one node, answered under the names the client wrote" in {
+    // The writer refuses them: the run combine's SELECT * over the CTE's aliases (k, k) would name
+    // its columns k, k_1, which the writer's name compare refuses (plan_refused). No ORDER BY: the
+    // analysis refuses an ORDER BY with no LIMIT over rows first (distributed_sort), and with a
+    // LIMIT plan D's concatenate cannot place an ORDER BY on a column output twice, so neither
+    // would reach the name compare. Pinned, so a change that splits such a statement has to
+    // answer k, k.
+    val sql           = "SELECT k, k FROM facts WHERE k % 1000 = 3"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    same(answer, alice("one", sql), ordered = false)
+    runMode(row) shouldBe "one_node"
+    reason(row) shouldBe Some("plan_refused")
+    // The stream carries the names the client wrote. FlightInfo announces what the edge's schema
+    // probe binds (`SELECT * FROM (...) AS _qod_probe LIMIT 0`, which DuckDB names k, k_1), on
+    // one node as on a split-on pool, so the two pools announce alike.
+    val names = stack.flightNames(sql, "alice", AlicePw, Acme, "split")
+    names shouldBe stack.flightNames(sql, "alice", AlicePw, Acme, "one")
+    names.map(_._2) shouldBe Right(List("k", "k"))
+  }
+
+  it should "never regroup a collated key without its collation" in {
+    // A third of the rows upper-cased: under nocase 500 groups, without it more. DuckDB groups a
+    // collated key by its collated value and binds a first() of it (`__collated_group`), which no
+    // combine re-aggregates, over a group key that is no column of the cut table: the planner
+    // sends it to one node (shuffle_unavailable) before any writer sees it.
+    val sql =
+      "SELECT count(*) AS c, min(lower(label)) AS key FROM facts " +
+        "GROUP BY (CASE WHEN k % 3 = 0 THEN upper(label) ELSE label END) COLLATE nocase"
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    same(answer, alice("one", sql), ordered = false)
+    answer should have size 500
+    runMode(row) shouldBe "one_node"
+    reason(row) shouldBe Some("shuffle_unavailable")
+  }
+
+  it should "run on one node a policy holder's statement whose fragments would time-travel a renamed table" in {
+    val sql           = "SELECT g, count(*) FROM moved GROUP BY g ORDER BY g"
+    val (answer, row) = recorded("split", sql)(carol("split", sql))
+    answer shouldBe carol("one", sql)
+    answer should have size 5
+    runMode(row) shouldBe "one_node"
+    reason(row) shouldBe Some("time_travel_refused")
+  }
+
+  // ---------- what a user is shown ----------
+
+  it should "keep run details off a user's own statements and history" in {
+    val sql = Corpus.head.sql
+    alice("split", sql)
+    val session      = stack.login(Some(Acme), "alice", AlicePw)
+    val (code, body) = stack.getStatus("/api/profile/statements", session)
+    code shouldBe 200
+    body should include(sql)
+    List("runMode", "fragments", "tasks", "splitReason", "bytesRead", "computeMs").foreach { key =>
+      body should not include s"\"$key\""
+    }
+    stack.getStatus("/api/history/statements", session)._1 shouldBe 403
+    // A user's own usage is wall time: the run's compute time is the admin usage's (decision 25).
+    val (usageCode, usage) = stack.getStatus("/api/profile/usage?days=7", session)
+    usageCode shouldBe 200
+    usage should not include "\"computeMs\""
+  }
+
+object SplitExecutionE2ESpec:
+
+  /** `quack-on-demand` keys forcing the split: no size or time threshold, small tables under 4 KiB,
+    * a fragment per byte (so one per node and per file), a 200-row partial cap, no cool-down, a
+    * planning bound no laptop misses; the health probe every 30 s, so a frozen node stays routable.
+    */
+  val SplitHocon: String =
+    """split {
+      |  minBytes = 0
+      |  minSeconds = 0
+      |  smallTableBytes = 4096
+      |  bytesPerFragment = 1
+      |  maxPartialRows = 200
+      |  cooldownMin = 0
+      |  planTimeoutMs = 10000
+      |}
+      |healthCheckIntervalSec = 30""".stripMargin
+
+  /** The rows of `facts` for `k` in [from, to). */
+  def factsRows(from: Long, to: Long): String =
+    "SELECT k, (k % 5)::INTEGER, (k % 8)::INTEGER, (k % 1000) * 0.5 - 100.25, " +
+      "((k % 997) * 1.25)::DECIMAL(12,2), DATE '2026-01-01' + (k % 30)::INTEGER, 'l' || (k % 500), " +
+      "CASE WHEN k % 11 = 0 THEN NULL ELSE (k % 13)::INTEGER END, " +
+      s"TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_seconds(k) FROM range($from, $to) t(k)"
+
+  final case class Case(name: String, sql: String, ordered: Boolean)
+
+  /** The split-scan correctness corpus: every aggregate plan D's combine re-aggregates (count,
+    * count(*), sum, min, max, avg, bool_and, bool_or; a distinct count is the shuffle's, plan B
+    * answers `shuffle_unavailable`), with and without GROUP BY, HAVING, ORDER BY, LIMIT and
+    * expressions over aggregates, groups on the cut column (concatenated), rows concatenated (in
+    * order only under a LIMIT: an ORDER BY over rows with none is plan B's `distributed_sort`),
+    * each small-table join shape plan B admits (inner, left with the big table on the left, right
+    * with it on the right, which the binder makes a left join, a semi-join), NULLs in a column and
+    * in the cut, a TIMESTAMPTZ cut, DECIMAL and DATE groups. `facts` holds an inlined row and
+    * delete files.
+    */
+  val Corpus: List[Case] = List(
+    Case("a count", "SELECT count(*) FROM facts", ordered = true),
+    Case(
+      "every aggregate",
+      "SELECT sum(v), min(d), max(day), avg(v), count(n), bool_and(v > -200), bool_or(n IS NULL) " +
+        "FROM facts",
+      ordered = true
+    ),
+    Case(
+      "a group by an expression",
+      "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7",
+      ordered = false
+    ),
+    Case(
+      "HAVING and ORDER BY",
+      "SELECT g, sum(d) AS s FROM facts GROUP BY g HAVING sum(d) > 1000 ORDER BY g",
+      ordered = true
+    ),
+    Case(
+      "expressions over aggregates with a LIMIT",
+      "SELECT g, sum(v) / count(*) AS r, max(label) FROM facts GROUP BY g ORDER BY r DESC, g LIMIT 3",
+      ordered = true
+    ),
+    Case(
+      "NULLs in a column",
+      "SELECT count(n), count(*), sum(n), min(n) FROM facts",
+      ordered = true
+    ),
+    // A LIMIT past the 29 rows: the whole answer, in order, combined under the ORDER BY.
+    Case(
+      "rows in order",
+      "SELECT k, v FROM facts WHERE k % 1000 = 3 ORDER BY k LIMIT 100",
+      ordered = true
+    ),
+    Case("rows with a LIMIT", "SELECT k FROM facts ORDER BY k DESC LIMIT 5", ordered = true),
+    Case(
+      "a join with a small table",
+      "SELECT d.name, count(*), sum(f.d) FROM facts f JOIN dim d ON f.dim_id = d.id GROUP BY d.name",
+      ordered = false
+    ),
+    Case(
+      "a left join with a small table",
+      "SELECT d.region, count(*), sum(f.d) FROM facts f LEFT JOIN dim d ON f.dim_id = d.id " +
+        "GROUP BY d.region",
+      ordered = false
+    ),
+    Case(
+      "a right join with the small table on the left",
+      "SELECT d.region, count(*), sum(f.d) FROM dim d RIGHT JOIN facts f ON f.dim_id = d.id " +
+        "GROUP BY d.region",
+      ordered = false
+    ),
+    Case(
+      "a semi-join on a small table",
+      "SELECT count(*) FROM facts f WHERE f.dim_id IN (SELECT id FROM dim WHERE region = 'eu')",
+      ordered = true
+    ),
+    Case("a TIMESTAMPTZ cut", "SELECT min(ts), max(ts), count(*) FROM events", ordered = true),
+    Case(
+      "DECIMAL groups",
+      "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
+      ordered = false
+    ),
+    Case(
+      "a nullable cut",
+      "SELECT c IS NULL AS missing, count(*), sum(v) FROM nulls GROUP BY c IS NULL",
+      ordered = false
+    ),
+    Case(
+      "a nullable cut filtered",
+      "SELECT count(*), sum(v) FROM nulls WHERE c IS NULL OR c > 10",
+      ordered = true
+    ),
+    Case(
+      "DATE groups in order",
+      "SELECT day, count(*) FROM facts GROUP BY day ORDER BY day",
+      ordered = true
+    ),
+    Case(
+      "groups on the cut column",
+      "SELECT k, count(*), sum(v) FROM facts WHERE k % 500 = 7 GROUP BY k ORDER BY k",
+      ordered = true
+    ),
+    Case(
+      "averages by group in order",
+      "SELECT g, avg(d), count(n) FROM facts GROUP BY g ORDER BY g",
+      ordered = true
+    ),
+    Case("rows concatenated", "SELECT k, v FROM facts WHERE k % 1000 = 3", ordered = false)
+  )
