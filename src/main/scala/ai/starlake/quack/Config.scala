@@ -1292,7 +1292,8 @@ final case class SplitConfig(
     maxSmallTables: Int = 6,
     @field @ConfigField(
       envVar = "QOD_SPLIT_MAX_PARTIAL_ROWS",
-      description = "Groups a fragment may return before a re-aggregating combine is abandoned."
+      description =
+        "Rows a fragment may return before its run is abandoned for one node (not counted when the combine is disjoint on group keys)."
     )
     maxPartialRows: Long = 1000000L,
     @field @ConfigField(

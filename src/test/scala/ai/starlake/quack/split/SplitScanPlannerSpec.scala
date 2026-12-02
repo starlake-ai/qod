@@ -157,6 +157,7 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
         (Some("300"), None, false)
       )
     scan.fragmentBytes shouldBe Vector(1000L, 1000L, 1000L, 1000L)
+    scan.smallTableBytes shouldBe 0L
   }
 
   it should "concatenate when the cut column is a group key" in {
@@ -224,6 +225,7 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     val tables  = List(ref(0, "facts"), ref(1, "dims", keys = List("k")))
     val scan    = plan(analysis(tables), catalog).outcome.toOption.get
     scan.fragmentBytes shouldBe Vector(1100L, 1100L, 1100L, 1100L)
+    scan.smallTableBytes shouldBe 100L
     plan(analysis(tables), catalog, settings = Settings.copy(maxSmallTables = 0)).outcome shouldBe
       Left("too_many_small_tables")
   }

@@ -38,15 +38,16 @@ final case class MeasuredTable(
     bytes: Long
 )
 
-/** A split scan ready for the writer. `fragmentBytes` is what each fragment reads: the cut table's
-  * files its range opens, the cut table's inlined rows (every fragment reads and filters them), and
-  * every other table whole.
+/** A split scan: the writer's spec, the table it cuts, the cut, the bytes each fragment reads (the
+  * cut table's files its range opens, its inlined rows, and every other table whole), and the bytes
+  * of the small tables every fragment reads whole (spec: `qod_split_small_table_bytes`).
   */
 final case class ScanPlan(
     spec: WriterSpec,
     cutTable: TableFacts,
     cut: CutChoice,
-    fragmentBytes: Vector[Long]
+    fragmentBytes: Vector[Long],
+    smallTableBytes: Long = 0L
 )
 
 /** The planner's answer: the bytes the statement reads after its filters (0 when a table could not
@@ -210,7 +211,8 @@ object SplitScanPlanner:
                     spec,
                     table.facts,
                     cut,
-                    ranges.map(r => Cutting.bytesIn(cut.files, r) + table.inlinedBytes + others)
+                    ranges.map(r => Cutting.bytesIn(cut.files, r) + table.inlinedBytes + others),
+                    others
                   )
                 )
           }
