@@ -19,7 +19,8 @@ object PolicyScopeCollisionReport:
     val byId = roles.map(r => r.id -> r).toMap
     def line(roleId: String, ids: List[String], how: String): Option[String] =
       byId.get(roleId).map { r =>
-        s"WARN: tenant '${r.tenantId}' role '${r.name}': the column policies ${ids.mkString(", ")} " +
+        s"WARN: tenant '${r.tenantId}' role '${r.name}': the column policies " +
+          s"${ids.mkString(", ")} " +
           s"name one column as DuckDB binds names (ASCII letters folded), so all of them apply, " +
           s"$how. Drop all but one (POST /api/role/column-policy/delete by id), or replace them " +
           "with one CREATE OR REPLACE, which keeps one."

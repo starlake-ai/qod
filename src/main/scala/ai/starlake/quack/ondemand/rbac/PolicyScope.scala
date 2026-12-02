@@ -3,8 +3,9 @@ package ai.starlake.quack.ondemand.rbac
 import ai.starlake.quack.ondemand.state.{RoleColumnPolicy, RolePermission, RoleRowPolicy}
 import ai.starlake.sql.IdentifierFold
 
-/** When two policies of one role cover the same objects. The node matches a policy's catalog,
-  * schema, table (and column) names as DuckDB binds names, folding ASCII letters and nothing else
+/** When two column policies of one role cover the same objects. A row policy's key is its table
+  * plus its name, whatever the role (`rowPolicyKey`). The node matches a policy's catalog, schema,
+  * table (and column) names as DuckDB binds names, folding ASCII letters and nothing else
   * (`IdentifierFold`), and applies every policy that matches: row policies combined with OR, column
   * policies with a deny winning and two masks refused. So `Sales.Orders` and `sales.orders` are one
   * scope, and a role holding a policy on each has both applied; `"Clés"` and `"clÉs"` stay two. A
@@ -12,7 +13,7 @@ import ai.starlake.sql.IdentifierFold
   */
 object PolicyScope:
 
-  /** The scope key of a row policy: its three names folded. */
+  /** The table key, for grants and row-policy matching by table: its three names folded. */
   def rowKey(catalog: String, schema: String, table: String): List[String] =
     List(catalog, schema, table).map(IdentifierFold.fold)
 

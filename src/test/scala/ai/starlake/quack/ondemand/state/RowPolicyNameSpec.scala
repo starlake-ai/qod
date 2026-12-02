@@ -22,3 +22,18 @@ class RowPolicyNameSpec extends AnyFlatSpec with Matchers:
       Set("analyst_all", "analyst_all_2")
     ) shouldBe "analyst_all_3"
   }
+
+  it should "bound the role part so every generated name passes validate" in {
+    val long = RowPolicyName.generated("x" * 300, RowPolicyCommand.Select, _ => false)
+    long shouldBe "x" * 50 + "_select"
+    RowPolicyName.validate(long) shouldBe Right(long)
+    RowPolicyName.generated("A\u0007b", RowPolicyCommand.All, _ => false) shouldBe "a_b_all"
+    val astral = "\uD835\uDC00" * 80
+    val n      = RowPolicyName.generated(astral, RowPolicyCommand.All, _ => false)
+    RowPolicyName.validate(n) shouldBe Right(n)
+    n.codePointCount(0, n.indexOf("_all")) shouldBe 50
+  }
+
+  "validate" should "accept a name of exactly 128 characters" in {
+    RowPolicyName.validate("x" * 128) shouldBe Right("x" * 128)
+  }
