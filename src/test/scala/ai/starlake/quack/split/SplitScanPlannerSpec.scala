@@ -15,13 +15,17 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
       sort: List[String] = Nil
   )
 
+  /** The tables by (schema, table); `measured` lists the tables whose columns were read. */
   private final class Fake(tables: Map[(String, String), Table]) extends SplitCatalogReads:
+    var measured: List[Long]                                   = Nil
     private def byId(id: Long)                                 = tables.values.find(_.id == id).get
     def tableId(schema: String, table: String, snapshot: Long) =
       tables.get((schema, table)).map(_.id)
     def tableStats(tableId: Long)              = Some(TableStats(byId(tableId).rows, 0))
-    def columns(tableId: Long, snapshot: Long) = byId(tableId).columns
-    def files(tableId: Long, snapshot: Long)   = byId(tableId).files
+    def columns(tableId: Long, snapshot: Long) =
+      measured = measured :+ tableId
+      byId(tableId).columns
+    def files(tableId: Long, snapshot: Long) = byId(tableId).files
     def columnStats(tableId: Long, columnIds: List[Long], files: List[DataFileInfo]) =
       columnIds
         .map(c =>
@@ -187,6 +191,7 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     val inlined = new Fake(Map(("main", "facts") -> facts(1, 4, rows = 500)))
     val out     = plan(analysis(List(ref(0, "facts"))), inlined)
     out.bytesRead shouldBe 5000L
+    out.tables.map(t => (t.bytes, t.inlinedBytes)) shouldBe List((5000L, 1000L))
     out.outcome.map(_.fragmentBytes) shouldBe Right(Vector(2000L, 2000L, 2000L, 2000L))
   }
 
@@ -242,6 +247,17 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     plan(refused, Four) shouldBe SplitPlanning(0L, Nil, Left("table_in_view"))
   }
 
+  it should "stop measuring at the first table it cannot find" in {
+    val first = new Fake(Map(("main", "facts") -> facts(1, 4)))
+    plan(analysis(List(ref(0, "nope"), ref(1, "facts"))), first) shouldBe
+      SplitPlanning(0L, Nil, Left("unknown_size"))
+    first.measured shouldBe Nil
+    val last = new Fake(Map(("main", "facts") -> facts(1, 4)))
+    plan(analysis(List(ref(0, "facts"), ref(1, "nope"), ref(2, "facts"))), last).outcome shouldBe
+      Left("unknown_size")
+    last.measured shouldBe List(1L)
+  }
+
   it should "split an aggregate that does not decompose only on a group key" in {
     plan(analysis(List(ref(0, "facts")), countDistinct = true), Four).outcome shouldBe
       Left("shuffle_unavailable")
@@ -275,6 +291,13 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     val unpartitioned =
       analysis(List(ref(0, "facts")), aggregate = "none", windowPartitions = List(Nil))
     plan(unpartitioned, Four).outcome shouldBe Left("shuffle_unavailable")
+    // A value this manager does not know reads as windows, never as none.
+    for aggregate <- List("none", "decomposable") do
+      withClue(aggregate) {
+        val unknown =
+          analysis(List(ref(0, "facts")), aggregate = aggregate).copy(windows = "framed")
+        plan(unknown, Four).outcome shouldBe Left("shuffle_unavailable")
+      }
   }
 
   private val WithDims =

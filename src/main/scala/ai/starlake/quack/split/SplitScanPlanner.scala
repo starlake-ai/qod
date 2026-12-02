@@ -11,14 +11,16 @@ final case class PlannerSettings(
     maxOverlap: Double = 1.5
 )
 
-/** A table reference of the statement measured at the snapshot: the files its filters leave and the
-  * bytes the query reads of it.
+/** A table reference of the statement measured at the snapshot: the files its filters leave, the
+  * bytes of its rows inlined in the catalog (every fragment of a cut reads them all) and the bytes
+  * the query reads of it, the files left and the inlined rows.
   */
 final case class MeasuredTable(
     facts: TableFacts,
     tableId: Long,
     columns: List[CatalogColumn],
     kept: List[DataFileInfo],
+    inlinedBytes: Long,
     bytes: Long
 )
 
@@ -82,10 +84,18 @@ object SplitScanPlanner:
     else if analysis.tables.exists(t => !IdentifierFold.same(t.catalog, catalogAlias)) then
       Left("unknown_size")
     else
-      val measured = analysis.tables.map(t =>
-        catalog.tableId(t.schema, t.table, snapshot).map(measureOne(t, _, catalog, snapshot))
-      )
-      if measured.exists(_.isEmpty) then Left("unknown_size") else Right(measured.flatten)
+      // Either's flatMap stops at the first table not found: nothing after it is read.
+      analysis.tables
+        .foldLeft(Right(Nil): Either[String, List[MeasuredTable]]) { (measured, t) =>
+          measured.flatMap { done =>
+            catalog
+              .tableId(t.schema, t.table, snapshot)
+              .map(measureOne(t, _, catalog, snapshot))
+              .toRight("unknown_size")
+              .map(_ :: done)
+          }
+        }
+        .map(_.reverse)
 
   private def measureOne(
       facts: TableFacts,
@@ -108,9 +118,9 @@ object SplitScanPlanner:
       val spans = FileSpan.of(files, stats.getOrElse(column.id, Nil), splitType)
       (spans.map(s => s.fileId -> s).toMap, key)
     }
-    val kept  = Pruning.prune(files, filters)
-    val bytes = Pruning.bytesRead(files, kept, catalog.tableStats(tableId), columns.size)
-    MeasuredTable(facts, tableId, columns, kept, bytes)
+    val kept    = Pruning.prune(files, filters)
+    val inlined = Pruning.inlinedBytes(files, catalog.tableStats(tableId), columns.size)
+    MeasuredTable(facts, tableId, columns, kept, inlined, kept.map(_.sizeBytes).sum + inlined)
 
   private def scan(
       sql: String,
@@ -161,8 +171,7 @@ object SplitScanPlanner:
                 val combine =
                   if needed.isDefined || analysis.aggregate == "none" || groupKey then "concatenate"
                   else "reaggregate"
-                val others  = tables.filterNot(_ eq table).map(_.bytes).sum
-                val inlined = table.bytes - table.kept.map(_.sizeBytes).sum
+                val others = tables.filterNot(_ eq table).map(_.bytes).sum
                 // The writer refuses a spec whose fragments differ from its cuts' ranges, so the
                 // count is the cut's (bounds + 1), never N: a column whose values run out, or that
                 // cuts well only into fewer (ColumnChoice tries N - 1 down to 2), cuts into fewer.
@@ -187,14 +196,16 @@ object SplitScanPlanner:
                     spec,
                     table.facts,
                     cut,
-                    ranges.map(r => Cutting.bytesIn(cut.files, r) + inlined + others)
+                    ranges.map(r => Cutting.bytesIn(cut.files, r) + table.inlinedBytes + others)
                   )
                 )
           }
 
   /** What the combine needs of the cut column: Right(None) any column (plain rows or a
     * re-aggregate), Right(Some(columns)) one of these (groups or window partitions that must stay
-    * disjoint), Left(reason) when no split scan can combine the statement.
+    * disjoint), Left(reason) when no split scan can combine the statement. Any `windows` but "none"
+    * reads as windows, so a value this manager does not know refuses unless every PARTITION BY
+    * holds the cut column, as an unknown aggregate cuts only on a group key.
     */
   private def combineNeeds(
       analysis: SplitAnalysis,
@@ -202,7 +213,7 @@ object SplitScanPlanner:
   ): Either[String, Option[List[String]]] =
     val groups = analysis.groups.filter(_.ref == ref).map(_.column)
     if analysis.countDistinct then Left("shuffle_unavailable")
-    else if analysis.windows == "partitioned" then
+    else if analysis.windows != "none" then
       val lists  = analysis.windowPartitions.map(_.filter(_.ref == ref).map(_.column))
       val common =
         lists

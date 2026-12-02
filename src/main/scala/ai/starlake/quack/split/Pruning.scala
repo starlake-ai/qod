@@ -50,23 +50,16 @@ object Pruning:
     */
   val InlinedValueBytes: Long = 8L
 
-  /** The bytes a query reads of a table: the files its filters leave, plus the rows inlined in the
-    * catalog (the table's count less its files' rows) at the files' average bytes per row, or at
-    * [[InlinedValueBytes]] per value of its `columnCount` columns when it has no file rows. An
-    * estimate and an upper bound: inlined rows are never pruned. `stats` is current, not at the
-    * snapshot: at a snapshot before a `rewrite_data_files` that dropped deleted rows, the table's
-    * count can fall below its files' rows there, and the inlined rows then clamp to 0.
+  /** The bytes of a table's rows inlined in the catalog (the table's count less its files' rows),
+    * which a query reads besides the files its filters leave: at the files' average bytes per row,
+    * or at [[InlinedValueBytes]] per value of its `columnCount` columns when it has no file rows.
+    * An estimate, never pruned. `stats` is current, not at the snapshot: at a snapshot before a
+    * `rewrite_data_files` that dropped deleted rows, the table's count can fall below its files'
+    * rows there, and the inlined rows then clamp to 0.
     */
-  def bytesRead(
-      all: List[DataFileInfo],
-      kept: List[DataFileInfo],
-      stats: Option[TableStats],
-      columnCount: Int
-  ): Long =
-    val fileRows     = all.map(_.recordCount).sum
-    val fileBytes    = all.map(_.sizeBytes).sum
-    val inlined      = stats.map(_.recordCount - fileRows).filter(_ > 0).getOrElse(0L)
-    val inlinedBytes =
-      if fileRows > 0 then (BigDecimal(inlined) * fileBytes / fileRows).toLong
-      else inlined * columnCount * InlinedValueBytes
-    kept.map(_.sizeBytes).sum + inlinedBytes
+  def inlinedBytes(all: List[DataFileInfo], stats: Option[TableStats], columnCount: Int): Long =
+    val fileRows  = all.map(_.recordCount).sum
+    val fileBytes = all.map(_.sizeBytes).sum
+    val inlined   = stats.map(_.recordCount - fileRows).filter(_ > 0).getOrElse(0L)
+    if fileRows > 0 then (BigDecimal(inlined) * fileBytes / fileRows).toLong
+    else inlined * columnCount * InlinedValueBytes
