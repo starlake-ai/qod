@@ -47,6 +47,11 @@ struct AstWalk {
 	bool positional_or_asof = false;
 	//! Any other node or reference kind the walk does not know (PIVOT, SHOW, ...).
 	bool unknown = false;
+	//! A CTE the main query never reads, even through other CTEs: DuckDB does not bind it, so its
+	//! references have no scan in the plan.
+	bool unused_cte = false;
+	//! An ORDER BY, LIMIT or DISTINCT on a query nested in the statement (a CTE body, a subquery).
+	bool nested_modifiers = false;
 };
 
 //! Parses `sql` with DuckDB's parser on `context` and walks it. Throws what the parser throws.

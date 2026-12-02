@@ -11,6 +11,7 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
+#include <map>
 #include <set>
 
 namespace qod {
@@ -34,19 +35,23 @@ public:
 	explicit Walker(AstWalk &out) : out_(out) {
 	}
 
-	void Node(QueryNode &node) {
+	//! `nested`: any node but the statement's own (a CTE body, a subquery).
+	void Node(QueryNode &node, bool nested) {
 		// A CTE is visible to the CTEs defined after it and to the node's body (a recursive one also to
 		// itself, which the walk refuses anyway), the way DuckDB binds them in order.
 		scopes_.emplace_back();
 		for (auto &entry : node.cte_map.map) {
 			auto name = FoldIdentifier(entry.first.GetIdentifierName());
+			auto id = next_cte_++;
 			if (entry.second && entry.second->query_node) {
 				if (entry.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
-					scopes_.back().insert(name);
+					scopes_.back()[name] = id;
 				}
-				Node(*entry.second->query_node);
+				owners_.push_back(id);
+				Node(*entry.second->query_node, true);
+				owners_.pop_back();
 			}
-			scopes_.back().insert(name);
+			scopes_.back()[name] = id;
 		}
 		switch (node.type) {
 		case QueryNodeType::SELECT_NODE: {
@@ -74,17 +79,17 @@ public:
 		case QueryNodeType::SET_OPERATION_NODE:
 			out_.set_operation = true;
 			for (auto &child : node.Cast<SetOperationNode>().children) {
-				Node(*child);
+				Node(*child, true);
 			}
 			break;
 		case QueryNodeType::RECURSIVE_CTE_NODE: {
 			out_.recursive_cte = true;
 			auto &recursive = node.Cast<RecursiveCTENode>();
 			if (recursive.left) {
-				Node(*recursive.left);
+				Node(*recursive.left, true);
 			}
 			if (recursive.right) {
-				Node(*recursive.right);
+				Node(*recursive.right, true);
 			}
 			break;
 		}
@@ -93,6 +98,8 @@ public:
 			break;
 		}
 		for (auto &modifier : node.modifiers) {
+			// Only the statement's own ORDER BY, LIMIT and DISTINCT are the combine's to apply.
+			out_.nested_modifiers = out_.nested_modifiers || nested;
 			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
 				for (auto &order : modifier->Cast<OrderModifier>().orders) {
 					Expr(*order.expression);
@@ -110,15 +117,40 @@ public:
 		scopes_.pop_back();
 	}
 
+	//! Whether every CTE the statement defines is read from its main query, directly or through other
+	//! CTEs it reads: DuckDB never binds one that is not, so its references have no scan.
+	bool EveryCteUsed() const {
+		std::set<int> used;
+		std::vector<int> pending = {-1};
+		while (!pending.empty()) {
+			auto owner = pending.back();
+			pending.pop_back();
+			auto reads = reads_.find(owner);
+			if (reads == reads_.end()) {
+				continue;
+			}
+			for (auto id : reads->second) {
+				if (used.insert(id).second) {
+					pending.push_back(id);
+				}
+			}
+		}
+		return static_cast<int>(used.size()) == next_cte_;
+	}
+
 private:
-	bool IsCte(const BaseTableRef &ref) const {
+	//! True when `ref` names a CTE in scope (the innermost first), noting that the current CTE body,
+	//! or the main query, reads it.
+	bool IsCte(const BaseTableRef &ref) {
 		auto &name = ref.GetQualifiedName();
 		if (!name.Catalog().empty() || !name.Schema().empty()) {
 			return false;
 		}
 		auto folded = FoldIdentifier(name.Name().GetIdentifierName());
-		for (auto &scope : scopes_) {
-			if (scope.count(folded)) {
+		for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+			auto found = scope->find(folded);
+			if (found != scope->end()) {
+				reads_[owners_.empty() ? -1 : owners_.back()].insert(found->second);
 				return true;
 			}
 		}
@@ -167,7 +199,7 @@ private:
 		case TableReferenceType::SUBQUERY: {
 			auto &subquery = ref.Cast<SubqueryRef>();
 			if (subquery.subquery && subquery.subquery->node) {
-				Node(*subquery.subquery->node);
+				Node(*subquery.subquery->node, true);
 			}
 			break;
 		}
@@ -187,14 +219,20 @@ private:
 		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			auto &subquery = expr.Cast<SubqueryExpression>();
 			if (subquery.Subquery() && subquery.Subquery()->node) {
-				Node(*subquery.SubqueryMutable()->node);
+				Node(*subquery.SubqueryMutable()->node, true);
 			}
 		}
 		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { Expr(child); });
 	}
 
 	AstWalk &out_;
-	std::vector<std::set<std::string>> scopes_;
+	//! Per query node, the CTEs it defines, by folded name, to their id.
+	std::vector<std::map<std::string, int>> scopes_;
+	//! The CTE bodies being walked, innermost last; none: the main query.
+	std::vector<int> owners_;
+	//! Which CTEs each CTE body (by id; -1 the main query) reads.
+	std::map<int, std::set<int>> reads_;
+	int next_cte_ = 0;
 };
 
 } // namespace
@@ -210,10 +248,11 @@ AstWalk WalkSelect(ClientContext &context, const std::string &sql) {
 		if (statement->type == StatementType::SELECT_STATEMENT) {
 			auto &select = statement->Cast<SelectStatement>();
 			if (select.node) {
-				walker.Node(*select.node);
+				walker.Node(*select.node, false);
 			}
 		}
 	}
+	walk.unused_cte = !walker.EveryCteUsed();
 	return walk;
 }
 

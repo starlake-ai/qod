@@ -416,10 +416,35 @@ int main() {
 	ExpectMember(u_facts, "filters", {R"({"column":"w","op":"in","type":"INTEGER","values":["1","2"]})"},
 	             "an IN list");
 	ExpectMember(u_facts, "keys", {R"("k")", R"("w")"}, "u's join, filter and group key");
-	auto self_sql = "SELECT * FROM t a JOIN t b ON a.k = b.k WHERE a.k > 5";
-	ExpectMember(TableFacts(alice, plain, self_sql, 0), "filters",
-	             {R"({"column":"k","op":">","type":"INTEGER","value":"5"})"}, "a self join's first reference");
-	ExpectMember(TableFacts(alice, plain, self_sql, 1), "filters", {}, "and its second");
+	// Facts go to a reference by its table, the one link between the text and the bound plan that holds
+	// whatever order the binder planned them in: a table named twice is refused.
+	ExpectRefusal(alice, "SELECT * FROM t a JOIN t b ON a.k = b.k WHERE a.k > 5", "table_repeated");
+	ExpectRefusal(alice, "SELECT * FROM t a RIGHT JOIN t b ON a.k = b.k WHERE b.d > DATE '2020-01-05'",
+	              "table_repeated");
+	ExpectRefusal(alice,
+	              "SELECT a.k, EXISTS (SELECT 1 FROM t b WHERE b.k = a.k AND b.d > DATE '2020-01-05') AS e FROM t a "
+	              "GROUP BY a.k HAVING a.k IN (SELECT c.k FROM t c WHERE c.d < DATE '2020-01-03')",
+	              "table_repeated");
+	// DuckDB never binds a CTE the main query does not read, even through other CTEs: refused from the
+	// parse tree, before any of its names is looked up.
+	ExpectRefusal(alice,
+	              "WITH x AS (SELECT * FROM t WHERE d > DATE '2020-03-01') SELECT k, count(*) FROM t "
+	              "WHERE d < DATE '2020-01-05' GROUP BY k",
+	              "unsupported_shape");
+	ExpectRefusal(alice, "WITH x AS (SELECT * FROM u) SELECT count(*) FROM t", "unsupported_shape");
+	ExpectRefusal(alice, "WITH x AS (SELECT * FROM no_such_table) SELECT count(*) FROM t", "unsupported_shape");
+	ExpectRefusal(alice, "WITH a AS (SELECT * FROM u), b AS (SELECT * FROM a) SELECT count(*) FROM t",
+	              "unsupported_shape");
+	ExpectRefusal(alice, "WITH a AS (SELECT * FROM u), b AS (SELECT * FROM a) SELECT count(*) FROM b", "");
+	// Only the statement's own ORDER BY and LIMIT are the combine's: a nested one is refused.
+	ExpectRefusal(alice, "SELECT k, d FROM (SELECT * FROM t ORDER BY d LIMIT 3) s", "unsupported_shape");
+	ExpectRefusal(alice, "SELECT count(*) FROM t WHERE k IN (SELECT k FROM u ORDER BY w LIMIT 5)",
+	              "unsupported_shape");
+	// The columns a reference's subquery selects: those the statement reads, in the table's order.
+	ExpectMember(TableFacts(alice, plain, "SELECT v, k FROM t WHERE k > 1", 0), "columns", {R"("k")", R"("v")"},
+	             "the columns read, in the table's order");
+	ExpectMember(TableFacts(alice, plain, "SELECT * FROM t", 0), "columns", {R"("k")", R"("d")", R"("v")"},
+	             "every column for a star");
 	auto cte = TableFacts(alice, plain, "WITH c AS (SELECT * FROM t WHERE k > 3) SELECT d, sum(v) FROM c GROUP BY d", 0);
 	ExpectMember(cte, "filters", {R"({"column":"k","op":">","type":"INTEGER","value":"3"})"}, "a filter in a CTE");
 	ExpectMember(cte, "keys", {R"("d")", R"("k")"}, "a group key read through a CTE");

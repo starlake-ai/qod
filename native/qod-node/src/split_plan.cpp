@@ -29,6 +29,7 @@
 #include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <functional>
@@ -874,52 +875,71 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 		}
 	}
 
-	// Each reference resolved as the binder resolves it. A view named in the statement, or a table the
-	// plan reads that no reference names (a table macro, a stored expression), is out of reach of the
-	// writer: neither the range nor the snapshot pin can be written into a stored definition.
-	auto through_view = false;
-	std::vector<optional_ptr<TableCatalogEntry>> resolved;
-	std::map<std::array<std::string, 3>, idx_t> named;
-	for (auto &ref : walk.refs) {
-		bool view = false;
-		auto table = ResolveRef(context, ref, view);
-		through_view = through_view || view || !table;
-		resolved.push_back(table);
-		if (table) {
-			named[{table->ParentCatalog().GetName().GetIdentifierName(), table->ParentSchema().name.GetIdentifierName(),
-			       table->name.GetIdentifierName()}]++;
-		}
-	}
-	std::map<std::array<std::string, 3>, idx_t> read;
-	std::set<std::string> catalogs;
-	for (auto &table : facts.tables) {
-		read[table]++;
-		catalogs.insert(table[0]);
-	}
-	for (auto &entry : read) {
-		auto found = named.find(entry.first);
-		if (found == named.end() || found->second < entry.second) {
-			through_view = true;
-		}
-	}
-
-	auto repeated_cte = false;
-	for (auto &reads : facts.cte_reads) {
-		repeated_cte = repeated_cte || reads.second > 1;
-	}
-
+	// The caller's own text first, from the parse tree alone: before any catalog lookup, and before
+	// anything is read from the bound plan, which a view's body is part of.
 	std::string refusal;
 	if (!parsed || !walk.lone_select) {
 		refusal = "not_a_lone_select";
-	} else if (facts.unsupported || walk.set_operation || walk.recursive_cte || walk.table_function ||
-	           walk.positional_or_asof || walk.unknown || facts.aggregates > 1) {
+	} else if (walk.set_operation || walk.recursive_cte || walk.table_function || walk.positional_or_asof ||
+	           walk.unknown || walk.unused_cte || walk.nested_modifiers) {
 		refusal = "unsupported_shape";
 	} else if (walk.time_travel) {
 		refusal = "caller_time_travel";
-	} else if (through_view) {
-		refusal = "table_in_view";
-	} else if (repeated_cte) {
-		refusal = "table_repeated";
+	}
+
+	// Each reference resolved as the binder resolved it: every one was bound (no CTE goes unused), so
+	// these lookups name only what the statement's verdict covers. A view named in the statement, or a
+	// table the plan reads that no reference names (a table macro, a stored expression), is out of reach
+	// of the writer: neither the range nor the snapshot pin can be written into a stored definition.
+	std::vector<optional_ptr<TableCatalogEntry>> resolved;
+	std::map<std::array<std::string, 3>, idx_t> named;
+	std::map<std::array<std::string, 3>, idx_t> read;
+	std::set<std::string> catalogs;
+	if (refusal.empty()) {
+		auto through_view = false;
+		for (auto &ref : walk.refs) {
+			bool view = false;
+			auto table = ResolveRef(context, ref, view);
+			through_view = through_view || view || !table;
+			resolved.push_back(table);
+			if (table) {
+				named[{table->ParentCatalog().GetName().GetIdentifierName(),
+				       table->ParentSchema().name.GetIdentifierName(), table->name.GetIdentifierName()}]++;
+			}
+		}
+		for (auto &table : facts.tables) {
+			read[table]++;
+			catalogs.insert(table[0]);
+		}
+		for (auto &entry : read) {
+			auto found = named.find(entry.first);
+			if (found == named.end() || found->second < entry.second) {
+				through_view = true;
+			}
+		}
+		// The facts below go to a reference by its table: the one link between the text and the bound
+		// plan that holds whatever order the binder planned them in (a RIGHT JOIN's sides swapped, a
+		// HAVING's subqueries before the select list's). So each table is named once and scanned once.
+		auto repeated = false;
+		auto unscanned = false;
+		for (auto &entry : named) {
+			repeated = repeated || entry.second > 1;
+			unscanned = unscanned || read.find(entry.first) == read.end();
+		}
+		for (auto &reads : facts.cte_reads) {
+			repeated = repeated || reads.second > 1;
+		}
+		if (through_view) {
+			refusal = "table_in_view";
+		} else if (repeated) {
+			refusal = "table_repeated";
+		} else if (unscanned || facts.unsupported || facts.aggregates > 1) {
+			refusal = "unsupported_shape";
+		}
+	}
+
+	if (!refusal.empty()) {
+		// Refused above.
 	} else if (catalogs.size() > 1) {
 		refusal = "multi_catalog";
 	} else if (facts.grouping_sets) {
@@ -942,12 +962,11 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 		bindings.Build(plan);
 		std::map<LogicalGet *, ScanFacts> scans;
 		CollectScanFacts(bindings, plan, scans);
-		// The n-th reference to a table takes the n-th scan of it, in walk order.
-		std::map<TableCatalogEntry *, std::vector<LogicalGet *>> scans_of;
+		// Each reference takes the one scan of its table.
+		std::map<TableCatalogEntry *, LogicalGet *> scan_of;
 		for (auto *get : bindings.gets) {
-			scans_of[&*get->GetTable()].push_back(get);
+			scan_of[&*get->GetTable()] = get;
 		}
-		std::map<TableCatalogEntry *, idx_t> taken;
 		std::map<LogicalGet *, int64_t> ref_of;
 		for (idx_t i = 0; i < walk.refs.size(); i++) {
 			auto &table = *resolved[i];
@@ -957,9 +976,8 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 			facts_of.schema = table.ParentSchema().name.GetIdentifierName();
 			facts_of.table = table.name.GetIdentifierName();
 			facts_of.kind = table.ParentCatalog().GetCatalogType();
-			auto &candidates = scans_of[&table];
-			auto index = taken[&table]++;
-			LogicalGet *get = index < candidates.size() ? candidates[index] : nullptr;
+			auto found = scan_of.find(&table);
+			LogicalGet *get = found == scan_of.end() ? nullptr : found->second;
 			std::set<std::string> masked;
 			for (auto &policy : installed.column_policies) {
 				if (ColumnPolicyMatches(policy, facts_of.catalog, facts_of.schema, facts_of.table)) {
@@ -987,6 +1005,21 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 					}
 				}
 				facts_of.keys.assign(scans[get].keys.begin(), scans[get].keys.end());
+				// The columns the statement reads, in the table's order: what a cut reference's subquery
+				// selects, so that it reads no column the statement does not (a column a deny policy
+				// covers, for one).
+				std::vector<std::pair<idx_t, std::string>> columns;
+				for (auto &id : get->GetColumnIds()) {
+					if (!id.IsRowIdColumn() && !id.IsVirtualColumn() && !id.IsEmptyColumn()) {
+						columns.emplace_back(id.GetPrimaryIndex(), get->GetColumnName(id).GetIdentifierName());
+					}
+				}
+				std::sort(columns.begin(), columns.end());
+				for (auto &column : columns) {
+					if (facts_of.columns.empty() || facts_of.columns.back() != column.second) {
+						facts_of.columns.push_back(column.second);
+					}
+				}
 			}
 			analysis->tables.push_back(std::move(facts_of));
 		}
@@ -1027,7 +1060,12 @@ std::string AnswerSplit(ClientContext &context, SplitAnalysis &analysis) {
 		for (auto &column : table.masked) {
 			masked.push_back(JsonString(column));
 		}
+		std::vector<JsonValue> columns;
+		for (auto &column : table.columns) {
+			columns.push_back(JsonString(column));
+		}
 		tables.push_back(JsonObject({{"ref", JsonInt(table.ref)},
+		                             {"columns", JsonArray(std::move(columns))},
 		                             {"catalog", JsonString(table.catalog)},
 		                             {"schema", JsonString(table.schema)},
 		                             {"table", JsonString(table.table)},

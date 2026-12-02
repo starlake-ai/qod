@@ -50,8 +50,10 @@ struct SplitTable {
 	//! The columns the caller's column policies cover.
 	std::vector<std::string> masked;
 	std::vector<SplitFilter> filters;
-	//! The columns its WHERE, GROUP BY and equality joins use.
+	//! The columns its WHERE, GROUP BY, equality joins and window partitions use.
 	std::vector<std::string> keys;
+	//! Every column of the table the statement reads, in the table's order.
+	std::vector<std::string> columns;
 };
 
 struct SplitAnalysis {
