@@ -537,7 +537,7 @@ object QuackHttpAdapter:
         else if root.getRowCount == 0 then firstRow()
         else None
     try Right(firstRow())
-    catch case e: Throwable => Left(e)
+    catch case scala.util.control.NonFatal(e) => Left(e)
 
   /** Hand `e` to a caller's `onFailure`, which never fails this call. */
   private[adapter] def report(onFailure: Throwable => Unit, e: Throwable): Unit =

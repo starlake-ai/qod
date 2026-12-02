@@ -354,6 +354,8 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     val fiber    = s.router.execute("decide-1", "alice", poolKey, Sql).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
     while decisions.asked.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
+    // Decided for 200 ms at least before the kill, which the row's duration counts (M14b.2).
+    Thread.sleep(200)
     val deciding = s.router.registry.list()
     deciding should have size 1
     deciding.head.user shouldBe "alice"
@@ -366,6 +368,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     val e = onlyRow(s)
     e.status shouldBe "permanent"
     e.error shouldBe Some(FlightSqlRouter.KilledReason)
+    e.durationMs should be >= 200L
     val id = s.sup.snapshot(poolKey).get.nodes.head.nodeId
     s.tracker.snapshot(id).inFlight shouldBe 0
     gate.complete(()).unsafeRunSync()
@@ -446,18 +449,20 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
 
   // History of a statement killed as its run ended (decision 11): a run that ended before its
   // first byte keeps its run and its reason, one that never launched reads one node with its
-  // reason.
+  // reason. Each run lasts 200 ms at least, which its row's duration counts (M14b.2).
   List(
     (
       "a run that ended before its first byte",
-      (r: SplitRunRequest) => r.killed.as(SplitRunResult.Rerun(SplitRun.TooManyGroups, Record)),
+      (r: SplitRunRequest) =>
+        IO.sleep(200.millis) *> r.killed.as(SplitRunResult.Rerun(SplitRun.TooManyGroups, Record)),
       SplitRun.RunMode,
       Record.tasks,
       Some(SplitRun.TooManyGroups)
     ),
     (
       "a run that never launched",
-      (r: SplitRunRequest) => r.killed.as(SplitRunResult.NotStarted(SplitDecider.NodesBusy)),
+      (r: SplitRunRequest) =>
+        IO.sleep(200.millis) *> r.killed.as(SplitRunResult.NotStarted(SplitDecider.NodesBusy)),
       "one_node",
       Nil,
       Some(SplitDecider.NodesBusy)
@@ -477,6 +482,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       e.runMode shouldBe mode
       e.tasks shouldBe tasks
       e.splitReason shouldBe reason
+      e.durationMs should be >= 200L
       inFlight(s) shouldBe 0
     }
   }

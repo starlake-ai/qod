@@ -1729,9 +1729,13 @@ final class FlightSqlRouter(
                       // With it, a statement the decision is asked of takes its one entry in the
                       // active registry (decision 11), held from before its decision to the call
                       // that answers it: the decision, the run and the send take it over in turn,
-                      // each attaching its own cancel, so a kill between two of them finds the
-                      // statement and the next sends nothing. An answer takes it with it (its
-                      // close removes it); every other end removes it here.
+                      // so a kill between two of them finds the statement and the next sends
+                      // nothing. The decision and the run attach their own cancel; the send
+                      // attaches its close only once the node answered, so a kill while it is in
+                      // flight is seen when the answer comes, which is then closed and answered
+                      // killed. An answer takes the entry with it (its close removes it); every
+                      // other end removes it here. A statement killed before its send records the
+                      // time from here (M14b.2).
                       val wantsSlot = splitAsked && !s.txOpen
                       IO {
                         val slot  = if wantsSlot then tracker.tryReserve(node.nodeId) else None
@@ -1739,8 +1743,9 @@ final class FlightSqlRouter(
                           registry
                             .register(user, poolKey.tenant, poolKey.pool, nodeId, activeSql, patId)
                         )
-                        (slot, entry)
-                      }.bracketCase { case (slot, entry) =>
+                        (slot, entry, System.nanoTime())
+                      }.bracketCase { case (slot, entry, startedAt) =>
+                        def sinceStart(): Long = (System.nanoTime() - startedAt) / 1_000_000L
                         val decision: IO[Option[SplitDecision]] =
                           if wantsSlot && slot.isEmpty then IO.pure(None)
                           else decideSplit(snap, node, finalSql, refs.reads, s.txOpen)
@@ -1753,7 +1758,7 @@ final class FlightSqlRouter(
                             IO {
                               maybeRecord(
                                 node.nodeId,
-                                0L,
+                                sinceStart(),
                                 "permanent",
                                 Some(FlightSqlRouter.KilledReason),
                                 split = None
@@ -1796,7 +1801,7 @@ final class FlightSqlRouter(
                                 IO {
                                   maybeRecord(
                                     nodeId,
-                                    0L,
+                                    sinceStart(),
                                     "permanent",
                                     Some(FlightSqlRouter.KilledReason),
                                     split = split,
@@ -1999,7 +2004,7 @@ final class FlightSqlRouter(
                                 }
                               case (other, _, _) => onNode(other, None)
                         }
-                      } { case ((slot, entry), outcome) =>
+                      } { case ((slot, entry, _), outcome) =>
                         IO(slot.foreach(_.abort())) *> entry.fold(IO.unit)(id =>
                           outcome match
                             case cats.effect.Outcome.Succeeded(answer) =>

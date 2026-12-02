@@ -296,3 +296,18 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
     tracker.snapshot(id).totalServed shouldBe 2L
     tracker.snapshot(id).healthy shouldBe true
   }
+
+  "firstCellRead" should "answer a read that fails with its exception, and let a fatal error through" in {
+    def failing(e: Throwable) =
+      new org.apache.arrow.vector.ipc.ArrowReader(TestArrow.sharedAllocator):
+        override def loadNextBatch(): Boolean                                          = throw e
+        override def bytesRead(): Long                                                 = 0L
+        override protected def closeReadSource(): Unit                                 = ()
+        override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+          new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of())
+    val cut = new java.io.IOException("cut")
+    QuackHttpAdapter.firstCellRead(failing(cut)) shouldBe Left(cut)
+    // A fatal error is no failed read: it is never handed to onFailure as one (M5.6).
+    a[StackOverflowError] should be thrownBy
+      QuackHttpAdapter.firstCellRead(failing(new StackOverflowError("deep")))
+  }

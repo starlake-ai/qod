@@ -558,3 +558,19 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
         err.msg should not include port.toString
       }
     }
+
+  describe("QuackTransport.deferred"):
+    it("builds its transport at the first request, once, a bounded one included") {
+      val built = AtomicInteger(0)
+      val inner = new FakeTransport(Iterator.continually(Array[Byte](1)))
+      val t     = QuackTransport.deferred { built.incrementAndGet(); inner }
+      val b     = t.bounded(1.second)
+      val uri   = URI.create("http://127.0.0.1:1/quack")
+      val post  = t.post(uri, Array[Byte](0))
+      val send  = b.send(uri, Array[Byte](0), Array[Byte](2, 3), 1)
+      built.get shouldBe 0
+      post.unsafeRunSync().toList shouldBe List[Byte](1)
+      send.unsafeRunSync().toList shouldBe List[Byte](1)
+      built.get shouldBe 1
+      inner.requests.map(_._2.toList).toList shouldBe List(List[Byte](0), List[Byte](0, 3))
+    }

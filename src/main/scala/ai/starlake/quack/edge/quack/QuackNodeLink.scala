@@ -117,7 +117,11 @@ final class QuackNodeLink(
       case Right(resp)                       => Right(resp)
       case Left(e: QuackWireError.Transient) => Left(LinkFailure.Transient(e.msg))
       case Left(e: QuackWireError.Permanent) => Left(LinkFailure.Permanent(e.msg))
-      case Left(e)                           =>
+      // A caller's bug (a blob offset outside its fetch, `QuackTransport.checkRange`): nothing was
+      // sent, and sending it again fails the same way, so it is not retryable.
+      case Left(e: IllegalArgumentException) =>
+        Left(LinkFailure.Permanent(Option(e.getMessage).getOrElse(e.toString)))
+      case Left(e) =>
         Left(LinkFailure.Transient(Option(e.getMessage).getOrElse(e.toString)))
     }
 
@@ -338,7 +342,8 @@ final class QuackNodeLink(
     * statement in flight at once, where a DISCONNECT waits for the FETCH that holds the connection
     * (decision 10). Best effort and bounded by `within` (on a cancelable link, which a timeout can
     * cancel); it never fails its caller. Sent even when the process was replaced, like [[close]]'s
-    * DISCONNECT, as it carries no statement.
+    * DISCONNECT, as it carries no statement. On a link that is not cancelable it sends nothing and
+    * logs the caller's mistake at ERROR (only plan E's links cancel).
     */
   def cancel(within: FiniteDuration): IO[Unit] =
     if !cancelable then IO(logger.error(s"cancel: ${QuackNodeLink.NeedsCancelable}"))

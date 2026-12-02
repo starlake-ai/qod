@@ -82,6 +82,21 @@ object QuackTransport:
     if from == blob.length then head
     else head ++ java.util.Arrays.copyOfRange(blob, from, blob.length)
 
+  /** `make`'s transport, built at the first request any of its transports (bounded ones included)
+    * runs, and once: a JDK `HttpClient` starts its selector thread when built, so a transport
+    * nothing may use (the split runner's, on a manager none of whose pools splits) starts none.
+    */
+  def deferred(make: => QuackTransport): QuackTransport =
+    lazy val built = make
+    new Deferred(() => built)
+
+  private final class Deferred(of: () => QuackTransport) extends QuackTransport:
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]]       = IO.defer(of().post(uri, body))
+    override def bounded(within: FiniteDuration): QuackTransport =
+      new Deferred(() => of().bounded(within))
+    override def send(uri: URI, head: Array[Byte], blob: Array[Byte], from: Int): IO[Array[Byte]] =
+      IO.defer(of().send(uri, head, blob, from))
+
 /** Owns Quack connection lifecycle over an injectable [[QuackTransport]] and produces a lazy
   * chained `ArrowReader` for callers.
   *

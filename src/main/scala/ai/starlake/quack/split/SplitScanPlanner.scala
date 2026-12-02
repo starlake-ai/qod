@@ -184,8 +184,9 @@ object SplitScanPlanner:
                   g.ref == table.facts.ref && IdentifierFold.same(g.column, cut.column.name)
                 )
                 val combine =
-                  if needed.isDefined || analysis.aggregate == "none" || groupKey then "concatenate"
-                  else "reaggregate"
+                  if needed.isDefined || analysis.aggregate == "none" || groupKey then
+                    WriterSpec.Concatenate
+                  else WriterSpec.Reaggregate
                 val others = tables.filterNot(_ eq table).map(_.bytes).sum
                 // The writer refuses a spec whose fragments differ from its cuts' ranges, so the
                 // count is the cut's (bounds + 1), never N: a column whose values run out, or that

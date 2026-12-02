@@ -1664,19 +1664,23 @@ object Main extends IOApp with LazyLogging:
       // (HTTP/1.1 only, as the front door's) under one relay budget for the process, the writer,
       // checks, drops and the combine as the system principal, and the snapshot pinned in the
       // control plane while the fragments run. Every handle signs the statement's start set
-      // (decision 20), so the run reads no policy version. Building it opens no connection, starts
-      // no fiber and takes no slot: with split off nothing here runs.
+      // (decision 20), so the run makes no policy check of its own. Building it opens no
+      // connection, starts no fiber or thread and takes no slot: its HttpClient, whose selector is
+      // a thread, is built at the first request of the first run. With split off nothing here
+      // runs.
       val splitRunner = new ai.starlake.quack.split.SplitRunner(
         cfg = mgrCfg.split,
         nodes = new ai.starlake.quack.edge.quack.QuackSplitNodes(
           tracker = tracker,
           authorizer = (n, p) => adapter.authorizer(n, p),
           systemCell = adapter.systemCell,
-          transport = new ai.starlake.quack.edge.adapter.QuackProtocol.JdkHttpTransport(
-            java.net.http.HttpClient
-              .newBuilder()
-              .version(java.net.http.HttpClient.Version.HTTP_1_1)
-              .build()
+          transport = ai.starlake.quack.edge.adapter.QuackTransport.deferred(
+            new ai.starlake.quack.edge.adapter.QuackProtocol.JdkHttpTransport(
+              java.net.http.HttpClient
+                .newBuilder()
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
+                .build()
+            )
           ),
           stillServes = n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n))),
           nodeLeaseSec = mgrCfg.nodeLeaseSec,

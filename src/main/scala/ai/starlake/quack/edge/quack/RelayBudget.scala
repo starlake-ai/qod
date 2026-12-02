@@ -34,5 +34,7 @@ object RelayBudget:
     val steps = stepsFor(bytes)
     new RelayBudget(steps, Semaphore.in[SyncIO, IO](steps).unsafeRunSync())
 
-  /** A fifth of the heap, as `ConnectionBudget` shares it. */
-  def default: RelayBudget = apply(Runtime.getRuntime.maxMemory() / 5)
+  /** A fifth of the heap, as `ConnectionBudget` shares it: one budget for the process, by
+    * construction (decision 28).
+    */
+  lazy val default: RelayBudget = apply(Runtime.getRuntime.maxMemory() / 5)

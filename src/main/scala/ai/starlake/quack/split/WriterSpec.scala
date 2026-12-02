@@ -83,6 +83,13 @@ object WriterSpec:
     */
   val Version = 2
 
+  /** The combine modes (qod-node split_write.hpp): partials concatenated, or aggregated again. The
+    * planner writes them and the answer's `over` rule reads Reaggregate, so both spell it once
+    * (M6.2): a rename on one side would make `over` optional for a reaggregate combine.
+    */
+  val Concatenate = "concatenate"
+  val Reaggregate = "reaggregate"
+
 /** The writer's answer to a run's spec (version 2): per fragment, the fragment, the CREATE of its
   * partial table, the load that fills it from the manager's stream and its DROP; the run combine,
   * which reads only the run's partial tables; and the partial-row check, a one-BOOLEAN SELECT, when
@@ -131,6 +138,6 @@ object WriterAnswer:
         drop      <- list("drop")
         checked   <- over
         if checked.isEmpty || spec.cap.isDefined
-        if checked.isDefined || !(spec.cap.isDefined && spec.combine == "reaggregate")
+        if checked.isDefined || !(spec.cap.isDefined && spec.combine == WriterSpec.Reaggregate)
       yield WriterAnswer(fragments, combine, create, load, drop, checked)
     }

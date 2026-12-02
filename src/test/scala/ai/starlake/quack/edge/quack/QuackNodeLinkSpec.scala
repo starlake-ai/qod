@@ -610,6 +610,16 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
       .encodeSendData("NODE1", 6L, "p_r_0", 0L, Some(1L), None, Array.emptyByteArray, 0)
       .toSeq
 
+  it should "answer a blob offset outside the fetch as Permanent, sending nothing (M4.6)" in:
+    val fetch = fetchResp(true)
+    val t     = new FakeTransport(connResp("NODE1"))
+    val link  = opened(t)
+    val p     = QuackWire.fetchPayload(fetch).toOption.get.copy(blobStart = fetch.length + 1)
+    link.sendData(6L, "p_r_0", 1L, fetch, p).unsafeRunSync() match
+      case Left(LinkFailure.Permanent(msg)) => msg should include("outside")
+      case other                            => fail(s"expected Permanent, got $other")
+    t.posted.size shouldBe 1
+
   it should "answer the node's error as Permanent" in:
     val t    = new FakeTransport(connResp("NODE1"), errorResp("No active data stream 'p_r_0'"))
     val link = opened(t)
