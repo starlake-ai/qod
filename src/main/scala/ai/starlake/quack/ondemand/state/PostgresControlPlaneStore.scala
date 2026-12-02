@@ -1978,15 +1978,30 @@ final class PostgresControlPlaneStore(
         case None           => Right(insertRowPolicy(p))
     }
 
-  def alterRowPolicyIfNameFree(p: RoleRowPolicy, tenantId: String): Either[RoleRowPolicy, Boolean] =
+  /** Reads row `id` under the tenant's lock, in the transaction that writes it, and applies only
+    * the changes given: concurrent alters of one policy compose, and none reverts a field another
+    * changed.
+    */
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RoleRowPolicy]] =
     atomically {
       withConn(c => lockTenantRowPolicyNames(c, tenantId))
-      getRowPolicy(p.id) match
-        case None         => Right(false)
+      getRowPolicy(id) match
+        case None         => Right(None)
         case Some(stored) =>
-          val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(stored.copy(name = p.name))
+          val updated = stored.copy(
+            roleId = roleId.getOrElse(stored.roleId),
+            name = name.getOrElse(stored.name),
+            predicateSql = predicateSql.getOrElse(stored.predicateSql)
+          )
+          val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(updated)
           listTenantRowPolicies(tenantId).find(o =>
-            o.id != p.id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
+            o.id != id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
           ) match
             case Some(other) => Left(other)
             case None        =>
@@ -1995,11 +2010,11 @@ final class PostgresControlPlaneStore(
                   "UPDATE qodstate_role_row_policy SET role_id = ?, name = ?, predicate_sql = ? WHERE id = ?"
                 )
                 try
-                  ps.setString(1, p.roleId)
-                  ps.setString(2, p.name)
-                  ps.setString(3, p.predicateSql)
-                  ps.setString(4, p.id)
-                  Right(ps.executeUpdate() > 0)
+                  ps.setString(1, updated.roleId)
+                  ps.setString(2, updated.name)
+                  ps.setString(3, updated.predicateSql)
+                  ps.setString(4, id)
+                  Right(Option.when(ps.executeUpdate() > 0)(updated))
                 finally ps.close()
               }
     }

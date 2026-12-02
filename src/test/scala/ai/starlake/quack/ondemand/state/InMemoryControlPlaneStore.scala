@@ -665,18 +665,30 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
         case None           => Right(insertRowPolicy(p))
     }
 
-  def alterRowPolicyIfNameFree(p: RoleRowPolicy, tenantId: String): Either[RoleRowPolicy, Boolean] =
+  // Reads row `id` and applies only the changes given, under the store's lock: concurrent alters
+  // of one policy compose, and none reverts a field another changed.
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RoleRowPolicy]] =
     synchronized {
-      rowPolicies.get(p.id) match
-        case None         => Right(false)
+      rowPolicies.get(id) match
+        case None         => Right(None)
         case Some(stored) =>
-          val updated = stored.copy(roleId = p.roleId, name = p.name, predicateSql = p.predicateSql)
-          val key     = ai.starlake.quack.ondemand.rbac.PolicyScope.of(updated)
+          val updated = stored.copy(
+            roleId = roleId.getOrElse(stored.roleId),
+            name = name.getOrElse(stored.name),
+            predicateSql = predicateSql.getOrElse(stored.predicateSql)
+          )
+          val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(updated)
           listTenantRowPolicies(tenantId).find(o =>
-            o.id != p.id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
+            o.id != id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
           ) match
             case Some(other) => Left(other)
-            case None        => rowPolicies.put(p.id, updated); Right(true)
+            case None        => rowPolicies.put(id, updated); Right(Some(updated))
     }
 
   def deleteRowPolicy(id: String): Boolean = rowPolicies.remove(id).isDefined

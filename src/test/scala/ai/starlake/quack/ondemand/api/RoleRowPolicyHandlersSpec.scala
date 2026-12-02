@@ -147,6 +147,22 @@ class RoleRowPolicyHandlersSpec extends AnyFlatSpec with Matchers:
       Left(StatusCode.BadRequest)
   }
 
+  it should "409 policy_exists for a rename into a name another policy holds on the table" in {
+    val (h, sup, roleId) = freshSetup()
+    val other            = sup.createRole("acme", "manager").unsafeRunSync().toOption.get.id
+    h.create(req(roleId, "sales", "public", "orders", "true", "a"), None)(superuserScope)
+      .unsafeRunSync()
+      .isRight shouldBe true
+    val Right(b) = h
+      .create(req(other, "sales", "public", "orders", "false", "b"), None)(superuserScope)
+      .unsafeRunSync(): @unchecked
+    h.update(UpdateRowPolicyRequest(b.id, name = Some("A")), None)(superuserScope)
+      .unsafeRunSync()
+      .left
+      .map(e => (e._1, e._2.error)) shouldBe Left((StatusCode.Conflict, "policy_exists"))
+    sup.listRowPoliciesByRole(other).unsafeRunSync().map(_.name) shouldBe List("b")
+  }
+
   it should "refuse a role of another tenant" in {
     val (h, sup, roleId) = freshSetup()
     sup.createTenant(ai.starlake.quack.model.Tenant("globex")).unsafeRunSync()

@@ -35,7 +35,13 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
     * whole changelog, to test the migration of stored rows.
     */
   private def withMigratedStore(seed: String*)(test: PostgresControlPlaneStore => Unit): Unit =
-    withDatabase { url =>
+    withMigratedStoreIn("")(seed*)(test)
+
+  /** [[withMigratedStore]] in a database created with `createOptions`. */
+  private def withMigratedStoreIn(createOptions: String)(seed: String*)(
+      test: PostgresControlPlaneStore => Unit
+  ): Unit =
+    withDatabaseIn(createOptions) { url =>
       runChangelogBefore(url, "0062-row-policy-name-command")
       val c = java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
       try
@@ -51,10 +57,16 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
       finally store.close()
     }
 
-  private def withDatabase(test: String => Unit): Unit =
+  private def withDatabase(test: String => Unit): Unit = withDatabaseIn("")(test)
+
+  /** A fresh database created with `createOptions`; cancels the test when Postgres refuses them (a
+    * server built without ICU, say).
+    */
+  private def withDatabaseIn(createOptions: String)(test: String => Unit): Unit =
     TestPostgres.ensureReachable()
     val dbName = s"qodrpn_test_${java.util.UUID.randomUUID().toString.take(8)}"
-    TestPostgres.psql("postgres", s"""CREATE DATABASE "$dbName"""")
+    if Try(TestPostgres.psql("postgres", s"""CREATE DATABASE "$dbName" $createOptions""")).isFailure
+    then cancel(s"Postgres refused CREATE DATABASE ... $createOptions")
     try test(TestPostgres.dbUrl(dbName))
     finally Try(TestPostgres.dropDatabase(dbName))
 
@@ -115,17 +127,55 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
     s =>
       s.insertRowPolicyIfNameFree(rp("p1", "r-a", "orders", "emea_rows"), "acme")
       s.insertRowPolicyIfNameFree(rp("p2", "r-a", "orders", "apac_rows"), "acme")
+      val altered = rp("p1", "r-b", "orders", "europe_rows").copy(predicateSql = "x = 1")
       s.alterRowPolicyIfNameFree(
-        rp("p1", "r-b", "orders", "europe_rows").copy(predicateSql = "x = 1"),
-        "acme"
-      ) shouldBe Right(true)
-      s.getRowPolicy("p1").map(p => (p.roleId, p.name, p.predicateSql, p.command)) shouldBe
-        Some(("r-b", "europe_rows", "x = 1", RowPolicyCommand.Select))
-      s.alterRowPolicyIfNameFree(rp("p1", "r-b", "orders", "APAC_rows"), "acme")
+        "p1",
+        "acme",
+        Some("europe_rows"),
+        Some("r-b"),
+        Some("x = 1")
+      ) shouldBe Right(Some(altered))
+      s.getRowPolicy("p1") shouldBe Some(altered)
+      s.alterRowPolicyIfNameFree("p1", "acme", Some("APAC_rows"), None, None)
         .left
         .map(_.id) shouldBe
         Left("p2")
-      s.alterRowPolicyIfNameFree(rp("p9", "r-b", "orders", "x"), "acme") shouldBe Right(false)
+      s.getRowPolicy("p1") shouldBe Some(altered)
+      s.alterRowPolicyIfNameFree("p9", "acme", Some("x"), None, None) shouldBe Right(None)
+  }
+
+  it should "compose alters of one policy, each writing only the field it changes" in withStore {
+    s =>
+      s.insertRowPolicyIfNameFree(rp("p1", "r-a", "orders", "emea_rows"), "acme")
+      s.alterRowPolicyIfNameFree("p1", "acme", Some("europe_rows"), None, None).isRight shouldBe
+        true
+      s.alterRowPolicyIfNameFree("p1", "acme", None, None, Some("x = 1")).isRight shouldBe true
+      s.alterRowPolicyIfNameFree("p1", "acme", None, Some("r-b"), None) shouldBe
+        Right(Some(rp("p1", "r-b", "orders", "europe_rows").copy(predicateSql = "x = 1")))
+      s.getRowPolicy("p1").map(p => (p.roleId, p.name, p.predicateSql)) shouldBe
+        Some(("r-b", "europe_rows", "x = 1"))
+  }
+
+  it should "keep every change of concurrent alters of one policy" in withStore { s =>
+    s.insertRowPolicyIfNameFree(rp("p1", "r-a", "orders", "emea_rows"), "acme")
+    val start   = new CountDownLatch(1)
+    val changes = List(
+      (Some("europe_rows"), None, None),
+      (None, None, Some("x = 1")),
+      (None, Some("r-b"), None)
+    )
+    val tasks = changes.map { (name, role, predicate) =>
+      val task = new FutureTask[Either[RoleRowPolicy, Option[RoleRowPolicy]]](() =>
+        start.await()
+        s.alterRowPolicyIfNameFree("p1", "acme", name, role, predicate)
+      )
+      new Thread(task).start()
+      task
+    }
+    start.countDown()
+    tasks.map(_.get(30, TimeUnit.SECONDS)).forall(_.isRight) shouldBe true
+    s.getRowPolicy("p1").map(p => (p.roleId, p.name, p.predicateSql)) shouldBe
+      Some(("r-b", "europe_rows", "x = 1"))
   }
 
   it should "let one of several concurrent writers of one folded name insert" in withStore { s =>
@@ -161,9 +211,11 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
       Try(exec(s)(s"$base, name) VALUES ('z', 'r-a', 's', 'p', 't', 'n')")).isFailure shouldBe true
   }
 
-  // Liquibase 0062 names every stored policy as RowPolicyName.generated does: the role name
-  // lowercased, control characters as '_', cut to 50 characters, then '_all', numbered within a
-  // tenant, a table (its names lowercased) and that base.
+  // Liquibase 0062 names every stored policy following the rule of RowPolicyName.generated: the
+  // role name lowercased (Postgres' lower(), which agrees with Locale.ROOT on ASCII letters),
+  // control characters as '_', cut to 50 characters, then '_all', numbered within a tenant, a
+  // table (its names lowered under COLLATE "C", ASCII letters only, as DuckDB binds names) and
+  // that base.
   "Liquibase 0062" should "name stored policies <role>_all, numbered per tenant and table" in
     withMigratedStore(
       "INSERT INTO qodstate_tenant (id, display_name) VALUES ('acme', 'acme'), ('globex', 'globex')",
@@ -195,4 +247,21 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
       )
       named.values.map(_._1).foreach(n => RowPolicyName.validate(n) shouldBe Right(n))
       RowPolicyName.generated("x\u0007y", RowPolicyCommand.All, _ => false) shouldBe "x_y_all"
+    }
+
+  // Under a Turkish locale lower('ITEMS') is 'ıtems' (dotless i), so a partition on the database
+  // collation would split ITEMS from items, one table to DuckDB, and give both policies one name.
+  it should "number per table as DuckDB binds names under a Turkish locale" in
+    withMigratedStoreIn(
+      "TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu ICU_LOCALE 'tr-TR' LOCALE 'C'"
+    )(
+      "INSERT INTO qodstate_tenant (id, display_name) VALUES ('acme', 'acme')",
+      "INSERT INTO qodstate_role (id, tenant_id, name) VALUES ('r-rep', 'acme', 'rep')",
+      """INSERT INTO qodstate_role_row_policy
+        |  (id, role_id, catalog_name, schema_name, table_name, predicate_sql) VALUES
+        |  ('p1', 'r-rep', 'SALES', 'PUBLIC', 'ITEMS', 'true'),
+        |  ('p2', 'r-rep', 'sales', 'public', 'items', 'true')""".stripMargin
+    ) { s =>
+      s.snapshot().rowPolicies.map(p => p.id -> p.name).toMap shouldBe
+        Map("p1" -> "rep_all", "p2" -> "rep_all_2")
     }

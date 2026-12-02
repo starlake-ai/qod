@@ -448,11 +448,20 @@ trait ControlPlaneStore:
       tenantId: String
   ): Either[RoleRowPolicy, RoleRowPolicy]
 
-  /** Writes the role, the name and the USING predicate of row `p.id` (never its table or command)
-    * unless another policy of `tenantId` holds the new name on that table: Left(that policy).
-    * Right(false) when no row `p.id` exists. Checked and written atomically.
+  /** Alters row policy `id` under `tenantId`'s lock on row-policy names: reads the row there and
+    * writes it back with only the changes given (its name, its role, its USING predicate; never its
+    * table or command), so concurrent alters of one policy compose and none reverts a field another
+    * changed. Left(that policy) when another policy of `tenantId` holds the resulting name on the
+    * row's table (`PolicyScope.of`), Right(None) when no row `id` exists, else Right(Some(the row
+    * as written)). Read, checked and written in one transaction.
     */
-  def alterRowPolicyIfNameFree(p: RoleRowPolicy, tenantId: String): Either[RoleRowPolicy, Boolean]
+  def alterRowPolicyIfNameFree(
+      id: String,
+      tenantId: String,
+      name: Option[String],
+      roleId: Option[String],
+      predicateSql: Option[String]
+  ): Either[RoleRowPolicy, Option[RoleRowPolicy]]
   def deleteRowPolicy(id: String): Boolean
   def getRowPolicy(id: String): Option[RoleRowPolicy]
   def listRowPolicies(roleId: String): List[RoleRowPolicy]

@@ -5467,12 +5467,22 @@ final class PoolSupervisor(
           )
           .left
           .map(SupervisorError.InvalidArgument.apply)
-        updated = existing.copy(roleId = newRole, name = newName, predicateSql = canon)
-        written <- store.alterRowPolicyIfNameFree(updated, tenant).left.map(rowPolicyNameTaken)
-        _       <- Either.cond(written, (), SupervisorError.NotFound(s"row policy $id not found"))
+        // Only the changes the request gave: the store applies them to the row it reads under the
+        // tenant's lock, so a concurrent alter of another field is never reverted.
+        written <- store
+          .alterRowPolicyIfNameFree(
+            id,
+            tenant,
+            name.map(_ => newName),
+            roleId.map(_ => newRole),
+            usingSql.map(_ => canon)
+          )
+          .left
+          .map(rowPolicyNameTaken)
+        row <- written.toRight(SupervisorError.NotFound(s"row policy $id not found"))
       yield
         invalidateEffectiveCache()
-        updated
+        row
     }
   }
 

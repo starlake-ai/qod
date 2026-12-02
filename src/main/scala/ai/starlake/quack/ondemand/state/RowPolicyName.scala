@@ -22,7 +22,8 @@ object RowPolicyName:
     * code points (never splitting a surrogate pair), so every generated name passes [[validate]].
     * `taken` is asked about whole candidate names and must compare them as
     * `PolicyScope.rowPolicyKey` does (folded with `IdentifierFold`), never exactly. Liquibase 0062
-    * names stored policies with the same rule.
+    * names stored policies following the same rule, lowercasing with Postgres' `lower()`, which
+    * agrees with `Locale.ROOT` on ASCII letters.
     */
   def generated(roleName: String, command: RowPolicyCommand, taken: String => Boolean): String =
     val lowered = roleName.toLowerCase(Locale.ROOT)
