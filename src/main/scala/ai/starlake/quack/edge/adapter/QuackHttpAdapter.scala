@@ -181,6 +181,12 @@ final class QuackHttpAdapter(
 
   private def bookkeep(node: RunningNode, out: NodeOutcome[?]): Unit =
     tracker.onFinish(node.nodeId, out.latency)
+    health(node, out)
+
+  /** What a call's outcome says of its node's health: Ok clears it, a transient failure marks the
+    * node unhealthy unless the replica could not serve the session's policy snapshot.
+    */
+  private def health(node: RunningNode, out: NodeOutcome[?]): Unit =
     out match
       case NodeOutcome.Ok(_, _, _) => tracker.setHealthy(node.nodeId, true)
       // The replica could not serve the session's policy snapshot: nothing is wrong with the node,
@@ -193,6 +199,18 @@ final class QuackHttpAdapter(
           System.currentTimeMillis()
         )
       case NodeOutcome.Permanent(_, _) => ()
+
+  /** Book a call's outcome on the statement's slot (plan E: [[NodeLoadTracker.tryReserve]], taken
+    * at the pick), as [[withLoad]] books a call it admitted: the latency and the served count, then
+    * health, once per slot. A call the native front door refused because the node drains (its
+    * admission, nothing sent) gives the slot back with no outcome, as a refused admission books
+    * nothing.
+    */
+  def book(node: RunningNode, slot: NodeSlot, out: NodeOutcome[?]): Unit =
+    out match
+      case NodeOutcome.Transient(m, _, true) if m == QuackHttpAdapter.draining(node.nodeId) =>
+        slot.abort()
+      case _ => if slot.finish(out.latency) then health(node, out)
 
   /** Liveness and enforcement probe, as the system principal: [[ProbeVerdict.Ok]] iff `sql` runs
     * AND the node refuses a statement with no session handle (the canary). A node that refuses the
@@ -343,6 +361,51 @@ final class QuackHttpAdapter(
     IO.uncancelable { poll =>
       call.start.flatMap { fiber =>
         poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(PlanningAnswer.TimedOut)))
+          .onCancel(fiber.cancel.start.void)
+      }
+    }
+
+  /** One statement of the manager's own on `node`, as the system principal, its first cell read
+    * (plan E: the writer's call, the partial-row check, a drop). `use` (the pool's USE prelude)
+    * runs first on the same connection, under a system handle of its own: the writer binds the
+    * caller's statement, whose unqualified names resolve on the session's path, and a quack
+    * connection starts in `memory.main` (the handle's `path` is recorded, never applied). Every
+    * request and the call are bounded by `within`: past it the answer is [[SystemAnswer.TimedOut]]
+    * and the call is cancelled in the background, as it is when the caller is cancelled. Reading
+    * the cell and closing the reader are uncancelable, as in [[planningCall]]. No load, latency or
+    * health bookkeeping; the text is never logged.
+    */
+  def systemCell(
+      node: RunningNode,
+      use: Option[String],
+      sql: String,
+      within: FiniteDuration
+  ): IO[SystemAnswer] =
+    val call = IO
+      .uncancelable { poll =>
+        poll(
+          client.queryPlan(
+            s"quack:${node.host}:${node.port}",
+            node.token,
+            use.map(statement => statement -> authorizer(node, NodePrincipal.System)).toList,
+            sql,
+            authorizer(node, NodePrincipal.System),
+            within
+          )
+        ).flatMap {
+          case QuackResponse.Ok(rows, _, close) =>
+            IO.blocking {
+              try SystemAnswer.Answered(QuackHttpAdapter.firstCell(rows))
+              finally close()
+            }
+          case QuackResponse.Failed(QuackError.Permanent(m), _) => IO.pure(SystemAnswer.Refused(m))
+          case QuackResponse.Failed(_, _)                       => IO.pure(SystemAnswer.Failed)
+        }
+      }
+      .handleError(_ => SystemAnswer.Failed)
+    IO.uncancelable { poll =>
+      call.start.flatMap { fiber =>
+        poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(SystemAnswer.TimedOut)))
           .onCancel(fiber.cancel.start.void)
       }
     }

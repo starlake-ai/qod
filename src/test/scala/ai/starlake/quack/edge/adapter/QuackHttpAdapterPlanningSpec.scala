@@ -168,3 +168,81 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
     outcome.isCanceled shouldBe true
     seen shouldBe Right(())
   }
+
+  private def cell(
+      stub: Stub,
+      within: FiniteDuration = 5.seconds,
+      use: Option[String] = None
+  ): SystemAnswer =
+    new QuackHttpAdapter(stub, new NodeLoadTracker, keys)
+      .systemCell(node, use, "SELECT 1", within)
+      .unsafeRunSync()
+
+  "systemCell" should "answer the first cell of the manager's own statement, under a statement handle" in {
+    val stub = new Stub(rows("SELECT 'yes' AS answer"))
+    cell(stub) shouldBe SystemAnswer.Answered(Some("yes"))
+    stub.sentSetup shouldBe Nil
+    stub.sentPlan shouldBe Some("SELECT 1" -> Some(NodeTask.Statement))
+    cell(new Stub(rows("SELECT 'x' AS answer WHERE false"))) shouldBe SystemAnswer.Answered(None)
+  }
+
+  it should "send the pool's USE first on the same connection, under a handle of its own" in {
+    val stub = new Stub(rows("SELECT 'yes' AS answer"))
+    cell(stub, use = Some("USE lake.main")) shouldBe SystemAnswer.Answered(Some("yes"))
+    stub.sentSetup shouldBe List("USE lake.main" -> Some(NodeTask.Statement))
+    stub.sentPlan shouldBe Some("SELECT 1" -> Some(NodeTask.Statement))
+  }
+
+  it should "end its call when its caller is cancelled" in {
+    val adapter = new QuackHttpAdapter(new Stub(IO.never), new NodeLoadTracker, keys)
+    val run     = for
+      fiber <- adapter.systemCell(node, None, "SELECT 1", 1.hour).start
+      _     <- IO.sleep(50.millis)
+      _     <- fiber.cancel.timeout(5.seconds)
+      out   <- fiber.join
+    yield out.isCanceled
+    run.unsafeRunSync() shouldBe true
+  }
+
+  it should "keep the node's text on a refusal, for the caller to label" in {
+    cell(
+      new Stub(
+        IO.pure(QuackResponse.Failed(QuackError.Permanent("Invalid Input Error: v: not 2"), 1L))
+      )
+    ) shouldBe
+      SystemAnswer.Refused("Invalid Input Error: v: not 2")
+    cell(
+      new Stub(IO.pure(QuackResponse.Failed(QuackError.Transient("down"), 1L)))
+    ) shouldBe SystemAnswer.Failed
+    cell(new Stub(IO.raiseError(new RuntimeException("boom")))) shouldBe SystemAnswer.Failed
+  }
+
+  it should "give up past its bound" in {
+    cell(new Stub(IO.never), within = 100.millis) shouldBe SystemAnswer.TimedOut
+  }
+
+  "book" should "release a statement's slot with its outcome once, with the health rules of a call it admitted" in {
+    val tracker = new NodeLoadTracker
+    val adapter = new QuackHttpAdapter(new Stub(IO.never), tracker, keys)
+    val id      = node.nodeId
+    val ok      = tracker.tryReserve(id).getOrElse(fail("refused"))
+    adapter.book(node, ok, NodeOutcome.Ok((), 40L, () => ()))
+    adapter.book(node, ok, NodeOutcome.Ok((), 40L, () => ()))
+    tracker.snapshot(id).inFlight shouldBe 0
+    tracker.snapshot(id).totalServed shouldBe 1L
+    tracker.snapshot(id).healthy shouldBe true
+    val lost = tracker.tryReserve(id).getOrElse(fail("refused"))
+    adapter.book(node, lost, NodeOutcome.Transient("connection refused", 3L, notSent = true))
+    tracker.snapshot(id).healthy shouldBe false
+    tracker.snapshot(id).totalServed shouldBe 2L
+    tracker.setHealthy(id, true)
+    val drained = tracker.tryReserve(id).getOrElse(fail("refused"))
+    adapter.book(
+      node,
+      drained,
+      NodeOutcome.Transient(QuackHttpAdapter.draining(id), 0L, notSent = true)
+    )
+    tracker.snapshot(id).inFlight shouldBe 0
+    tracker.snapshot(id).totalServed shouldBe 2L
+    tracker.snapshot(id).healthy shouldBe true
+  }
