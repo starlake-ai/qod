@@ -302,6 +302,32 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     h.decisions("one_node", "default_rate") shouldBe 1.0
   }
 
+  it should "remember a shape the rule ran on one node, and skip its planning call while it does" in {
+    val h = new Harness(planned = SplitPlanning(Gib, Nil, Right(Plan))) // 1 GiB x 2.5 s = 2.5 s
+    h.decide() shouldBe
+      Some(oneNode("not_worth_it", Some("default_rate"), Some(Gib), pipelineBreaker = true))
+    h.planningCalls.get() shouldBe 1
+    h.decide() shouldBe Some(oneNode("not_worth_it", Some("remembered")))
+    h.planningCalls.get() shouldBe 1
+    h.decisions("one_node", "remembered") shouldBe 1.0
+    h.fallbacks("not_worth_it") shouldBe 2.0
+    // Another shape, and a statement with no shape, still take the planning call.
+    h.decide(request(shape = Some("s2"))).map(_.basis) shouldBe Some(Some("default_rate"))
+    h.decide(request(shape = None)).map(_.basis) shouldBe Some(Some("default_rate"))
+    h.planningCalls.get() shouldBe 3
+  }
+
+  it should "not remember a shape the planner refused or split" in {
+    val refused = new Harness(planned = SplitPlanning(3 * Gib, Nil, Left("no_split_column")))
+    refused.decide().map(_.reason) shouldBe Some("no_split_column")
+    refused.decide().map(_.reason) shouldBe Some("no_split_column")
+    refused.planningCalls.get() shouldBe 2
+    val split = new Harness()
+    split.decide().map(_.decision) shouldBe Some("split")
+    split.decide().map(_.decision) shouldBe Some("split")
+    split.planningCalls.get() shouldBe 2
+  }
+
   it should "rate by the shape's runs, else by the pool's" in {
     val h = new Harness()
     h.stats.learn(Key, "s1", 4000L, Gib)

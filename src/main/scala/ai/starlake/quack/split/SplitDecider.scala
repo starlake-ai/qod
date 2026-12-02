@@ -211,6 +211,9 @@ final class SplitDecider(
       IO.pure(oneNode(NotALoneSelect))
     else if idleNodes(r.snapshot) < 2 then IO.pure(oneNode(NodesBusy))
     else if callers.busy(key.tenant, r.user) then IO.pure(oneNode(CallerBusy))
+    // A shape the rule judged not worth splitting a moment ago skips its planning call (plan E).
+    else if r.shape.exists(stats.quieted(key, _)) then
+      IO.pure(oneNode(NotWorthIt, Some(Remembered)))
     else
       r.alias.filter(_ => r.kindWire == DuckLakeKind) match
         case None        => IO.pure(oneNode(UnknownSize))
@@ -322,6 +325,7 @@ final class SplitDecider(
       p.outcome match
         case Left(reason) => oneNode(reason, bytesRead = bytes, pipelineBreaker = breaker)
         case Right(_) if seconds(p.bytesRead, rate) < cfg.minSeconds =>
+          r.shape.foreach(stats.quiet(r.poolKey, _))
           oneNode(NotWorthIt, basis, bytes, breaker)
         case Right(scan) =>
           SplitDecision(
@@ -454,7 +458,10 @@ object SplitDecider:
   val PlannerBusy    = "planner_busy"
   val Timeout        = "timeout"
   val Gate           = "gate"
-  val DuckLakeKind   = "ducklake"
+
+  /** The basis of a `not_worth_it` the decider remembered from the rule ([[ShapeStats.quiet]]). */
+  val Remembered   = "remembered"
+  val DuckLakeKind = "ducklake"
 
   /** Nodes of the snapshot that may run a SELECT, routable and running nothing. */
   def idleNodes(snapshot: PoolSnapshot): Int =
