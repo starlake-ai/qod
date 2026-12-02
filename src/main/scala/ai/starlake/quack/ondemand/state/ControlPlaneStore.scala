@@ -437,12 +437,22 @@ trait ControlPlaneStore:
   // ----- Row policies -----
   def insertRowPolicy(p: RoleRowPolicy): RoleRowPolicy
 
-  /** [[insertColumnPolicyIfScopeFree]] for a row policy. */
-  def insertRowPolicyIfScopeFree(p: RoleRowPolicy): Either[RoleRowPolicy, RoleRowPolicy]
+  /** Every row policy of every role of `tenantId`. */
+  def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy]
 
-  /** Writes every field of `p` but its id and role onto the row policy `p.id`; false when none. */
-  def replaceRowPolicy(p: RoleRowPolicy): Boolean
-  def updateRowPolicy(id: String, predicateSql: String): Boolean
+  /** Inserts `p` unless a policy of `tenantId` holds its name on its table (`PolicyScope.of`):
+    * Left(that policy). Checked and written atomically.
+    */
+  def insertRowPolicyIfNameFree(
+      p: RoleRowPolicy,
+      tenantId: String
+  ): Either[RoleRowPolicy, RoleRowPolicy]
+
+  /** Writes the role, the name and the USING predicate of row `p.id` (never its table or command)
+    * unless another policy of `tenantId` holds the new name on that table: Left(that policy).
+    * Right(false) when no row `p.id` exists. Checked and written atomically.
+    */
+  def alterRowPolicyIfNameFree(p: RoleRowPolicy, tenantId: String): Either[RoleRowPolicy, Boolean]
   def deleteRowPolicy(id: String): Boolean
   def getRowPolicy(id: String): Option[RoleRowPolicy]
   def listRowPolicies(roleId: String): List[RoleRowPolicy]

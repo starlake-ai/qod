@@ -648,26 +648,35 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     rowPolicies.put(p.id, p); p
   }
 
-  def updateRowPolicy(id: String, predicateSql: String): Boolean =
-    rowPolicies.get(id) match {
-      case Some(p) => rowPolicies.put(id, p.copy(predicateSql = predicateSql)); true
-      case None    => false
-    }
+  def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy] =
+    val roleIds = listRoles(tenantId).map(_.id).toSet
+    rowPolicies.values.filter(p => roleIds.contains(p.roleId)).toList.sortBy(_.id)
 
-  def insertRowPolicyIfScopeFree(p: RoleRowPolicy): Either[RoleRowPolicy, RoleRowPolicy] =
+  def insertRowPolicyIfNameFree(
+      p: RoleRowPolicy,
+      tenantId: String
+  ): Either[RoleRowPolicy, RoleRowPolicy] =
     synchronized {
-      listRowPolicies(p.roleId).find(
-        ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) ==
-          ai.starlake.quack.ondemand.rbac.PolicyScope.of(p)
+      val key = ai.starlake.quack.ondemand.rbac.PolicyScope.of(p)
+      listTenantRowPolicies(tenantId).find(
+        ai.starlake.quack.ondemand.rbac.PolicyScope.of(_) == key
       ) match
         case Some(existing) => Left(existing)
         case None           => Right(insertRowPolicy(p))
     }
 
-  def replaceRowPolicy(p: RoleRowPolicy): Boolean =
-    rowPolicies.get(p.id) match {
-      case Some(old) => rowPolicies.put(p.id, p.copy(roleId = old.roleId)); true
-      case None      => false
+  def alterRowPolicyIfNameFree(p: RoleRowPolicy, tenantId: String): Either[RoleRowPolicy, Boolean] =
+    synchronized {
+      rowPolicies.get(p.id) match
+        case None         => Right(false)
+        case Some(stored) =>
+          val updated = stored.copy(roleId = p.roleId, name = p.name, predicateSql = p.predicateSql)
+          val key     = ai.starlake.quack.ondemand.rbac.PolicyScope.of(updated)
+          listTenantRowPolicies(tenantId).find(o =>
+            o.id != p.id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
+          ) match
+            case Some(other) => Left(other)
+            case None        => rowPolicies.put(p.id, updated); Right(true)
     }
 
   def deleteRowPolicy(id: String): Boolean = rowPolicies.remove(id).isDefined
