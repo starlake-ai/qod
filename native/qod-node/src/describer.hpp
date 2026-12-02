@@ -27,6 +27,10 @@ struct Described {
 	//! rule reads (decision 24, ReadOnlyRefusal). Not part of the description: never sent, never
 	//! fingerprinted.
 	std::set<std::string> written_catalogs;
+	//! Every catalog the plan names: those of the objects it reads, writes, creates, drops or alters,
+	//! and the written ones, lowercased: what the internal catalog rule reads (plan E,
+	//! InternalCatalogRefusal). Not part of the description: never sent, never fingerprinted.
+	std::set<std::string> catalogs;
 };
 
 //! What the describer does with one operator type or expression class. A value a DuckDB upgrade

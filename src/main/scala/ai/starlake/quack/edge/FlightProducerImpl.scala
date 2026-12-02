@@ -738,7 +738,7 @@ final class FlightProducerImpl(
   ): Unit =
     runStatement(
       """SELECT DISTINCT catalog_name FROM information_schema.schemata
-        |WHERE catalog_name NOT IN ('information_schema', 'pg_catalog', 'system', 'temp', 'memory')
+        |WHERE catalog_name NOT IN ('information_schema', 'pg_catalog', 'system', 'temp', 'memory', '__qod_split')
         |  AND catalog_name NOT LIKE '\_\_ducklake\_metadata\_%' ESCAPE '\'
         |ORDER BY 1""".stripMargin,
       context,

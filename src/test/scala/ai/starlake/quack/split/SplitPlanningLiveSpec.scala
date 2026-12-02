@@ -295,3 +295,21 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       }
     }
   }
+
+  "a live node" should "hold the internal catalog, closed to every principal but the system one" in {
+    val Internal = "QoD: catalog __qod_split is internal"
+    withConnection(conn =>
+      as(conn, NodePrincipal.System, "CREATE TABLE __qod_split.main.live_probe (v INTEGER)")
+    ).isRight shouldBe true
+    withConnection(conn =>
+      as(conn, Alice, "SELECT * FROM __qod_split.main.live_probe")
+    ).left.toOption.get should
+      include(Internal)
+    withConnection(conn =>
+      as(conn, LiveQodNode.Superuser, "SELECT * FROM __qod_split.main.live_probe")
+    ).left.toOption.get should include(Internal)
+    withConnection(conn =>
+      as(conn, NodePrincipal.System, "DROP TABLE __qod_split.main.live_probe")
+    ).isRight shouldBe
+      true
+  }
