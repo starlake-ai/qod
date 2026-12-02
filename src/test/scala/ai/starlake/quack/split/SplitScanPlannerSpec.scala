@@ -61,7 +61,7 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
       partitions: List[Long] = Nil,
       sort: List[String] = Nil
   ): Table =
-    val files = ks.indices.toList.map(i => DataFileInfo(id * 100 + i, 1000, 100))
+    val files = ks.indices.toList.map(i => file(id * 100 + i, 1000, 100))
     Table(
       id,
       List(K, R, V),
@@ -79,7 +79,11 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
 
   /** One file of 100 bytes: a small table. */
   private def dims(id: Long): Table =
-    Table(id, List(K), List(DataFileInfo(id * 100, 100, 10)), Map.empty, 10)
+    Table(id, List(K), List(file(id * 100, 100, 10)), Map.empty, 10)
+
+  /** A file whose path hash is not its id; the fake catalog caches nothing, so any other works. */
+  private def file(id: Long, bytes: Long, rows: Long) =
+    DataFileInfo(id, bytes, rows, pathHash = 1000000L + id)
 
   private def ref(
       i: Int,

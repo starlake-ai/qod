@@ -13,9 +13,11 @@ final case class CatalogColumn(id: Long, name: String, ducklakeType: String)
 
 /** A data file of a table visible at a snapshot. Compaction replaces files with one backdated to
   * the earliest of their begin snapshots, so at a snapshot older than the compaction a merged file
-  * may also hold rows committed later: its counts are upper bounds.
+  * may also hold rows committed later: its counts are upper bounds. `pathHash` is Postgres's 64-bit
+  * `hashtextextended` of the file's path as the catalog stores it: DuckLake names every data file
+  * with a fresh UUID, so it tells apart files that share an id in two catalogs.
   */
-final case class DataFileInfo(id: Long, sizeBytes: Long, recordCount: Long)
+final case class DataFileInfo(id: Long, sizeBytes: Long, recordCount: Long, pathHash: Long)
 
 /** One file's statistics of one column, as DuckLake wrote them; `exact` when both bounds are, and
   * `nullCount` the NULLs it counted (None when it stored none). A merged file's statistics cover
@@ -44,8 +46,8 @@ trait SplitCatalogReads:
   def files(tableId: Long, snapshot: Long): List[DataFileInfo]
 
   /** Each column's statistics of `files` (a list [[files]] answered), in the files' order: a file
-    * without a statistics row for the column (or deleted since its listing) has none. Every column
-    * asked for is a key.
+    * without a statistics row for the column (or deleted since its listing, or whose id now names
+    * another path) has none. Every column asked for is a key.
     */
   def columnStats(
       tableId: Long,
@@ -61,27 +63,32 @@ trait SplitCatalogReads:
   * `flush_inlined_data`, `rewrite_data_files`, which QoD's maintenance runs on a schedule)
   * hard-deletes data-file rows and adds a merged file backdated to the earliest begin snapshot, so
   * the files visible at a fixed snapshot change. Column statistics are cached by catalog, data file
-  * id and column id: DuckLake writes a file's statistics rows once, with the file, and never reuses
-  * a file id within a catalog, so a file without a row for a column (one added after the file was
-  * written) never gains one and its absence is cached too. [[columnStats]] takes the file list its
-  * caller read, answers from the cache and reads every missing pair of one table in one statement,
-  * so its answer belongs to that list. The catalog's statistics table has no index on the table or
-  * the column, so each such read scans it whole: the planner reads a table's filter columns in one,
-  * and the big table's candidates in one more, on the files its filters leave. An entry lives
-  * [[SplitCatalog.CacheMinutes]] from its read, a backstop for a later in-place rewrite of
-  * statistics: nothing is cached from a catalog before its v1.1 migration (the one in-place change
-  * DuckLake has made, clearing the bounds of retyped columns), since the statistics read selects
-  * `min_is_exact`, which that migration adds, so a catalog awaiting it fails every statistics read.
+  * (its id and its path's hash) and column id: DuckLake writes a file's statistics rows once, with
+  * the file, and never reuses a file id within a catalog (a recreated or restored one aside,
+  * below), so a file without a row for a column (one added after the file was written) never gains
+  * one and its absence is cached too. [[columnStats]] takes the file list its caller read, answers
+  * from the cache and reads every missing pair of one table in one statement, on the files whose id
+  * and path hash both match, so its answer belongs to that list. The catalog's statistics table has
+  * no index on the table or the column, so each such read scans it whole: the planner reads a
+  * table's filter columns in one, and the big table's candidates in one more, on the files its
+  * filters leave. An entry lives [[SplitCatalog.CacheMinutes]] from its read, a backstop for a
+  * later in-place rewrite of statistics: nothing is cached from a catalog before its v1.1 migration
+  * (the one in-place change DuckLake has made, clearing the bounds of retyped columns), since the
+  * statistics read selects `min_is_exact`, which that migration adds, so a catalog awaiting it
+  * fails every statistics read.
   *
   * The cache is one for the whole process, shared by every SplitCatalog and bounded by an estimate
   * of its heap bytes, [[SplitCatalog.MaxCacheBytes]] for the whole manager, however many catalogs
-  * it plans on. Its keys carry `catalogKey`, which names the catalog database, as file ids are
-  * unique only within one: a branch's catalog copies its parent's `ducklake_*` tables,
-  * `next_file_id` included, so parent and branch allocate the same new ids for different files, and
-  * a database recreated under the same name starts its ids over. The caller builds it from the
-  * catalog's server and database name, and something that changes when the database is recreated
-  * (the tenant-db row's id: a recreated tenant-db gets a new one). The entries of a catalog no
-  * longer read leave by expiry or by the bound.
+  * it plans on. File ids are unique only within one catalog database: a branch's catalog copies its
+  * parent's `ducklake_*` tables, `next_file_id` included, so parent and branch allocate the same
+  * new ids for different files; a catalog database recreated under the same name, which the same
+  * tenant-db row keeps (QoD's init or the spawn script's `createDatabase` stamp recreating a
+  * dropped one), starts its ids over; one restored from an older dump allocates again the ids given
+  * since. So a key carries `catalogKey`, which the caller builds from the catalog's server and
+  * database name, and the file's id and its path's hash ([[DataFileInfo.pathHash]]): DuckLake names
+  * every data file with a fresh UUID, so two files sharing an id under one key, from a branch or
+  * from a recreated or restored catalog, differ in their paths. The entries of a catalog no longer
+  * read leave by expiry or by the bound.
   *
   * An instance holds nothing but `ds` and `catalogKey`: drop it with the reader whose data source
   * it reads through. `CatalogReaders` closes a reader's Hikari pool on idle eviction and on a
@@ -134,12 +141,13 @@ final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalo
 
   def files(tableId: Long, snapshot: Long): List[DataFileInfo] =
     read(
-      s"""SELECT f.data_file_id, f.file_size_bytes, f.record_count FROM ducklake_data_file f
+      s"""SELECT f.data_file_id, f.file_size_bytes, f.record_count, hashtextextended(f.path, 0)
+         |FROM ducklake_data_file f
          |WHERE f.table_id = ? AND ${visible("f")}""".stripMargin,
       tableId,
       snapshot,
       snapshot
-    )(rs => DataFileInfo(rs.getLong(1), rs.getLong(2), rs.getLong(3)))
+    )(rs => DataFileInfo(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4)))
 
   def columnStats(
       tableId: Long,
@@ -147,24 +155,26 @@ final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalo
       files: List[DataFileInfo]
   ): Map[Long, List[FileStat]] =
     val columns = columnIds.distinct
-    val keys    = for column <- columns; file <- files yield StatKey(catalogKey, file.id, column)
+    val keys    = for column <- columns; file <- files yield key(file, column)
     val cached  = stats.getAllPresent(keys.asJava).asScala.toMap
     val missing = keys.filterNot(cached.contains)
     val fresh   =
       if missing.isEmpty then Map.empty[StatKey, Option[FileStat]]
       else
-        val found =
-          readStats(tableId, missing.map(_.columnId).distinct, missing.map(_.fileId).distinct)
-            .map((column, stat) => StatKey(catalogKey, stat.fileId, column) -> stat)
-            .toMap
-        missing.map(key => key -> found.get(key)).toMap
-    fresh.foreach((key, stat) => stats.put(key, stat))
+        // All missing columns of all missing files: cached pairs among them are read again, unused.
+        val missingFiles = missing.map(k => (k.fileId, k.pathHash)).distinct
+        val found        = readStats(tableId, missing.map(_.columnId).distinct, missingFiles)
+          .map((column, pathHash, stat) =>
+            StatKey(catalogKey, stat.fileId, pathHash, column) -> stat
+          )
+          .toMap
+        missing.map(k => k -> found.get(k)).toMap
+    fresh.foreach((k, stat) => stats.put(k, stat))
     val known = cached ++ fresh
-    columns
-      .map(column =>
-        column -> files.flatMap(f => known.get(StatKey(catalogKey, f.id, column)).flatten)
-      )
-      .toMap
+    columns.map(column => column -> files.flatMap(f => known.get(key(f, column)).flatten)).toMap
+
+  private def key(file: DataFileInfo, column: Long): StatKey =
+    StatKey(catalogKey, file.id, file.pathHash, column)
 
   def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
     read(
@@ -189,30 +199,39 @@ final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalo
       snapshot
     )(_.getString(1))
 
-  // NULL flags: rows from before the catalog's v1.1 migration (which cleared the candidate types'
-  // inexact bounds) or Parquet added without them; Parquet truncates only string and binary bounds.
-  // One array parameter per list, so the number of files does not meet the JDBC limit on bind
-  // parameters.
+  // Statistics of the files given as (id, path hash) whose catalog row holds both: a file id the
+  // catalog gave another path since its listing reads as holding none. NULL flags: rows from before
+  // the catalog's v1.1 migration (which cleared the candidate types' inexact bounds) or Parquet
+  // added without them; Parquet truncates only string and binary bounds. One array parameter per
+  // list, so the number of files does not meet the JDBC limit on bind parameters.
   private def readStats(
       tableId: Long,
       columnIds: List[Long],
-      fileIds: List[Long]
-  ): List[(Long, FileStat)] =
+      files: List[(Long, Long)]
+  ): List[(Long, Long, FileStat)] =
     read(
-      """SELECT st.column_id, st.data_file_id, st.min_value, st.max_value,
+      """SELECT st.column_id, g.path_hash, st.data_file_id, st.min_value, st.max_value,
          |       coalesce(st.min_is_exact, true) AND coalesce(st.max_is_exact, true), st.null_count
-         |FROM ducklake_file_column_stats st
-         |WHERE st.table_id = ? AND st.column_id = ANY(?) AND st.data_file_id = ANY(?)""".stripMargin,
+         |FROM unnest(?::bigint[], ?::bigint[]) AS g(data_file_id, path_hash)
+         |JOIN ducklake_data_file f
+         |  ON f.data_file_id = g.data_file_id AND hashtextextended(f.path, 0) = g.path_hash
+         |JOIN ducklake_file_column_stats st ON st.data_file_id = f.data_file_id
+         |WHERE st.table_id = ? AND st.column_id = ANY(?)""".stripMargin,
+      files.map(_._1).toArray,
+      files.map(_._2).toArray,
       tableId,
-      columnIds.toArray,
-      fileIds.toArray
+      columnIds.toArray
     )(rs =>
-      rs.getLong(1) -> FileStat(
+      (
+        rs.getLong(1),
         rs.getLong(2),
-        Option(rs.getString(3)),
-        Option(rs.getString(4)),
-        rs.getBoolean(5),
-        Option(rs.getObject(6)).map(_ => rs.getLong(6))
+        FileStat(
+          rs.getLong(3),
+          Option(rs.getString(4)),
+          Option(rs.getString(5)),
+          rs.getBoolean(6),
+          Option(rs.getObject(7)).map(_ => rs.getLong(7))
+        )
       )
     )
 
@@ -234,7 +253,7 @@ object SplitCatalog:
   val MaxCacheBytes: Long = 64L * 1024 * 1024
 
   /** Heap bytes of a cached statistic besides its bounds' text: the cache's entry and its map node,
-    * the key (two longs and the catalog key's reference, the key's text being shared) and the
+    * the key (three longs and the catalog key's reference, the key's text being shared) and the
     * statistic with its options; also what a cached absence weighs.
     */
   val EntryBytes: Int = 256
@@ -252,8 +271,10 @@ object SplitCatalog:
 
   private def textBytes(text: String): Int = TextBytes + 2 * text.length
 
-  /** A cached statistic's key: the catalog database, the data file and the column. */
-  private final case class StatKey(catalog: String, fileId: Long, columnId: Long)
+  /** A cached statistic's key: the catalog database, the data file (its id and its path's hash) and
+    * the column.
+    */
+  private final case class StatKey(catalog: String, fileId: Long, pathHash: Long, columnId: Long)
 
   // The process's one statistics cache, after the bounds it reads. None: the file holds no
   // statistics row for the column.

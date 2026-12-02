@@ -1,5 +1,6 @@
 package ai.starlake.quack.split
 
+import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
 import ai.starlake.quack.ondemand.state.testkit.{PostgresFixture, TestPostgres}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -185,6 +186,43 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       recording.statements - mark shouldBe 1 // the new file's statistics only
       now(id("k")) should have size 4
       now(id("e")) should have size 1
+    }
+
+  /** `facts` with two data files holding k from `from`: catalogs seeded with different `from`
+    * allocate the same table, column and file ids to files of different statistics.
+    */
+  private def twoFiles(from: Int) =
+    s"""CREATE TABLE lake.tpch1.facts (k BIGINT);
+       |INSERT INTO lake.tpch1.facts SELECT i FROM range($from, ${from + 200}) r(i);
+       |INSERT INTO lake.tpch1.facts SELECT i FROM range(${from + 200}, ${from + 400}) r(i);
+       |""".stripMargin
+
+  it should "read a recreated catalog's own statistics under the catalog key it shares" in
+    withCatalog("split", twoFiles(0)) { (first, _) =>
+      // The key of a catalog database recreated under the same name on the same server.
+      val key                                 = currentDbName.get
+      def read(reader: DuckLakeCatalogReader) =
+        val catalog = new SplitCatalog(reader.dataSource, key)
+        val s       = catalog.currentSnapshot().get
+        val facts   = catalog.tableId("tpch1", "facts", s).get
+        val k       = catalog.columns(facts, s).find(_.name == "k").get
+        val files   = catalog.files(facts, s)
+        (facts, k.id, files, kBounds(catalog.columnStats(facts, List(k.id), files)(k.id)))
+      val (table, k, files, bounds) = read(first)
+      bounds shouldBe List((Some("0"), Some("199"), true), (Some("200"), Some("399"), true))
+      withCatalog("split", twoFiles(1000)) { (second, _) =>
+        val (table2, k2, files2, bounds2) = read(second)
+        (table2, k2, files2.map(_.id).sorted) shouldBe ((table, k, files.map(_.id).sorted))
+        // Their paths tell them apart.
+        files2.map(_.pathHash).toSet.intersect(files.map(_.pathHash).toSet) shouldBe empty
+        bounds2 shouldBe
+          List((Some("1000"), Some("1199"), true), (Some("1200"), Some("1399"), true))
+        // The first catalog's listing read on the second, as when the catalog is recreated between
+        // the two reads: none of its files is there, whatever their ids.
+        new SplitCatalog(second.dataSource, s"$key/listed-before")
+          .columnStats(table, List(k), files)(k) shouldBe Nil
+      }
+      read(first)._4 shouldBe bounds
     }
 
   it should "share a catalog's statistics across its instances, and only that catalog's" in

@@ -8,7 +8,7 @@ class PruningSpec extends AnyFlatSpec with Matchers:
   private val Int64 = SplitType.of("int64").get
 
   private val Files =
-    List(DataFileInfo(0, 1000, 100), DataFileInfo(1, 1000, 100), DataFileInfo(2, 1000, 100))
+    (0 until 3).toList.map(i => DataFileInfo(i, 1000, 100, pathHash = 100L + i))
 
   private val Spans = FileSpan
     .of(
@@ -38,7 +38,7 @@ class PruningSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "keep a file whose values are unknown" in {
-    val unknown = DataFileInfo(3, 1000, 100)
+    val unknown = DataFileInfo(3, 1000, 100, pathHash = 103)
     val filter  = Pruning.keyed(TableFilter("k", "=", "BIGINT", List("1000")), Int64).get
     Pruning.prune(unknown :: Files, List((Spans, filter))).map(_.id) shouldBe List(3L)
   }

@@ -107,8 +107,13 @@ class CuttingSpec extends AnyFlatSpec with Matchers:
   }
 
   "FileSpan.of" should "read exact statistics and leave the rest unknown" in {
-    val t     = SplitType.of("int64").get
-    val files = List(DataFileInfo(1, 10, 5), DataFileInfo(2, 20, 5), DataFileInfo(3, 30, 5))
+    val t = SplitType.of("int64").get
+    // Path hashes other than the ids: statistics belong to a file by its id.
+    val files = List(
+      DataFileInfo(1, 10, 5, pathHash = 101),
+      DataFileInfo(2, 20, 5, pathHash = 102),
+      DataFileInfo(3, 30, 5, pathHash = 103)
+    )
     val stats = List(
       FileStat(1, Some("0"), Some("9"), exact = true, nullCount = Some(0)),
       FileStat(2, Some("10"), Some("19"), exact = false, nullCount = Some(0))
@@ -121,7 +126,7 @@ class CuttingSpec extends AnyFlatSpec with Matchers:
 
   it should "say a file may hold NULLs unless its statistics count none" in {
     val t     = SplitType.of("int64").get
-    val files = (1 to 5).toList.map(DataFileInfo(_, 10, 5))
+    val files = (1 to 5).toList.map(i => DataFileInfo(i, 10, 5, pathHash = 100L + i))
     val stats = List(
       FileStat(1, Some("0"), Some("9"), exact = true, nullCount = Some(0)),
       FileStat(2, Some("0"), Some("9"), exact = false, nullCount = Some(0)),
