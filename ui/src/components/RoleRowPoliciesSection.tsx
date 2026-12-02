@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, errorMessage } from '../api/client';
-import type { RoleResponse, RowPolicyDto, UpdateRowPolicyRequest } from '../api/types';
+import type { RoleResponse, RowPolicyDto } from '../api/types';
+import { rowPolicyUpdate } from './rowPolicyEdit';
 import { DeleteIcon, EditIcon } from './Icons';
 
 /** Row-level policy tab body inside the Role edit modal.
@@ -29,6 +30,7 @@ export default function RoleRowPoliciesSection({ roleId, tenant, onCount }: { ro
   const [fRole,      setFRole]      = useState(roleId);
   // The tenant's roles a policy can move to (built-ins refuse policies), loaded when an edit starts.
   const [roles,       setRoles]      = useState<RoleResponse[]>([]);
+  const [rolesError,  setRolesError] = useState<string | null>(null);
 
   function reload() {
     setError(null);
@@ -62,8 +64,9 @@ export default function RoleRowPoliciesSection({ roleId, tenant, onCount }: { ro
     setFName(p.name);
     setFCommand(p.command);
     setFRole(p.roleId);
+    setRolesError(null);
     if (tenant) {
-      api.listRoles(tenant).then(r => setRoles(r.roles.filter(x => !x.builtin))).catch(() => {});
+      api.listRoles(tenant).then(r => setRoles(r.roles.filter(x => !x.builtin))).catch(() => setRolesError('Could not load the roles; the role cannot be changed now.'));
     }
     setError(null);
     setEditing(p);
@@ -77,11 +80,8 @@ export default function RoleRowPoliciesSection({ roleId, tenant, onCount }: { ro
       // One update, so the role never sees every row as it would between a delete and a create.
       try {
         // Only what changed: an update naming none of its fields is refused.
-        const req: UpdateRowPolicyRequest = { id: editing.id };
-        if (fPredicate.trim() !== editing.predicateSql) req.predicateSql = fPredicate.trim();
-        if (fName.trim() !== editing.name) req.name = fName.trim();
-        if (fRole !== editing.roleId) req.roleId = fRole;
-        if (req.predicateSql === undefined && req.name === undefined && req.roleId === undefined) {
+        const req = rowPolicyUpdate(editing, { predicate: fPredicate, name: fName, roleId: fRole });
+        if (req === null) {
           setAdding(false);
           resetForm();
           return;
@@ -233,6 +233,7 @@ export default function RoleRowPoliciesSection({ roleId, tenant, onCount }: { ro
               </label>
             </div>
           </div>
+          {editing && rolesError && <div className="login-err">{rolesError}</div>}
           {editing && roles.length > 0 && (
             <div style={{ marginBottom: 8 }}>
               <label style={{ margin: 0 }}>
