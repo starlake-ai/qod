@@ -90,7 +90,8 @@ final class SplitRunner(
                   case _                             => releaseNodes *> IO(releaseCaller())
                 }
               case _ =>
-                releaseNodes *> IO(answered.get.foreach(_())) *> IO(releaseCaller())
+                releaseNodes *> IO(answered.get.foreach(close => quietly("close")(close()))) *>
+                  IO(releaseCaller())
             }
       }
     }
@@ -103,27 +104,37 @@ final class SplitRunner(
   private def acquire(r: SplitRunRequest): Either[String, Vector[(RunningNode, NodeHold)]] =
     if !callers.acquire(r.poolKey.tenant, r.user) then Left(SplitDecider.CallerBusy)
     else
-      val roles       = RoleMatcher.preferred(StatementKind.Select)
-      val coordinator =
-        Option.when(
-          r.slot.nodeId == r.preferred.nodeId && roles.contains(r.preferred.role) &&
-            r.slot.idleBesides
-        )(r.preferred -> NodeHold.none)
-      val others = r.snapshot.nodes.filter(n =>
-        n.nodeId != r.preferred.nodeId && roles.contains(n.role) &&
-          r.snapshot.loadOf(n.nodeId).routable
-      )
-      val wanted  = r.plan.spec.fragments
-      val claimed = coordinator.fold(Vector.empty[(RunningNode, NodeHold)])(c =>
-        others.foldLeft(Vector(c)) { (got, n) =>
-          if got.size >= wanted then got else nodes.claim(n.nodeId).fold(got)(h => got :+ (n -> h))
-        }
-      )
-      if claimed.size == wanted then Right(claimed)
-      else
-        claimed.foreach(_._2.release())
-        callers.release(r.poolKey.tenant, r.user)
-        Left(SplitDecider.NodesBusy)
+      // What is taken so far, given back when anything below throws.
+      var claimed = Vector.empty[(RunningNode, NodeHold)]
+      try
+        val roles       = RoleMatcher.preferred(StatementKind.Select)
+        val coordinator =
+          Option.when(
+            r.slot.nodeId == r.preferred.nodeId && roles.contains(r.preferred.role) &&
+              r.slot.idleBesides
+          )(r.preferred -> NodeHold.none)
+        val others = r.snapshot.nodes.filter(n =>
+          n.nodeId != r.preferred.nodeId && roles.contains(n.role) &&
+            r.snapshot.loadOf(n.nodeId).routable
+        )
+        val wanted = r.plan.spec.fragments
+        coordinator.foreach(c => claimed = Vector(c))
+        if coordinator.isDefined then
+          others.foreach { n =>
+            if claimed.size < wanted then
+              nodes.claim(n.nodeId).foreach(h => claimed = claimed :+ (n -> h))
+          }
+        if claimed.size == wanted then Right(claimed)
+        else
+          claimed.foreach(_._2.release())
+          callers.release(r.poolKey.tenant, r.user)
+          Left(SplitDecider.NodesBusy)
+      catch
+        case scala.util.control.NonFatal(e) =>
+          claimed.foreach(c => quietly("release")(c._2.release()))
+          quietly("release")(callers.release(r.poolKey.tenant, r.user))
+          failureLog("claim", e)
+          Left(SplitDecider.PlanFailed)
 
   private def written[A](
       r: SplitRunRequest,
@@ -140,14 +151,22 @@ final class SplitRunner(
     val baseline    = feedback.baseline(r.poolKey, r.shape, r.decision.bytesRead.getOrElse(0L))
     // A kill while the writer runs ends the run there; the race cancels the writer's call.
     IO.race(r.killed, nodes.system(coordinator, r.use, spec.call, within)).flatMap {
-      case Left(_) => IO.pure(SplitRunResult.Killed(SplitRecord(workers.size, Nil)))
+      case Left(_) => IO.pure(SplitRunResult.Killed(SplitRecord(0, Nil)))
       case Right(SystemAnswer.Answered(Some(text))) =>
         WriterAnswer.parse(text, spec) match
           case None    => IO.pure(writerRefused(r, "other"))
           case Some(w) =>
             r.guard(w.fragments.head) match
-              case Some(reason) => IO.pure(notStarted(r, reason))
-              case None         =>
+              // Whatever the guard says, history and the meters see one of two reasons.
+              case Some(reason) =>
+                IO.pure(
+                  notStarted(
+                    r,
+                    if reason == SplitRun.TimeTravelRefused then SplitRun.TimeTravelRefused
+                    else SplitRun.TaskRefused
+                  )
+                )
+              case None =>
                 new Launch(r, coordinator, workers, runId, spec, w, startedAt, baseline)
                   .run(releaseNodes, releaseCaller, answered, combine)
       case Right(SystemAnswer.Answered(None))   => IO.pure(writerRefused(r, "other"))
@@ -181,8 +200,15 @@ final class SplitRunner(
     private val dropped           = new AtomicBoolean(false)
     private val dropAll: IO[Unit] = IO.defer(
       if dropped.compareAndSet(false, true) then
-        w.drop.toList.traverse_(sql =>
-          nodes.system(coordinator, None, sql, within).void.handleError(e => failureLog("drop", e))
+        // Uncancelable: a cancel mid-traversal must not leave the rest of the tables behind (the
+        // CAS above keeps the cancel's own finalizer from running them again).
+        IO.uncancelable(_ =>
+          w.drop.toList.traverse_(sql =>
+            nodes
+              .system(coordinator, None, sql, within)
+              .void
+              .handleError(e => failureLog("drop", e))
+          )
         )
       else IO.unit
     )
@@ -199,26 +225,37 @@ final class SplitRunner(
           pins.pin(runId, tenant, r.poolKey.tenantDb, s, SplitPinStore.LeaseSec)
         }
       )
-      pinned.attempt.flatMap {
-        case Left(e) =>
-          IO(failureLog("pin", e)).as(notStarted(r, SplitDecider.PlanFailed))
-        case Right(_) =>
-          val unpin = IO.blocking(pins.unpin(runId)).handleError(e => failureLog("unpin", e))
-          val renew =
-            (IO.sleep(SplitPinStore.RenewSec.seconds) *>
-              IO.blocking(pins.renew(runId, SplitPinStore.LeaseSec))
-                .handleError(e => failureLog("renew", e))).foreverM
-          IO.race(r.killed, renew.background.surround(fragments))
-            .guarantee(unpin *> releaseNodes)
-            .flatMap {
-              case Left(_)             => dropAll.as(SplitRunResult.Killed(record()))
-              case Right(Some(reason)) => dropAll.as(ended(reason, record()))
-              case Right(None)         => checked(releaseCaller, answered, combine)
-            }
-            // A failure the run did not expect past the pin (logged by `run`) drops the partials too.
-            .onError { case _ => dropAll }
-            .onCancel(dropAll)
+      val unpin = IO.blocking(pins.unpin(runId)).handleError(e => failureLog("unpin", e))
+      val renew =
+        (IO.sleep(SplitPinStore.RenewSec.seconds) *>
+          IO.blocking(pins.renew(runId, SplitPinStore.LeaseSec))
+            .handleError(e => failureLog("renew", e))).foreverM
+      // The pin is taken masked and its unpin installed at once, so a cancel during or right after
+      // the pin's insert still removes the row. The workers go back before the pin.
+      IO.uncancelable { poll =>
+        pinned.attempt.flatMap {
+          case Left(e) =>
+            IO(failureLog("pin", e)).as(notStarted[A](r, SplitDecider.PlanFailed))
+          case Right(_) =>
+            poll(IO.race(r.killed, renew.background.surround(fragments)))
+              .guarantee(releaseNodes *> unpin)
+              .flatMap {
+                case Left(_)             => dropAll.as(SplitRunResult.Killed(record()))
+                case Right(Some(reason)) => dropAll.as(ended[A](reason, record()))
+                case Right(None)         => poll(checked(releaseCaller, answered, combine))
+              }
+              // A failure the run did not expect past the pin: logged, the partials dropped, and
+              // the statement rerun on one node, as the run launched fragments (decision 12).
+              .handleErrorWith { e =>
+                IO(failureLog("run", e)) *> dropAll.as(ended[A](SplitRun.TaskFailed, record()))
+              }
+              .onCancel(closeAnswer(answered) *> dropAll)
+        }
       }
+
+    /** An answer already made, closed (its own close drops the partials, once). */
+    private def closeAnswer(answered: AtomicReference[Option[() => Unit]]): IO[Unit] =
+      IO(answered.get.foreach(close => quietly("close")(close())))
 
     /** Every fragment moved (None), or the reason of the first that did not. */
     private def fragments: IO[Option[String]] =
@@ -248,16 +285,20 @@ final class SplitRunner(
           )
           .attempt
           .flatMap {
-            case Right(TransferResult.Moved)   => task("ok")
+            case Right(TransferResult.Moved)   => task(StatementTask.Ok)
             case Right(TransferResult.Refused) =>
-              task("refused") *> IO.raiseError(SplitRunner.FragmentEnded(SplitRun.TaskRefused))
+              task(StatementTask.Refused) *> IO.raiseError(
+                SplitRunner.FragmentEnded(SplitRun.TaskRefused)
+              )
             case Right(TransferResult.Failed) =>
-              task("failed") *> IO.raiseError(SplitRunner.FragmentEnded(SplitRun.TaskFailed))
+              task(StatementTask.Failed) *> IO.raiseError(
+                SplitRunner.FragmentEnded(SplitRun.TaskFailed)
+              )
             case Left(e) =>
-              IO(failureLog("fragment", e)) *> task("failed") *>
+              IO(failureLog("fragment", e)) *> task(StatementTask.Failed) *>
                 IO.raiseError(SplitRunner.FragmentEnded(SplitRun.TaskFailed))
           }
-          .onCancel(task("cancelled"))
+          .onCancel(task(StatementTask.Cancelled))
       }
 
     /** The partial-row cap's check, then the combine. No policy check: every handle of the
@@ -292,13 +333,21 @@ final class SplitRunner(
           poll(combine(coordinator, w.combine)).attempt.flatMap {
             case Right(NodeOutcome.Ok(value, latency, close)) =>
               val rec = record(
-                List(StatementTask(coordinator.nodeId, StatementTask.Combine, latency, "ok"))
+                List(
+                  StatementTask(
+                    coordinator.nodeId,
+                    StatementTask.Combine,
+                    latency,
+                    StatementTask.Ok
+                  )
+                )
               )
-              val finished             = new AtomicBoolean(false)
+              val finished = new AtomicBoolean(false)
+              // The door's close runs once, with the caller's release and the drops.
               val closeAll: () => Unit = () =>
-                try close()
-                finally
-                  if finished.compareAndSet(false, true) then
+                if finished.compareAndSet(false, true) then
+                  try close()
+                  finally
                     // The caller at once, so its next statement does not find it busy; the drops,
                     // which book nothing on any node, follow in the background.
                     releaseCaller()
@@ -310,7 +359,12 @@ final class SplitRunner(
               other.swap.foreach(e => failureLog("combine", e))
               val rec = record(
                 List(
-                  StatementTask(coordinator.nodeId, StatementTask.Combine, clock() - c0, "failed")
+                  StatementTask(
+                    coordinator.nodeId,
+                    StatementTask.Combine,
+                    clock() - c0,
+                    StatementTask.Failed
+                  )
                 )
               )
               dropAll.as(ended(SplitRun.TaskFailed, rec))

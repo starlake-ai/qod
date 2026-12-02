@@ -68,12 +68,16 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       val tracker: NodeLoadTracker,
       writer: IO[SystemAnswer],
       over: IO[SystemAnswer],
-      transfers: Map[Int, IO[TransferResult]]
+      transfers: Map[Int, IO[TransferResult]],
+      dropHook: String => IO[Unit] = _ => IO.unit,
+      claimThrows: Set[String] = Set.empty
   ) extends SplitNodes:
     val systemSql = new ConcurrentLinkedQueue[(String, String)]()
     val uses      = new ConcurrentLinkedQueue[(String, Option[String])]()
     val moved     = new ConcurrentLinkedQueue[Transfer]()
-    def claim(nodeId: String): Option[NodeHold] = tracker.tryClaimIdle(nodeId)
+    def claim(nodeId: String): Option[NodeHold] =
+      if claimThrows(nodeId) then throw new IllegalStateException("secret_claim_text")
+      else tracker.tryClaimIdle(nodeId)
     def system(
         node: RunningNode,
         use: Option[String],
@@ -81,7 +85,8 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
         within: FiniteDuration
     ): IO[SystemAnswer] =
       IO { systemSql.add(node.nodeId -> sql); uses.add(node.nodeId -> use) } *>
-        (if sql.startsWith("FROM system.main.qod_split_write(") then writer
+        (if sql.startsWith("D") then dropHook(sql).as(SystemAnswer.Answered(None))
+         else if sql.startsWith("FROM system.main.qod_split_write(") then writer
          else if sql == "OVER" then over
          else IO.pure(SystemAnswer.Answered(None)))
     def transfer(t: Transfer): IO[TransferResult] =
@@ -97,10 +102,13 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       killed: IO[Unit] = IO.never,
       nodeCount: Int = 3,
       newRunId: () => String = () => RunId,
-      failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run
+      failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
+      dropHook: String => IO[Unit] = _ => IO.unit,
+      claimThrows: Set[String] = Set.empty,
+      clock: () => Long = () => System.currentTimeMillis()
   ):
     val tracker     = new NodeLoadTracker
-    val nodes       = new Nodes(tracker, writer, over, transfers)
+    val nodes       = new Nodes(tracker, writer, over, transfers, dropHook, claimThrows)
     val callers     = new SplitCallers
     val pins        = new InMemorySplitPinStore()
     val stats       = new ShapeStats()
@@ -114,6 +122,7 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       pins = pins,
       feedback = new SplitFeedback(stats, SplitConfig()),
       instruments = new SplitInstruments(registry),
+      clock = clock,
       newRunId = newRunId,
       failureLog = failureLog
     )
@@ -219,7 +228,7 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
 
   it should "stop at the writer's call when the statement is killed" in {
     val h = new Harness(writer = IO.never, killed = IO.sleep(50.millis))
-    h.run() shouldBe a[SplitRunResult.Killed]
+    h.run() shouldBe SplitRunResult.Killed(SplitRecord(0, Nil))
     h.nodes.moved.isEmpty shouldBe true
     h.nodes.drops shouldBe empty
     h.pins.runIds shouldBe empty
@@ -441,6 +450,87 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       t should not include "secret_fragment_text"
       t should not include "secret_run_text"
     }
+  }
+
+  private def request(h: Harness, killed: IO[Unit] = IO.never): SplitRunRequest =
+    SplitRunRequest(
+      Key,
+      h.snapshot,
+      node(0),
+      h.tracker.tryReserve("n0").getOrElse(fail("no slot")),
+      Alice,
+      "alice",
+      None,
+      Some("shape"),
+      Decision,
+      Plan,
+      _ => None,
+      killed
+    )
+
+  it should "send every drop when the caller cancels while one is still running" in {
+    val entered = Deferred.unsafe[IO, Unit]
+    val gate    = Deferred.unsafe[IO, Unit]
+    val h       = new Harness(
+      transfers = Map(0 -> IO.never, 1 -> IO.never),
+      dropHook = sql => if sql == "D0" then entered.complete(()) *> gate.get else IO.unit
+    )
+    (for
+      fiber <- h.runner
+        .run[String](request(h, killed = IO.sleep(50.millis)), (_, _) => IO.never)
+        .start
+      _      <- entered.get
+      cancel <- fiber.cancel.start
+      _      <- IO.sleep(100.millis)
+      _      <- gate.complete(())
+      _      <- cancel.join
+    yield ()).unsafeRunSync()
+    h.nodes.drops.sorted shouldBe List("D0", "D1")
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+  }
+
+  it should "end a guard's arbitrary refusal as task_refused, in history and as the fallback label" in {
+    val h = new Harness(guard = _ => Some("secret guard text"))
+    h.run() shouldBe SplitRunResult.NotStarted(SplitRun.TaskRefused)
+    h.fallbacks("task_refused") shouldBe 1.0
+    h.allReleased shouldBe true
+  }
+
+  it should "rerun with the fragments' rows when the cap's check raises after launch" in {
+    val h = new Harness(over = IO.raiseError(new IllegalStateException("secret_over_text")))
+    h.run() match
+      case SplitRunResult.Rerun(reason, record) =>
+        reason shouldBe SplitRun.TaskFailed
+        record.tasks.map(_.mode).distinct shouldBe List(StatementTask.Fragment)
+        record.tasks.size shouldBe 2
+      case other => fail(s"not a rerun: $other")
+    h.runs("rerun") shouldBe 1.0
+    h.nodes.drops.sorted shouldBe List("D0", "D1")
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+    h.pins.runIds shouldBe empty
+  }
+
+  it should "start nothing, and give back what it took, when a claim throws" in {
+    val h = new Harness(claimThrows = Set("n1"))
+    h.run() shouldBe SplitRunResult.NotStarted(SplitDecider.PlanFailed)
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+    h.nodes.systemSql.isEmpty shouldBe true
+  }
+
+  it should "run the door's close once" in {
+    val closes = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h      = new Harness(combine =
+      IO.pure(NodeOutcome.Ok("rows", 1L, () => { closes.incrementAndGet(); () }))
+    )
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, _) =>
+        close()
+        close()
+      case other => fail(s"not answered: $other")
+    closes.get shouldBe 1
   }
 
   private def eventually(check: => Unit): Unit =

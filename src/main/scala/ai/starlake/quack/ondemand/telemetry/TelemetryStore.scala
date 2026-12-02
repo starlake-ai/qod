@@ -70,6 +70,12 @@ object StatementTask:
   val Fragment = "fragment"
   val Combine  = "combine"
 
+  // How a task ended.
+  val Ok        = "ok"
+  val Failed    = "failed"
+  val Refused   = "refused"
+  val Cancelled = "cancelled"
+
   given io.circe.Encoder[StatementTask] = io.circe.generic.semiauto.deriveEncoder
   given io.circe.Decoder[StatementTask] = io.circe.generic.semiauto.deriveDecoder
 

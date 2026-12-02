@@ -426,7 +426,7 @@ object SplitDecider:
         () => System.currentTimeMillis(),
         EveryMs,
         "split run",
-        "the run gives back what it holds, and before its first byte the statement runs on one node"
+        "a run that cannot go on gives back what it holds and, before its first byte, the statement runs on one node"
       )
 
     /** The frames of `e` and of its causes (each `Caused by: <class>`), no message. */
