@@ -11,3 +11,8 @@ package ai.starlake.quack.model
   */
 object DuckDbCatalogs:
   val Builtins: Set[String] = Set("memory", "system", "temp")
+
+  /** The in-memory catalog every node attaches for QoD's own use (plan E: a split run's partial
+    * tables). Only the system principal reaches it, and no listing shows it to anyone else.
+    */
+  val Internal: String = "__qod_split"
