@@ -736,6 +736,7 @@ final case class ManagerConfig(
     catalog: CatalogConfig = CatalogConfig(),
     routing: RoutingConfig = RoutingConfig(),
     autoscale: AutoscaleConfig = AutoscaleConfig(),
+    split: SplitConfig = SplitConfig(),
     hibernation: HibernationConfig = HibernationConfig(),
     branching: BranchingConfig = BranchingConfig(),
     fleet: FleetConfig = FleetConfig(),
@@ -1228,6 +1229,90 @@ final case class AutoscaleConfig(
   require(hardCap >= 1, "autoscale: hardCap must be >= 1")
   def sweepInterval: scala.concurrent.duration.FiniteDuration =
     scala.concurrent.duration.DurationInt(math.max(30, sweepSeconds)).seconds
+
+/** Manager-wide tuning of distributed queries (spec: QoD distributed queries, "Configuration and
+  * metrics"). Inert until a pool turns `split` on; `enabled = false` runs every statement on one
+  * node whatever the pools say, and every replica must agree.
+  */
+final case class SplitConfig(
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_ENABLED",
+      description = "Kill switch: false runs every statement on one node whatever the pools say."
+    )
+    enabled: Boolean = true,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MIN_BYTES",
+      description = "Minimum size of a statement's largest table; under it, one node."
+    )
+    minBytes: Long = 2147483648L,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MIN_SECONDS",
+      description = "Predicted single-node time from which a query splits."
+    )
+    minSeconds: Double = 5.0,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_DEFAULT_SEC_PER_GIB",
+      description = "Rate of a pool none of whose shapes has a rate yet, in seconds per GiB."
+    )
+    defaultSecPerGib: Double = 2.5,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MAX_OVERLAP",
+      description = "How many times the files one node would open the fragments may open together."
+    )
+    maxOverlap: Double = 1.5,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MIN_GAIN",
+      description = "Speedup a distributed run must reach over its shape's baseline."
+    )
+    minGain: Double = 1.5,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_COOLDOWN_MIN",
+      description = "Minutes a shape runs on one node after a failed or unprofitable run."
+    )
+    cooldownMin: Int = 60,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_BYTES_PER_FRAGMENT",
+      description = "Target bytes per fragment."
+    )
+    bytesPerFragment: Long = 1073741824L,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MAX_FRAGMENTS",
+      description = "Upper bound on fragments per statement (at most 256)."
+    )
+    maxFragments: Int = 8,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_SMALL_TABLE_BYTES",
+      description = "Largest table, after filtering, that every fragment may read whole."
+    )
+    smallTableBytes: Long = 1073741824L,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MAX_SMALL_TABLES",
+      description = "Most small tables joined into one distributed query."
+    )
+    maxSmallTables: Int = 6,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_MAX_PARTIAL_ROWS",
+      description = "Groups a fragment may return before a re-aggregating combine is abandoned."
+    )
+    maxPartialRows: Long = 1000000L,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_PLAN_TIMEOUT_MS",
+      description = "Time allowed for the planning call; past it, the statement runs on one node."
+    )
+    planTimeoutMs: Int = 500
+):
+  require(minBytes >= 0, "split: minBytes must be >= 0")
+  require(minSeconds >= 0, "split: minSeconds must be >= 0")
+  require(defaultSecPerGib > 0, "split: defaultSecPerGib must be > 0")
+  require(maxOverlap >= 1, "split: maxOverlap must be >= 1")
+  require(minGain >= 1, "split: minGain must be >= 1")
+  require(cooldownMin >= 0, "split: cooldownMin must be >= 0")
+  require(bytesPerFragment >= 1, "split: bytesPerFragment must be >= 1")
+  require(maxFragments >= 2 && maxFragments <= 256, "split: maxFragments must be in 2..256")
+  require(smallTableBytes >= 1, "split: smallTableBytes must be >= 1")
+  require(maxSmallTables >= 0, "split: maxSmallTables must be >= 0")
+  require(maxPartialRows >= 1, "split: maxPartialRows must be >= 1")
+  require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
 
 /** Idle-pool hibernation: the leader suspends a running pool once it has served no statements for
   * its idle window; the FlightSQL edge wakes it on the next statement. Participation is per-pool

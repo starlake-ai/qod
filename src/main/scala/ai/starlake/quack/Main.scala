@@ -107,6 +107,7 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[CatalogConfig]             = ProductHint[CatalogConfig](camelMapping)
   given ProductHint[RoutingConfig]             = ProductHint[RoutingConfig](camelMapping)
   given ProductHint[AutoscaleConfig]           = ProductHint[AutoscaleConfig](camelMapping)
+  given ProductHint[SplitConfig]               = ProductHint[SplitConfig](camelMapping)
   given ProductHint[TenantFilesConfig]         = ProductHint[TenantFilesConfig](camelMapping)
   given ProductHint[UserS3Config]              = ProductHint[UserS3Config](camelMapping)
   given ProductHint[BranchingConfig]           = ProductHint[BranchingConfig](camelMapping)
@@ -149,6 +150,7 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[CatalogConfig]            = deriveReader[CatalogConfig]
   given ConfigReader[RoutingConfig]            = deriveReader[RoutingConfig]
   given ConfigReader[AutoscaleConfig]          = deriveReader[AutoscaleConfig]
+  given ConfigReader[SplitConfig]              = deriveReader[SplitConfig]
   given ConfigReader[TenantFilesConfig]        = deriveReader[TenantFilesConfig]
   given ConfigReader[UserS3Config]             = deriveReader[UserS3Config]
   given ConfigReader[ManagedObjectStoreConfig] = deriveReader[ManagedObjectStoreConfig]
