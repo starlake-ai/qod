@@ -5376,7 +5376,14 @@ final class PoolSupervisor(
         .toLeft(())
         .flatMap { _ =>
           ai.starlake.quack.edge.rls.RowPolicyDefinition
-            .validate(catalogName, schemaName, tableName, predicateSql)
+            .validate(
+              catalogName,
+              schemaName,
+              tableName,
+              state.RowPolicyCommand.All,
+              Some(predicateSql),
+              None
+            )
             .left
             .map(SupervisorError.InvalidArgument.apply)
         }

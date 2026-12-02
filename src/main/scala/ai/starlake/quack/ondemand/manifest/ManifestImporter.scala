@@ -159,7 +159,14 @@ object ManifestImporter extends LazyLogging:
       // RBAC-only import: a blank scope matches no table and would leave it unfiltered.
       r.rowPolicies.foreach { p =>
         ai.starlake.quack.edge.rls.RowPolicyDefinition
-          .validate(p.catalog, p.schema, p.table, p.predicateSql)
+          .validate(
+            p.catalog,
+            p.schema,
+            p.table,
+            ai.starlake.quack.ondemand.state.RowPolicyCommand.All,
+            Some(p.predicateSql),
+            None
+          )
           .left
           .foreach(reason =>
             errs += s"role '${r.name}': invalid row policy on ${p.catalog}.${p.schema}.${p.table}: $reason"
@@ -1074,7 +1081,14 @@ object ManifestImporter extends LazyLogging:
                     schemaName = mrp.schema,
                     tableName = mrp.table,
                     predicateSql = ai.starlake.quack.edge.rls.RowPolicyDefinition
-                      .validate(mrp.catalog, mrp.schema, mrp.table, mrp.predicateSql)
+                      .validate(
+                        mrp.catalog,
+                        mrp.schema,
+                        mrp.table,
+                        ai.starlake.quack.ondemand.state.RowPolicyCommand.All,
+                        Some(mrp.predicateSql),
+                        None
+                      )
                       .fold(
                         _ =>
                           throw new IllegalStateException(
