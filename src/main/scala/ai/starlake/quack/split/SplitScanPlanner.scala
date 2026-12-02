@@ -1,0 +1,245 @@
+package ai.starlake.quack.split
+
+import ai.starlake.sql.IdentifierFold
+
+/** The planner's tuning: the spec's QOD_SPLIT_* values it reads (plan A loads them). */
+final case class PlannerSettings(
+    smallTableBytes: Long = 1L << 30,
+    maxSmallTables: Int = 6,
+    bytesPerFragment: Long = 1L << 30,
+    maxFragments: Int = 8,
+    maxOverlap: Double = 1.5
+)
+
+/** A table reference of the statement measured at the snapshot: the files its filters leave and the
+  * bytes the query reads of it.
+  */
+final case class MeasuredTable(
+    facts: TableFacts,
+    tableId: Long,
+    columns: List[CatalogColumn],
+    kept: List[DataFileInfo],
+    bytes: Long
+)
+
+/** A split scan ready for the writer. `fragmentBytes` is what each fragment reads: its slice of the
+  * cut table and every other table whole.
+  */
+final case class ScanPlan(
+    spec: WriterSpec,
+    cutTable: TableFacts,
+    cut: CutChoice,
+    fragmentBytes: Vector[Long]
+)
+
+/** The planner's answer: the bytes the statement reads after its filters (0 when a table could not
+  * be measured), the tables as measured, and the split scan or the reason it runs on one node.
+  */
+final case class SplitPlanning(
+    bytesRead: Long,
+    tables: List[MeasuredTable],
+    outcome: Either[String, ScanPlan]
+)
+
+object SplitScanPlanner:
+
+  def plan(
+      sql: String,
+      analysis: SplitAnalysis,
+      catalog: SplitCatalogReads,
+      snapshot: Long,
+      idleNodes: Int,
+      settings: PlannerSettings
+  ): SplitPlanning =
+    if analysis.refused then SplitPlanning(0L, Nil, Left(analysis.refusal))
+    else
+      measure(analysis, catalog, snapshot) match
+        case Left(reason)  => SplitPlanning(0L, Nil, Left(reason))
+        case Right(tables) =>
+          SplitPlanning(
+            tables.map(_.bytes).sum,
+            tables,
+            scan(sql, analysis, catalog, snapshot, idleNodes, settings, tables)
+          )
+
+  private def measure(
+      analysis: SplitAnalysis,
+      catalog: SplitCatalogReads,
+      snapshot: Long
+  ): Either[String, List[MeasuredTable]] =
+    if analysis.tables.isEmpty || analysis.tables.exists(_.kind != "ducklake") then
+      Left("unknown_size")
+    else if analysis.tables.map(t => IdentifierFold.fold(t.catalog)).distinct.size > 1 then
+      Left("multi_catalog")
+    else
+      val measured = analysis.tables.map(t =>
+        catalog.tableId(t.schema, t.table, snapshot).map(measureOne(t, _, catalog, snapshot))
+      )
+      if measured.exists(_.isEmpty) then Left("unknown_size") else Right(measured.flatten)
+
+  private def measureOne(
+      facts: TableFacts,
+      tableId: Long,
+      catalog: SplitCatalogReads,
+      snapshot: Long
+  ): MeasuredTable =
+    val columns = catalog.columns(tableId, snapshot)
+    val files   = catalog.files(tableId, snapshot)
+    val filters = facts.filters.flatMap { filter =>
+      for
+        column    <- columns.find(c => IdentifierFold.same(c.name, filter.column))
+        splitType <- SplitType.of(column.ducklakeType)
+        keyed     <- Pruning.keyed(filter, splitType)
+      yield
+        val spans = FileSpan.of(files, catalog.columnStats(tableId, column.id, snapshot), splitType)
+        (spans.map(s => s.fileId -> s).toMap, keyed)
+    }
+    val kept  = Pruning.prune(files, filters)
+    val bytes = Pruning.bytesRead(files, kept, catalog.tableStats(tableId), columns.size)
+    MeasuredTable(facts, tableId, columns, kept, bytes)
+
+  private def scan(
+      sql: String,
+      analysis: SplitAnalysis,
+      catalog: SplitCatalogReads,
+      snapshot: Long,
+      idleNodes: Int,
+      settings: PlannerSettings,
+      tables: List[MeasuredTable]
+  ): Either[String, ScanPlan] =
+    val (big, small) = tables.partition(_.bytes >= settings.smallTableBytes)
+    if big.isEmpty then Left("no_big_table")
+    else if big.size > 1 then
+      // Two big tables need co-partitioning (plan F) or the shuffle; the same table twice, neither.
+      Left(
+        if big.exists(b => big.count(_.tableId == b.tableId) > 1) then "table_repeated"
+        else "shuffle_unavailable"
+      )
+    else if small.size > settings.maxSmallTables then Left("too_many_small_tables")
+    else if idleNodes < 2 then Left("nodes_busy")
+    else
+      val table = big.head
+      val n     = math
+        .min(
+          math.min(idleNodes.toLong, ceilDiv(table.bytes, settings.bytesPerFragment)),
+          settings.maxFragments.toLong
+        )
+        .toInt
+      if n < 2 then Left("one_fragment")
+      else
+        combineNeeds(analysis, table.facts.ref).flatMap { needed =>
+          val chosen = ColumnChoice.choose(
+            candidates(table, analysis, catalog, snapshot, needed),
+            n,
+            settings.maxOverlap
+          )
+          chosen match
+            case None      => Left("no_split_column")
+            case Some(cut) =>
+              val ranges   = Cutting.ranges(cut.bounds)
+              val groupKey = analysis.groups.exists(g =>
+                g.ref == table.facts.ref && IdentifierFold.same(g.column, cut.column.name)
+              )
+              val combine =
+                if needed.isDefined || analysis.aggregate == "none" || groupKey then "concatenate"
+                else "reaggregate"
+              val others = tables.filterNot(_ eq table).map(_.bytes).sum
+              // The writer refuses a spec whose fragments differ from its cuts' ranges, so the count
+              // is the cut's (bounds + 1), never N: a column whose values run out cuts into fewer.
+              val spec = WriterSpec(
+                sql,
+                Some(snapshot),
+                cut.fragments,
+                combine,
+                analysis.schema,
+                List(
+                  WriterCut(
+                    table.facts.ref,
+                    cut.column.name,
+                    cut.splitType.duckdb,
+                    table.facts.columns,
+                    ranges
+                  )
+                )
+              )
+              Right(
+                ScanPlan(
+                  spec,
+                  table.facts,
+                  cut,
+                  ranges.map(r => Cutting.bytesIn(cut.files, r) + others)
+                )
+              )
+        }
+
+  /** What the combine needs of the cut column: Right(None) any column (plain rows or a
+    * re-aggregate), Right(Some(columns)) one of these (groups or window partitions that must stay
+    * disjoint), Left(reason) when no split scan can combine the statement.
+    */
+  private def combineNeeds(
+      analysis: SplitAnalysis,
+      ref: Int
+  ): Either[String, Option[List[String]]] =
+    val groups = analysis.groups.filter(_.ref == ref).map(_.column)
+    if analysis.countDistinct then Left("shuffle_unavailable")
+    else if analysis.windows == "partitioned" then
+      val lists  = analysis.windowPartitions.map(_.filter(_.ref == ref).map(_.column))
+      val common =
+        lists
+          .reduceOption((a, b) => a.filter(c => b.exists(IdentifierFold.same(c, _))))
+          .getOrElse(Nil)
+      val usable =
+        if analysis.aggregate == "none" then common
+        else common.filter(c => groups.exists(IdentifierFold.same(c, _)))
+      if usable.isEmpty then Left("shuffle_unavailable") else Right(Some(usable))
+    else
+      analysis.aggregate match
+        case "none" | "decomposable" => Right(None)
+        case _                       =>
+          if analysis.groups.isEmpty then Left("not_combinable")
+          else if groups.isEmpty then Left("shuffle_unavailable")
+          else Right(Some(groups))
+
+  /** The big table's candidates, in the spec's order: partition columns, sort keys, then the
+    * columns the statement's conditions use; never a column the caller's policies cover, only
+    * candidate types, at most ColumnChoice.MaxCandidates.
+    */
+  private def candidates(
+      table: MeasuredTable,
+      analysis: SplitAnalysis,
+      catalog: SplitCatalogReads,
+      snapshot: Long,
+      needed: Option[List[String]]
+  ): List[Candidate] =
+    val facts      = table.facts
+    val partitions = catalog.partitionColumns(table.tableId, snapshot).toSet
+    val sortNames  = catalog.sortExpressions(table.tableId, snapshot).map(unquote)
+    val groupNames = analysis.groups.filter(_.ref == facts.ref).map(_.column)
+    def named(names: List[String]): List[CatalogColumn] =
+      names.flatMap(n => table.columns.find(c => IdentifierFold.same(c.name, n)))
+    (table.columns.filter(c => partitions(c.id)) ++ named(sortNames) ++ named(facts.keys))
+      .distinctBy(_.id)
+      .filterNot(c => facts.masked.exists(IdentifierFold.same(_, c.name)))
+      .filter(c => needed.forall(_.exists(IdentifierFold.same(_, c.name))))
+      .flatMap(c => SplitType.of(c.ducklakeType).map(c -> _))
+      .take(ColumnChoice.MaxCandidates)
+      .map { (column, splitType) =>
+        Candidate(
+          column,
+          splitType,
+          FileSpan
+            .of(table.kept, catalog.columnStats(table.tableId, column.id, snapshot), splitType),
+          partition = partitions(column.id),
+          sortKey = sortNames.exists(IdentifierFold.same(_, column.name)),
+          groupKey = groupNames.exists(IdentifierFold.same(_, column.name))
+        )
+      }
+
+  /** A sort expression as a column name: `"d"` reads as d; anything else as written. */
+  private def unquote(expression: String): String =
+    val e = expression.trim
+    if e.length >= 2 && e.startsWith("\"") && e.endsWith("\"") then
+      e.substring(1, e.length - 1).replace("\"\"", "\"")
+    else e
+
+  private def ceilDiv(a: Long, b: Long): Long = if b <= 0 then a else (a + b - 1) / b
