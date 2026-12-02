@@ -36,11 +36,16 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
   private val poolKey: PoolKey = PoolKey("acme", "acme_default", "sales")
   private val Sql              = "SELECT * FROM t WHERE d = DATE '2024-01-01'"
 
-  private final class StubDecisions(answer: IO[Option[SplitDecision]], on: Boolean = true)
-      extends SplitDecisions {
+  private final class StubDecisions(
+      answer: IO[Option[SplitDecision]],
+      on: Boolean = true,
+      wantsThrows: Boolean = false,
+      learnThrows: Boolean = false
+  ) extends SplitDecisions {
     val requests = new ConcurrentLinkedQueue[SplitRequest]()
     val learned  = new ConcurrentLinkedQueue[(Option[String], String, SplitDecision)]()
-    def wants(key: PoolKey): Boolean                             = on
+    def wants(key: PoolKey): Boolean =
+      if wantsThrows then throw new IllegalStateException("wants") else on
     def decide(request: SplitRequest): IO[Option[SplitDecision]] =
       IO(requests.add(request)) *> answer
     def learn(
@@ -49,10 +54,14 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         status: String,
         durationMs: Long,
         decision: SplitDecision
-    ): Unit = learned.add((shape, status, decision)): Unit
+    ): Unit =
+      if learnThrows then throw new IllegalStateException("learn")
+      else learned.add((shape, status, decision)): Unit
   }
 
-  private def buildSupervisor(): PoolSupervisor = {
+  private def buildSupervisor(
+      dist: RoleDistribution = RoleDistribution(0, 0, 1)
+  ): PoolSupervisor = {
     val backend = new QuackBackend {
       def allowsLocalFiles = true
 
@@ -89,14 +98,15 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         writerTrusted = true
       )
       .unsafeRunSync()
-    sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    sup.createPool(poolKey, dist).unsafeRunSync()
     sup
   }
 
   private def setup(
-      decisions: SplitDecisions
+      decisions: SplitDecisions,
+      dist: RoleDistribution = RoleDistribution(0, 0, 1)
   ): (FlightSqlRouter, EventJournal, RecordingTelemetryStore, PoolSupervisor) = {
-    val sup     = buildSupervisor()
+    val sup     = buildSupervisor(dist)
     val store   = new RecordingTelemetryStore
     val journal = new EventJournal(store)
     val tracker = new NodeLoadTracker
@@ -211,7 +221,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         )
       )
     )
-    val (router, journal, store, _) = setup(decisions)
+    val (router, journal, store, _) = setup(decisions, RoleDistribution(0, 0, 2))
     val routed = router.execute("split-5", "alice", poolKey, Sql).unsafeRunSync()
     routed.isRight shouldBe true
     val e = onlyRow(journal, store)
@@ -219,6 +229,26 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
     e.splitReason shouldBe Some("would_split")
     e.runMode shouldBe "one_node"
     e.nodeId shouldBe routed.toOption.get.nodeId
+    decisions.requests.asScala.toList.map(_.node.nodeId) shouldBe List(e.nodeId)
+  }
+
+  it should "run the statement when wants throws, with no decision recorded" in {
+    val decisions                   = new StubDecisions(IO.pure(None), wantsThrows = true)
+    val (router, journal, store, _) = setup(decisions)
+    router.execute("split-7", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    val e = onlyRow(journal, store)
+    e.status shouldBe "ok"
+    e.splitReason shouldBe None
+  }
+
+  it should "answer the statement's rows when learn throws, and still record it" in {
+    val decision  = SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(4096L))
+    val decisions = new StubDecisions(IO.pure(Some(decision)), learnThrows = true)
+    val (router, journal, store, _) = setup(decisions)
+    router.execute("split-8", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    val e = onlyRow(journal, store)
+    e.status shouldBe "ok"
+    e.splitReason shouldBe Some("not_worth_it")
   }
 
   it should "ask nothing for a statement it does not record (the FlightSQL prepare probe)" in {

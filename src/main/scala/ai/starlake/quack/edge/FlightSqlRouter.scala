@@ -1211,7 +1211,10 @@ final class FlightSqlRouter(
           split = split,
           knownShape = Some(stmtShape)
         )
-        split.foreach(d => splitDecisions.learn(poolKey, stmtShape, status, durationMs, d))
+        split.foreach(d =>
+          try splitDecisions.learn(poolKey, stmtShape, status, durationMs, d)
+          catch case scala.util.control.NonFatal(_) => ()
+        )
 
     // The distributed-query decision (plan C) for a statement about to go to `node`: never for a
     // probe, the manager's own reads, a dry run or the system principal, nor on a pool whose split
@@ -1223,29 +1226,30 @@ final class FlightSqlRouter(
         reads: Set[String],
         txOpen: Boolean
     ): IO[Option[SplitDecision]] =
-      if !recordExecution || internal || purpose != DecidePurpose.Live || principal.system ||
-        !splitDecisions.wants(poolKey)
+      if !recordExecution || internal || purpose != DecidePurpose.Live || principal.system
       then IO.pure(None)
       else
         IO.defer(
-          splitDecisions.decide(
-            SplitRequest(
-              poolKey = poolKey,
-              kindWire = kindWire,
-              alias = maybeState.flatMap(FlightSqlRouter.sessionPath).map(_.catalog),
-              use = maybeState.flatMap(FlightSqlRouter.usePath).map(p => s"USE $p"),
-              snapshot = snap,
-              node = node,
-              principal = principal,
-              user = user,
-              sql = finalSql,
-              reads = reads,
-              shape = stmtShape,
-              kind = kind,
-              txOpen = txOpen,
-              multiStatement = FlightSqlRouter.isMultiStatement(finalSql)
+          if !splitDecisions.wants(poolKey) then IO.pure(None)
+          else
+            splitDecisions.decide(
+              SplitRequest(
+                poolKey = poolKey,
+                kindWire = kindWire,
+                alias = maybeState.flatMap(FlightSqlRouter.sessionPath).map(_.catalog),
+                use = maybeState.flatMap(FlightSqlRouter.usePath).map(p => s"USE $p"),
+                snapshot = snap,
+                node = node,
+                principal = principal,
+                user = user,
+                sql = finalSql,
+                reads = reads,
+                shape = stmtShape,
+                kind = kind,
+                txOpen = txOpen,
+                multiStatement = FlightSqlRouter.isMultiStatement(finalSql)
+              )
             )
-          )
         ).handleError(_ => None)
 
     // Table access, functions, settings, files and OPA are the node's to decide (spec decision 29).
