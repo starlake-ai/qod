@@ -41,24 +41,30 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
       partitions: List[Long] = Nil,
       sort: List[String] = Nil
   ): Table =
-    val files = (0 until count).toList.map(i => DataFileInfo(id * 100 + i, 1000, 100))
+    ranged(id, (0 until count).toList.map(i => (i * 100L, i * 100L + 99)), rows, partitions, sort)
+
+  /** One file of 1000 bytes and 100 rows per k range, k in that range, r in [0, 999], no NULL in
+    * either; `rows` past the files' rows are inlined.
+    */
+  private def ranged(
+      id: Long,
+      ks: List[(Long, Long)],
+      rows: Long = -1,
+      partitions: List[Long] = Nil,
+      sort: List[String] = Nil
+  ): Table =
+    val files = ks.indices.toList.map(i => DataFileInfo(id * 100 + i, 1000, 100))
     Table(
       id,
       List(K, R, V),
       files,
       Map(
-        K.id -> files.zipWithIndex.map((f, i) =>
-          FileStat(
-            f.id,
-            Some((i * 100).toString),
-            Some((i * 100 + 99).toString),
-            exact = true,
-            nullCount = Some(0)
-          )
-        ),
+        K.id -> files.zip(ks).map { case (f, (lo, hi)) =>
+          FileStat(f.id, Some(lo.toString), Some(hi.toString), exact = true, nullCount = Some(0))
+        },
         R.id -> files.map(f => FileStat(f.id, Some("0"), Some("999"), exact = true, Some(0)))
       ),
-      if rows < 0 then count * 100L else rows,
+      if rows < 0 then ks.size * 100L else rows,
       partitions,
       sort
     )
@@ -172,9 +178,12 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     ).outcome.toOption.get.cut.reason shouldBe "sort_key"
   }
 
-  it should "add the inlined rows to the bytes read" in {
+  it should "add the inlined rows to the bytes read and to every fragment" in {
+    // 100 inlined rows at the files' 10 bytes a row: 1000 bytes, which every fragment reads.
     val inlined = new Fake(Map(("main", "facts") -> facts(1, 4, rows = 500)))
-    plan(analysis(List(ref(0, "facts"))), inlined).bytesRead shouldBe 5000L
+    val out     = plan(analysis(List(ref(0, "facts"))), inlined)
+    out.bytesRead shouldBe 5000L
+    out.outcome.map(_.fragmentBytes) shouldBe Right(Vector(2000L, 2000L, 2000L, 2000L))
   }
 
   it should "measure a table after its filters" in {
@@ -341,4 +350,72 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     val two   = new Fake(Map(("main", "facts") -> facts(1, 4), ("main", "dims") -> dims(2)))
     val split = List(ref(0, "facts", catalog = "other"), ref(1, "dims", catalog = "sales"))
     plan(analysis(split), two).outcome shouldBe Left("multi_catalog")
+  }
+
+  it should "answer one_fragment when the bytes or the files left are too few to cut in two" in {
+    // 4000 bytes at 4000 a fragment: one fragment.
+    val bytes = Settings.copy(bytesPerFragment = 4000)
+    plan(analysis(List(ref(0, "facts"))), Four, settings = bytes).outcome shouldBe
+      Left("one_fragment")
+    // k < 100 leaves the first file only: 1000 bytes, big, and 10 fragments' worth at 100 bytes
+    // each, but one file cannot be cut in two.
+    val pruned = ref(0, "facts", filters = List(TableFilter("k", "<", "BIGINT", List("100"))))
+    val out = plan(analysis(List(pruned)), Four, settings = Settings.copy(bytesPerFragment = 100))
+    out.bytesRead shouldBe 1000L
+    out.outcome shouldBe Left("one_fragment")
+    // One file and 900 inlined rows: 10000 bytes, still one file.
+    val inlined = new Fake(Map(("main", "facts") -> facts(1, 1, rows = 1000)))
+    val one     = plan(analysis(List(ref(0, "facts"))), inlined)
+    one.bytesRead shouldBe 10000L
+    one.outcome shouldBe Left("one_fragment")
+  }
+
+  it should "cut into fewer fragments than N when the column's values run out" in {
+    // N = 4, but k starts at 100 in three of the four files: one bound, two fragments.
+    val bunched = new Fake(
+      Map(("main", "facts") -> ranged(1, List((0L, 99L), (100L, 199L), (100L, 199L), (100L, 199L))))
+    )
+    val scan = plan(analysis(List(ref(0, "facts"))), bunched).outcome.fold(r => fail(r), identity)
+    scan.cut.column.name shouldBe "k"
+    scan.spec.fragments shouldBe 2
+    scan.spec.fragments shouldBe scan.cut.fragments
+    scan.spec.cuts.head.ranges.map(r => (r.lo.map(_.text), r.hi.map(_.text), r.nulls)) shouldBe
+      Vector((None, Some("100"), true), (Some("100"), None, false))
+    scan.fragmentBytes shouldBe Vector(1000L, 3000L)
+  }
+
+  it should "split windows over groups only on a group key every PARTITION BY holds" in {
+    val grouped = analysis(
+      List(ref(0, "facts")),
+      groups = List(RefColumn(0, "k"), RefColumn(0, "r")),
+      windowPartitions = List(List(RefColumn(0, "k")))
+    )
+    val scan = plan(grouped, Four).outcome.fold(r => fail(r), identity)
+    scan.cut.reason shouldBe "group_key"
+    scan.spec.combine shouldBe "concatenate"
+    val notGrouped = analysis(
+      List(ref(0, "facts")),
+      groups = List(RefColumn(0, "r")),
+      windowPartitions = List(List(RefColumn(0, "k")))
+    )
+    plan(notGrouped, Four).outcome shouldBe Left("shuffle_unavailable")
+  }
+
+  it should "match group and window columns as DuckDB binds names" in {
+    val grouped = plan(analysis(List(ref(0, "facts")), groups = List(RefColumn(0, "K"))), Four)
+    grouped.outcome.map(s => (s.cut.reason, s.spec.combine)) shouldBe
+      Right(("group_key", "concatenate"))
+    val other =
+      plan(
+        analysis(List(ref(0, "facts")), aggregate = "other", groups = List(RefColumn(0, "K"))),
+        Four
+      )
+    other.outcome.map(s => (s.cut.column.name, s.spec.combine)) shouldBe Right(("k", "concatenate"))
+    val windows = analysis(
+      List(ref(0, "facts")),
+      aggregate = "none",
+      windowPartitions = List(List(RefColumn(0, "K")), List(RefColumn(0, "k")))
+    )
+    plan(windows, Four).outcome.map(s => (s.cut.column.name, s.spec.combine)) shouldBe
+      Right(("k", "concatenate"))
   }

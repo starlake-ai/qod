@@ -22,8 +22,9 @@ final case class MeasuredTable(
     bytes: Long
 )
 
-/** A split scan ready for the writer. `fragmentBytes` is what each fragment reads: its slice of the
-  * cut table and every other table whole.
+/** A split scan ready for the writer. `fragmentBytes` is what each fragment reads: the cut table's
+  * files its range opens, the cut table's inlined rows (every fragment reads and filters them), and
+  * every other table whole.
   */
 final case class ScanPlan(
     spec: WriterSpec,
@@ -128,12 +129,14 @@ object SplitScanPlanner:
     else if idleNodes < 2 then Left("nodes_busy")
     else
       val table = big.head
-      val n     = math
-        .min(
-          math.min(idleNodes.toLong, ceilDiv(table.bytes, settings.bytesPerFragment)),
-          settings.maxFragments.toLong
-        )
-        .toInt
+      // A fragment per idle node and per bytesPerFragment, at most maxFragments, and at most one
+      // per file left after pruning: fewer than 2 files cannot be cut in two.
+      val n = List(
+        idleNodes.toLong,
+        ceilDiv(table.bytes, settings.bytesPerFragment),
+        settings.maxFragments.toLong,
+        table.kept.size.toLong
+      ).min.toInt
       if n < 2 then Left("one_fragment")
       else
         combineNeeds(analysis, table.facts.ref)
@@ -154,7 +157,8 @@ object SplitScanPlanner:
                 val combine =
                   if needed.isDefined || analysis.aggregate == "none" || groupKey then "concatenate"
                   else "reaggregate"
-                val others = tables.filterNot(_ eq table).map(_.bytes).sum
+                val others  = tables.filterNot(_ eq table).map(_.bytes).sum
+                val inlined = table.bytes - table.kept.map(_.sizeBytes).sum
                 // The writer refuses a spec whose fragments differ from its cuts' ranges, so the
                 // count is the cut's (bounds + 1), never N: a column whose values run out cuts into
                 // fewer.
@@ -179,7 +183,7 @@ object SplitScanPlanner:
                     spec,
                     table.facts,
                     cut,
-                    ranges.map(r => Cutting.bytesIn(cut.files, r) + others)
+                    ranges.map(r => Cutting.bytesIn(cut.files, r) + inlined + others)
                   )
                 )
           }
