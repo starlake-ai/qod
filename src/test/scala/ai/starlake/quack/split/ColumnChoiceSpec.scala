@@ -24,6 +24,13 @@ class ColumnChoiceSpec extends AnyFlatSpec with Matchers:
     FileSpan(i, 100, Some(b(i)), Some(b(1000 - i)), mayHoldNulls = true)
   )
 
+  /** Four files all starting at 0, holding no NULL: no bound at any N, as a bound must exceed the
+    * least value of all.
+    */
+  private val Flat = (0 until 4).toList.map(i =>
+    FileSpan(i, 100, Some(b(0)), Some(b(i * 100 + 99)), mayHoldNulls = false)
+  )
+
   /** Twelve files of 100 bytes holding [100 i, 100 i + 99], each possibly holding a NULL: the range
     * holding the NULLs opens every file, so this scores 0.4375 at N = 4 (bounds 300, 600, 900) and
     * 0.5556 at N = 3 (bounds 400, 800), above 1.5 / N, and 0.75 at N = 2 (bound 600), which cuts
@@ -124,7 +131,8 @@ class ColumnChoiceSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "choose none when no column cuts well into any N" in {
-    ColumnChoice.choose(List(candidate("w", Wide)), 4, 1.5) shouldBe None
+    (2 to 4).map(Cutting.cut(Flat, _)) shouldBe Vector.fill(3)(Vector.empty)
+    ColumnChoice.choose(List(candidate("f", Flat)), 4, 1.5) shouldBe None
     ColumnChoice.choose(List(candidate("n", Nullable)), 1, 1.5) shouldBe None
   }
 
