@@ -47,21 +47,6 @@ object PolicyScope:
   def of(p: RoleColumnPolicy): List[String] =
     columnKey(p.catalogName, p.schemaName, p.tableName, p.columnName)
 
-  /** The policies of `policies` whose scope folds to `catalog`.`schema`.`table`, the one spelled
-    * exactly so first, then by id.
-    */
-  def matchingRows(
-      policies: List[RoleRowPolicy],
-      catalog: String,
-      schema: String,
-      table: String
-  ): List[RoleRowPolicy] =
-    val key   = rowKey(catalog, schema, table)
-    val exact = List(catalog, schema, table)
-    policies
-      .filter(p => rowKey(p.catalogName, p.schemaName, p.tableName) == key)
-      .sortBy(p => (List(p.catalogName, p.schemaName, p.tableName) != exact, p.id))
-
   /** The policies of `policies` whose scope folds to `catalog`.`schema`.`table`.`column`, the one
     * spelled exactly so first, then by id.
     */
