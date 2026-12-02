@@ -1627,10 +1627,15 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     entered.await(3, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
     // The router answered: the statement is registered, its close not yet any statement's.
     fx.router.registry.list() should have size 1
-    val cancel = f.cancel.start.unsafeRunSync()
+    // The cancel is requested on this thread before the gate opens: the statement's fiber runs
+    // (held in the event), so the request sets its cancel at once, acted on at the fiber's next
+    // cancelable step, and what is left of it is the wait for the fiber's end.
+    val cancelled = f.cancel.syncStep(Int.MaxValue).unsafeRunSync() match
+      case Left(rest) => rest
+      case Right(_)   => IO.unit
     armed.set(false)
     gate.countDown()
-    cancel.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    cancelled.timeout(3.seconds).unsafeRunSync()
     // Its close ran (a split run's would also give its caller and partials back, plan E).
     fx.router.registry.list() shouldBe empty
     held(fx) shouldBe 0

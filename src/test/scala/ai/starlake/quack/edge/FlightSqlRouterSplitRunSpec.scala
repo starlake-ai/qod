@@ -21,7 +21,7 @@ import ai.starlake.quack.ondemand.telemetry.{
 }
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.split.*
-import cats.effect.IO
+import cats.effect.{FiberIO, IO}
 import cats.effect.unsafe.implicits.global
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.Schema
@@ -29,8 +29,8 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.time.Instant
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -169,7 +169,8 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       nodes: Int = 1,
       answer: () => QuackResponse = () => TestArrow.okResponse(),
       guard: ai.starlake.quack.edge.policy.ProtectedWriteGuard =
-        ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
+        ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
+      history: StatementHistoryStore = new StatementHistoryStore()
   ): Setup = {
     val tracker = new NodeLoadTracker
     val sup     = buildSupervisor(tracker, nodes)
@@ -192,6 +193,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       new SessionRegistry,
       tracker,
       adapter,
+      history = history,
       journal = journal,
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
       protectedWriteGuard = guard,
@@ -296,7 +298,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     val s        = setup(new StubDecisions(Some(Decision)), runner)
     val fiber    = s.router.execute("run-6", "alice", poolKey, Sql).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
-    // The run's own entry, not the one the statement held while it was decided.
+    // The statement's one entry, held from its decision to the run's end.
     while runner.requests.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
     val running = s.router.registry.list()
     running should have size 1
@@ -442,20 +444,25 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
 
   private val Killed = Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
 
+  // History of a statement killed as its run ended (decision 11): a run that ended before its
+  // first byte keeps its run and its reason, one that never launched reads one node with its
+  // reason.
   List(
     (
       "a run that ended before its first byte",
       (r: SplitRunRequest) => r.killed.as(SplitRunResult.Rerun(SplitRun.TooManyGroups, Record)),
       SplitRun.RunMode,
-      Record.tasks
+      Record.tasks,
+      Some(SplitRun.TooManyGroups)
     ),
     (
       "a run that never launched",
       (r: SplitRunRequest) => r.killed.as(SplitRunResult.NotStarted(SplitDecider.NodesBusy)),
       "one_node",
-      Nil
+      Nil,
+      Some(SplitDecider.NodesBusy)
     )
-  ).foreach { (what, answer, mode, tasks) =>
+  ).foreach { (what, answer, mode, tasks, reason) =>
     it should s"never run a killed statement on one node after $what" in {
       val runner = new StubRunner(answer)
       val s      = setup(new StubDecisions(Some(Decision)), runner)
@@ -469,6 +476,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       e.error shouldBe Some(FlightSqlRouter.KilledReason)
       e.runMode shouldBe mode
       e.tasks shouldBe tasks
+      e.splitReason shouldBe reason
       inFlight(s) shouldBe 0
     }
   }
@@ -486,6 +494,8 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     e.fragments shouldBe None
     e.tasks shouldBe Nil
     e.computeMs shouldBe None
+    // Not the decision's would_split: the statement never ran, split or not (decision 11).
+    e.splitReason shouldBe None
   }
 
   it should "close a run's answer once when the statement is cancelled as the run answers, so its caller can split again" in {
@@ -580,6 +590,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     e.error shouldBe Some(FlightSqlRouter.KilledReason)
     e.runMode shouldBe SplitRun.RunMode
     e.tasks shouldBe Record.tasks
+    e.splitReason shouldBe None
     inFlight(s) shouldBe 0
   }
 
@@ -641,5 +652,130 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       Some(SplitRun.TimeTravelRefused)
     r.guard("SELECT k, v FROM t, query('SELECT 1') WHERE k < 5") shouldBe Some(SplitRun.TaskRefused)
     r.guard("SELECT k, v FROM t WHERE k < 5") shouldBe None
+  }
+
+  // One registry entry from the decision to the call that answers (decision 11): a kill between
+  // two stages finds the statement, and the next stage then sends nothing.
+  List(
+    ("a run that ended before its first byte", Some(Decision), Some(SplitRun.TaskFailed)),
+    ("a run that never launched", Some(Decision), None),
+    ("a decision that does not split", None, None)
+  ).foreach { (what, decision, rerun) =>
+    it should s"keep the statement's one registry entry from its decision to its send after $what" in {
+      val router                      = new AtomicReference[FlightSqlRouter]()
+      val seen                        = new ConcurrentLinkedQueue[(String, List[String])]()
+      def listed(stage: String): Unit =
+        seen.add(stage -> router.get.registry.list().map(_.id)): Unit
+      val decisions = new StubDecisions(decision) {
+        override def decide(request: SplitRequest): IO[Option[SplitDecision]] =
+          IO { asked.add(request); listed("decide"); decision }
+      }
+      val runner = new StubRunner(_ =>
+        IO {
+          listed("run")
+          rerun.fold(SplitRunResult.NotStarted(SplitDecider.NodesBusy))(
+            SplitRunResult.Rerun(_, Record)
+          )
+        }
+      )
+      val s = setup(
+        decisions,
+        runner,
+        answer = () => { listed("send"); TestArrow.okResponse() }
+      )
+      router.set(s.router)
+      val routed = s.router.execute("one-entry", "alice", poolKey, Sql).unsafeRunSync().toOption.get
+      listed("answered")
+      routed.close()
+      val stages = seen.asScala.toList
+      stages.map(_._1) shouldBe
+        (List("decide") ++ decision.map(_ => "run") ++ List("send", "answered"))
+      stages.map(_._2).distinct match
+        case List(List(_)) => ()
+        case other         => fail(s"not one entry throughout: $other")
+      s.router.registry.list() shouldBe empty
+    }
+  }
+
+  /** Requests `fiber`'s cancel on this thread, so it is set before the test goes on (the fiber
+    * runs, so it is acted on at the fiber's next step); the rest of the cancel, the wait for the
+    * fiber's end, is returned.
+    */
+  private def cancelNow[A](fiber: FiberIO[A]): IO[Unit] =
+    fiber.cancel.syncStep(Int.MaxValue).unsafeRunSync() match
+      case Left(rest) => rest
+      case Right(_)   => IO.unit
+
+  /** A history store holding its first row, the router's record of the statement's answer, until
+    * `gate` opens, once `entered` says it holds it: the answer is built and not yet out of the
+    * router, whose next step then sees a cancel requested meanwhile. (Past the StatementExecuted
+    * event only plain continuations remain in the router, so a cancel requested there takes effect
+    * in the door's frame, which closes the answer itself: QuackFrontDoorSpec.)
+    */
+  private def holding(entered: CountDownLatch, gate: CountDownLatch): StatementHistoryStore = {
+    val armed = new AtomicBoolean(true)
+    new StatementHistoryStore(serverOf = _ => {
+      if armed.getAndSet(false) then
+        entered.countDown()
+        gate.await(5, TimeUnit.SECONDS)
+      None
+    })
+  }
+
+  it should "close a run's answer once when the statement is cancelled on its way out of the router, so its caller can split again" in {
+    val callers = new SplitCallers
+    val closes  = new AtomicInteger(0)
+    val runner  = new SplitRunning {
+      def run[A](
+          r: SplitRunRequest,
+          combine: (RunningNode, String) => IO[NodeOutcome[A]]
+      ): IO[SplitRunResult[A]] =
+        IO(callers.acquire(r.poolKey.tenant, r.user)) *> combine(r.preferred, Combine).map {
+          case NodeOutcome.Ok(value, latency, close) =>
+            val closeAll: () => Unit = () => {
+              closes.incrementAndGet()
+              close()
+              callers.release(r.poolKey.tenant, r.user)
+            }
+            SplitRunResult.Answered(value, closeAll, r.preferred, latency, Record)
+          case _ => SplitRunResult.Rerun(SplitRun.TaskFailed, Record)
+        }
+    }
+    val entered = new CountDownLatch(1)
+    val gate    = new CountDownLatch(1)
+    val s       = setup(new StubDecisions(Some(Decision)), runner, history = holding(entered, gate))
+    val fiber   = s.router.execute("handed-1", "alice", poolKey, Sql).start.unsafeRunSync()
+    entered.await(3, TimeUnit.SECONDS) shouldBe true
+    // The run answered and the router records it: the answer is no caller's yet.
+    closes.get shouldBe 0
+    val rest = cancelNow(fiber)
+    gate.countDown()
+    rest.timeout(5.seconds).unsafeRunSync()
+    closes.get shouldBe 1
+    callers.acquire(poolKey.tenant, "alice") shouldBe true
+    s.router.registry.list() shouldBe empty
+    inFlight(s) shouldBe 0
+  }
+
+  it should "close a statement's answer on one node when it is cancelled on its way out of the router" in {
+    val closes  = new AtomicInteger(0)
+    val entered = new CountDownLatch(1)
+    val gate    = new CountDownLatch(1)
+    val s       = setup(
+      new StubDecisions(None),
+      SplitRunning.Off,
+      answer = () =>
+        QuackResponse.Ok(TestArrow.oneRowReader(), 5L, () => { closes.incrementAndGet(); () }),
+      history = holding(entered, gate)
+    )
+    val fiber = s.router.execute("handed-2", "alice", poolKey, Sql).start.unsafeRunSync()
+    entered.await(3, TimeUnit.SECONDS) shouldBe true
+    s.router.registry.list() should have size 1
+    val rest = cancelNow(fiber)
+    gate.countDown()
+    rest.timeout(5.seconds).unsafeRunSync()
+    closes.get shouldBe 1
+    s.router.registry.list() shouldBe empty
+    inFlight(s) shouldBe 0
   }
 }

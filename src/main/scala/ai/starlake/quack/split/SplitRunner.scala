@@ -26,11 +26,13 @@ import scala.concurrent.duration.*
   *   5. the cap's check (`too_many_groups`); no policy check, as every handle signs the statement's
   *      start set (decision 20);
   *   6. the combine, through the door's call: its answer, or `task_failed`.
-  * Every end gives the nodes back once the fragments end, the pin with them, and the caller and the
-  * partial tables at the end of the run: on an answer, when it is closed. Nothing of the writer's
-  * answer, a task's SQL or a node's error is logged or returned. A failure the run did not expect
-  * (an exception, not a node's answer) is logged through plan C's [[SplitDecider.FailureLog]]: its
-  * step, class and frames, never its message, which can quote the statement. `run` never fails.
+  * A kill during the fragments, the check or the combine's call ends the run there (`Killed`):
+  * nothing of steps 5 and 6 starts after it. Every end gives the nodes back once the fragments end,
+  * the pin with them, and the caller and the partial tables at the end of the run: on an answer,
+  * when it is closed. Nothing of the writer's answer, a task's SQL or a node's error is logged or
+  * returned. A failure the run did not expect (an exception, not a node's answer) is logged through
+  * plan C's [[SplitDecider.FailureLog]]: its step, class and frames, never its message, which can
+  * quote the statement. `run` never fails.
   */
 final class SplitRunner(
     cfg: SplitConfig,
@@ -242,7 +244,15 @@ final class SplitRunner(
               .flatMap {
                 case Left(_)             => dropAll.as(SplitRunResult.Killed(record()))
                 case Right(Some(reason)) => dropAll.as(ended[A](reason, record()))
-                case Right(None)         => poll(checked(releaseCaller, answered, combine))
+                // A kill during the cap's check or before the combine's send ends the run there:
+                // neither starts after it (decision 11). An answer the race gave up is already in
+                // `answered`, so it is closed.
+                case Right(None) =>
+                  poll(IO.race(r.killed, checked(releaseCaller, answered, combine))).flatMap {
+                    case Left(_) =>
+                      closeAnswer(answered) *> dropAll.as(SplitRunResult.Killed(record()))
+                    case Right(result) => IO.pure(result)
+                  }
               }
               // A failure the run did not expect past the pin: logged, the partials dropped, and
               // the statement rerun on one node, as the run launched fragments (decision 12).

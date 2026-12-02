@@ -348,6 +348,43 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
     h.stats.coolingDown(Key, "shape") shouldBe false
   }
 
+  it should "stop at the cap's check when the statement is killed there, sending no combine" in {
+    val checking = Deferred.unsafe[IO, Unit]
+    val answer   = Deferred.unsafe[IO, SystemAnswer]
+    val kill     = Deferred.unsafe[IO, Unit]
+    val h        = new Harness(over = checking.complete(()) *> answer.get)
+    val result   = (for
+      fiber <- h.runner
+        .run[String](
+          request(h, killed = kill.get),
+          (n, sql) =>
+            IO(h.combineSent.add(n.nodeId -> sql)).as(NodeOutcome.Ok("rows", 1L, () => ()))
+        )
+        .start
+      _ <- checking.get
+      _ <- kill.complete(())
+      // Only a run that waits for the check past the kill needs its answer: it then goes on to
+      // the combine.
+      r <- fiber.joinWithNever.timeoutTo(
+        2.seconds,
+        answer.complete(SystemAnswer.Answered(Some("false"))) *> fiber.joinWithNever
+      )
+    yield r).unsafeRunSync()
+    result match
+      case SplitRunResult.Killed(record) =>
+        record.fragments shouldBe 2
+        record.tasks.map(t => (t.node, t.mode, t.status)) shouldBe List(
+          ("n0", StatementTask.Fragment, "ok"),
+          ("n1", StatementTask.Fragment, "ok")
+        )
+      case other => fail(s"not killed: $other")
+    h.combineSent.isEmpty shouldBe true
+    h.nodes.drops.sorted shouldBe List("D0", "D1")
+    h.callers.busy("acme", "alice") shouldBe false
+    h.allReleased shouldBe true
+    h.pins.runIds shouldBe empty
+  }
+
   it should "give everything back when the caller cancels" in {
     val h       = new Harness(transfers = Map(0 -> IO.never, 1 -> IO.never))
     val slot    = h.tracker.tryReserve("n0").getOrElse(fail("no slot"))
