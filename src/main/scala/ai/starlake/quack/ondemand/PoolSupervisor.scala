@@ -3891,11 +3891,18 @@ final class PoolSupervisor(
                         )
                       )
                     case Some(p) =>
-                      val updated = p.copy(split = update(p.split))
-                      store.upsertPool(updated)
-                      poolRows.put(updated.id, updated)
-                      publish.topologyChanged()
-                      Right(updated)
+                      val newSplit = update(p.split)
+                      if !store.setPoolSplit(p.id, newSplit) then
+                        Left(
+                          SupervisorError.Internal(
+                            s"pool entity missing for $key (control-plane out of sync)"
+                          )
+                        )
+                      else
+                        val updated = p.copy(split = newSplit)
+                        poolRows.put(updated.id, updated)
+                        publish.topologyChanged()
+                        Right(updated)
         }
       }
     }

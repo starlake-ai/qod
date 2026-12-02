@@ -989,6 +989,8 @@ object ManifestImporter extends LazyLogging:
               )
             )
             store.upsertPool(upserted)
+            // upsertPool leaves the split columns of an existing pool alone.
+            store.setPoolSplit(upserted.id, upserted.split)
             localPools.put(mp.name, upserted)
         }
       }

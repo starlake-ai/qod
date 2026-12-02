@@ -226,16 +226,25 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.listPools(banded.tenantDbId).find(_.id == banded.id).get.maxNodes shouldBe None
   }
 
-  it should "round-trip the pool split settings (changeset 0062)" in withStore { store =>
-    store.upsertTenant(tenant)
-    store.upsertTenantDb(tenantDb)
-    store.upsertPool(pool)
-    store.listPools(pool.tenantDbId).find(_.id == pool.id).get.split shouldBe SplitSettings.Default
-    val on = pool.copy(split = SplitSettings(enabled = true, copartition = false, shuffle = true))
-    store.upsertPool(on)
-    store.listPools(on.tenantDbId).find(_.id == on.id).get.split shouldBe on.split
-    store.snapshot().pools.find(_.id == on.id).get.split shouldBe on.split
-  }
+  it should "round-trip the pool split settings, written only by an insert and setPoolSplit" in
+    withStore { store =>
+      store.upsertTenant(tenant)
+      store.upsertTenantDb(tenantDb)
+      val chosen = SplitSettings(enabled = true, copartition = false, shuffle = false)
+      store.upsertPool(pool.copy(split = chosen))
+      def stored = store.listPools(pool.tenantDbId).find(_.id == pool.id).get.split
+      stored shouldBe chosen
+      store.snapshot().pools.find(_.id == pool.id).get.split shouldBe chosen
+      // an upsert of the same id leaves the split columns alone
+      store.upsertPool(pool.copy(split = SplitSettings.Default, size = 3))
+      stored shouldBe chosen
+      val other = SplitSettings(enabled = false, copartition = true, shuffle = false)
+      store.setPoolSplit(pool.id, other) shouldBe true
+      stored shouldBe other
+      store.setPoolSplit(pool.id, SplitSettings.Default) shouldBe true
+      stored shouldBe SplitSettings.Default
+      store.setPoolSplit("no-such-pool", other) shouldBe false
+    }
 
   it should "upsert-add pool load buckets so concurrent replicas sum" in withStore { store =>
     store.upsertTenant(tenant)

@@ -46,7 +46,7 @@ final case class Pool(
     // (exact pre-0025 behavior). Set together or not at all; REST validates.
     minNodes: Option[Int] = None,
     maxNodes: Option[Int] = None,
-    // Distributed-query settings (changeset 0062); off by default.
+    // Distributed-query settings; off by default.
     split: SplitSettings = SplitSettings.Default
 ):
   /** Effective scheduling plan: either the explicit cohorts, or one synthesized placement-less

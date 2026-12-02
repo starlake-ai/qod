@@ -599,6 +599,8 @@ final class PostgresControlPlaneStore(
 
   // ---------------- Pool ----------------
 
+  // The split columns are written only at INSERT and by `setPoolSplit`, so a setter writing back a
+  // cached row cannot revert a peer's change.
   def upsertPool(p: Pool): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_pool
@@ -627,10 +629,7 @@ final class PostgresControlPlaneStore(
         |  suspended               = EXCLUDED.suspended,
         |  min_nodes               = EXCLUDED.min_nodes,
         |  max_nodes               = EXCLUDED.max_nodes,
-        |  init_sql_trusted        = EXCLUDED.init_sql_trusted,
-        |  split                   = EXCLUDED.split,
-        |  split_copartition       = EXCLUDED.split_copartition,
-        |  split_shuffle           = EXCLUDED.split_shuffle""".stripMargin
+        |  init_sql_trusted        = EXCLUDED.init_sql_trusted""".stripMargin
     )
     try
       ps.setString(1, p.id)
@@ -663,6 +662,19 @@ final class PostgresControlPlaneStore(
       ps.setBoolean(22, p.split.copartition)
       ps.setBoolean(23, p.split.shuffle)
       ps.executeUpdate()
+    finally ps.close()
+  }
+
+  def setPoolSplit(poolId: String, split: SplitSettings): Boolean = withConn { c =>
+    val ps = c.prepareStatement(
+      "UPDATE qodstate_pool SET split = ?, split_copartition = ?, split_shuffle = ? WHERE id = ?"
+    )
+    try
+      ps.setBoolean(1, split.enabled)
+      ps.setBoolean(2, split.copartition)
+      ps.setBoolean(3, split.shuffle)
+      ps.setString(4, poolId)
+      ps.executeUpdate() > 0
     finally ps.close()
   }
 

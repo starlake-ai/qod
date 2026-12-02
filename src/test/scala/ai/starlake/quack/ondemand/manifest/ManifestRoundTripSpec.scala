@@ -103,7 +103,7 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
         // writeonly + dual = 2 write-capable nodes, so the floor must be >= 2.
         minNodes = Some(2),
         maxNodes = Some(4),
-        split = SplitSettings(enabled = true, copartition = false, shuffle = true)
+        split = SplitSettings(enabled = true, copartition = false, shuffle = false)
       )
     )
 
@@ -209,7 +209,8 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
     restoredPool.minNodes shouldBe Some(2)
     restoredPool.maxNodes shouldBe Some(4)
     // The distributed-query settings survive the round trip too.
-    restoredPool.split shouldBe SplitSettings(enabled = true, copartition = false, shuffle = true)
+    restoredPool.split shouldBe
+      SplitSettings(enabled = true, copartition = false, shuffle = false)
 
     // Step 7: second export from the imported store
     val manifest2 = exportOk(ManifestExporter.build(dst, ExportedAt, AdminVersion, Hostname))
@@ -744,6 +745,39 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
     val tenantId = dst.listTenants().find(_.displayName == "tpch").map(_.id).get
     val db       = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
     dst.listPools(db.id).find(_.name == "sales").get.suspended shouldBe false
+  }
+
+  it should "apply a manifest's split settings to a pool that already exists" in {
+    def manifest(extra: String) = parser
+      .parse(
+        s"""apiVersion: quack-on-demand/v1
+           |kind: ConfigManifest
+           |exportedAt: '2026-06-05T12:00:00Z'
+           |exportedFrom: { managerVersion: x, hostname: y }
+           |tenants:
+           |  - name: tpch
+           |    tenantDbs:
+           |      - name: tpch_tpch1
+           |    pools:
+           |      - name: sales
+           |        tenantDb: tpch_tpch1
+           |        roleDistribution: { writeonly: 0, readonly: 0, dual: 1 }
+           |$extra""".stripMargin
+      )
+      .flatMap(_.as[ConfigManifest])
+      .fold(throw _, identity)
+    val dst = new InMemoryControlPlaneStore()
+    ManifestImporter.apply(manifest(""), dst, requireEncryption = false) shouldBe Right(())
+    val tenantId = dst.listTenants().find(_.displayName == "tpch").map(_.id).get
+    val db       = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
+    dst.listPools(db.id).find(_.name == "sales").get.split shouldBe SplitSettings.Default
+    val again = manifest(
+      "        split: true\n        splitCopartition: false\n        splitShuffle: false\n"
+    )
+    ManifestImporter.apply(again, dst, requireEncryption = false) shouldBe Right(())
+    val db2 = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
+    dst.listPools(db2.id).find(_.name == "sales").get.split shouldBe
+      SplitSettings(enabled = true, copartition = false, shuffle = false)
   }
 
   // ------------------------------------------------------------------

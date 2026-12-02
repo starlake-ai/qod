@@ -665,7 +665,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
     val peer = SplitSettings(enabled = true, copartition = true, shuffle = false)
     // a peer replica wrote the row; this supervisor's cache is stale
-    st.upsertPool(storedPools(st).find(_.name == key.pool).get.copy(split = peer))
+    st.setPoolSplit(storedPools(st).find(_.name == key.pool).get.id, peer)
     sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
     val expected = SplitSettings(enabled = true, copartition = false, shuffle = false)
     sup
@@ -674,6 +674,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .map(_.split) shouldBe Right(expected)
     storedPools(st).find(_.name == key.pool).map(_.split) shouldBe Some(expected)
     sup.splitSettings(key) shouldBe Some(expected)
+
+  it should "not be reverted by another setter writing back this replica's cached row" in:
+    val (sup, _, st) = freshSupervisorWithStore()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    val peer = SplitSettings(enabled = true, copartition = true, shuffle = false)
+    st.setPoolSplit(storedPools(st).find(_.name == key.pool).get.id, peer)
+    sup.setPoolAutoscale(key, Some((1, 3))).unsafeRunSync().isRight shouldBe true
+    storedPools(st).find(_.name == key.pool).map(_.split) shouldBe Some(peer)
 
   it should "return NotFound for an unknown pool" in:
     val sup = freshSupervisor()
