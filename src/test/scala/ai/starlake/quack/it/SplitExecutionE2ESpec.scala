@@ -566,9 +566,9 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   it should "split a page of the REST data edge" in {
     val pat                        = alicePat("split-rest")
     def page(pool: String): String =
-      val r = java.net.http.HttpClient
-        .newHttpClient()
-        .send(
+      val client = java.net.http.HttpClient.newHttpClient()
+      try
+        val r = client.send(
           java.net.http.HttpRequest
             .newBuilder(
               java.net.URI.create(
@@ -582,8 +582,9 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
             .build(),
           java.net.http.HttpResponse.BodyHandlers.ofString()
         )
-      r.statusCode() shouldBe 200
-      r.body()
+        r.statusCode() shouldBe 200
+        r.body()
+      finally client.close()
     // The edge builds its own SELECT: the first row of the pool, newest first, that was not
     // there before the page and names `facts` (`id`s, as the window holds at most 50 rows).
     def rows(): List[Json] =
@@ -601,6 +602,8 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     val row = stack.await("the REST edge's history row", 30.seconds) {
       rows().find(r => !seen(id(r)) && r.hcursor.get[String]("username").contains("alice"))
     }
+    // The edge's own statement: a page of 5 reads one row more, to know whether another follows.
+    row.hcursor.get[String]("sql").getOrElse("") should include("LIMIT 6")
     runMode(row) shouldBe "split_scan"
   }
 
@@ -624,13 +627,27 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     val first   = latest()
     val stop    = new java.util.concurrent.atomic.AtomicBoolean(false)
     val written = new java.util.concurrent.atomic.AtomicInteger()
-    val writer  = new Thread(() =>
-      var i = 0
-      while !stop.get() do
-        val from = 100000L + i * 50L
-        admin("one", s"INSERT INTO facts ${factsRows(from, from + 50)}")
-        written.incrementAndGet()
-        i += 1
+    val failure = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+    // Each commit reaches the first fragment's range and the last one's: it deletes one row of the
+    // first (k from 1 up, every one there, as none is a multiple of 97) and inserts 50 rows past
+    // every bound. A run whose first fragment saw a commits and whose last saw b would answer
+    // base - a + 50b rows, a snapshot's count (base + 49c) only when a = b while fewer than 49
+    // commits land, so a mixed read matches no snapshot. One transaction, one commit. Not one
+    // INSERT of both ranges: its file's k would span every range, which opens it in every
+    // fragment, and a few such files stop `facts` from cutting well (Cutting.cutsWell).
+    val writer = new Thread(() =>
+      try
+        var i = 0
+        while !stop.get() && i < WriterCommits do
+          val from = 100000L + i * 50L
+          admin(
+            "one",
+            s"BEGIN; DELETE FROM facts WHERE k = ${i + 1}; " +
+              s"INSERT INTO facts ${factsRows(from, from + 50)}; COMMIT"
+          )
+          written.incrementAndGet()
+          i += 1
+      catch case t: Throwable => failure.set(t)
     )
     writer.start()
     // Each with its history row: every one split, so no answer here is a one-node read.
@@ -639,7 +656,11 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       finally
         stop.set(true)
         writer.join(60000)
+    writer.isAlive shouldBe false
+    Option(failure.get()) shouldBe None
     written.get() should be > 0
+    // The writer's commits landed among the reads: the answers span at least two snapshots.
+    runs.map(_._1).distinct.size should be >= 2
     val last     = latest()
     val possible =
       (first to last)
@@ -674,30 +695,29 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       .sum
 
   it should "count completed runs, their fallbacks and the writer's refusals in the metrics" in {
-    // The collated case's refusal is the writer's own: one more refusal naming `schema`, the spec
-    // member it refused, across that one statement.
-    def refusals(scrape: String): Double =
-      sampled(
-        scrape,
-        "qod_split_writer_refusals_total",
-        "tenant" -> Acme,
-        "pool"   -> "split",
-        "member" -> "schema"
-      )
-    val before   = refusals(freshScrape())
-    val (_, row) = recorded("split", CollatedKeyRows)(alice("split", CollatedKeyRows))
-    reason(row) shouldBe Some("plan_refused")
-    val body = freshScrape()
-    refusals(body) shouldBe before + 1
-    val lines = body.linesIterator.toList
-    lines.exists(l =>
-      l.startsWith("qod_split_total{") && l.contains("mode=\"split_scan\"") &&
-        l.contains("outcome=\"completed\"") && l.contains(s"tenant=\"$Acme\"")
-    ) shouldBe true
-    lines.exists(l =>
-      l.startsWith("qod_split_fallback_total{") && l.contains("reason=\"too_many_groups\"")
-    ) shouldBe true
-    lines.exists(_.startsWith("qod_split_fragments")) shouldBe true
+    // Deltas between two fresh scrapes around this case's own statements, so it holds run alone:
+    // one run that completes, one past the partial cap, and the collated case's statement, whose
+    // refusal is the writer's own (`schema`, the spec member it refused).
+    val before        = freshScrape()
+    val split         = Corpus.head.sql
+    val (_, splitRow) = recorded("split", split)(alice("split", split))
+    runMode(splitRow) shouldBe "split_scan"
+    val cap         = "SELECT label, count(*) FROM facts GROUP BY label"
+    val (_, capRow) = recorded("split", cap)(alice("split", cap))
+    runMode(capRow) shouldBe "split_scan_rerun"
+    reason(capRow) shouldBe Some("too_many_groups")
+    val (_, refusedRow) = recorded("split", CollatedKeyRows)(alice("split", CollatedKeyRows))
+    reason(refusedRow) shouldBe Some("plan_refused")
+    val after                                                  = freshScrape()
+    def delta(name: String, labels: (String, String)*): Double =
+      val of = ("tenant" -> Acme) :: ("pool" -> "split") :: labels.toList
+      sampled(after, name, of*) - sampled(before, name, of*)
+    delta("qod_split_total", "mode" -> "split_scan", "outcome" -> "completed") shouldBe 1
+    delta("qod_split_total", "mode" -> "split_scan", "outcome" -> "rerun") shouldBe 1
+    delta("qod_split_fallback_total", "reason" -> "too_many_groups") shouldBe 1
+    // Every run whose fragments launched records its fragment count: the split's and the cap's.
+    delta("qod_split_fragments_count") shouldBe 2
+    delta("qod_split_writer_refusals_total", "member" -> "schema") shouldBe 1
   }
 
   // ---------- failures (last: the kill takes a node away) ----------
@@ -717,9 +737,10 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     // the statement started with; a statement that starts after the change reads the new ones.
     val reference = alice("one", sql)
     reference.map(_.split(",")(0)) shouldBe List("0", "1", "2", "3", "4")
-    val frozen = pidOf(splitNodes().last)
-    val before = history("split", sql).size
-    var policy = ""
+    val frozenNode = splitNodes().last
+    val frozen     = pidOf(frozenNode)
+    val before     = history("split", sql).size
+    var policy     = ""
     signal(frozen, "STOP") shouldBe 0
     try
       given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
@@ -749,17 +770,19 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       val row = awaitNewRow("split", sql, before)
       runMode(row) shouldBe "split_scan"
       reason(row) shouldBe None
+      // The frozen node took a task of the run: the run held is this one.
+      taskNodes(row) should contain(frozenNode)
     finally
       signal(frozen, "CONT")
       if policy.nonEmpty then stack.post("/api/role/row-policy/delete", obj("id" -> s(policy)))
   }
 
   "a node killed while it runs a fragment" should "never cost the caller a wrong answer or an error" in {
-    val sql       = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
-    val reference = alice("one", sql)
-    val nodes     = splitNodes()
-    val victim    = pidOf(nodes.last)
-    val before    = history("split", sql).size
+    val sql        = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
+    val reference  = alice("one", sql)
+    val victimNode = splitNodes().last
+    val victim     = pidOf(victimNode)
+    val before     = history("split", sql).size
     signal(victim, "STOP") shouldBe 0
     given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
     val answer                              = scala.concurrent.Future(alice("split", sql))
@@ -767,12 +790,11 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     signal(victim, "KILL") shouldBe 0
     scala.concurrent.Await.result(answer, 120.seconds) shouldBe reference
     val row = awaitNewRow("split", sql, before)
-    // A worker killed: the run reruns (task_failed, or timeout past the statement's bound). The
-    // picked node killed: its planning call fails, the statement runs on one node and is retried
-    // on another.
-    Set("split_scan_rerun", "one_node") should contain(runMode(row))
-    if runMode(row) == "split_scan_rerun" then
-      Set(Some("task_failed"), Some("timeout")) should contain(reason(row))
+    // The victim is fragment 2's node, and the router's pick, the coordinator, runs fragment 0, so
+    // the victim is a worker: its fragment fails and the run reruns on one node.
+    runMode(row) shouldBe "split_scan_rerun"
+    reason(row) shouldBe Some("task_failed")
+    taskNodes(row) should contain(victimNode)
   }
 
 object SplitExecutionE2ESpec:
@@ -800,6 +822,11 @@ object SplitExecutionE2ESpec:
 
   /** A history search page: the endpoint's largest. */
   val HistoryPage = 500
+
+  /** The most commits the concurrent writer lands: under 49, so a run mixing its snapshots answers
+    * a count no snapshot has, and far more than land while the case reads.
+    */
+  val WriterCommits = 40
 
   /** Rows in order of a collated key under a LIMIT, which the planner admits and the writer refuses
     * (`schema`: the key's type does not survive its name), so the statement runs on one node.
