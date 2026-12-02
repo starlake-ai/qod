@@ -207,6 +207,7 @@ final class QuackHttpAdapter(
     * nothing.
     */
   def book(node: RunningNode, slot: NodeSlot, out: NodeOutcome[?]): Unit =
+    require(slot.nodeId == node.nodeId, "a slot is booked on the node it was taken on")
     out match
       case NodeOutcome.Transient(m, _, true) if m == QuackHttpAdapter.draining(node.nodeId) =>
         slot.abort()
@@ -329,41 +330,24 @@ final class QuackHttpAdapter(
       within: FiniteDuration,
       onFailure: Throwable => Unit
   ): IO[PlanningAnswer] =
-    val call = IO
-      .uncancelable { poll =>
-        poll(
-          client.queryPlan(
-            s"quack:${node.host}:${node.port}",
-            node.token,
-            use.map(statement => statement -> authorizer(node, principal)).toList,
-            sql,
-            authorizer(node, principal, task = NodeTask.Plan),
-            within
-          )
-        ).flatMap {
-          case QuackResponse.Ok(rows, _, close) =>
-            IO.blocking {
-              try
-                QuackHttpAdapter.firstCell(rows) match
-                  case Some(text) => PlanningAnswer.Answered(text)
-                  case None       => PlanningAnswer.Failed
-              finally close()
-            }
-          case QuackResponse.Failed(QuackError.Permanent(_), _) => IO.pure(PlanningAnswer.Refused)
-          case QuackResponse.Failed(_, _)                       => IO.pure(PlanningAnswer.Failed)
-        }
-      }
-      .handleError { e =>
-        try onFailure(e)
-        catch case scala.util.control.NonFatal(_) => ()
+    boundedPlanQuery(
+      node,
+      use.map(statement => statement -> authorizer(node, principal)).toList,
+      sql,
+      authorizer(node, principal, task = NodeTask.Plan),
+      within
+    )(
+      read = rows =>
+        QuackHttpAdapter.firstCell(rows) match
+          case Some(text) => PlanningAnswer.Answered(text)
+          case None       => PlanningAnswer.Failed,
+      refused = _ => PlanningAnswer.Refused,
+      failed = PlanningAnswer.Failed,
+      timedOut = PlanningAnswer.TimedOut,
+      raised = e =>
+        QuackHttpAdapter.report(onFailure, e)
         PlanningAnswer.Failed
-      }
-    IO.uncancelable { poll =>
-      call.start.flatMap { fiber =>
-        poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(PlanningAnswer.TimedOut)))
-          .onCancel(fiber.cancel.start.void)
-      }
-    }
+    )
 
   /** One statement of the manager's own on `node`, as the system principal, its first cell read
     * (plan E: the writer's call, the partial-row check, a drop). `use` (the pool's USE prelude)
@@ -373,39 +357,82 @@ final class QuackHttpAdapter(
     * request and the call are bounded by `within`: past it the answer is [[SystemAnswer.TimedOut]]
     * and the call is cancelled in the background, as it is when the caller is cancelled. Reading
     * the cell and closing the reader are uncancelable, as in [[planningCall]]. No load, latency or
-    * health bookkeeping; the text is never logged.
+    * health bookkeeping; the text is never logged. An exception, and a read of the answer that
+    * fails, is [[SystemAnswer.Failed]] and is handed to `onFailure` (the caller's log, which must
+    * not show the statement's text); a statement that answered no row is `Answered(None)`.
     */
   def systemCell(
       node: RunningNode,
       use: Option[String],
       sql: String,
-      within: FiniteDuration
+      within: FiniteDuration,
+      onFailure: Throwable => Unit
   ): IO[SystemAnswer] =
+    boundedPlanQuery(
+      node,
+      use.map(statement => statement -> authorizer(node, NodePrincipal.System)).toList,
+      sql,
+      authorizer(node, NodePrincipal.System),
+      within
+    )(
+      read = rows =>
+        QuackHttpAdapter.firstCellRead(rows) match
+          case Right(cell) => SystemAnswer.Answered(cell)
+          case Left(e)     =>
+            QuackHttpAdapter.report(onFailure, e)
+            SystemAnswer.Failed,
+      refused = SystemAnswer.Refused(_),
+      failed = SystemAnswer.Failed,
+      timedOut = SystemAnswer.TimedOut,
+      raised = e =>
+        QuackHttpAdapter.report(onFailure, e)
+        SystemAnswer.Failed
+    )
+
+  /** The bracket [[planningCall]] and [[systemCell]] share: `sql` through `queryPlan` (`setup`
+    * first, every request bounded by `within`), the response read by `read` on a blocking thread
+    * with its reader closed after, the whole call run on its own fiber that is cancelled in the
+    * background when `within` passes or the caller is cancelled. Once the response is in hand, its
+    * reading and closing are uncancelable, so a cancel landing then never leaks the connection.
+    */
+  private def boundedPlanQuery[A](
+      node: RunningNode,
+      setup: List[(String, () => String)],
+      sql: String,
+      authorize: () => String,
+      within: FiniteDuration
+  )(
+      read: org.apache.arrow.vector.ipc.ArrowReader => A,
+      refused: String => A,
+      failed: A,
+      timedOut: A,
+      raised: Throwable => A
+  ): IO[A] =
     val call = IO
       .uncancelable { poll =>
         poll(
           client.queryPlan(
             s"quack:${node.host}:${node.port}",
             node.token,
-            use.map(statement => statement -> authorizer(node, NodePrincipal.System)).toList,
+            setup,
             sql,
-            authorizer(node, NodePrincipal.System),
+            authorize,
             within
           )
         ).flatMap {
           case QuackResponse.Ok(rows, _, close) =>
             IO.blocking {
-              try SystemAnswer.Answered(QuackHttpAdapter.firstCell(rows))
+              try read(rows)
               finally close()
             }
-          case QuackResponse.Failed(QuackError.Permanent(m), _) => IO.pure(SystemAnswer.Refused(m))
-          case QuackResponse.Failed(_, _)                       => IO.pure(SystemAnswer.Failed)
+          case QuackResponse.Failed(QuackError.Permanent(m), _) => IO.pure(refused(m))
+          case QuackResponse.Failed(_, _)                       => IO.pure(failed)
         }
       }
-      .handleError(_ => SystemAnswer.Failed)
+      .handleError(raised)
     IO.uncancelable { poll =>
       call.start.flatMap { fiber =>
-        poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(SystemAnswer.TimedOut)))
+        poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(timedOut)))
           .onCancel(fiber.cancel.start.void)
       }
     }
@@ -495,6 +522,12 @@ object QuackHttpAdapter:
     * empty result, another shape or a read that fails.
     */
   private[adapter] def firstCell(reader: org.apache.arrow.vector.ipc.ArrowReader): Option[String] =
+    firstCellRead(reader).toOption.flatten
+
+  /** [[firstCell]], telling no row (`Right(None)`) from a read that failed (`Left`). */
+  private[adapter] def firstCellRead(
+      reader: org.apache.arrow.vector.ipc.ArrowReader
+  ): Either[Throwable, Option[String]] =
     def firstRow(): Option[String] =
       if !reader.loadNextBatch() then None
       else
@@ -503,8 +536,13 @@ object QuackHttpAdapter:
           Option(root.getFieldVectors.get(0).getObject(0)).map(_.toString)
         else if root.getRowCount == 0 then firstRow()
         else None
-    try firstRow()
-    catch case _: Throwable => None
+    try Right(firstRow())
+    catch case e: Throwable => Left(e)
+
+  /** Hand `e` to a caller's `onFailure`, which never fails this call. */
+  private[adapter] def report(onFailure: Throwable => Unit, e: Throwable): Unit =
+    try onFailure(e)
+    catch case scala.util.control.NonFatal(_) => ()
 
   /** Why a call to a draining node was refused before anything was sent: Transient, so the router
     * tries another node.

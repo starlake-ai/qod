@@ -243,8 +243,9 @@ final class NodeSlot private[adapter] (val nodeId: String, tracker: NodeLoadTrac
 
   /** Whether the slot is held and its node, as it stands now, is routable and runs nothing besides
     * it: what a split run asks of the node it would coordinate, the statement's own slot not
-    * counting.
+    * counting. An open slot always counts 1, so any other count means the tracker lost the node: it
+    * fails closed.
     */
   def idleBesides: Boolean =
     val load = tracker.snapshot(nodeId)
-    open && load.routable && load.inFlight <= 1 && load.held == 0
+    open && load.routable && load.inFlight == 1 && load.held == 0

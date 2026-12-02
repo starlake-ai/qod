@@ -172,10 +172,11 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
   private def cell(
       stub: Stub,
       within: FiniteDuration = 5.seconds,
-      use: Option[String] = None
+      use: Option[String] = None,
+      onFailure: Throwable => Unit = _ => ()
   ): SystemAnswer =
     new QuackHttpAdapter(stub, new NodeLoadTracker, keys)
-      .systemCell(node, use, "SELECT 1", within)
+      .systemCell(node, use, "SELECT 1", within, onFailure)
       .unsafeRunSync()
 
   "systemCell" should "answer the first cell of the manager's own statement, under a statement handle" in {
@@ -194,14 +195,20 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "end its call when its caller is cancelled" in {
-    val adapter = new QuackHttpAdapter(new Stub(IO.never), new NodeLoadTracker, keys)
-    val run     = for
-      fiber <- adapter.systemCell(node, None, "SELECT 1", 1.hour).start
-      _     <- IO.sleep(50.millis)
-      _     <- fiber.cancel.timeout(5.seconds)
-      out   <- fiber.join
-    yield out.isCanceled
-    run.unsafeRunSync() shouldBe true
+    val program = for
+      started   <- Deferred[IO, Unit]
+      cancelled <- Deferred[IO, Unit]
+      fiber     <- new QuackHttpAdapter(hanging(started, cancelled), new NodeLoadTracker, keys)
+        .systemCell(node, None, "SELECT 1", 1.hour, _ => ())
+        .start
+      _       <- started.get.timeout(5.seconds)
+      _       <- fiber.cancel.timeout(5.seconds)
+      seen    <- cancelled.get.timeout(2.seconds).attempt
+      outcome <- fiber.join
+    yield (outcome, seen)
+    val (outcome, seen) = program.unsafeRunSync()
+    outcome.isCanceled shouldBe true
+    seen shouldBe Right(())
   }
 
   it should "keep the node's text on a refusal, for the caller to label" in {
@@ -217,8 +224,51 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
     cell(new Stub(IO.raiseError(new RuntimeException("boom")))) shouldBe SystemAnswer.Failed
   }
 
-  it should "give up past its bound" in {
-    cell(new Stub(IO.never), within = 100.millis) shouldBe SystemAnswer.TimedOut
+  it should "give up past its bound, cancelling the call" in {
+    val program = for
+      started   <- Deferred[IO, Unit]
+      cancelled <- Deferred[IO, Unit]
+      answer    <- new QuackHttpAdapter(hanging(started, cancelled), new NodeLoadTracker, keys)
+        .systemCell(node, None, "SELECT 1", 200.millis, _ => ())
+      seen <- cancelled.get.timeout(2.seconds).attempt
+    yield (answer, seen)
+    val (answer, seen) = program.unsafeRunSync()
+    answer shouldBe SystemAnswer.TimedOut
+    seen shouldBe Right(())
+  }
+
+  it should "hand an exception of the call to onFailure and answer Failed, whatever onFailure does" in {
+    val seen = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+    val boom = new RuntimeException("boom")
+    cell(new Stub(IO.raiseError(boom)), onFailure = seen.set) shouldBe SystemAnswer.Failed
+    seen.get() shouldBe boom
+    cell(
+      new Stub(IO.raiseError(boom)),
+      onFailure = _ => throw new IllegalStateException("log failed")
+    ) shouldBe SystemAnswer.Failed
+  }
+
+  it should "answer Failed, not no row, when reading the answer fails" in {
+    val seen   = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+    val broken = new Stub(IO {
+      val reader = new org.apache.arrow.vector.ipc.ArrowReader(TestArrow.sharedAllocator):
+        override def loadNextBatch(): Boolean          = throw new java.io.IOException("cut")
+        override def bytesRead(): Long                 = 0L
+        override protected def closeReadSource(): Unit = ()
+        override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+          new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of())
+      QuackResponse.Ok(reader, 1L, () => ())
+    })
+    cell(broken, onFailure = seen.set) shouldBe SystemAnswer.Failed
+    seen.get() should not be null
+  }
+
+  "book" should "refuse a slot taken on another node" in {
+    val tracker = new NodeLoadTracker
+    val adapter = new QuackHttpAdapter(new Stub(IO.never), tracker, keys)
+    val other   = tracker.tryReserve("another").getOrElse(fail("refused"))
+    an[IllegalArgumentException] should be thrownBy
+      adapter.book(node, other, NodeOutcome.Ok((), 1L, () => ()))
   }
 
   "book" should "release a statement's slot with its outcome once, with the health rules of a call it admitted" in {

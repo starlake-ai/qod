@@ -178,6 +178,14 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     q.idleBesides shouldBe false
     q.abort()
 
+  it should "read a slot's node as not idle once the tracker lost it" in:
+    val t = new NodeLoadTracker
+    val a = t.tryReserve("n1").getOrElse(fail("refused"))
+    a.idleBesides shouldBe true
+    t.remove("n1")
+    a.open shouldBe true
+    a.idleBesides shouldBe false
+
   it should "keep, on retain, a node not live while a front-door hold is open on it" in:
     val t = new NodeLoadTracker
     val h = t.tryHold("held").getOrElse(fail("refused"))
