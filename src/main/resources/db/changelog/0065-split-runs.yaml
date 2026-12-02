@@ -21,3 +21,28 @@ databaseChangeLog:
             columns:
               - column: { name: tenant }
               - column: { name: tenant_db }
+  - changeSet:
+      id: 0065-qodstate-stmt-history-tasks
+      author: quack-on-demand
+      changes:
+        # A distributed run's tasks (plan E): each fragment's and the combine's node, mode,
+        # duration and status, never their SQL; and the run's compute time, the sum of its tasks'
+        # durations (a rerun's included), which metering counts in place of the statement's
+        # duration. Both NULL for a statement that ran on one node.
+        - addColumn:
+            tableName: qodstate_stmt_history
+            columns:
+              - column: { name: tasks,      type: JSONB }
+              - column: { name: compute_ms, type: BIGINT }
+  - changeSet:
+      id: 0065-qodstate-stmt-rollup-compute-ms
+      author: quack-on-demand
+      changes:
+        # Compute time beside the wall time (plan E, decision 25): engine_ms_sum stays the
+        # statements' durations, which /api/profile/usage shows every tenant user; compute_ms_sum
+        # counts a distributed run's tasks and reaches only the admin usage. NULL on a row rolled
+        # up before it, read as engine_ms_sum.
+        - addColumn:
+            tableName: qodstate_stmt_rollup
+            columns:
+              - column: { name: compute_ms_sum, type: BIGINT }

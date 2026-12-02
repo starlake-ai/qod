@@ -385,3 +385,21 @@ class StdoutTelemetrySinkSpec extends AnyFlatSpec with Matchers:
     try sink.recentMeasuredRuns(20, 100) shouldBe List(run)
     finally sink.close()
   }
+
+  it should "carry a distributed run's tasks and compute time on its line" in {
+    val f = new Fixture
+    f.sink.appendStatements(
+      List(
+        stmt(1).copy(
+          runMode = "split_scan",
+          fragments = Some(2),
+          tasks = List(StatementTask("n1", StatementTask.Fragment, 12L, "ok")),
+          computeMs = Some(12L)
+        )
+      )
+    )
+    val json = js(f.flushed().head)
+    json.get[Long]("computeMs") shouldBe Right(12L)
+    json.downField("tasks").downArray.get[String]("node") shouldBe Right("n1")
+    json.downField("tasks").downArray.get[String]("mode") shouldBe Right("fragment")
+  }

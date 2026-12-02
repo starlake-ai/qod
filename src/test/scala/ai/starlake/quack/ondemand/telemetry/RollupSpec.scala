@@ -298,3 +298,29 @@ class RollupSpec extends AnyFlatSpec with Matchers:
     remaining.size shouldBe 1
     remaining.head.bucketStart shouldBe h11
   }
+
+  "recomputeRollups" should "keep a distributed run's compute time beside the wall time" in withStore {
+    s =>
+      s.appendStatements(
+        List(
+          ev(h10.plusSeconds(60), 10L),
+          ev(h10.plusSeconds(120), 20L).copy(runMode = "split_scan", computeMs = Some(70L))
+        )
+      )
+      s.recomputeRollups(None, h11.plusSeconds(1800))
+      s.queryRollups(RollupQuery("hour")).map(b => (b.engineMsSum, b.computeMsSum)) shouldBe List(
+        (30L, 80L)
+      )
+      s.queryRollups(RollupQuery("day")).map(b => (b.engineMsSum, b.computeMsSum)) shouldBe List(
+        (30L, 80L)
+      )
+      val usage = s.queryUsage(
+        UsageQuery(
+          groupBy = "tenant",
+          from = h10.minusSeconds(86400L),
+          to = h11.plusSeconds(86400L)
+        )
+      )
+      usage.groups.map(g => (g.engineMs, g.computeMs)) shouldBe List((30L, 80L))
+      usage.groups.flatMap(_.days).map(d => (d.engineMs, d.computeMs)) shouldBe List((30L, 80L))
+  }
