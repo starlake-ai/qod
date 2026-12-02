@@ -164,15 +164,27 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     val out = f.call(
       "set_pool_split",
       McpSuperuserPat.principal,
-      "tenant"   -> Json.fromString(Tenant0),
-      "database" -> Json.fromString(TenantDb),
-      "pool"     -> Json.fromString(Pool),
-      "split"    -> Json.True,
-      "shuffle"  -> Json.False
+      "tenant"      -> Json.fromString(Tenant0),
+      "database"    -> Json.fromString(TenantDb),
+      "pool"        -> Json.fromString(Pool),
+      "split"       -> Json.True,
+      "copartition" -> Json.True,
+      "shuffle"     -> Json.False
     )
     out.isRight shouldBe true
     f.sup.splitSettings(Key) shouldBe
-      Some(SplitSettings(enabled = true, copartition = false, shuffle = false))
+      Some(SplitSettings(enabled = true, copartition = true, shuffle = false))
+    // a call naming only split keeps what it leaves out
+    f.call(
+      "set_pool_split",
+      McpSuperuserPat.principal,
+      "tenant"   -> Json.fromString(Tenant0),
+      "database" -> Json.fromString(TenantDb),
+      "pool"     -> Json.fromString(Pool),
+      "split"    -> Json.False
+    ).isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe
+      Some(SplitSettings(enabled = false, copartition = true, shuffle = false))
   }
 
   // ------------------------------------------------------------------

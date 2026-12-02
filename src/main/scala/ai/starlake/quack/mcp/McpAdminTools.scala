@@ -855,8 +855,12 @@ final class McpAdminTools(
         "true lets the pool's qualifying queries run on several nodes; " +
           "false runs every statement on one node."
       ),
-      "copartition" -> boolProp("Allow co-partitioned joins (default true)."),
-      "shuffle"     -> boolProp("Allow one shuffle between nodes (default true)."),
+      "copartition" -> boolProp(
+        "Allow co-partitioned joins (true on a new pool); left out, it keeps its value."
+      ),
+      "shuffle" -> boolProp(
+        "Allow one shuffle between nodes (true on a new pool); left out, it keeps its value."
+      ),
       tenantProp
     ),
     adminOnly = true,
