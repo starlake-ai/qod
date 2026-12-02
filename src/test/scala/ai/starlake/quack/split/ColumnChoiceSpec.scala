@@ -9,12 +9,17 @@ class ColumnChoiceSpec extends AnyFlatSpec with Matchers:
 
   private def b(v: Int): Bound = Bound(BigDecimal(v), v.toString)
 
-  /** Four files of 100 bytes holding [100 i, 100 i + 99]: cuts well at N = 4 (score 0.25). */
-  private val Disjoint =
-    (0 until 4).toList.map(i => FileSpan(i, 100, Some(b(i * 100)), Some(b(i * 100 + 99))))
+  /** Four files of 100 bytes holding [100 i, 100 i + 99] and no NULL: cuts well at N = 4 (score
+    * 0.25).
+    */
+  private val Disjoint = (0 until 4).toList.map(i =>
+    FileSpan(i, 100, Some(b(i * 100)), Some(b(i * 100 + 99)), mayHoldNulls = false)
+  )
 
-  /** Four files each spanning almost everything: never cuts well. */
-  private val Wide = (0 until 4).toList.map(i => FileSpan(i, 100, Some(b(i)), Some(b(1000 - i))))
+  /** Four files each spanning almost everything, with no NULL: never cuts well. */
+  private val Wide = (0 until 4).toList.map(i =>
+    FileSpan(i, 100, Some(b(i)), Some(b(1000 - i)), mayHoldNulls = false)
+  )
 
   private def candidate(
       name: String,

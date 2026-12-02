@@ -22,7 +22,7 @@ import scala.util.Try
 class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   // Three inserts of 200 rows write three data files with disjoint k and d; the one-row insert is
-  // inlined in the catalog.
+  // inlined in the catalog. `holes` is one file whose k holds 20 NULLs.
   private val Seed =
     """CREATE TABLE lake.tpch1.facts (k BIGINT, d DATE, r INTEGER, v DOUBLE);
       |INSERT INTO lake.tpch1.facts SELECT i, DATE '2020-01-01' + (i // 10)::INTEGER, (hash(i) % 1000)::INTEGER, i * 0.5 FROM range(0, 200) r(i);
@@ -34,6 +34,8 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       |INSERT INTO lake.tpch1.parts SELECT i % 4, i FROM range(400) r(i);
       |CREATE TABLE lake.tpch1.sorted (d DATE, v INTEGER);
       |ALTER TABLE lake.tpch1.sorted SET SORTED BY (d);
+      |CREATE TABLE lake.tpch1.holes (k BIGINT);
+      |INSERT INTO lake.tpch1.holes SELECT CASE WHEN i % 10 = 0 THEN NULL ELSE i END FROM range(0, 200) r(i);
       |""".stripMargin
 
   private val KBounds = List(
@@ -59,6 +61,25 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       catalog.tableStats(facts).map(_.recordCount) shouldBe Some(601L)
       val k = catalog.columns(facts, snapshot).find(_.name == "k").get
       kBounds(catalog.columnStats(facts, k.id, snapshot)) shouldBe KBounds
+    }
+
+  it should "read each file's NULL count as DuckLake stores it" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val catalog  = new SplitCatalog(reader.dataSource)
+      val snapshot = catalog.currentSnapshot().get
+      val facts    = catalog.tableId("tpch1", "facts", snapshot).get
+      val k        = catalog.columns(facts, snapshot).find(_.name == "k").get
+      // The seed's NULL row is inlined, so no file of `facts` holds one.
+      catalog.columnStats(facts, k.id, snapshot).map(_.nullCount) shouldBe List.fill(3)(Some(0L))
+      val holes = catalog.tableId("tpch1", "holes", snapshot).get
+      val hk    = catalog.columns(holes, snapshot).find(_.name == "k").get
+      catalog.columnStats(holes, hk.id, snapshot).map(_.nullCount) shouldBe List(Some(20L))
+      val spans = FileSpan.of(
+        catalog.files(holes, snapshot),
+        catalog.columnStats(holes, hk.id, snapshot),
+        SplitType.of("int64").get
+      )
+      spans.map(_.mayHoldNulls) shouldBe List(true)
     }
 
   it should "read a table's partition columns and sort keys" in
@@ -196,10 +217,16 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   "SplitCatalog.entryBytes" should "weigh a cached statistic by its bounds' text, under 16 MiB" in {
     SplitCatalog.MaxCacheBytes shouldBe 16L * 1024 * 1024
-    val none  = FileStat(1, None, None, exact = false)
-    val short = FileStat(1, Some("0"), Some("9"), exact = true)
+    val none  = FileStat(1, None, None, exact = false, nullCount = None)
+    val short = FileStat(1, Some("0"), Some("9"), exact = true, nullCount = Some(0))
     val long  =
-      FileStat(1, Some("2020-01-01 00:00:00+00"), Some("2020-12-31 23:59:59+00"), exact = true)
+      FileStat(
+        1,
+        Some("2020-01-01 00:00:00+00"),
+        Some("2020-12-31 23:59:59+00"),
+        exact = true,
+        nullCount = Some(0)
+      )
     SplitCatalog.entryBytes(none) shouldBe SplitCatalog.EntryBytes
     SplitCatalog.entryBytes(
       short

@@ -14,9 +14,9 @@ class PruningSpec extends AnyFlatSpec with Matchers:
     .of(
       Files,
       List(
-        FileStat(0, Some("0"), Some("199"), exact = true),
-        FileStat(1, Some("200"), Some("399"), exact = true),
-        FileStat(2, Some("400"), Some("599"), exact = true)
+        FileStat(0, Some("0"), Some("199"), exact = true, nullCount = Some(0)),
+        FileStat(1, Some("200"), Some("399"), exact = true, nullCount = Some(0)),
+        FileStat(2, Some("400"), Some("599"), exact = true, nullCount = Some(0))
       ),
       Int64
     )

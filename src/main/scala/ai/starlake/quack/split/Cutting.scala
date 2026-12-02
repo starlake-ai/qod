@@ -7,17 +7,27 @@ final case class Bound(key: BigDecimal, text: String)
 
 /** One data file seen through one column: its bytes and, when its statistics are exact and
   * readable, the least and greatest value it holds. Without them it may hold any value.
+  * `mayHoldNulls` is false only when its statistics count no NULL in the column.
   */
-final case class FileSpan(fileId: Long, sizeBytes: Long, lo: Option[Bound], hi: Option[Bound]):
+final case class FileSpan(
+    fileId: Long,
+    sizeBytes: Long,
+    lo: Option[Bound],
+    hi: Option[Bound],
+    mayHoldNulls: Boolean
+):
   def known: Boolean = lo.isDefined && hi.isDefined
 
 object FileSpan:
 
-  /** Each file through one column: known when its statistics are exact and both read as keys. */
+  /** Each file through one column: known when its statistics are exact and both read as keys; free
+    * of NULLs only when they count none (an unknown count, or no statistics, may hide some).
+    */
   def of(files: List[DataFileInfo], stats: List[FileStat], splitType: SplitType): List[FileSpan] =
     val byFile = stats.map(s => s.fileId -> s).toMap
     files.map { f =>
-      val bounds = byFile.get(f.id).filter(_.exact).flatMap { s =>
+      val stat   = byFile.get(f.id)
+      val bounds = stat.filter(_.exact).flatMap { s =>
         for
           least    <- s.min
           greatest <- s.max
@@ -25,18 +35,22 @@ object FileSpan:
           gk       <- splitType.key(greatest)
         yield (Bound(lk, least), Bound(gk, greatest))
       }
-      FileSpan(f.id, f.sizeBytes, bounds.map(_._1), bounds.map(_._2))
+      val nulls = !stat.exists(_.nullCount.contains(0L))
+      FileSpan(f.id, f.sizeBytes, bounds.map(_._1), bounds.map(_._2), mayHoldNulls = nulls)
     }
 
 /** lo <= x < hi (an absent bound is open), and the NULLs when `nulls`. */
 final case class CutRange(lo: Option[Bound], hi: Option[Bound], nulls: Boolean):
 
-  /** Whether the file may hold a value of this range. */
+  /** Whether the file may hold a value of this range: the range holding the NULLs reads `x < hi OR
+    * x IS NULL`, so it opens every file that may hold a NULL.
+    */
   def touches(file: FileSpan): Boolean =
-    (file.lo, file.hi) match
+    val values = (file.lo, file.hi) match
       case (Some(least), Some(greatest)) =>
         lo.forall(_.key <= greatest.key) && hi.forall(h => least.key < h.key)
       case _ => true
+    (nulls && file.mayHoldNulls) || values
 
 object Cutting:
 

@@ -17,11 +17,18 @@ final case class CatalogColumn(id: Long, name: String, ducklakeType: String)
   */
 final case class DataFileInfo(id: Long, sizeBytes: Long, recordCount: Long)
 
-/** One file's statistics of one column, as DuckLake wrote them; `exact` when both bounds are. A
-  * merged file's bounds cover every row it holds, so at a snapshot older than its compaction they
-  * may include later rows: they bound the visible rows, loosely.
+/** One file's statistics of one column, as DuckLake wrote them; `exact` when both bounds are, and
+  * `nullCount` the NULLs it counted (None when it stored none). A merged file's statistics cover
+  * every row it holds, so at a snapshot older than its compaction they may include later rows: they
+  * bound the visible rows, loosely.
   */
-final case class FileStat(fileId: Long, min: Option[String], max: Option[String], exact: Boolean)
+final case class FileStat(
+    fileId: Long,
+    min: Option[String],
+    max: Option[String],
+    exact: Boolean,
+    nullCount: Option[Long]
+)
 
 /** A table's row count (its files' rows and its inlined rows) and its files' bytes, as DuckLake
   * keeps them current (not per snapshot).
@@ -154,13 +161,19 @@ final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
   private def readStats(tableId: Long, columnId: Long, fileIds: List[Long]): List[FileStat] =
     read(
       s"""SELECT st.data_file_id, st.min_value, st.max_value,
-         |       coalesce(st.min_is_exact, true) AND coalesce(st.max_is_exact, true)
+         |       coalesce(st.min_is_exact, true) AND coalesce(st.max_is_exact, true), st.null_count
          |FROM ducklake_file_column_stats st
          |WHERE st.table_id = ? AND st.column_id = ?
          |  AND st.data_file_id IN (${fileIds.map(_ => "?").mkString(", ")})""".stripMargin,
       (tableId :: columnId :: fileIds)*
     )(rs =>
-      FileStat(rs.getLong(1), Option(rs.getString(2)), Option(rs.getString(3)), rs.getBoolean(4))
+      FileStat(
+        rs.getLong(1),
+        Option(rs.getString(2)),
+        Option(rs.getString(3)),
+        rs.getBoolean(4),
+        Option(rs.getObject(5)).map(_ => rs.getLong(5))
+      )
     )
 
   /** Visible at the snapshot bound by the next two parameters. */
