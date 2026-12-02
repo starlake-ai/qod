@@ -6,11 +6,17 @@ import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode, SplitSettings, StatementKind}
 import ai.starlake.quack.observability.metrics.SplitInstruments
 import ai.starlake.quack.route.{NodeLoad, PoolSnapshot}
+import ch.qos.logback.classic.Logger as LogbackLogger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import io.micrometer.core.instrument.Meter
+import io.micrometer.core.instrument.config.MeterFilter
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.slf4j.LoggerFactory
 
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -90,19 +96,34 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       answer: IO[PlanningAnswer] = IO.pure(PlanningAnswer.Answered(Accepted)),
       planned: SplitPlanning = SplitPlanning(3 * (1L << 30), Nil, Right(Plan)),
       plannerThrows: Boolean = false,
-      plannerDelayMs: Long = 0L
+      plannerDelayMs: Long = 0L,
+      gateBound: FiniteDuration = 5.seconds,
+      failureLog: SplitDecider.FailureLog = new SplitDecider.FailureLog(
+        LoggerFactory.getLogger("test.split.harness"),
+        () => System.currentTimeMillis(),
+        60000L
+      ),
+      settingsOf: Option[PoolKey => Option[SplitSettings]] = None,
+      throwingCounts: Boolean = false
   ):
     val stats          = new ShapeStats()
     val plannerEntered = new CountDownLatch(1)
     val callers        = new SplitCallers
     val registry       = new SimpleMeterRegistry
-    val planningCalls  = new AtomicInteger()
+    if throwingCounts then
+      registry
+        .config()
+        .meterFilter(
+          new MeterFilter:
+            override def map(id: Meter.Id): Meter.Id = throw new IllegalStateException("no meters")
+        )
+    val planningCalls = new AtomicInteger()
     @volatile var planningArgs
         : Option[(RunningNode, Option[String], String, NodePrincipal, FiniteDuration)] = None
     @volatile var plannerArgs: Option[(String, Long, Int, PlannerSettings)] = None
     val decider                                                             = new SplitDecider(
       cfg = cfg,
-      settingsOf = k => Option.when(k == Key)(split),
+      settingsOf = settingsOf.getOrElse((k: PoolKey) => Option.when(k == Key)(split)),
       catalogOf = _ => Option.when(catalogFound)(catalog),
       planning = (n, use, sql, principal, within) =>
         IO {
@@ -112,6 +133,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       stats = stats,
       callers = callers,
       instruments = new SplitInstruments(registry),
+      gateBound = gateBound,
+      failureLog = failureLog,
       planner = (_, _, _, alias, snapshot, idle, settings) => {
         plannerArgs = Some((alias, snapshot, idle, settings))
         plannerEntered.countDown()
@@ -362,7 +385,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   it should "give a size read up after 50 ms whatever QOD_SPLIT_PLAN_TIMEOUT_MS, and answer planner_busy while it still holds the catalog" in {
     val h = new Harness(
       cfg = SplitConfig(planTimeoutMs = 5000),
-      catalog = new FakeCatalog(sizeDelayMs = 1000L)
+      catalog = new FakeCatalog(sizeDelayMs = 1000L),
+      gateBound = SplitDecider.GateReadBound
     )
     SplitDecider.GateReadBound shouldBe 50.millis
     val start = System.nanoTime()
@@ -437,6 +461,72 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     timings(timings.length / 2) should be < 20.0
     h.planningCalls.get() shouldBe 0
     h.catalog.sizeReads.get() shouldBe 0
+  }
+
+  /** A logback logger of its own, recording what it logs. */
+  private def recording(name: String): (org.slf4j.Logger, ListAppender[ILoggingEvent]) =
+    val logger   = LoggerFactory.getLogger(name).asInstanceOf[LogbackLogger]
+    val appender = new ListAppender[ILoggingEvent]
+    appender.start()
+    logger.addAppender(appender)
+    logger.setAdditive(false)
+    (logger, appender)
+
+  "SplitDecider.FailureLog" should "log a step and class once a minute, with no message" in {
+    val (log, out) = recording("test.split.failurelog")
+    var now        = 1000L
+    val failures   = new SplitDecider.FailureLog(log, () => now, 60000L)
+    failures("gate", new IllegalStateException("secret_table_name"))
+    now += 59000L
+    failures("gate", new IllegalStateException("secret_table_name"))
+    out.list.size shouldBe 1
+    now += 1000L
+    failures("gate", new IllegalStateException("secret_table_name"))
+    out.list.size shouldBe 2
+    failures("gate", new IllegalArgumentException("secret_table_name"))
+    failures("planner", new IllegalStateException("secret_table_name"))
+    out.list.size shouldBe 4
+    val text = out.list.get(0).getFormattedMessage
+    text should include("gate")
+    text should include("java.lang.IllegalStateException")
+    text should include("SplitDeciderSpec")
+    text should not include "secret_table_name"
+    out.list.get(0).getThrowableProxy shouldBe null
+    val chained = new RuntimeException("outer_secret", new IllegalStateException("inner_secret"))
+    failures("decide", chained)
+    val last = out.list.get(out.list.size - 1).getFormattedMessage
+    last should include("Caused by: java.lang.IllegalStateException")
+    last should not include "outer_secret"
+    last should not include "inner_secret"
+  }
+
+  it should "never throw" in {
+    val (log, _) = recording("test.split.failurelog.never")
+    val failures = new SplitDecider.FailureLog(log, () => throw new IllegalStateException("x"), 1L)
+    failures("gate", new RuntimeException("y"))
+  }
+
+  "SplitDecider" should "log a planner that throws once, at step planner, and answer plan_failed" in {
+    val (log, out) = recording("test.split.failurelog.decider")
+    val h          = new Harness(
+      plannerThrows = true,
+      failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    )
+    h.decide() shouldBe Some(oneNode("plan_failed"))
+    h.decide() shouldBe Some(oneNode("plan_failed"))
+    out.list.size shouldBe 1
+    val text = out.list.get(0).getFormattedMessage
+    text should include("planner failed with java.lang.IllegalStateException")
+    text should not include "planner failed\n"
+  }
+
+  it should "answer one node, never fail, when settingsOf throws or counting throws" in {
+    val broken = new Harness(settingsOf = Some(_ => throw new IllegalStateException("settings")))
+    broken.decider.decide(request()).attempt.unsafeRunSync() shouldBe
+      Right(Some(oneNode("plan_failed")))
+    val counting = new Harness(throwingCounts = true)
+    counting.decider.decide(request()).attempt.unsafeRunSync().map(_.map(_.decision)) shouldBe
+      Right(Some("split"))
   }
 
   "PlannerSettings.of" should "take the planner's five values from SplitConfig, whose defaults agree" in {

@@ -11,6 +11,7 @@ import cats.effect.IO
 
 import java.util.concurrent.{ConcurrentHashMap, Semaphore}
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 /** One statement's distributed-query decision (spec: "Deciding: one node or several"): `one_node`
   * with the reason it does not split, or `split` (reason `would_split` until plan E runs it) with
@@ -142,7 +143,9 @@ final class SplitDecider(
     stats: ShapeStats,
     callers: SplitCallers,
     instruments: SplitInstruments,
-    planner: SplitDecider.Planner = SplitScanPlanner.plan
+    planner: SplitDecider.Planner = SplitScanPlanner.plan,
+    gateBound: FiniteDuration = SplitDecider.GateReadBound,
+    failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.default
 ) extends SplitDecisions:
   import SplitDecider.*
   import SplitDecision.oneNode
@@ -153,13 +156,25 @@ final class SplitDecider(
 
   def wants(poolKey: PoolKey): Boolean = cfg.enabled && settingsOf(poolKey).exists(_.enabled)
 
+  /** None when the pool does not want it. Never fails: `wants`, the decision and its counting all
+    * run inside the IO, and whatever they throw answers one node (`plan_failed`), logged without
+    * its message ([[SplitDecider.FailureLog]]).
+    */
   def decide(request: SplitRequest): IO[Option[SplitDecision]] =
-    if !wants(request.poolKey) then IO.pure(None)
-    else
-      IO.defer(run(request))
-        .handleError(_ => oneNode(PlanFailed))
-        .flatTap(d => IO(count(request.poolKey, d)))
-        .map(Some(_))
+    IO.defer {
+      if !wants(request.poolKey) then IO.pure(None)
+      else
+        IO.defer(run(request))
+          .handleError { e =>
+            failureLog("decide", e)
+            oneNode(PlanFailed)
+          }
+          .flatTap(d => IO(count(request.poolKey, d)).handleError(e => failureLog("count", e)))
+          .map(Some(_))
+    }.handleError { e =>
+      failureLog("decide", e)
+      Some(oneNode(PlanFailed))
+    }
 
   /** Plan C runs every statement on one node, a `would_split` one included. A measured `ok` run
     * teaches its duration over its bytes after pruning only when the duration is the run's: the
@@ -220,7 +235,10 @@ final class SplitDecider(
             .map(sizes => cat -> sizes)
             .toRight(PlannerBusy)
     }
-    bounded[Sized](read, GateReadBound, _ => Left(UnknownSize), Left(Timeout)).flatMap {
+    val onError: Throwable => Sized = e =>
+      failureLog("gate", e)
+      Left(UnknownSize)
+    bounded[Sized](read, gateBound, onError, Left(Timeout)).flatMap {
       case Left(reason)                       => IO.pure(oneNode(reason))
       case Right((_, sizes)) if sizes.isEmpty => IO.pure(oneNode(UnknownSize))
       case Right((cat, sizes))                =>
@@ -242,7 +260,10 @@ final class SplitDecider(
   ): IO[SplitDecision] =
     val planned = IO
       .defer(planning(r.node, r.use, r.sql, r.principal, within))
-      .handleError(_ => PlanningAnswer.Failed)
+      .handleError { e =>
+        failureLog("planning_call", e)
+        PlanningAnswer.Failed
+      }
       .flatMap {
         case PlanningAnswer.Refused        => IO.pure(oneNode(PlanRefused))
         case PlanningAnswer.Failed         => IO.pure(oneNode(PlanFailed))
@@ -253,7 +274,10 @@ final class SplitDecider(
             case Right(analysis) if analysis.refused => IO.pure(oneNode(analysis.refusal))
             case Right(analysis)                     => measure(r, alias, cat, rate, analysis)
       }
-    bounded[SplitDecision](planned, within, _ => oneNode(PlanFailed), oneNode(Timeout))
+    val onError: Throwable => SplitDecision = e =>
+      failureLog("planning_call", e)
+      oneNode(PlanFailed)
+    bounded[SplitDecision](planned, within, onError, oneNode(Timeout))
 
   /** The planner at the catalog's current snapshot, read after the planning call. */
   private def measure(
@@ -271,6 +295,9 @@ final class SplitDecider(
           case Some(snapshot) =>
             Right(planner(r.sql, analysis, cat, alias, snapshot, idle, settings))
       }.getOrElse(Left(PlannerBusy))
+    }.handleError { e =>
+      failureLog("planner", e)
+      Left(PlanFailed)
     }.map {
       case Left(reason) => oneNode(reason)
       case Right(p)     => rule(r, rate, p, pipelineBreaker(analysis))
@@ -309,12 +336,11 @@ final class SplitDecider(
       try Some(f)
       finally permit.release()
 
-  /** `io` given up after `bound`: the answer is `onTimeout` and the fiber is cancelled in the
-    * background. A blocking read cannot be interrupted, so it runs to its end (keeping the
-    * catalog's permit until then) and its result is dropped; a size it read still fills the cache.
-    */
-  /** `io` within `bound`: past it `onTimeout`, and the run is cancelled in the background. A cancel
-    * of the caller cancels the run too, so nothing outlives the decision (Task 6's review).
+  /** `io` within `bound`: the answer is the run's (`onError` of a failure); past it `onTimeout`,
+    * and the run is cancelled in the background. A cancel of the caller cancels the run too, so
+    * nothing outlives the decision (Task 6's review). A blocking read or the planner cannot be
+    * interrupted, so it runs to its end (keeping the catalog's permit until then) and its result is
+    * dropped, though a size it read still fills the cache.
     */
   private def bounded[A](
       io: IO[A],
@@ -332,6 +358,62 @@ final class SplitDecider(
   private def seconds(bytes: Long, rate: Rate): Double = bytes / ShapeStats.Gib * rate.secPerGib
 
 object SplitDecider:
+
+  /** Logs a decision's failure at ERROR, at most once per `everyMs` for each step and exception
+    * class: the step, the class and the stack frames, never a message (a parse or JDBC message can
+    * quote the statement's tables or filter values) and never the exception itself, which slf4j
+    * would print whole. Never throws.
+    */
+  final class FailureLog(log: org.slf4j.Logger, clock: () => Long, everyMs: Long):
+    private val last = new ConcurrentHashMap[(String, String), java.lang.Long]()
+
+    def apply(step: String, e: Throwable): Unit =
+      try
+        val key = (step, e.getClass.getName)
+        val now = clock()
+        if last.size() > FailureLog.MaxKeys then last.clear()
+        var logged = false
+        last.compute(
+          key,
+          (_, prev) =>
+            if prev == null || now - prev.longValue >= everyMs then
+              logged = true
+              java.lang.Long.valueOf(now)
+            else prev
+        )
+        if logged then
+          log.error(
+            s"split decision: $step failed with ${key._2}; the statement runs on one node " +
+              s"(cause not shown: it can quote the statement)\n${FailureLog.frames(e)}"
+          )
+      catch case NonFatal(_) => ()
+
+  object FailureLog:
+    val MaxKeys     = 256
+    val MaxFrames   = 30
+    val EveryMs     = 60000L
+    private val Max = 8
+
+    lazy val default: FailureLog =
+      new FailureLog(
+        org.slf4j.LoggerFactory.getLogger(classOf[SplitDecider]),
+        () => System.currentTimeMillis(),
+        EveryMs
+      )
+
+    /** The frames of `e` and of its causes (each `Caused by: <class>`), no message. */
+    private[split] def frames(e: Throwable): String =
+      val sb      = new StringBuilder
+      var t       = e
+      var depth   = 0
+      var visited = List.empty[Throwable]
+      while t != null && depth < Max && !visited.exists(_ eq t) do
+        if depth > 0 then sb.append("Caused by: ").append(t.getClass.getName).append('\n')
+        t.getStackTrace.take(MaxFrames).foreach(f => sb.append("\tat ").append(f).append('\n'))
+        visited = t :: visited
+        t = t.getCause
+        depth += 1
+      sb.toString.stripTrailing()
 
   /** The planning call: the coordinator, the pool's USE, the statement, its principal, the bound
     * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.planningCall]]).
