@@ -53,6 +53,12 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         dir,
         """CREATE TABLE t AS SELECT range::INTEGER AS k, (range % 50)::INTEGER AS g, range * 0.5 AS v
           |FROM range(3000);
+          |CREATE TABLE typed AS SELECT range::INTEGER AS i, range::BIGINT * 1000000000 AS b,
+          |  (range * 1.25)::DECIMAL(12,2) AS m, DATE '2020-01-01' + range::INTEGER AS d,
+          |  TIMESTAMP '2020-01-01 10:00:00' + INTERVAL (range) HOUR AS ts,
+          |  TIMESTAMPTZ '2020-01-01 08:00:00+00' + INTERVAL (range) HOUR AS tz
+          |FROM range(1000);
+          |INSERT INTO typed VALUES (NULL, NULL, NULL, NULL, NULL, NULL);
           |""".stripMargin,
         keys = keys
       )
@@ -221,4 +227,53 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       as(conn, Alice, "FROM system.main.qod_split_write('{}')")
     ).left.toOption.get should
       include("qod_split_write")
+  }
+
+  // Bounds as DuckLake writes its statistics, at rows 300 and 700 of `typed`.
+  private val TypedBounds = List(
+    ("i", "INTEGER", "300", "700"),
+    ("b", "BIGINT", "300000000000", "700000000000"),
+    ("m", "DECIMAL(12,2)", "375.00", "875.00"),
+    ("d", "DATE", "2020-10-27", "2021-12-01"),
+    ("ts", "TIMESTAMP", "2020-01-13 22:00:00", "2020-01-30 14:00:00"),
+    ("tz", "TIMESTAMPTZ", "2020-01-13 20:00:00+00", "2020-01-30 12:00:00+00"),
+    ("tz", "TIMESTAMPTZ", "2020-01-13 22:00:00+02", "2020-01-30 12:00:00+00")
+  )
+
+  "the writer" should "take the planner's spec, with DuckLake's bounds of every candidate type" in {
+    val sql      = "SELECT count(*) AS c FROM typed"
+    val analysis = SplitAnalysis
+      .parse(withConnection(conn => as(conn, Alice, sql, NodeTask.Plan)).toOption.get.head.head)
+      .fold(e => fail(e), identity)
+    analysis.refused shouldBe false
+    analysis.tables.map(_.table) shouldBe List("typed")
+    TypedBounds.foreach { (column, typeName, first, second) =>
+      withClue(s"$column $first $second: ") {
+        val spec = WriterSpec(
+          sql,
+          None,
+          3,
+          "reaggregate",
+          analysis.schema,
+          List(
+            WriterCut(
+              0,
+              column,
+              typeName,
+              analysis.tables.head.columns,
+              Cutting.ranges(Vector(Bound(BigDecimal(1), first), Bound(BigDecimal(2), second)))
+            )
+          )
+        )
+        val written = json(
+          withConnection(conn => as(conn, NodePrincipal.System, spec.call))
+            .fold(e => fail(e), _.head.head)
+        )
+        val fragments = written.hcursor.get[List[String]]("fragments").toOption.get
+        val counts    = withConnection(conn =>
+          fragments.map(f => as(conn, Alice, f).fold(e => fail(e), _.head.head))
+        )
+        counts shouldBe List("301", "400", "300")
+      }
+    }
   }
