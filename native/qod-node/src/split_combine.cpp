@@ -3,6 +3,7 @@
 #include "split_ast.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -13,6 +14,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/planner/binder.hpp"
 
@@ -40,39 +42,92 @@ const std::set<std::string> &Decomposable() {
 	return names;
 }
 
-//! Whether `name` names an aggregate function of the system catalog.
-bool IsAggregateName(ClientContext &context, const std::string &name) {
+//! What a call names, as far as the writer can tell from the system catalog.
+enum class CallKind { Scalar, Aggregate, Unknown };
+
+//! Macros calling macros, followed this deep before the writer gives up on telling.
+constexpr int kMacroDepth = 8;
+
+bool ContainsAggregate(ClientContext &context, const ParsedExpression &expr, int depth = 0);
+
+//! `name` in `schema` of the system catalog: an aggregate function, a scalar function, or a macro whose
+//! body calls an aggregate (geomean is exp(avg(ln(x)))), which the binder binds as that aggregate.
+//! Anything else (a macro of the caller's, a table function, a name DuckDB binds itself such as
+//! unnest) is Unknown: the writer then reads it as a possible aggregate, which only ever refuses.
+CallKind SystemCallKind(ClientContext &context, const std::string &schema, const std::string &name, int depth) {
+	optional_ptr<CatalogEntry> entry;
 	try {
-		auto entry = Catalog::GetEntry(context,
-		                               EntryLookupInfo(CatalogType::AGGREGATE_FUNCTION_ENTRY,
-		                                               QualifiedName(Identifier(SYSTEM_CATALOG),
-		                                                             Identifier(DEFAULT_SCHEMA), Identifier(name))),
-		                               OnEntryNotFound::RETURN_NULL);
-		return entry && entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY;
+		entry = Catalog::GetEntry(context,
+		                          EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY,
+		                                          QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(schema),
+		                                                        Identifier(name))),
+		                          OnEntryNotFound::RETURN_NULL);
 	} catch (std::exception &) {
-		return false;
+		return CallKind::Unknown;
 	}
+	if (!entry) {
+		return CallKind::Unknown;
+	}
+	if (entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+		return CallKind::Aggregate;
+	}
+	if (entry->type == CatalogType::SCALAR_FUNCTION_ENTRY) {
+		return CallKind::Scalar;
+	}
+	if (entry->type != CatalogType::MACRO_ENTRY || depth >= kMacroDepth) {
+		return CallKind::Unknown;
+	}
+	for (auto &macro : entry->Cast<MacroCatalogEntry>().macros) {
+		if (!macro || macro->type != MacroType::SCALAR_MACRO) {
+			return CallKind::Unknown;
+		}
+		auto &body = macro->Cast<ScalarMacroFunction>().expression;
+		if (!body || ContainsAggregate(context, *body, depth + 1)) {
+			return CallKind::Aggregate;
+		}
+	}
+	return CallKind::Scalar;
 }
 
-bool IsAggregateCall(ClientContext &context, const ParsedExpression &expr) {
-	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
-		return false;
-	}
-	auto &call = expr.Cast<FunctionExpression>();
+//! What `call` names, as the binder resolves a function written with no schema (system main, then
+//! pg_catalog) or one written in the system catalog. Any other qualifier is Unknown.
+CallKind KindOf(ClientContext &context, const FunctionExpression &call, int depth) {
 	if (call.IsOperator()) {
-		return false;
+		return CallKind::Scalar;
 	}
 	auto name = NameOf(call.FunctionName());
-	return Decomposable().count(name) || IsAggregateName(context, name);
+	if (Decomposable().count(name)) {
+		return CallKind::Aggregate;
+	}
+	auto &qualified = call.GetQualifiedName();
+	auto catalog = NameOf(qualified.Catalog());
+	auto schema = NameOf(qualified.Schema());
+	if (!catalog.empty() && catalog != SYSTEM_CATALOG) {
+		return CallKind::Unknown;
+	}
+	if (!schema.empty()) {
+		if (schema != DEFAULT_SCHEMA && schema != "pg_catalog") {
+			return CallKind::Unknown;
+		}
+		return SystemCallKind(context, schema, name, depth);
+	}
+	auto kind = SystemCallKind(context, DEFAULT_SCHEMA, name, depth);
+	return kind == CallKind::Unknown ? SystemCallKind(context, "pg_catalog", name, depth) : kind;
 }
 
-bool ContainsAggregate(ClientContext &context, const ParsedExpression &expr) {
-	if (IsAggregateCall(context, expr)) {
+//! A call that may aggregate: an aggregate function, a macro over one, or a name the writer cannot place.
+bool IsAggregateCall(ClientContext &context, const ParsedExpression &expr, int depth = 0) {
+	return expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	       KindOf(context, expr.Cast<FunctionExpression>(), depth) != CallKind::Scalar;
+}
+
+bool ContainsAggregate(ClientContext &context, const ParsedExpression &expr, int depth) {
+	if (IsAggregateCall(context, expr, depth)) {
 		return true;
 	}
 	auto found = false;
 	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { found = found || ContainsAggregate(context, child); });
+	    expr, [&](const ParsedExpression &child) { found = found || ContainsAggregate(context, child, depth); });
 	return found;
 }
 
@@ -227,6 +282,56 @@ bool ContainsColumn(const ParsedExpression &expr) {
 	return found;
 }
 
+//! Refuses what keeps the text from telling which columns an item with no aggregate reads, as the
+//! binder decides GROUP BY ALL by the columns it bound: a lambda's parameters and another item's alias
+//! (a lateral alias) read as columns but bind none, a subquery binds its own, a * expands.
+void ScreenGroupByAll(const ParsedExpression &expr, const std::set<std::string> &other_aliases) {
+	auto kind = expr.GetExpressionClass();
+	if (kind == ExpressionClass::LAMBDA) {
+		Refuse("GROUP BY ALL over a lambda");
+	}
+	if (kind == ExpressionClass::SUBQUERY) {
+		Refuse("GROUP BY ALL over a subquery");
+	}
+	if (kind == ExpressionClass::STAR) {
+		Refuse("GROUP BY ALL over a *");
+	}
+	if (kind == ExpressionClass::WINDOW) {
+		Refuse("GROUP BY ALL over a window function");
+	}
+	if (kind == ExpressionClass::COLUMN_REF) {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (!ref.IsQualified() && other_aliases.count(NameOf(ref.GetColumnName()))) {
+			Refuse("GROUP BY ALL over another item's alias");
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { ScreenGroupByAll(child, other_aliases); });
+}
+
+//! The items GROUP BY ALL groups by, as the binder picks them: each item with no aggregate that reads a
+//! column (a constant is not grouped).
+std::vector<const ParsedExpression *> GroupByAllItems(ClientContext &context, const SelectNode &top) {
+	std::vector<const ParsedExpression *> items;
+	for (idx_t i = 0; i < top.select_list.size(); i++) {
+		auto &item = *top.select_list[i];
+		if (ContainsAggregate(context, item)) {
+			continue;
+		}
+		std::set<std::string> other_aliases;
+		for (idx_t j = 0; j < top.select_list.size(); j++) {
+			if (j != i && top.select_list[j]->HasAlias()) {
+				other_aliases.insert(NameOf(top.select_list[j]->GetAlias()));
+			}
+		}
+		ScreenGroupByAll(item, other_aliases);
+		if (ContainsColumn(item)) {
+			items.push_back(&item);
+		}
+	}
+	return items;
+}
+
 class Reaggregate : public SplitCombine {
 public:
 	Reaggregate(ClientContext &context, SelectNode &top, const std::vector<SplitColumn> &schema,
@@ -361,11 +466,8 @@ private:
 	//! no column of the FROM's tables is that item; GROUP BY ALL is every item with no aggregate.
 	void ResolveGroups(SelectNode &top) {
 		if (top.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
-			// GROUP BY ALL groups by every item with no aggregate, a constant excepted.
-			for (auto &item : top.select_list) {
-				if (!ContainsAggregate(context_, *item) && ContainsColumn(*item)) {
-					AddGroup(*item);
-				}
+			for (auto *item : GroupByAllItems(context_, top)) {
+				AddGroup(*item);
 			}
 			return;
 		}
@@ -589,9 +691,7 @@ public:
 		// GROUP BY ALL groups nothing when its only items with no aggregate are constants.
 		auto grouped = !top.groups.group_expressions.empty();
 		if (top.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
-			for (auto &item : top.select_list) {
-				grouped = grouped || (!ContainsAggregate(context, *item) && ContainsColumn(*item));
-			}
+			grouped = grouped || !GroupByAllItems(context, top).empty();
 		}
 		if (!grouped) {
 			auto aggregate = top.having != nullptr;

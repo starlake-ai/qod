@@ -478,6 +478,23 @@ int main() {
 	        "GROUP BY ALL over a constant groups nothing");
 	refused("SELECT count(DISTINCT k) AS dk FROM (SELECT k FROM big) s", by_k, "reaggregate",
 	        "on anything but a cut column", "count(DISTINCT) through a subquery");
+	// GROUP BY ALL is decided by the columns the binder bound, which the text cannot always tell: a
+	// lambda's parameter and another item's alias read as columns and bind none.
+	refused("SELECT list_transform([1, 2], lambda y: y + 1) AS l, count(*) AS c FROM big WHERE k < 0 GROUP BY ALL",
+	        by_d, "reaggregate", "GROUP BY ALL over a lambda", "a lambda item under GROUP BY ALL");
+	refused("SELECT 1 AS one, one + 1 AS two, count(*) AS c FROM big GROUP BY ALL", by_d, "concatenate",
+	        "GROUP BY ALL over another item's alias", "a lateral alias under GROUP BY ALL");
+	// An aggregate macro (geomean is exp(avg(ln(x)))) aggregates like the function it calls, and a
+	// macro the writer cannot place may aggregate.
+	refused("SELECT geomean(v + 1) AS g FROM big", by_d, "concatenate", "one row per fragment",
+	        "a built-in aggregate macro does not concatenate");
+	refused("SELECT geomean(v + 1) AS g FROM big", by_d, "reaggregate", "geomean does not combine",
+	        "nor reaggregate");
+	ExpectOk(internal, "CREATE MACRO total_of(x) AS sum(x)", "a macro of the database's");
+	refused("SELECT total_of(v) AS s FROM big", by_d, "concatenate", "one row per fragment",
+	        "a macro outside the system catalog may aggregate");
+	ExpectCombined(system, internal, "SELECT n, abs(n) AS an, count(*) AS c FROM big GROUP BY ALL", by_d, "reaggregate",
+	               false, "GROUP BY ALL over scalar function calls");
 	ExpectRefused(system,
 	              Spec("SELECT count(DISTINCT w.k) AS dk FROM big JOIN w ON big.k = w.k", 3,
 	                   {Cut(0, "k", "INTEGER", by_key)}, -1, "reaggregate",
