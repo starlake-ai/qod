@@ -315,6 +315,34 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
   // columns, its sort keys, then the candidates' statistics on the files left (one statement for
   // those not cached yet): at most 8 statements, at most 2 of them statistics reads, whatever the
   // number of filter and candidate columns.
+  it should "size a statement's tables in one statement, from the stats DuckLake keeps current" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val recording = Recording(reader.dataSource)
+      val catalog   = new SplitCatalog(recording, s"sizes-${java.util.UUID.randomUUID()}")
+      val start     = recording.statements
+      // Nothing cached yet: the cache alone answers nothing, and uses no connection.
+      catalog.cachedSizes(Set(("tpch1", "facts"))) shouldBe None
+      recording.statements - start shouldBe 0
+      val sizes = catalog.currentSizes(
+        Set(("tpch1", "facts"), ("tpch1", "parts"), ("tpch1", "sorted"), ("tpch1", "nope"))
+      )
+      recording.statements - start shouldBe 1
+      sizes.keySet shouldBe Set(("tpch1", "facts"), ("tpch1", "parts"), ("tpch1", "sorted"))
+      sizes(("tpch1", "facts")) should be > 0L
+      sizes(("tpch1", "sorted")) shouldBe 0L
+      // Within its 10 s a size is answered from the cache, an absence included, and a name folds
+      // as DuckDB folds identifiers.
+      catalog.currentSizes(Set(("tpch1", "facts"), ("tpch1", "nope"))) shouldBe
+        Map(("tpch1", "facts") -> sizes(("tpch1", "facts")))
+      catalog.currentSizes(Set(("TPCH1", "FACTS"))) shouldBe
+        Map(("tpch1", "facts") -> sizes(("tpch1", "facts")))
+      // The cache alone answers once every name is in it, and only then.
+      catalog.cachedSizes(Set(("tpch1", "facts"), ("tpch1", "nope"))) shouldBe
+        Some(Map(("tpch1", "facts") -> sizes(("tpch1", "facts"))))
+      catalog.cachedSizes(Set(("tpch1", "facts"), ("tpch1", "other"))) shouldBe None
+      recording.statements - start shouldBe 1
+    }
+
   "SplitScanPlanner on SplitCatalog" should "plan in a few catalog statements and read no statistics twice" in
     withCatalog("split", Seed) { (reader, _) =>
       // e is added after the files were written: no file holds a statistics row for it.

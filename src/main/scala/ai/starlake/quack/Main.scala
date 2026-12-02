@@ -1623,6 +1623,33 @@ object Main extends IOApp with LazyLogging:
         else ai.starlake.quack.spi.ManagerEventSink.fanout((sweepsFed :+ moduleEventBus.sink)*)
       }
 
+      // The distributed-query decision (plan C): this replica's shape statistics, loaded from
+      // statement history while the kill switch is on, and the decider every door's statements ask.
+      val shapeStats = new ai.starlake.quack.split.ShapeStats()
+      if mgrCfg.split.enabled && telemetryStore.enabled then
+        try
+          shapeStats.load(
+            telemetryStore.recentMeasuredRuns(
+              ai.starlake.quack.split.ShapeStats.RunsPerShape,
+              ai.starlake.quack.split.ShapeStats.BootRows
+            )
+          )
+        catch
+          case scala.util.control.NonFatal(e) =>
+            System.err.println(
+              s"WARN: split: shape statistics not loaded from statement history " +
+                s"(${e.getClass.getSimpleName}); rates start from QOD_SPLIT_DEFAULT_SEC_PER_GIB"
+            )
+      val splitDecider = new ai.starlake.quack.split.SplitDecider(
+        cfg = mgrCfg.split,
+        settingsOf = sup.splitSettings,
+        catalogOf = key => Some(catalogReaders.splitCatalog(key.tenant, key.tenantDb)),
+        planning = adapter.planningCall,
+        stats = shapeStats,
+        callers = new ai.starlake.quack.split.SplitCallers,
+        instruments =
+          new ai.starlake.quack.observability.metrics.SplitInstruments(metricsReg.composite)
+      )
       val fsRouter = new FlightSqlRouter(
         sup,
         sessions,
@@ -1656,7 +1683,8 @@ object Main extends IOApp with LazyLogging:
         metadataFilterRewriter =
           new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true),
         protectedWriteGuard = protectedWriteGuard,
-        adminExecutor = adminExecutor
+        adminExecutor = adminExecutor,
+        splitDecisions = splitDecider
       )
       // The OPA dry run reaches a node through the router (decision 25), so its handler is built
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.

@@ -18,6 +18,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.nio.file.{Files, Path}
+import scala.concurrent.duration.DurationInt
 
 /** The split planning call and writer end to end on a real qod-node, through the manager's own
   * handle mint and native client (plan D of the distributed-queries work): a tenant user's
@@ -160,6 +161,19 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         "QoD: no grant on t"
       )
     finally decide.decide = (_, _) => Right(())
+  }
+
+  "the adapter's planning call" should "answer the analysis after the pool's USE, each under its own handle" in {
+    given IORuntime = IORuntime.global
+    val adapter = new QuackHttpAdapter(new QuackHttpClient(allocator), new NodeLoadTracker, keys)
+    adapter
+      .planningCall(node.node, Some("USE memory.main"), Statement, Alice, 10.seconds, _ => ())
+      .unsafeRunSync() match
+      case PlanningAnswer.Answered(text) =>
+        val plan = json(text)
+        plan.hcursor.get[String]("refusal") shouldBe Right("")
+        plan.hcursor.downField("tables").downArray.get[String]("table") shouldBe Right("t")
+      case other => fail(s"no analysis: $other")
   }
 
   "the writer" should "write fragments and a combine that answer what one node answers" in {

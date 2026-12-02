@@ -121,7 +121,12 @@ final class HistoryHandlers(store: TelemetryStore):
             prepareMs = r.event.prepareMs,
             status = r.event.status,
             error = r.event.error,
-            patId = r.event.patId
+            patId = r.event.patId,
+            shape = r.event.shape,
+            runMode = r.event.runMode,
+            fragments = r.event.fragments,
+            bytesRead = r.event.bytesRead,
+            splitReason = r.event.splitReason
           )
         ),
         nextAfter = afterId.map(a => rows.lastOption.map(_.id).getOrElse(a).toString),

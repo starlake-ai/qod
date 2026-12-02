@@ -129,3 +129,5 @@ databaseChangeLog:
       file: db/changelog/0061-platform-roles.yaml
   - include:
       file: db/changelog/0062-pool-split.yaml
+  - include:
+      file: db/changelog/0063-stmt-history-split.yaml

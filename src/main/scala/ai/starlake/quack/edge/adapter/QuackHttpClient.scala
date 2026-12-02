@@ -80,6 +80,21 @@ open class QuackHttpClient(
   def queryWithoutHandle(endpoint: String, token: String, sql: String): IO[QuackResponse] =
     queryNative(endpoint, token, sql, None, within = None)
 
+  /** The split planning call: each `setup` statement (the pool's USE) as its own PREPARE after a
+    * fresh handle from its minter, its result dropped, then `sql` after a handle from `authorize`
+    * (a `plan` task's), every request bounded by `within`, as [[queryWithin]]. A setup statement
+    * that fails ends the call before `sql` is sent, with its own error.
+    */
+  def queryPlan(
+      endpoint: String,
+      token: String,
+      setup: List[(String, () => String)],
+      sql: String,
+      authorize: () => String,
+      within: FiniteDuration
+  ): IO[QuackResponse] =
+    queryNative(endpoint, token, sql, Some(authorize), Some(within), setup)
+
   /** The JNI-backed native path. Opens a fresh [[QuackProtocol]] [[Connection]], runs `sql`, and
     * returns a [[QuackResponse.Ok]] whose `close` callback closes the chained Arrow reader.
     *
@@ -102,7 +117,8 @@ open class QuackHttpClient(
       token: String,
       sql: String,
       authorize: Option[() => String],
-      within: Option[FiniteDuration]
+      within: Option[FiniteDuration],
+      setup: List[(String, () => String)] = Nil
   ): IO[QuackResponse] =
     IO.uncancelable { poll =>
       IO.monotonic.flatMap { startNanos =>
@@ -117,8 +133,8 @@ open class QuackHttpClient(
         nativeProtocol
           .open(endpoint, token, within)
           .flatMap { conn =>
-            (checkpoint(poll, conn.close()) *> install(poll, conn, authorize) *>
-              IO(sent.set(true)) *> conn.execute(sql))
+            (checkpoint(poll, conn.close()) *> runSetup(poll, conn, setup) *>
+              install(poll, conn, authorize) *> IO(sent.set(true)) *> conn.execute(sql))
               .handleErrorWith(t => conn.close() *> IO.raiseError(t))
           }
           .attempt
@@ -156,6 +172,19 @@ open class QuackHttpClient(
     authorize match
       case None       => IO.unit
       case Some(mint) => runPrelude(conn, mint) *> checkpoint(poll, conn.close())
+
+  /** Each `setup` statement on `conn` as its own PREPARE after a fresh handle from its minter, its
+    * result read and dropped, a cancel point after each ([[queryPlan]]).
+    */
+  private def runSetup(
+      poll: Poll[IO],
+      conn: Connection,
+      setup: List[(String, () => String)]
+  )(using IORuntime): IO[Unit] =
+    setup.foldLeft(IO.unit) { case (done, (statement, mint)) =>
+      done *> install(poll, conn, Some(mint)) *> conn.executeDiscard(statement) *>
+        checkpoint(poll, conn.close())
+    }
 
   /** A fresh session handle's prelude from `mint`, as its own PREPARE on `conn`. The node's error
     * on it (its ERROR_RESPONSE) becomes [[QuackHttpClient.HandleRefused]]; a transport failure

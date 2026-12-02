@@ -1122,7 +1122,12 @@ final case class StatementHistoryRowEntry(
     prepareMs: Option[Long],
     status: String,
     error: Option[String],
-    patId: Option[String] = None
+    patId: Option[String] = None,
+    shape: Option[String] = None,
+    runMode: String = "one_node",
+    fragments: Option[Int] = None,
+    bytesRead: Option[Long] = None,
+    splitReason: Option[String] = None
 )
 final case class StatementSearchResponse(
     statements: List[StatementHistoryRowEntry],

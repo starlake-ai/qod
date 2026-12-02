@@ -1,6 +1,7 @@
 package ai.starlake.quack.split
 
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
+import ai.starlake.sql.IdentifierFold
 import com.github.benmanes.caffeine.cache.{Cache, Caffeine}
 
 import java.sql.ResultSet
@@ -43,6 +44,7 @@ final case class TableStats(recordCount: Long, fileSizeBytes: Long)
 trait SplitCatalogReads:
   def tableId(schema: String, table: String, snapshot: Long): Option[Long]
   def tableStats(tableId: Long): Option[TableStats]
+
   def columns(tableId: Long, snapshot: Long): List[CatalogColumn]
   def files(tableId: Long, snapshot: Long): List[DataFileInfo]
 
@@ -57,6 +59,24 @@ trait SplitCatalogReads:
   ): Map[Long, List[FileStat]]
   def partitionColumns(tableId: Long, snapshot: Long): List[Long]
   def sortExpressions(tableId: Long, snapshot: Long): List[String]
+
+/** What the split decision reads of a catalog besides the planner's reads: the current snapshot,
+  * which a plan pins, and the gate's table sizes.
+  */
+trait SplitCatalogAccess extends SplitCatalogReads:
+  def currentSnapshot(): Option[Long]
+
+  /** What [[currentSizes]] would answer, from its cache alone, when every name is in the cache;
+    * None as soon as one is not. Never touches Postgres, so the decision asks it without the
+    * catalog's permit.
+    */
+  def cachedSizes(names: Set[(String, String)]): Option[Map[(String, String), Long]]
+
+  /** The bytes of the data files of each named table live now in a top-level schema, as DuckLake
+    * keeps them current in `ducklake_table_stats` (0 for a table with none), keyed by the names
+    * folded as DuckDB folds identifiers. A name with no such table is absent.
+    */
+  def currentSizes(names: Set[(String, String)]): Map[(String, String), Long]
 
 /** The catalog's metadata tables over JDBC (the tenant-db's Postgres database).
   *
@@ -107,7 +127,7 @@ trait SplitCatalogReads:
   * planner passes `DuckLakeCatalogReader.dataSource`); taking a connection is bounded by the pool
   * (5 s for the reader's). No read runs inside a cache computation.
   */
-final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalogReads:
+final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalogAccess:
   import SplitCatalog.*
 
   def currentSnapshot(): Option[Long] =
@@ -132,6 +152,60 @@ final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalo
       "SELECT record_count, file_size_bytes FROM ducklake_table_stats WHERE table_id = ?",
       tableId
     )(rs => TableStats(rs.getLong(1), rs.getLong(2))).headOption
+
+  /** The gate's sizes (spec, step 2): never summed from `ducklake_data_file`. A size is reused for
+    * [[SplitCatalog.SizeSeconds]], an absence too; the names missing from the cache, at most
+    * [[SplitCatalog.MaxSizeNames]] in all, are read in one statement.
+    */
+  def currentSizes(names: Set[(String, String)]): Map[(String, String), Long] =
+    val asked   = sizeNames(names)
+    val cached  = cachedOf(asked).toMap
+    val missing = asked.filterNot(cached.contains)
+    val fresh   =
+      if missing.isEmpty then Map.empty[(String, String), Option[Long]] else readSizes(missing)
+    fresh.foreach((n, size) => sizes.put(sizeKey(n), size))
+    (cached ++ fresh).collect { case (n, Some(bytes)) => n -> bytes }
+
+  def cachedSizes(names: Set[(String, String)]): Option[Map[(String, String), Long]] =
+    val asked  = sizeNames(names)
+    val cached = cachedOf(asked)
+    if cached.length < asked.length then None
+    else Some(cached.collect { case (n, Some(bytes)) => n -> bytes }.toMap)
+
+  /** The names a size read asks for: folded as DuckDB folds identifiers, once each, at most
+    * [[SplitCatalog.MaxSizeNames]].
+    */
+  private def sizeNames(names: Set[(String, String)]): List[(String, String)] =
+    names.toList
+      .map((schema, table) => (IdentifierFold.fold(schema), IdentifierFold.fold(table)))
+      .distinct
+      .take(MaxSizeNames)
+
+  private def sizeKey(name: (String, String)): SizeKey = SizeKey(catalogKey, name._1, name._2)
+
+  private def cachedOf(asked: List[(String, String)]): List[((String, String), Option[Long])] =
+    asked.flatMap(n => Option(sizes.getIfPresent(sizeKey(n))).map(n -> _))
+
+  /** One statement for every name: Postgres's `lower` narrows the rows, [[IdentifierFold]] keeps
+    * those DuckDB would bind.
+    */
+  private def readSizes(names: List[(String, String)]): Map[(String, String), Option[Long]] =
+    val pairs = names.map(_ => "(lower(?), lower(?))").mkString(", ")
+    val rows  = read(
+      s"""SELECT s.schema_name, t.table_name, COALESCE(st.file_size_bytes, 0) FROM ducklake_table t
+         |JOIN ducklake_schema s ON s.schema_id = t.schema_id
+         |LEFT JOIN ducklake_table_stats st ON st.table_id = t.table_id
+         |WHERE t.end_snapshot IS NULL AND s.end_snapshot IS NULL AND s.parent_schema_id IS NULL
+         |  AND (lower(s.schema_name), lower(t.table_name)) IN ($pairs)""".stripMargin,
+      names.flatMap((schema, table) => List(schema, table))*
+    )(rs => (rs.getString(1), rs.getString(2), rs.getLong(3)))
+    names.map { n =>
+      n -> rows.collect {
+        case (schema, table, bytes)
+            if IdentifierFold.same(schema, n._1) && IdentifierFold.same(table, n._2) =>
+          bytes
+      }.maxOption
+    }.toMap
 
   def columns(tableId: Long, snapshot: Long): List[CatalogColumn] =
     read(
@@ -266,6 +340,24 @@ object SplitCatalog:
   val TextBytes: Int = 56
 
   val CacheMinutes: Long = 10L
+
+  /** Most table names one size read asks for: a statement naming more is sized on these. */
+  val MaxSizeNames: Int = 1000
+
+  /** Seconds a table's size is reused: the gate's sizes are at most this stale. */
+  val SizeSeconds: Long = 10L
+
+  /** Sizes the process keeps, about 250 bytes each. */
+  val MaxSizeEntries: Long = 20000L
+
+  private final case class SizeKey(catalog: String, schema: String, table: String)
+
+  // The gate's table sizes, after currentSizes reads them. None: no live table of that name.
+  private val sizes: Cache[SizeKey, Option[Long]] = Caffeine
+    .newBuilder()
+    .maximumSize(MaxSizeEntries)
+    .expireAfterWrite(SizeSeconds, TimeUnit.SECONDS)
+    .build[SizeKey, Option[Long]]()
 
   /** Estimated heap bytes of one cached statistic: two bytes a character, as a String stores two
     * when its text is not Latin-1.

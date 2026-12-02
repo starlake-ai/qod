@@ -689,6 +689,23 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val r   = sup.setPoolSplit(PoolKey("no", "such", "pool"), identity).unsafeRunSync()
     r should matchPattern { case Left(_: SupervisorError.NotFound) => }
 
+  it should "reach a peer replica through the topology notice it publishes" in:
+    val st     = new InMemoryControlPlaneStore()
+    val peer   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st)
+    val notify = new ai.starlake.quack.ondemand.ha.StateChangePublisher:
+      def topologyChanged(): Unit = peer.restore()
+      def rbacChanged(): Unit     = ()
+    val writer = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st, publish = notify)
+    writer.createTenant(Tenant("acme")).unsafeRunSync()
+    writer
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .unsafeRunSync()
+    writer.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    peer.restore()
+    peer.splitSettings(key) shouldBe Some(SplitSettings.Default)
+    writer.setPoolSplit(key, _.copy(enabled = true)).unsafeRunSync().isRight shouldBe true
+    peer.splitSettings(key).map(_.enabled) shouldBe Some(true)
+
   // ---- initSql: free-form per-pool SQL, on its own beside the federation blob ----
   //
   // Operators set things like `SET memory_limit='8GB';` or `INSTALL httpfs;`

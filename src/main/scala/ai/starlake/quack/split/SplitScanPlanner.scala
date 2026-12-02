@@ -11,6 +11,20 @@ final case class PlannerSettings(
     maxOverlap: Double = 1.5
 )
 
+object PlannerSettings:
+
+  /** The planner's five values of the manager's `QOD_SPLIT_*` tuning: the one place the decision
+    * builds them from. The case class's own defaults are the same numbers (a spec pins it).
+    */
+  def of(cfg: ai.starlake.quack.SplitConfig): PlannerSettings =
+    PlannerSettings(
+      smallTableBytes = cfg.smallTableBytes,
+      maxSmallTables = cfg.maxSmallTables,
+      bytesPerFragment = cfg.bytesPerFragment,
+      maxFragments = cfg.maxFragments,
+      maxOverlap = cfg.maxOverlap
+    )
+
 /** A table reference of the statement measured at the snapshot: the files its filters leave, the
   * bytes of its rows inlined in the catalog (every fragment of a cut reads them all) and the bytes
   * the query reads of it, the files left and the inlined rows.

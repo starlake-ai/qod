@@ -1,6 +1,6 @@
 package ai.starlake.quack.edge.adapter
 
-import ai.starlake.quack.edge.authz.{MintedHandle, NodeHandles, NodeKeys, NodePrincipal}
+import ai.starlake.quack.edge.authz.{MintedHandle, NodeHandles, NodeKeys, NodePrincipal, NodeTask}
 import ai.starlake.quack.model.RunningNode
 import ai.starlake.quack.route.NodeUnhealthy
 import cats.effect.{IO, Outcome}
@@ -108,15 +108,16 @@ final class QuackHttpAdapter(
 
   /** The prelude producer for statements of `principal` on `node`: a fresh session handle each
     * call, so a PREPARE sent long after another (a COMMIT) still carries a valid one. `onMint` is
-    * told each handle minted.
+    * told each handle minted; `task` is the handle's task (a planning call's is [[NodeTask.Plan]]).
     */
   def authorizer(
       node: RunningNode,
       principal: NodePrincipal,
-      onMint: MintedHandle => Unit = _ => ()
+      onMint: MintedHandle => Unit = _ => (),
+      task: NodeTask = NodeTask.Statement
   ): () => String =
     () =>
-      val minted = keys.mint(node, principal)
+      val minted = keys.mint(node, principal, task)
       onMint(minted)
       NodeHandles.prelude(minted.text)
 
@@ -289,6 +290,62 @@ final class QuackHttpAdapter(
         case QuackResponse.Failed(_, _)    => IO.pure(false)
       }
       .handleError(_ => false)
+
+  /** The split planning call (spec, step 3): `sql` on `node`, the coordinator, under a `plan` task
+    * handle of `principal`, so the node answers its analysis (one row, one JSON cell) instead of
+    * its rows. `use`, the pool's USE prelude, runs first as its own PREPARE under a statement
+    * handle, since a planning call refuses more than a lone SELECT. Every request is bounded by
+    * `within`, and so is the call: past it the answer is [[PlanningAnswer.TimedOut]] and the call
+    * is cancelled in the background, and a cancel of the caller cancels the call too. Once the
+    * node's response is in hand, reading its cell and closing its reader are uncancelable, so a
+    * cancel landing then never leaks the node connection (whose heartbeat lease would keep it
+    * open). No load, latency or health bookkeeping: the statement itself runs on this node next.
+    * The answer's text is never logged, and an exception is handed to `onFailure`, never logged
+    * here.
+    */
+  def planningCall(
+      node: RunningNode,
+      use: Option[String],
+      sql: String,
+      principal: NodePrincipal,
+      within: FiniteDuration,
+      onFailure: Throwable => Unit
+  ): IO[PlanningAnswer] =
+    val call = IO
+      .uncancelable { poll =>
+        poll(
+          client.queryPlan(
+            s"quack:${node.host}:${node.port}",
+            node.token,
+            use.map(statement => statement -> authorizer(node, principal)).toList,
+            sql,
+            authorizer(node, principal, task = NodeTask.Plan),
+            within
+          )
+        ).flatMap {
+          case QuackResponse.Ok(rows, _, close) =>
+            IO.blocking {
+              try
+                QuackHttpAdapter.firstCell(rows) match
+                  case Some(text) => PlanningAnswer.Answered(text)
+                  case None       => PlanningAnswer.Failed
+              finally close()
+            }
+          case QuackResponse.Failed(QuackError.Permanent(_), _) => IO.pure(PlanningAnswer.Refused)
+          case QuackResponse.Failed(_, _)                       => IO.pure(PlanningAnswer.Failed)
+        }
+      }
+      .handleError { e =>
+        try onFailure(e)
+        catch case scala.util.control.NonFatal(_) => ()
+        PlanningAnswer.Failed
+      }
+    IO.uncancelable { poll =>
+      call.start.flatMap { fiber =>
+        poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(PlanningAnswer.TimedOut)))
+          .onCancel(fiber.cancel.start.void)
+      }
+    }
 
   /** Node ids whose canary ran: reported once until they enforce again. */
   private val unenforced = scala.collection.concurrent.TrieMap.empty[String, Unit]

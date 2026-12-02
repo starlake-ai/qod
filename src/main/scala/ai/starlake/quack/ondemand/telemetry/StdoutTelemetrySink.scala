@@ -146,7 +146,9 @@ final class StdoutTelemetrySink(
   def purgeAudit(olderThan: Instant): Int                     = inner.purgeAudit(olderThan)
   def searchStatements(q: StatementQuery): List[StatementRow] = inner.searchStatements(q)
   def purgeStatements(olderThan: Instant): Int                = inner.purgeStatements(olderThan)
-  def rollupWatermark(): Option[Instant]                      = inner.rollupWatermark()
+  override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
+    inner.recentMeasuredRuns(perShape, limit)
+  def rollupWatermark(): Option[Instant] = inner.rollupWatermark()
   def recomputeRollups(fromExclusive: Option[Instant], toInclusive: Instant): Unit =
     inner.recomputeRollups(fromExclusive, toInclusive)
   def advanceRollupWatermark(to: Instant): Unit                  = inner.advanceRollupWatermark(to)

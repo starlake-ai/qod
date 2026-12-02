@@ -231,7 +231,7 @@
     },
     {
       "version": "0.16.2",
-      "changesets": ["0062-pool-split"],
+      "changesets": ["0062-pool-split", "0063-stmt-history-split"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

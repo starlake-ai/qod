@@ -12019,6 +12019,7 @@ components:
       - sql
       - durationMs
       - status
+      - runMode
       properties:
         id:
           type: string
@@ -12045,6 +12046,18 @@ components:
         error:
           type: string
         patId:
+          type: string
+        shape:
+          type: string
+        runMode:
+          type: string
+        fragments:
+          type: integer
+          format: int32
+        bytesRead:
+          type: integer
+          format: int64
+        splitReason:
           type: string
     StatementSearchResponse:
       title: StatementSearchResponse
