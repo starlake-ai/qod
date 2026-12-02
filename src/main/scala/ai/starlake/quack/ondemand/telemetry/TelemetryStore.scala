@@ -95,10 +95,15 @@ final case class StatementEvent(
     /** The split decision's reason (`would_split` for a split decision until plan E runs it), on a
       * statement of a pool whose `split` is on.
       */
-    splitReason: Option[String] = None
+    splitReason: Option[String] = None,
+    /** True when the split decision found an aggregate, an ORDER BY or a window: the only runs
+      * whose latency teaches a rate ([[ai.starlake.quack.split.ShapeStats]]).
+      */
+    pipelineBreaker: Boolean = false
 )
 
-/** One measured one-node run, as the shape statistics learn from it at boot. */
+/** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot.
+  */
 final case class MeasuredRun(
     tenant: String,
     tenantDb: String,
@@ -252,7 +257,8 @@ trait TelemetryStore:
   /** The latest measured one-node runs, for the shape statistics' boot load: per tenant, tenant-db,
     * pool and shape at most `perShape`, at most `limit` in all, the newest kept, answered oldest
     * first. A run is measured when the split decision measured its bytes (`bytesRead` > 0) and it
-    * ended `ok`; a row with no tenant-db is never one. Nothing for a store that keeps no history.
+    * ended `ok`, and it is a pipeline breaker (`pipelineBreaker`: only those teach a rate); a row
+    * with no tenant-db is never one. Nothing for a store that keeps no history.
     */
   def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] = Nil
 

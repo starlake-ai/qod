@@ -168,7 +168,8 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
             tenantDb = Some("tpch"),
             shape = Some("ab12"),
             bytesRead = Some(4096L),
-            splitReason = Some("not_worth_it")
+            splitReason = Some("not_worth_it"),
+            pipelineBreaker = true
           ),
           ev("SELECT 2", ts = t1).copy(runMode = "split", fragments = Some(4)),
           ev("SELECT 3", ts = t2)
@@ -181,6 +182,8 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
       rows("SELECT 1").bytesRead shouldBe Some(4096L)
       rows("SELECT 1").splitReason shouldBe Some("not_worth_it")
       rows("SELECT 1").fragments shouldBe None
+      rows("SELECT 1").pipelineBreaker shouldBe true
+      rows("SELECT 2").pipelineBreaker shouldBe false
       rows("SELECT 2").runMode shouldBe "split"
       rows("SELECT 2").fragments shouldBe Some(4)
       rows("SELECT 3").tenantDb shouldBe None
@@ -198,10 +201,17 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
           second: Long,
           status: String = "ok",
           mode: String = "one_node",
-          tenantDb: Option[String] = Some("tpch")
+          tenantDb: Option[String] = Some("tpch"),
+          breaker: Boolean = true
       ) =
         ev(s"SELECT $second", durationMs = ms, status = status, ts = t0.plusSeconds(second))
-          .copy(tenantDb = tenantDb, shape = shape, bytesRead = bytes, runMode = mode)
+          .copy(
+            tenantDb = tenantDb,
+            shape = shape,
+            bytesRead = bytes,
+            runMode = mode,
+            pipelineBreaker = breaker
+          )
       s.appendStatements(
         List(
           run(Some("a"), 10L, Some(100L), 1),
@@ -215,7 +225,9 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
           // Another database's pool of the same name keeps its own runs of the same shape.
           run(Some("a"), 90L, Some(100L), 9, tenantDb = Some("sales")),
           // A row with no tenant-db (none is written after 0063) is never loaded.
-          run(Some("c"), 100L, Some(100L), 10, tenantDb = None)
+          run(Some("c"), 100L, Some(100L), 10, tenantDb = None),
+          // A streaming statement (not a pipeline breaker) never teaches a rate.
+          run(Some("d"), 110L, Some(100L), 11, breaker = false)
         )
       )
       val runs = s.recentMeasuredRuns(perShape = 2, limit = 100)

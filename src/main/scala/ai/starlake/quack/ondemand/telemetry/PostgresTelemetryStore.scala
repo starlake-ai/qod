@@ -231,8 +231,8 @@ final class PostgresTelemetryStore(
         val ps = c.prepareStatement(
           "INSERT INTO qodstate_stmt_history" +
             " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id," +
-            " tenant_db, shape, run_mode, fragments, bytes_read, split_reason)" +
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker)" +
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         try
           events.foreach { e =>
@@ -265,6 +265,7 @@ final class PostgresTelemetryStore(
               java.sql.Types.BIGINT
             )
             ps.setString(17, e.splitReason.orNull)
+            ps.setBoolean(18, e.pipelineBreaker)
             ps.addBatch()
           }
           ps.executeBatch()
@@ -314,7 +315,7 @@ final class PostgresTelemetryStore(
       val sql      =
         "SELECT id, ts, username, tenant, pool, node_id, sql," +
           " status, duration_ms, prepare_ms, error, pat_id," +
-          " tenant_db, shape, run_mode, fragments, bytes_read, split_reason" +
+          " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker" +
           s" FROM qodstate_stmt_history$whereSql ORDER BY id ${orderOf(q.afterId)} LIMIT $limitVal"
       val ps = c.prepareStatement(sql)
       try
@@ -353,7 +354,8 @@ final class PostgresTelemetryStore(
               runMode = rs.getString("run_mode"),
               fragments = fragments,
               bytesRead = bytesRead,
-              splitReason = Option(rs.getString("split_reason"))
+              splitReason = Option(rs.getString("split_reason")),
+              pipelineBreaker = rs.getBoolean("pipeline_breaker")
             )
           )
         out.toList
@@ -370,7 +372,7 @@ final class PostgresTelemetryStore(
           "SELECT tenant, tenant_db, pool, shape, duration_ms, bytes_read, ts, id, row_number() OVER" +
           " (PARTITION BY tenant, tenant_db, pool, shape ORDER BY ts DESC, id DESC) AS n" +
           " FROM qodstate_stmt_history WHERE bytes_read > 0 AND run_mode = 'one_node'" +
-          " AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL) r" +
+          " AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL AND pipeline_breaker) r" +
           " WHERE n <= ? ORDER BY ts DESC, id DESC LIMIT ?"
       )
       try

@@ -4,7 +4,9 @@ databaseChangeLog:
       author: quack-on-demand
       changes:
         # Distributed queries (plan C): each statement's tenant-db (a pool is tenant, tenant-db and
-        # pool), its shape, how it ran, the bytes the split decision measured and its reason.
+        # pool), its shape, how it ran, the bytes the split decision measured and its reason, and
+        # whether its first answer follows its whole run (pipeline_breaker), so that its latency may
+        # teach a rate.
         # run_mode is one_node for every statement until plan E runs fragments; its default keeps an
         # older replica's inserts and earlier rows readable.
         - addColumn:
@@ -16,6 +18,7 @@ databaseChangeLog:
               - column: { name: fragments,    type: INT }
               - column: { name: bytes_read,   type: BIGINT }
               - column: { name: split_reason, type: TEXT }
-        # The rows the shape statistics load at boot (ShapeStats.load): measured one-node runs.
+              - column: { name: pipeline_breaker, type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }
+        # The rows the shape statistics load at boot (ShapeStats.load): measured one-node runs of pipeline breakers.
         - sql:
-            sql: CREATE INDEX idx_qodstate_stmt_history_measured ON qodstate_stmt_history (tenant, tenant_db, pool, shape, ts DESC, id DESC) WHERE bytes_read > 0 AND run_mode = 'one_node' AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL
+            sql: CREATE INDEX idx_qodstate_stmt_history_measured ON qodstate_stmt_history (tenant, tenant_db, pool, shape, ts DESC, id DESC) WHERE bytes_read > 0 AND run_mode = 'one_node' AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL AND pipeline_breaker
