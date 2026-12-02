@@ -5,6 +5,8 @@ import io.micrometer.prometheusmetrics.{
   PrometheusConfig as MmPrometheusConfig,
   PrometheusMeterRegistry
 }
+import scala.jdk.CollectionConverters.*
+
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -80,6 +82,27 @@ class SplitInstrumentsSpec extends AnyFlatSpec with Matchers:
     Option(summary(SplitInstruments.SmallTableBytes)).map(_.count()) shouldBe Some(2L)
     Option(summary(SplitInstruments.BytesReadRatio)).map(_.count()) shouldBe Some(1L)
     Option(summary(SplitInstruments.Gain)).map(_.totalAmount()) shouldBe Some(3.0)
+  }
+
+  it should "record a writer refusal's member only when it is one of the writer's members" in {
+    val reg = new SimpleMeterRegistry
+    val si  = new SplitInstruments(reg)
+    si.writerRefusal("acme", "bi", "qod_split_write: sql: SELECT secret")
+    si.writerRefusal("acme", "bi", "combine")
+    val members = reg
+      .find(SplitInstruments.WriterRefusals)
+      .counters()
+      .asScala
+      .map(_.getId.getTag("member"))
+      .toSet
+    members shouldBe Set("other", "combine")
+  }
+
+  it should "leave no ratio series when a run measured none" in {
+    val reg = new SimpleMeterRegistry
+    val si  = new SplitInstruments(reg)
+    si.run("acme", "bi", "split_scan", "completed", 2, 1.0, 10L, None)
+    reg.find(SplitInstruments.BytesReadRatio).summary() shouldBe null
   }
 
   it should "export the run metrics under the spec's Prometheus names" in {

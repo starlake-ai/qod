@@ -27,7 +27,7 @@ object SplitRun:
     * `qod_split_writer_refusals_total`.
     */
   val WriterMembers: Set[String] =
-    Set("v", "sql", "snapshot", "fragments", "combine", "schema", "cuts", "run", "cap", "spec")
+    ai.starlake.quack.observability.metrics.SplitInstruments.WriterMembers
 
   private val WriterMarker = "qod_split_write: "
 

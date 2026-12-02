@@ -67,8 +67,9 @@ final class SplitInstruments(registry: MeterRegistry):
     summary(SplitInstruments.Gain, tenant, pool).record(gain)
 
   def writerRefusal(tenant: String, pool: String, member: String): Unit =
+    val label = if SplitInstruments.WriterMembers.contains(member) then member else "other"
     registry
-      .counter(SplitInstruments.WriterRefusals, "tenant", tenant, "pool", pool, "member", member)
+      .counter(SplitInstruments.WriterRefusals, "tenant", tenant, "pool", pool, "member", label)
       .increment()
 
   private def summary(name: String, tenant: String, pool: String): DistributionSummary =
@@ -84,6 +85,12 @@ object SplitInstruments:
   val BytesReadRatio  = "qod_split_bytes_read_ratio"
   val SmallTableBytes = "qod_split_small_table_bytes"
   val WriterRefusals  = "qod_split_writer_refusals_total"
+
+  /** The members of the writer's spec a refusal can name: the only values of the `member` label of
+    * [[WriterRefusals]], any other text being recorded as `other`.
+    */
+  val WriterMembers: Set[String] =
+    Set("v", "sql", "snapshot", "fragments", "combine", "schema", "cuts", "run", "cap", "spec")
 
   /** No-op twin backed by an empty CompositeMeterRegistry, as AuthzInstruments.noop. */
   val noop: SplitInstruments =
