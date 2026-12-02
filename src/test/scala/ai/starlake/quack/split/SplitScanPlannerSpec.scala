@@ -112,9 +112,10 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
       a: SplitAnalysis,
       catalog: Fake,
       idle: Int = 4,
-      settings: PlannerSettings = Settings
+      settings: PlannerSettings = Settings,
+      alias: String = "lake"
   ) =
-    SplitScanPlanner.plan(Sql, a, catalog, snapshot = 7, idleNodes = idle, settings)
+    SplitScanPlanner.plan(Sql, a, catalog, alias, snapshot = 7, idleNodes = idle, settings)
 
   private val Four = new Fake(Map(("main", "facts") -> facts(1, 4)))
 
@@ -323,4 +324,21 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     val scan = plan(analysis(tables, joins = inner), catalog).outcome.fold(r => fail(r), identity)
     scan.spec.combine shouldBe "reaggregate"
     scan.fragmentBytes shouldBe Vector(1200L, 1200L, 1200L, 1200L)
+  }
+
+  it should "measure only the tables of the catalog it reads" in {
+    // The fake catalog answers whatever the catalog name: only the alias says the analysis's
+    // catalog is the one measured.
+    val elsewhere = plan(analysis(List(ref(0, "facts", catalog = "other"))), Four)
+    elsewhere shouldBe SplitPlanning(0L, Nil, Left("unknown_size"))
+    // Names compare as DuckDB binds them: ASCII case folds.
+    def fragments(catalog: String, alias: String) =
+      val tables = List(ref(0, "facts", catalog = catalog))
+      plan(analysis(tables), Four, alias = alias).outcome.map(_.spec.fragments)
+    fragments("LAKE", "lake") shouldBe Right(4)
+    fragments("lake", "Lake") shouldBe Right(4)
+    // Several catalogs, none of them the alias, answer as several catalogs.
+    val two   = new Fake(Map(("main", "facts") -> facts(1, 4), ("main", "dims") -> dims(2)))
+    val split = List(ref(0, "facts", catalog = "other"), ref(1, "dims", catalog = "sales"))
+    plan(analysis(split), two).outcome shouldBe Left("multi_catalog")
   }

@@ -43,17 +43,23 @@ final case class SplitPlanning(
 
 object SplitScanPlanner:
 
+  /** Plans `sql` from its planning call's `analysis`. `catalog` reads one DuckLake catalog,
+    * `catalogAlias` is that catalog's attach name (the pool's session catalog) and `snapshot` is
+    * that catalog's snapshot the plan pins. A table of the analysis in another catalog is not one
+    * `catalog` can measure: `unknown_size`.
+    */
   def plan(
       sql: String,
       analysis: SplitAnalysis,
       catalog: SplitCatalogReads,
+      catalogAlias: String,
       snapshot: Long,
       idleNodes: Int,
       settings: PlannerSettings
   ): SplitPlanning =
     if analysis.refused then SplitPlanning(0L, Nil, Left(analysis.refusal))
     else
-      measure(analysis, catalog, snapshot) match
+      measure(analysis, catalog, catalogAlias, snapshot) match
         case Left(reason)  => SplitPlanning(0L, Nil, Left(reason))
         case Right(tables) =>
           SplitPlanning(
@@ -65,12 +71,15 @@ object SplitScanPlanner:
   private def measure(
       analysis: SplitAnalysis,
       catalog: SplitCatalogReads,
+      catalogAlias: String,
       snapshot: Long
   ): Either[String, List[MeasuredTable]] =
     if analysis.tables.isEmpty || analysis.tables.exists(_.kind != "ducklake") then
       Left("unknown_size")
     else if analysis.tables.map(t => IdentifierFold.fold(t.catalog)).distinct.size > 1 then
       Left("multi_catalog")
+    else if analysis.tables.exists(t => !IdentifierFold.same(t.catalog, catalogAlias)) then
+      Left("unknown_size")
     else
       val measured = analysis.tables.map(t =>
         catalog.tableId(t.schema, t.table, snapshot).map(measureOne(t, _, catalog, snapshot))

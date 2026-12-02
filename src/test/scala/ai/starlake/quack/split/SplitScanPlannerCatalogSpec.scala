@@ -45,6 +45,7 @@ class SplitScanPlannerCatalogSpec extends AnyFlatSpec with Matchers with Postgre
         Sql,
         Analysis,
         catalog,
+        "lake",
         snapshot,
         idleNodes = 2,
         PlannerSettings(smallTableBytes = 1, bytesPerFragment = 1)
