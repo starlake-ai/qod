@@ -1,12 +1,17 @@
 package ai.starlake.quack.observability.metrics
 
-import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.{DistributionSummary, MeterRegistry}
 
-/** The split decision's counters (spec: "Configuration and metrics"), with tenant and pool labels:
-  * `qod_split_decisions_total{decision, basis}` for a decision judged by a rate (basis
-  * `shape_rate`, `pool_rate`, `default_rate`, `gate` or `cooling_down`), and
-  * `qod_split_fallback_total{reason}` for every statement decided onto one node. Reasons arrive
-  * labelled (`SplitDecision.label`), so the label set stays bounded.
+/** The split decision's and the split runs' meters (spec: "Configuration and metrics"), with tenant
+  * and pool labels: `qod_split_decisions_total{decision, basis}` for a decision judged by a rate
+  * (basis `shape_rate`, `pool_rate`, `default_rate`, `gate`, `cooling_down` or `remembered`),
+  * `qod_split_fallback_total{reason}` for every statement that ran on one node, decided so or after
+  * its run ended; for each run whose fragments launched, `qod_split_total{mode, outcome}`
+  * (`completed`, `rerun`), `qod_split_fragments`, `qod_split_seconds`,
+  * `qod_split_small_table_bytes` and, where measured, `qod_split_bytes_read_ratio`;
+  * `qod_split_gain` for a completed run with a baseline; and
+  * `qod_split_writer_refusals_total{member}` for each spec the writer refused, by the spec member
+  * it named. Reasons and members arrive labelled, so the label sets stay bounded.
   */
 final class SplitInstruments(registry: MeterRegistry):
 
@@ -30,9 +35,55 @@ final class SplitInstruments(registry: MeterRegistry):
       .counter(SplitInstruments.Fallbacks, "tenant", tenant, "pool", pool, "reason", reason)
       .increment()
 
+  def run(
+      tenant: String,
+      pool: String,
+      mode: String,
+      outcome: String,
+      fragments: Int,
+      seconds: Double,
+      smallTableBytes: Long,
+      bytesReadRatio: Option[Double]
+  ): Unit =
+    registry
+      .counter(
+        SplitInstruments.Runs,
+        "tenant",
+        tenant,
+        "pool",
+        pool,
+        "mode",
+        mode,
+        "outcome",
+        outcome
+      )
+      .increment()
+    summary(SplitInstruments.FragmentCount, tenant, pool).record(fragments.toDouble)
+    summary(SplitInstruments.Seconds, tenant, pool).record(seconds)
+    summary(SplitInstruments.SmallTableBytes, tenant, pool).record(smallTableBytes.toDouble)
+    bytesReadRatio.foreach(r => summary(SplitInstruments.BytesReadRatio, tenant, pool).record(r))
+
+  def gain(tenant: String, pool: String, gain: Double): Unit =
+    summary(SplitInstruments.Gain, tenant, pool).record(gain)
+
+  def writerRefusal(tenant: String, pool: String, member: String): Unit =
+    registry
+      .counter(SplitInstruments.WriterRefusals, "tenant", tenant, "pool", pool, "member", member)
+      .increment()
+
+  private def summary(name: String, tenant: String, pool: String): DistributionSummary =
+    DistributionSummary.builder(name).tag("tenant", tenant).tag("pool", pool).register(registry)
+
 object SplitInstruments:
-  val Decisions = "qod_split_decisions_total"
-  val Fallbacks = "qod_split_fallback_total"
+  val Decisions       = "qod_split_decisions_total"
+  val Fallbacks       = "qod_split_fallback_total"
+  val Runs            = "qod_split_total"
+  val Gain            = "qod_split_gain"
+  val FragmentCount   = "qod_split_fragments"
+  val Seconds         = "qod_split_seconds"
+  val BytesReadRatio  = "qod_split_bytes_read_ratio"
+  val SmallTableBytes = "qod_split_small_table_bytes"
+  val WriterRefusals  = "qod_split_writer_refusals_total"
 
   /** No-op twin backed by an empty CompositeMeterRegistry, as AuthzInstruments.noop. */
   val noop: SplitInstruments =
