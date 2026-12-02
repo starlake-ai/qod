@@ -1,18 +1,26 @@
 package ai.starlake.quack.split
 
-import com.github.benmanes.caffeine.cache.Caffeine
+import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
+import com.github.benmanes.caffeine.cache.{Cache, Caffeine}
 
 import java.sql.ResultSet
 import java.util.concurrent.TimeUnit
 import javax.sql.DataSource
+import scala.jdk.CollectionConverters.*
 
 /** A column of a table at a snapshot (top-level columns only). */
 final case class CatalogColumn(id: Long, name: String, ducklakeType: String)
 
-/** A data file of a table at a snapshot. */
+/** A data file of a table visible at a snapshot. Compaction replaces files with one backdated to
+  * the earliest of their begin snapshots, so at a snapshot older than the compaction a merged file
+  * may also hold rows committed later: its counts are upper bounds.
+  */
 final case class DataFileInfo(id: Long, sizeBytes: Long, recordCount: Long)
 
-/** One file's statistics of one column, as DuckLake wrote them; `exact` when both bounds are. */
+/** One file's statistics of one column, as DuckLake wrote them; `exact` when both bounds are. A
+  * merged file's bounds cover every row it holds, so at a snapshot older than its compaction they
+  * may include later rows: they bound the visible rows, loosely.
+  */
 final case class FileStat(fileId: Long, min: Option[String], max: Option[String], exact: Boolean)
 
 /** A table's row count (its files' rows and its inlined rows) and its files' bytes, as DuckLake
@@ -31,34 +39,44 @@ trait SplitCatalogReads:
   def partitionColumns(tableId: Long, snapshot: Long): List[Long]
   def sortExpressions(tableId: Long, snapshot: Long): List[String]
 
-/** The catalog's metadata tables over JDBC (the tenant-db's Postgres database). A snapshot's files
-  * and statistics never change, so they are cached by table, column and snapshot; each read is
-  * bounded by [[SplitCatalog.QueryTimeoutSec]].
+/** The catalog's metadata tables over JDBC (the tenant-db's Postgres database).
+  *
+  * File lists are read at every call, never cached: compaction (`merge_adjacent_files`,
+  * `flush_inlined_data`, `rewrite_data_files`, which QoD's maintenance runs on a schedule)
+  * hard-deletes data-file rows and adds a merged file backdated to the earliest begin snapshot, so
+  * the files visible at a fixed snapshot change. Column statistics are cached by data file id and
+  * column id: DuckLake writes a file's statistics row once, with the file, and never reuses a file
+  * id within a catalog. [[columnStats]] reads the visible files, takes the statistics it holds and
+  * reads only the missing ones, so its answer always belongs to the file list it just read. The
+  * cache is bounded by an estimate of its heap bytes ([[SplitCatalog.MaxCacheBytes]]), and an entry
+  * lives [[SplitCatalog.CacheMinutes]] from its read: the one in-place change DuckLake makes, its
+  * v1.1 migration clearing the bounds of retyped columns, reaches the planner within that time.
+  *
+  * The cache keys carry no catalog identity, so one SplitCatalog serves one catalog database and is
+  * dropped with its tenant-db.
+  *
+  * Every read goes through [[DuckLakeCatalogReader.boundedQuery]], as the catalog reader's
+  * statement-path reads do: [[SplitCatalog.QueryTimeoutSec]] for the server to cancel the query,
+  * and a network timeout 2 s longer for a server that stops answering. `ds` must restore a
+  * connection's network timeout when it is handed back, as the reader's Hikari pool does (the
+  * planner passes `DuckLakeCatalogReader.dataSource`); taking a connection is bounded by the pool
+  * (5 s for the reader's). No read runs inside a cache computation.
   */
 final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
   import SplitCatalog.*
 
-  private val fileCache = Caffeine
+  private val stats: Cache[(Long, Long), FileStat] = Caffeine
     .newBuilder()
-    .maximumWeight(MaxCachedRows)
-    .weigher((_: (Long, Long), v: List[DataFileInfo]) => v.size + 1)
-    .expireAfterAccess(CacheMinutes, TimeUnit.MINUTES)
-    .build[(Long, Long), List[DataFileInfo]]()
-
-  private val statCache = Caffeine
-    .newBuilder()
-    .maximumWeight(MaxCachedRows)
-    .weigher((_: (Long, Long, Long), v: List[FileStat]) => v.size + 1)
-    .expireAfterAccess(CacheMinutes, TimeUnit.MINUTES)
-    .build[(Long, Long, Long), List[FileStat]]()
+    .maximumWeight(MaxCacheBytes)
+    .weigher((_: (Long, Long), v: FileStat) => entryBytes(v))
+    .expireAfterWrite(CacheMinutes, TimeUnit.MINUTES)
+    .build[(Long, Long), FileStat]()
 
   def currentSnapshot(): Option[Long] =
-    query("SELECT max(snapshot_id) FROM ducklake_snapshot")(rs =>
-      Option(rs.getObject(1)).map(_.asInstanceOf[Number].longValue)
-    ).headOption.flatten
+    DuckLakeCatalogReader.maxSnapshotIdBounded(ds, QueryTimeoutSec)
 
   def tableId(schema: String, table: String, snapshot: Long): Option[Long] =
-    query(
+    read(
       s"""SELECT t.table_id FROM ducklake_table t
          |JOIN ducklake_schema s ON s.schema_id = t.schema_id
          |WHERE s.schema_name = ? AND t.table_name = ? AND s.parent_schema_id IS NULL
@@ -72,13 +90,13 @@ final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
     )(_.getLong(1)).headOption
 
   def tableStats(tableId: Long): Option[TableStats] =
-    query(
+    read(
       "SELECT record_count, file_size_bytes FROM ducklake_table_stats WHERE table_id = ?",
       tableId
     )(rs => TableStats(rs.getLong(1), rs.getLong(2))).headOption
 
   def columns(tableId: Long, snapshot: Long): List[CatalogColumn] =
-    query(
+    read(
       s"""SELECT c.column_id, c.column_name, c.column_type FROM ducklake_column c
          |WHERE c.table_id = ? AND c.parent_column IS NULL AND ${visible("c")}
          |ORDER BY c.column_order""".stripMargin,
@@ -88,44 +106,28 @@ final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
     )(rs => CatalogColumn(rs.getLong(1), rs.getString(2), rs.getString(3)))
 
   def files(tableId: Long, snapshot: Long): List[DataFileInfo] =
-    fileCache.get(
-      (tableId, snapshot),
-      _ =>
-        query(
-          s"""SELECT f.data_file_id, f.file_size_bytes, f.record_count FROM ducklake_data_file f
-             |WHERE f.table_id = ? AND ${visible("f")}""".stripMargin,
-          tableId,
-          snapshot,
-          snapshot
-        )(rs => DataFileInfo(rs.getLong(1), rs.getLong(2), rs.getLong(3)))
-    )
+    read(
+      s"""SELECT f.data_file_id, f.file_size_bytes, f.record_count FROM ducklake_data_file f
+         |WHERE f.table_id = ? AND ${visible("f")}""".stripMargin,
+      tableId,
+      snapshot,
+      snapshot
+    )(rs => DataFileInfo(rs.getLong(1), rs.getLong(2), rs.getLong(3)))
 
+  /** The statistics of the files visible at the snapshot, in the files' order; a file without a
+    * statistics row for the column (or deleted since its listing) has none.
+    */
   def columnStats(tableId: Long, columnId: Long, snapshot: Long): List[FileStat] =
-    statCache.get(
-      (tableId, columnId, snapshot),
-      _ =>
-        query(
-          s"""SELECT st.data_file_id, st.min_value, st.max_value,
-             |       coalesce(st.min_is_exact, true) AND coalesce(st.max_is_exact, true)
-             |FROM ducklake_file_column_stats st
-             |JOIN ducklake_data_file f ON f.data_file_id = st.data_file_id
-             |WHERE st.table_id = ? AND st.column_id = ? AND ${visible("f")}""".stripMargin,
-          tableId,
-          columnId,
-          snapshot,
-          snapshot
-        )(rs =>
-          FileStat(
-            rs.getLong(1),
-            Option(rs.getString(2)),
-            Option(rs.getString(3)),
-            rs.getBoolean(4)
-          )
-        )
-    )
+    val ids     = files(tableId, snapshot).map(_.id)
+    val cached  = stats.getAllPresent(ids.map(id => (id, columnId)).asJava).asScala
+    val missing = ids.filterNot(id => cached.contains((id, columnId)))
+    val fresh   = missing.grouped(MaxIdsPerRead).toList.flatMap(readStats(tableId, columnId, _))
+    fresh.foreach(s => stats.put((s.fileId, columnId), s))
+    val byFile = cached.values.map(s => s.fileId -> s).toMap ++ fresh.map(s => s.fileId -> s)
+    ids.flatMap(byFile.get)
 
   def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
-    query(
+    read(
       s"""SELECT pc.column_id FROM ducklake_partition_info p
          |JOIN ducklake_partition_column pc
          |  ON pc.partition_id = p.partition_id AND pc.table_id = p.table_id
@@ -137,7 +139,7 @@ final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
     )(_.getLong(1))
 
   def sortExpressions(tableId: Long, snapshot: Long): List[String] =
-    query(
+    read(
       s"""SELECT se.expression FROM ducklake_sort_info si
          |JOIN ducklake_sort_expression se ON se.sort_id = si.sort_id AND se.table_id = si.table_id
          |WHERE si.table_id = ? AND ${visible("si")}
@@ -147,34 +149,52 @@ final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
       snapshot
     )(_.getString(1))
 
+  // NULL flags: rows from before the catalog's v1.1 migration (which cleared the candidate types'
+  // inexact bounds) or Parquet added without them; Parquet truncates only string and binary bounds.
+  private def readStats(tableId: Long, columnId: Long, fileIds: List[Long]): List[FileStat] =
+    read(
+      s"""SELECT st.data_file_id, st.min_value, st.max_value,
+         |       coalesce(st.min_is_exact, true) AND coalesce(st.max_is_exact, true)
+         |FROM ducklake_file_column_stats st
+         |WHERE st.table_id = ? AND st.column_id = ?
+         |  AND st.data_file_id IN (${fileIds.map(_ => "?").mkString(", ")})""".stripMargin,
+      (tableId :: columnId :: fileIds)*
+    )(rs =>
+      FileStat(rs.getLong(1), Option(rs.getString(2)), Option(rs.getString(3)), rs.getBoolean(4))
+    )
+
   /** Visible at the snapshot bound by the next two parameters. */
   private def visible(alias: String): String =
     s"$alias.begin_snapshot <= ? AND ($alias.end_snapshot IS NULL OR $alias.end_snapshot > ?)"
 
-  private def query[A](sql: String, params: Any*)(row: ResultSet => A): List[A] =
-    val c = ds.getConnection()
-    try
-      val ps = c.prepareStatement(sql)
-      try
-        params.zipWithIndex.foreach { (p, i) =>
-          p match
-            case l: Long   => ps.setLong(i + 1, l)
-            case s: String => ps.setString(i + 1, s)
-            case other     => ps.setObject(i + 1, other)
-        }
-        ps.setQueryTimeout(QueryTimeoutSec)
-        val rs = ps.executeQuery()
-        try Iterator.continually(rs).takeWhile(_.next()).map(row).toList
-        finally rs.close()
-      finally ps.close()
-    finally c.close()
+  private def read[A](sql: String, params: Any*)(row: ResultSet => A): List[A] =
+    DuckLakeCatalogReader.boundedQuery(ds, QueryTimeoutSec, sql, params*)(row)
 
 object SplitCatalog:
 
   /** Bound on each metadata read, in seconds: the planning runs on a statement's path. */
   val QueryTimeoutSec: Int = 3
 
-  /** Files and statistics rows kept across every cached table, column and snapshot. */
-  val MaxCachedRows: Long = 2000000L
+  /** Heap bytes the cached statistics of one SplitCatalog may take, by [[entryBytes]]. */
+  val MaxCacheBytes: Long = 16L * 1024 * 1024
+
+  /** Heap bytes of a cached statistic besides its bounds' text: the cache's entry and its map node,
+    * the key (two longs) and the statistic with its options.
+    */
+  val EntryBytes: Int = 256
+
+  /** Heap bytes of a bound besides its characters: its option, the String and its array. */
+  val TextBytes: Int = 56
 
   val CacheMinutes: Long = 10L
+
+  /** File ids per statistics read, well under Postgres' limit on parameters. */
+  val MaxIdsPerRead: Int = 1000
+
+  /** Estimated heap bytes of one cached statistic: two bytes a character, as a String stores two
+    * when its text is not Latin-1.
+    */
+  def entryBytes(stat: FileStat): Int =
+    EntryBytes + stat.min.fold(0)(textBytes) + stat.max.fold(0)(textBytes)
+
+  private def textBytes(text: String): Int = TextBytes + 2 * text.length

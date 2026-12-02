@@ -1,8 +1,20 @@
 package ai.starlake.quack.split
 
-import ai.starlake.quack.ondemand.state.testkit.PostgresFixture
+import ai.starlake.quack.ondemand.state.testkit.{PostgresFixture, TestPostgres}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import java.io.{InputStream, OutputStream, PrintWriter}
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
+import java.net.{InetAddress, ServerSocket, Socket}
+import java.sql.{Connection, DriverManager}
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.logging.Logger
+import javax.sql.DataSource
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 /** The catalog reads on a real Postgres-backed DuckLake catalog (PostgresFixture seeds it with the
   * `duckdb` CLI on PATH; cancelled when Postgres is unreachable).
@@ -24,6 +36,15 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       |ALTER TABLE lake.tpch1.sorted SET SORTED BY (d);
       |""".stripMargin
 
+  private val KBounds = List(
+    (Some("0"), Some("199"), true),
+    (Some("200"), Some("399"), true),
+    (Some("400"), Some("599"), true)
+  )
+
+  private def kBounds(stats: List[FileStat]) =
+    stats.map(s => (s.min, s.max, s.exact)).sortBy(_._1.map(_.toLong))
+
   "SplitCatalog" should "find a table and read its columns, files and statistics" in
     withCatalog("split", Seed) { (reader, _) =>
       val catalog  = new SplitCatalog(reader.dataSource)
@@ -37,14 +58,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       files.map(_.recordCount).sum shouldBe 600L
       catalog.tableStats(facts).map(_.recordCount) shouldBe Some(601L)
       val k = catalog.columns(facts, snapshot).find(_.name == "k").get
-      catalog
-        .columnStats(facts, k.id, snapshot)
-        .map(s => (s.min, s.max, s.exact))
-        .sortBy(_._1.map(_.toLong)) shouldBe List(
-        (Some("0"), Some("199"), true),
-        (Some("200"), Some("399"), true),
-        (Some("400"), Some("599"), true)
-      )
+      kBounds(catalog.columnStats(facts, k.id, snapshot)) shouldBe KBounds
     }
 
   it should "read a table's partition columns and sort keys" in
@@ -74,3 +88,217 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       catalog.files(facts, after) should have size 4
       catalog.files(facts, before) should have size 3
     }
+
+  it should "read an earlier snapshot the same through a fresh instance after more writes" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val before = new SplitCatalog(reader.dataSource).currentSnapshot().get
+      runSqlOnCatalog(
+        """INSERT INTO lake.tpch1.facts SELECT i, DATE '2020-03-01', 0, 0 FROM range(600, 800) r(i);
+          |ALTER TABLE lake.tpch1.facts ADD COLUMN extra INTEGER;
+          |CREATE TABLE lake.tpch1.later (k BIGINT);
+          |""".stripMargin
+      )
+      val catalog = new SplitCatalog(reader.dataSource)
+      val after   = catalog.currentSnapshot().get
+      after should be > before
+      val facts = catalog.tableId("tpch1", "facts", before).get
+      val k     = catalog.columns(facts, before).find(_.name == "k").get
+      catalog.columns(facts, before).map(_.name) shouldBe List("k", "d", "r", "v")
+      catalog.columns(facts, after).map(_.name) shouldBe List("k", "d", "r", "v", "extra")
+      catalog.files(facts, before).map(_.recordCount) shouldBe List(200L, 200L, 200L)
+      kBounds(catalog.columnStats(facts, k.id, before)) shouldBe KBounds
+      catalog.files(facts, after) should have size 4
+      catalog.columnStats(facts, k.id, after) should have size 4
+      catalog.tableId("tpch1", "later", before) shouldBe None
+      catalog.tableId("tpch1", "later", after) shouldBe defined
+    }
+
+  it should "follow a compaction at a snapshot it already read" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val catalog = new SplitCatalog(reader.dataSource)
+      val s       = catalog.currentSnapshot().get
+      val facts   = catalog.tableId("tpch1", "facts", s).get
+      val k       = catalog.columns(facts, s).find(_.name == "k").get
+      catalog.files(facts, s) should have size 3
+      catalog.columnStats(facts, k.id, s) should have size 3
+      // Merges the three files into one backdated to the first one's snapshot, hard-deleting their
+      // rows (DuckLake 1.1's defaults merge files this small).
+      runSqlOnCatalog("CALL ducklake_merge_adjacent_files('lake');")
+      val files = catalog.files(facts, s)
+      val stats = catalog.columnStats(facts, k.id, s)
+      files.map(_.recordCount) shouldBe List(600L)
+      stats.map(_.fileId) shouldBe files.map(_.id)
+      kBounds(stats) shouldBe List((Some("0"), Some("599"), true))
+    }
+
+  it should "read a file's statistics once and its file list at every call" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val recording = Recording(reader.dataSource)
+      val catalog   = new SplitCatalog(recording)
+      val s         = catalog.currentSnapshot().get
+      val facts     = catalog.tableId("tpch1", "facts", s).get
+      val k         = catalog.columns(facts, s).find(_.name == "k").get
+      val start     = recording.statements
+      catalog.columnStats(facts, k.id, s) should have size 3
+      recording.statements - start shouldBe 2 // the files, then their statistics
+      catalog.columnStats(facts, k.id, s) should have size 3
+      recording.statements - start shouldBe 3 // the files only
+      runSqlOnCatalog(
+        "INSERT INTO lake.tpch1.facts SELECT i, DATE '2020-03-01', 0, 0 FROM range(600, 800) r(i);"
+      )
+      val after = catalog.currentSnapshot().get
+      val mark  = recording.statements
+      catalog.columnStats(facts, k.id, after) should have size 4
+      recording.statements - mark shouldBe 2 // the files, then the new file's statistics
+    }
+
+  it should "bound every read as the catalog reader does" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val recording = Recording(reader.dataSource)
+      val catalog   = new SplitCatalog(recording)
+      val s         = catalog.currentSnapshot().get
+      val facts     = catalog.tableId("tpch1", "facts", s).get
+      val parts     = catalog.tableId("tpch1", "parts", s).get
+      val k         = catalog.columns(facts, s).find(_.name == "k").get
+      catalog.tableStats(facts) shouldBe defined
+      catalog.files(facts, s) should have size 3
+      catalog.columnStats(facts, k.id, s) should have size 3
+      catalog.partitionColumns(parts, s) should have size 1
+      catalog.sortExpressions(parts, s) shouldBe Nil
+      val logs = recording.connections
+      logs.size shouldBe recording.statements
+      val bound = s"network ${(SplitCatalog.QueryTimeoutSec + 2) * 1000}"
+      all(logs) shouldBe List(bound, "prepare")
+    }
+
+  it should "give a read up when the catalog's Postgres stops answering" in
+    withCatalog("split", Seed) { (_, _) =>
+      val relay = SilentRelay(TestPostgres.pgHost, TestPostgres.pgPort)
+      val conn  = DriverManager.getConnection(
+        s"jdbc:postgresql://127.0.0.1:${relay.port}/${currentDbName.get}",
+        TestPostgres.pgUser,
+        TestPostgres.pgPass
+      )
+      try
+        val catalog  = new SplitCatalog(OneConnection(conn))
+        val snapshot = catalog.currentSnapshot().get
+        relay.mute()
+        val started = System.nanoTime()
+        val read    =
+          Future(Try(catalog.tableId("tpch1", "facts", snapshot)))(using ExecutionContext.global)
+        val outcome = Await.result(read, 30.seconds)
+        outcome.isFailure shouldBe true
+        (System.nanoTime() - started) / 1000000L should be < 15000L
+      finally
+        relay.close()
+        Try(conn.close())
+    }
+
+  "SplitCatalog.entryBytes" should "weigh a cached statistic by its bounds' text, under 16 MiB" in {
+    SplitCatalog.MaxCacheBytes shouldBe 16L * 1024 * 1024
+    val none  = FileStat(1, None, None, exact = false)
+    val short = FileStat(1, Some("0"), Some("9"), exact = true)
+    val long  =
+      FileStat(1, Some("2020-01-01 00:00:00+00"), Some("2020-12-31 23:59:59+00"), exact = true)
+    SplitCatalog.entryBytes(none) shouldBe SplitCatalog.EntryBytes
+    SplitCatalog.entryBytes(
+      short
+    ) shouldBe SplitCatalog.EntryBytes + 2 * (SplitCatalog.TextBytes + 2)
+    SplitCatalog.entryBytes(long) - SplitCatalog.entryBytes(short) shouldBe 2 * 2 * 21
+  }
+
+  /** A data source over `underlying` whose connections log, per connection, the network timeouts
+    * set and the statements prepared on them.
+    */
+  private final class Recording(underlying: DataSource) extends Forwarding:
+    private val logs = new ConcurrentLinkedQueue[ConcurrentLinkedQueue[String]]()
+
+    def connections: List[List[String]] = logs.asScala.toList.map(_.asScala.toList)
+
+    def statements: Int = connections.map(_.count(_ == "prepare")).sum
+
+    def getConnection(): Connection =
+      val log = new ConcurrentLinkedQueue[String]()
+      logs.add(log)
+      proxied(underlying.getConnection()) { (m, args) =>
+        m.getName match
+          case "setNetworkTimeout" => log.add(s"network ${args(1)}")
+          case "prepareStatement"  => log.add("prepare")
+          case _                   => ()
+        true
+      }
+
+  /** A data source handing out one open connection, which the catalog's close leaves open. */
+  private final class OneConnection(conn: Connection) extends Forwarding:
+    def getConnection(): Connection = proxied(conn)((m, _) => m.getName != "close")
+
+  /** `conn` behind a proxy: `before` sees each call and says whether it reaches `conn`. */
+  private def proxied(conn: Connection)(before: (Method, Array[AnyRef]) => Boolean): Connection =
+    Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Connection]),
+        (_: AnyRef, m: Method, args: Array[AnyRef]) =>
+          val actual = if args == null then Array.empty[AnyRef] else args
+          if before(m, actual) then
+            try m.invoke(conn, actual*)
+            catch case e: InvocationTargetException => throw e.getCause
+          else null
+      )
+      .asInstanceOf[Connection]
+
+  private abstract class Forwarding extends DataSource:
+    def getConnection(user: String, password: String): Connection = getConnection()
+    def getLogWriter: PrintWriter                                 = null
+    def setLogWriter(out: PrintWriter): Unit                      = ()
+    def setLoginTimeout(seconds: Int): Unit                       = ()
+    def getLoginTimeout: Int                                      = 0
+    def getParentLogger: Logger                                   = Logger.getGlobal
+    def unwrap[T](iface: Class[T]): T          = throw new java.sql.SQLException("no")
+    def isWrapperFor(iface: Class[?]): Boolean = false
+
+  /** A TCP relay to Postgres that can go silent: once muted it reads and drops every byte both
+    * ways, as a server that stopped answering.
+    */
+  private final class SilentRelay(host: String, targetPort: Int) extends AutoCloseable:
+    private val server          = new ServerSocket(0, 50, InetAddress.getLoopbackAddress)
+    private val sockets         = new ConcurrentLinkedQueue[Socket]()
+    @volatile private var mute_ = false
+    val port: Int               = server.getLocalPort
+
+    daemon { () =>
+      Try {
+        while true do
+          val client = server.accept()
+          val target = new Socket(host, targetPort)
+          sockets.add(client)
+          sockets.add(target)
+          daemon(() => pump(client.getInputStream, target.getOutputStream))
+          daemon(() => pump(target.getInputStream, client.getOutputStream))
+      }
+      ()
+    }
+
+    def mute(): Unit = mute_ = true
+
+    def close(): Unit =
+      Try(server.close())
+      sockets.forEach(s => Try(s.close()))
+
+    private def pump(in: InputStream, out: OutputStream): Unit =
+      Try {
+        val buf = new Array[Byte](8192)
+        var n   = in.read(buf)
+        while n >= 0 do
+          if !mute_ then
+            out.write(buf, 0, n)
+            out.flush()
+          n = in.read(buf)
+      }
+      ()
+
+    private def daemon(body: () => Unit): Thread =
+      val t = new Thread(() => body())
+      t.setDaemon(true)
+      t.start()
+      t
