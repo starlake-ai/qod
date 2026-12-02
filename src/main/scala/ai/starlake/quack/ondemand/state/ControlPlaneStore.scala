@@ -453,7 +453,7 @@ trait ControlPlaneStore:
     * table or command), so concurrent alters of one policy compose and none reverts a field another
     * changed. Left(that policy) when another policy of `tenantId` holds the resulting name on the
     * row's table (`PolicyScope.of`), Right(None) when no row `id` exists, else Right(Some(the row
-    * as written)). Read, checked and written in one transaction.
+    * as read under the lock and as written)). Read, checked and written in one transaction.
     */
   def alterRowPolicyIfNameFree(
       id: String,
@@ -461,7 +461,7 @@ trait ControlPlaneStore:
       name: Option[String],
       roleId: Option[String],
       predicateSql: Option[String]
-  ): Either[RoleRowPolicy, Option[RoleRowPolicy]]
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]]
 
   /** Takes the lock on row-policy names that [[insertRowPolicyIfNameFree]] and
     * [[alterRowPolicyIfNameFree]] take, for each of `tenantIds`, one after another in one fixed

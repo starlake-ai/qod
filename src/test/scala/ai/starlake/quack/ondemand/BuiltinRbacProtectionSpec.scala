@@ -88,6 +88,17 @@ class BuiltinRbacProtectionSpec extends AnyFlatSpec with Matchers:
     protectedErr(f.sup.alterRowPolicy(rp.id, None, None, Some("2 = 2"), None))
     protectedErr(f.sup.deleteRowPolicy(rp.id))
   }
+  it should "refuse moving a row policy to a built-in role" in {
+    val f      = fx()
+    val custom = f.sup.createRole("acme", "analyst").unsafeRunSync().toOption.get.id
+    val rp     = f.sup
+      .createRowPolicy(custom, "c", "s", "t", "p", RowPolicyCommand.All, Some("1 = 1"), None)
+      .unsafeRunSync()
+      .toOption
+      .get
+    protectedErr(f.sup.alterRowPolicy(rp.id, None, Some(f.allTables), None, None))
+    f.store.getRowPolicy(rp.id).map(_.roleId) shouldBe Some(custom)
+  }
   it should "still 404 a missing id" in {
     val f = fx()
     f.sup.deleteRole("nope").unsafeRunSync().left.toOption.get shouldBe

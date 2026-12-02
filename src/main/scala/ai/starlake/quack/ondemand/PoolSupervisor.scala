@@ -5423,7 +5423,8 @@ final class PoolSupervisor(
     * is built-in; at least one change is given; a new role belongs to the policy's tenant; a new
     * name passes [[state.RowPolicyName]]; the clauses pass
     * [[ai.starlake.quack.edge.rls.RowPolicyDefinition]] with the stored command; the name is free
-    * in the tenant and table.
+    * in the tenant and table. Answers the row as the store read it under the tenant's lock and as
+    * it wrote it, which is what an audit of the change reads.
     */
   def alterRowPolicy(
       id: String,
@@ -5431,7 +5432,7 @@ final class PoolSupervisor(
       roleId: Option[String],
       usingSql: Option[String],
       withCheckSql: Option[String]
-  ): IO[Either[SupervisorError, state.RoleRowPolicy]] = IO.blocking {
+  ): IO[Either[SupervisorError, state.RowPolicyAltered]] = IO.blocking {
     withCacheRecovery("alterRowPolicy") {
       for
         existing <- store
@@ -5479,10 +5480,10 @@ final class PoolSupervisor(
           )
           .left
           .map(rowPolicyNameTaken)
-        row <- written.toRight(SupervisorError.NotFound(s"row policy $id not found"))
+        altered <- written.toRight(SupervisorError.NotFound(s"row policy $id not found"))
       yield
         invalidateEffectiveCache()
-        row
+        altered
     }
   }
 

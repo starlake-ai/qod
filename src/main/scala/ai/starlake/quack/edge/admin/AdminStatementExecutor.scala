@@ -520,14 +520,22 @@ final class AdminStatementExecutor(
                   val (newName, using, check) = change match
                     case RowPolicyChange.Rename(n)    => (Some(n), None, None)
                     case RowPolicyChange.Set(_, u, c) => (None, u, c)
-                  mut(supervisor.alterRowPolicy(p.id, newName, roleId, using, check)) { altered =>
-                    auditOk(
-                      ctx,
-                      AuditActions.RoleRowPolicySet,
-                      target = Some(p.id),
-                      Map("table" -> ref.toString, "name" -> altered.name)
-                    )
-                    AdminResults.ok(s"row policy $name on $ref altered")
+                  supervisor.alterRowPolicy(p.id, newName, roleId, using, check).flatMap {
+                    case Left(e)        => IO.pure(Left(toFailure(e)))
+                    case Right(altered) =>
+                      // By id when a role name cannot be read: the change is committed.
+                      IO.blocking(supervisor.listRoles(ctx.tenantId).map(r => r.id -> r.name).toMap)
+                        .handleError(_ => Map.empty[String, String])
+                        .map { names =>
+                          auditOk(
+                            ctx,
+                            AuditActions.RoleRowPolicySet,
+                            target = Some(p.id),
+                            Map("table" -> ref.toString) ++
+                              altered.auditDetail(id => names.getOrElse(id, id))
+                          )
+                          Right(AdminResults.ok(s"row policy $name on $ref altered"))
+                        }
                   }
               }
         }
@@ -539,12 +547,14 @@ final class AdminStatementExecutor(
             case None             =>
               IO.pure(Left(RouterFailure.NotFound(s"not_found: row policy $name on $ref")))
             case Some(p) =>
+              val role =
+                all.collectFirst { case (r, q) if q.id == p.id => r.name }.getOrElse(p.roleId)
               mut(supervisor.deleteRowPolicy(p.id)) { _ =>
                 auditOk(
                   ctx,
                   AuditActions.RoleRowPolicyDelete,
                   target = Some(p.id),
-                  Map("table" -> ref.toString, "name" -> name)
+                  Map("role" -> role, "table" -> ref.toString, "name" -> name)
                 )
                 AdminResults.ok(s"row policy $name on $ref dropped")
               }

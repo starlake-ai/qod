@@ -1090,6 +1090,38 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
     )
     go("DROP ROW POLICY IF EXISTS c ON t").isRight shouldBe true
 
+  it should "audit what an ALTER moved and renamed, and the role of a DROP" in:
+    val (sup, _, exec, events) = setupWithAudit()
+    def go(sql: String)        = run(exec, sup, sql)
+    def last(action: String)   = events.filter(_.action == action).last
+    go("CREATE ROLE rep").isRight shouldBe true
+    go("CREATE ROLE mgr").isRight shouldBe true
+    go("CREATE ROW POLICY a ON t TO rep USING (x = 1)").isRight shouldBe true
+    val id = last(AuditActions.RoleRowPolicySet).target.get
+    go("ALTER ROW POLICY a ON t TO mgr USING (x = 2)").isRight shouldBe true
+    last(AuditActions.RoleRowPolicySet).detail shouldBe Map(
+      "table"   -> "*.*.t",
+      "id"      -> id,
+      "name"    -> "a",
+      "oldRole" -> "rep",
+      "newRole" -> "mgr"
+    )
+    go("ALTER ROW POLICY a ON t RENAME TO b").isRight shouldBe true
+    last(AuditActions.RoleRowPolicySet).detail shouldBe Map(
+      "table"   -> "*.*.t",
+      "id"      -> id,
+      "name"    -> "b",
+      "oldName" -> "a",
+      "newName" -> "b"
+    )
+    go("ALTER ROW POLICY b ON t USING (x = 3)").isRight shouldBe true
+    last(AuditActions.RoleRowPolicySet).detail shouldBe
+      Map("table" -> "*.*.t", "id" -> id, "name" -> "b")
+    go("DROP ROW POLICY b ON t").isRight shouldBe true
+    val dropped = last(AuditActions.RoleRowPolicyDelete)
+    dropped.target shouldBe Some(id)
+    dropped.detail shouldBe Map("role" -> "mgr", "table" -> "*.*.t", "name" -> "b")
+
   it should "refuse governed-write policies until governed writes ship" in:
     val (sup, _, exec) = setup()
     run(exec, sup, "CREATE ROLE r").isRight shouldBe true

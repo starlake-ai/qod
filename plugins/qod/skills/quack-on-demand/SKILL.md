@@ -1121,10 +1121,14 @@ SHOW GRANTS FOR USER alice;
 SHOW USERS;
 ```
 
-Row policies are named, as in PostgreSQL: `ALTER ROW POLICY analyst_rows ON tpch.main.orders USING (...)`
-changes one, `ALTER ... RENAME TO <name>` renames it, `DROP ROW POLICY analyst_rows ON tpch.main.orders`
-drops it. A policy may name the statements it covers, `FOR SELECT` (reads only) or `FOR ALL` (the
-default); several policies of one role on one table combine with OR.
+Row policies are named, as in PostgreSQL: `CREATE ROW POLICY <name> ON <table> [FOR ALL|SELECT] TO
+<role> USING (...)` creates one, `ALTER ROW POLICY analyst_rows ON tpch.main.orders USING (...)`
+changes one (`TO <role>` moves it to another role), `ALTER ... RENAME TO <name>` renames it,
+`DROP ROW POLICY analyst_rows ON tpch.main.orders` drops it. A name is unique per tenant and table;
+several policies of one role on one table combine with OR. `FOR` goes between the table and `TO`;
+`FOR ALL` is the default and `FOR SELECT` is accepted, and today both behave alike: they filter what
+a read returns. `FOR INSERT`, `FOR UPDATE`, `FOR DELETE` and `WITH CHECK` are refused until governed
+writes ship.
 
 The prepared-statement path advertises the correct `(status, detail)` schema
 for a mutating admin statement (dispatch lives inside `execute`, which both

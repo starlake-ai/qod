@@ -2011,7 +2011,7 @@ final class PostgresControlPlaneStore(
 
   /** Reads row `id` under the tenant's lock, in the transaction that writes it, and applies only
     * the changes given: concurrent alters of one policy compose, and none reverts a field another
-    * changed.
+    * changed. Answers the row as read there and as written.
     */
   def alterRowPolicyIfNameFree(
       id: String,
@@ -2019,7 +2019,7 @@ final class PostgresControlPlaneStore(
       name: Option[String],
       roleId: Option[String],
       predicateSql: Option[String]
-  ): Either[RoleRowPolicy, Option[RoleRowPolicy]] =
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]] =
     atomically {
       withConn(c => lockTenantRowPolicyNames(c, tenantId))
       getRowPolicy(id) match
@@ -2045,7 +2045,7 @@ final class PostgresControlPlaneStore(
                   ps.setString(2, updated.name)
                   ps.setString(3, updated.predicateSql)
                   ps.setString(4, id)
-                  Right(Option.when(ps.executeUpdate() > 0)(updated))
+                  Right(Option.when(ps.executeUpdate() > 0)(RowPolicyAltered(stored, updated)))
                 finally ps.close()
               }
     }

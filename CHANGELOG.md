@@ -10,10 +10,17 @@
 - **Scripts and clients must change.** Admin SQL using `FOR ROLE` in a policy statement or
   `CREATE OR REPLACE ROW POLICY` is refused with a hint and must be rewritten. REST
   (`/api/role/row-policy/create`) and MCP (`create_row_policy`) callers must send a `name`.
+  `SHOW ROW POLICIES` now lists the name first and adds the command, so a script reading its
+  columns by position must change.
+- **Finish the rollout before creating, altering or dropping row policies:** an older replica's
+  `CREATE OR REPLACE ROW POLICY ... FOR ROLE` replaces one of the role's policies on the table and
+  deletes the others, its `DROP ROW POLICY ON <table> FOR ROLE <role>` deletes every policy of that
+  role on the table, named ones included, and its creates fail.
+- **Upgrade the `qod` CLI:** `qod role row-policy create` needs `--name`.
 
-### Added
+### Breaking
 
-- **Breaking: row policies take PostgreSQL's syntax and are named.** `CREATE ROW POLICY <name> ON
+- **Row policies take PostgreSQL's syntax and are named.** `CREATE ROW POLICY <name> ON
   <table> [FOR ALL | SELECT] TO <role> USING (...)` creates one; `ALTER ROW POLICY <name> ON <table>`
   changes its role or predicate or (`RENAME TO`) its name; `DROP ROW POLICY <name> ON <table>` drops
   it. A name is unique per tenant and table; several policies of one role on one table combine with
@@ -23,6 +30,9 @@
   entry without a name gets one the same way, so older backups import. `FOR INSERT`, `FOR UPDATE`,
   `FOR DELETE` and `WITH CHECK` are parsed and refused until governed writes ship. Liquibase 0062 is
   one way: back up the control-plane database first.
+
+### Added
+
 - **Row policy names in the console, MCP and CLI.** The role's row-policy section shows name and
   command, and the edit form renames a policy, moves it to another role and changes its predicate.
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the

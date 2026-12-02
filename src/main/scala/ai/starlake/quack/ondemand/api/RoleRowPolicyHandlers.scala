@@ -106,26 +106,40 @@ final class RoleRowPolicyHandlers(
         )
         IO.pure(Left(err))
       case None =>
-        sup.alterRowPolicy(req.id, req.name, req.roleId, req.predicateSql, req.withCheckSql).map {
-          case Right(_) =>
-            audit.rest(
-              apiKey,
-              "control-plane",
-              AuditActions.RoleRowPolicySet,
-              "ok",
-              tenant = policyTenant,
-              target = Some(req.id)
-            )
-            Right(())
-          case Left(err: SupervisorError.NotFound) =>
-            Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
-          case Left(err) =>
-            Left(
-              SupervisorErrorHttp
-                .special(err)
-                .getOrElse((StatusCode.BadRequest, ErrorResponse("invalid_policy", err.message)))
-            )
-        }
+        sup
+          .alterRowPolicy(req.id, req.name, req.roleId, req.predicateSql, req.withCheckSql)
+          .flatMap {
+            case Right(altered) =>
+              // Roles by name, as the console and SQL show them; by id when a name cannot be read,
+              // since the change is committed and its audit row must not fail the request.
+              IO.blocking(policyTenant.toList.flatMap(sup.listRoles).map(r => r.id -> r.name).toMap)
+                .handleError(_ => Map.empty[String, String])
+                .map { names =>
+                  audit.rest(
+                    apiKey,
+                    "control-plane",
+                    AuditActions.RoleRowPolicySet,
+                    "ok",
+                    tenant = policyTenant,
+                    target = Some(req.id),
+                    detail = Map("table" -> altered.after.tableName) ++
+                      altered.auditDetail(id => names.getOrElse(id, id))
+                  )
+                  Right(())
+                }
+            case Left(err: SupervisorError.NotFound) =>
+              IO.pure(Left((StatusCode.NotFound, ErrorResponse("not_found", err.message))))
+            case Left(err) =>
+              IO.pure(
+                Left(
+                  SupervisorErrorHttp
+                    .special(err)
+                    .getOrElse(
+                      (StatusCode.BadRequest, ErrorResponse("invalid_policy", err.message))
+                    )
+                )
+              )
+          }
 
   def delete(req: DeleteRowPolicyRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver

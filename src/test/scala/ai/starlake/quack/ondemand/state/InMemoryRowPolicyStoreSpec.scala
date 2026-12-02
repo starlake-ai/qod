@@ -39,7 +39,14 @@ class InMemoryRowPolicyStoreSpec extends AnyFlatSpec with Matchers:
     s.alterRowPolicyIfNameFree("rp-1", "acme", Some("europe"), None, None).isRight shouldBe true
     s.alterRowPolicyIfNameFree("rp-1", "acme", None, None, Some("x = 1")).isRight shouldBe true
     s.alterRowPolicyIfNameFree("rp-1", "acme", None, Some("r-2"), None) shouldBe
-      Right(Some(policy("rp-1", "r-2").copy(name = "europe", predicateSql = "x = 1")))
+      Right(
+        Some(
+          RowPolicyAltered(
+            policy("rp-1", "r-1").copy(name = "europe", predicateSql = "x = 1"),
+            policy("rp-1", "r-2").copy(name = "europe", predicateSql = "x = 1")
+          )
+        )
+      )
     s.getRowPolicy("rp-1").map(p => (p.roleId, p.name, p.predicateSql)) shouldBe
       Some(("r-2", "europe", "x = 1"))
     s.alterRowPolicyIfNameFree("rp-1", "acme", Some("APAC"), None, None).left.map(_.id) shouldBe

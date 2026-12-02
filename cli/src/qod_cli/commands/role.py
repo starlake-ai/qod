@@ -107,8 +107,15 @@ def row_policy_create(
     schema: str = typer.Option(..., "--schema"),
     table: str = typer.Option(..., "--table"),
     predicate_sql: str = typer.Option(..., "--predicate-sql"),
-    command: str = typer.Option("ALL", "--command", help="ALL, SELECT, INSERT, UPDATE or DELETE."),
-    with_check_sql: str | None = typer.Option(None, "--with-check-sql"),
+    command: str = typer.Option(
+        "ALL",
+        "--command",
+        help="ALL (the default) or SELECT, which today both filter reads; INSERT, UPDATE and "
+        "DELETE are refused until governed writes ship.",
+    ),
+    with_check_sql: str | None = typer.Option(
+        None, "--with-check-sql", help="Refused until governed writes ship."
+    ),
 ):
     body = {
         "roleId": role_id,
@@ -142,7 +149,9 @@ def row_policy_update(
     predicate_sql: str | None = typer.Option(None, "--predicate-sql"),
     name: str | None = typer.Option(None, "--name"),
     role_id: str | None = typer.Option(None, "--role-id"),
-    with_check_sql: str | None = typer.Option(None, "--with-check-sql"),
+    with_check_sql: str | None = typer.Option(
+        None, "--with-check-sql", help="Refused until governed writes ship."
+    ),
 ):
     body = {"id": policy_id}
     for key, value in (

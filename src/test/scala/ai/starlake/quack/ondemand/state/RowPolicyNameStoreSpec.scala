@@ -60,13 +60,17 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
   private def withDatabase(test: String => Unit): Unit = withDatabaseIn("")(test)
 
   /** A fresh database created with `createOptions`; cancels the test when Postgres refuses them (a
-    * server built without ICU, say).
+    * server built without ICU, say). A create with no options that fails fails the test.
     */
   private def withDatabaseIn(createOptions: String)(test: String => Unit): Unit =
     TestPostgres.ensureReachable()
-    val dbName = s"qodrpn_test_${java.util.UUID.randomUUID().toString.take(8)}"
-    if Try(TestPostgres.psql("postgres", s"""CREATE DATABASE "$dbName" $createOptions""")).isFailure
-    then cancel(s"Postgres refused CREATE DATABASE ... $createOptions")
+    val dbName  = s"qodrpn_test_${java.util.UUID.randomUUID().toString.take(8)}"
+    val created = Try(
+      TestPostgres.psql("postgres", s"""CREATE DATABASE "$dbName" $createOptions""")
+    )
+    if created.isFailure then
+      if createOptions.nonEmpty then cancel(s"Postgres refused CREATE DATABASE ... $createOptions")
+      else created.get
     try test(TestPostgres.dbUrl(dbName))
     finally Try(TestPostgres.dropDatabase(dbName))
 
@@ -134,7 +138,7 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
         Some("europe_rows"),
         Some("r-b"),
         Some("x = 1")
-      ) shouldBe Right(Some(altered))
+      ) shouldBe Right(Some(RowPolicyAltered(rp("p1", "r-a", "orders", "emea_rows"), altered)))
       s.getRowPolicy("p1") shouldBe Some(altered)
       s.alterRowPolicyIfNameFree("p1", "acme", Some("APAC_rows"), None, None)
         .left
@@ -150,7 +154,7 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
       s.alterRowPolicyIfNameFree("p1", "acme", Some("europe_rows"), None, None).isRight shouldBe
         true
       s.alterRowPolicyIfNameFree("p1", "acme", None, None, Some("x = 1")).isRight shouldBe true
-      s.alterRowPolicyIfNameFree("p1", "acme", None, Some("r-b"), None) shouldBe
+      s.alterRowPolicyIfNameFree("p1", "acme", None, Some("r-b"), None).map(_.map(_.after)) shouldBe
         Right(Some(rp("p1", "r-b", "orders", "europe_rows").copy(predicateSql = "x = 1")))
       s.getRowPolicy("p1").map(p => (p.roleId, p.name, p.predicateSql)) shouldBe
         Some(("r-b", "europe_rows", "x = 1"))
@@ -165,7 +169,7 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
       (None, Some("r-b"), None)
     )
     val tasks = changes.map { (name, role, predicate) =>
-      val task = new FutureTask[Either[RoleRowPolicy, Option[RoleRowPolicy]]](() =>
+      val task = new FutureTask[Either[RoleRowPolicy, Option[RowPolicyAltered]]](() =>
         start.await()
         s.alterRowPolicyIfNameFree("p1", "acme", name, role, predicate)
       )
@@ -231,7 +235,8 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
   }
 
   // Liquibase 0062 names every stored policy following the rule of RowPolicyName.generated: the
-  // role name lowercased (Postgres' lower(), which agrees with Locale.ROOT on ASCII letters),
+  // role name lowercased (Postgres' lower(), with the database's locale: as Locale.ROOT under the
+  // usual locales, while under a Turkish one 'I' becomes a dotless i),
   // control characters as '_', cut to 50 characters, then '_all', numbered within a tenant, a
   // table (its names lowered under COLLATE "C", ASCII letters only, as DuckDB binds names) and
   // that base.

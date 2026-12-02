@@ -6,6 +6,8 @@ import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
+import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -190,4 +192,34 @@ class RoleRowPolicyHandlersSpec extends AnyFlatSpec with Matchers:
       .left
       .map(e => (e._1, e._2.error)) shouldBe Left((StatusCode.Forbidden, "tenant_forbidden"))
     sup.listRowPoliciesByRole(roleId).unsafeRunSync().map(_.id) shouldBe List(p.id)
+  }
+
+  it should "audit the policy's id and name, and the role and name it moved from and to" in {
+    val store = new InMemoryControlPlaneStore()
+    val sup   = new PoolSupervisor(new StubQuackBackend(), new NodeLoadTracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    val analyst   = sup.createRole("acme", "analyst").unsafeRunSync().toOption.get.id
+    val manager   = sup.createRole("acme", "manager").unsafeRunSync().toOption.get.id
+    val telemetry = new RecordingTelemetryStore
+    val h         = new RoleRowPolicyHandlers(sup, new AuditRecorder(telemetry, _ => None))
+    val Right(p)  = h
+      .create(req(analyst, "sales", "public", "orders", "true", "a"), None)(superuserScope)
+      .unsafeRunSync(): @unchecked
+    def lastSet() = telemetry.events.filter(_.action == AuditActions.RoleRowPolicySet).last
+    h.update(UpdateRowPolicyRequest(p.id, name = Some("b"), roleId = Some(manager)), None)(
+      superuserScope
+    ).unsafeRunSync() shouldBe Right(())
+    lastSet().target shouldBe Some(p.id)
+    lastSet().detail shouldBe Map(
+      "table"   -> "orders",
+      "id"      -> p.id,
+      "name"    -> "b",
+      "oldRole" -> "analyst",
+      "newRole" -> "manager",
+      "oldName" -> "a",
+      "newName" -> "b"
+    )
+    h.update(UpdateRowPolicyRequest(p.id, predicateSql = Some("x = 1")), None)(superuserScope)
+      .unsafeRunSync() shouldBe Right(())
+    lastSet().detail shouldBe Map("table" -> "orders", "id" -> p.id, "name" -> "b")
   }

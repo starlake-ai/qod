@@ -235,7 +235,7 @@
       "min_from_version": "0.10.0",
       "rollback_without_restore": false,
       "rollback_blocked_by": [
-        "0062-row-policy-name-command: adds qodstate_role_row_policy.name and .command NOT NULL, drops the per-role unique constraint and lets predicate_sql be NULL; an older manager writes rows the new constraints refuse and reads several policies where it expects one"
+        "0062-row-policy-name-command: adds qodstate_role_row_policy.name and .command NOT NULL, drops the per-role unique constraint and lets predicate_sql be NULL; after a rollback an older manager's row-policy creates fail on the NOT NULL name, and its CREATE OR REPLACE ROW POLICY ... FOR ROLE and DROP ROW POLICY ... FOR ROLE replace or delete every named policy of that role on the table"
       ],
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.16.2/CHANGELOG.md",
       "steps": [

@@ -10,7 +10,7 @@ must use the same setting.
 Node protocol 10 and signed handle version 8 or later are mandatory (this release: protocol 11, handle version 9), the same generation as
 [native column security](node-column-security.md).
 Rebuild and vendor every platform's qod-node binary, deploy the matching node image
-and fleet CLI, and restart the nodes before enabling the feature. Older handles and nodes fail closed. No policy-table or DuckLake metadata migration is required.
+and fleet CLI, and restart the nodes before enabling the feature. Older handles and nodes fail closed. Enabling node row security migrates neither the policy tables nor DuckLake metadata. Upgrading QoD is a separate matter: Liquibase 0062 names every row policy and is one way (see the changelog).
 
 ## Data flow and trust
 

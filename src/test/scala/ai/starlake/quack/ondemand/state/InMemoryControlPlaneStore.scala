@@ -673,7 +673,7 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
       name: Option[String],
       roleId: Option[String],
       predicateSql: Option[String]
-  ): Either[RoleRowPolicy, Option[RoleRowPolicy]] =
+  ): Either[RoleRowPolicy, Option[RowPolicyAltered]] =
     synchronized {
       rowPolicies.get(id) match
         case None         => Right(None)
@@ -688,7 +688,9 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
             o.id != id && ai.starlake.quack.ondemand.rbac.PolicyScope.of(o) == key
           ) match
             case Some(other) => Left(other)
-            case None        => rowPolicies.put(id, updated); Right(Some(updated))
+            case None        =>
+              rowPolicies.put(id, updated)
+              Right(Some(RowPolicyAltered(stored, updated)))
     }
 
   // No lock to take: this double has no transactions (see atomically), and its writers of names
