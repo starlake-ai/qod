@@ -231,7 +231,7 @@
     },
     {
       "version": "0.16.2",
-      "changesets": [],
+      "changesets": ["0062-pool-split"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

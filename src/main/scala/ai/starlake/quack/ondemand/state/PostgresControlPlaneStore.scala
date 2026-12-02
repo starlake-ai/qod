@@ -19,6 +19,7 @@ import ai.starlake.quack.model.{
   RunCounters,
   RunningNode,
   SnapshotTag,
+  SplitSettings,
   Tenant,
   TenantAcl,
   TenantDb,
@@ -605,8 +606,8 @@ final class PostgresControlPlaneStore(
         |   dist_writeonly, dist_readonly, dist_dual,
         |   max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |   cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |   init_sql_trusted)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   init_sql_trusted, split, split_copartition, split_shuffle)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (id) DO UPDATE SET
         |  tenant_id               = EXCLUDED.tenant_id,
         |  tenant_db_id            = EXCLUDED.tenant_db_id,
@@ -626,7 +627,10 @@ final class PostgresControlPlaneStore(
         |  suspended               = EXCLUDED.suspended,
         |  min_nodes               = EXCLUDED.min_nodes,
         |  max_nodes               = EXCLUDED.max_nodes,
-        |  init_sql_trusted        = EXCLUDED.init_sql_trusted""".stripMargin
+        |  init_sql_trusted        = EXCLUDED.init_sql_trusted,
+        |  split                   = EXCLUDED.split,
+        |  split_copartition       = EXCLUDED.split_copartition,
+        |  split_shuffle           = EXCLUDED.split_shuffle""".stripMargin
     )
     try
       ps.setString(1, p.id)
@@ -655,6 +659,9 @@ final class PostgresControlPlaneStore(
         case Some(v) => ps.setInt(19, v)
         case None    => ps.setNull(19, Types.INTEGER)
       ps.setBoolean(20, p.initSqlTrusted)
+      ps.setBoolean(21, p.split.enabled)
+      ps.setBoolean(22, p.split.copartition)
+      ps.setBoolean(23, p.split.shuffle)
       ps.executeUpdate()
     finally ps.close()
   }
@@ -665,7 +672,7 @@ final class PostgresControlPlaneStore(
         |       dist_writeonly, dist_readonly, dist_dual,
         |       max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |       cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |       init_sql_trusted
+        |       init_sql_trusted, split, split_copartition, split_shuffle
         |FROM qodstate_pool WHERE tenant_db_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -704,7 +711,12 @@ final class PostgresControlPlaneStore(
       // Columns added in changeset 0025; NULL = fixed-size pool (no band).
       minNodes = Option(rs.getObject("min_nodes")).map(_.asInstanceOf[Number].intValue),
       maxNodes = Option(rs.getObject("max_nodes")).map(_.asInstanceOf[Number].intValue),
-      initSqlTrusted = rs.getBoolean("init_sql_trusted")
+      initSqlTrusted = rs.getBoolean("init_sql_trusted"),
+      split = SplitSettings(
+        enabled = rs.getBoolean("split"),
+        copartition = rs.getBoolean("split_copartition"),
+        shuffle = rs.getBoolean("split_shuffle")
+      )
     )
 
   // ---------------- Pool load (autoscale demand buckets) ----------------
@@ -2081,7 +2093,7 @@ final class PostgresControlPlaneStore(
       ),
       pools = selectAll(
         c,
-        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted FROM qodstate_pool ORDER BY name",
+        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, split_copartition, split_shuffle FROM qodstate_pool ORDER BY name",
         readPool
       ),
       nodes = selectAll(
