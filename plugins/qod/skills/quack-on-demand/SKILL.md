@@ -1105,11 +1105,11 @@ GRANT SELECT ON tpch.main.orders TO ROLE analyst;
 REVOKE ALL ON tpch.main.orders FROM ROLE analyst;
 
 -- Row policy (RLS)
-CREATE ROW POLICY ON tpch.main.orders FOR ROLE analyst
+CREATE ROW POLICY analyst_rows ON tpch.main.orders TO analyst
   USING (region = ${tenantId} OR owner = ${user});
 
 -- Column policy (CLS mask/deny)
-CREATE COLUMN POLICY ON tpch.main.customers COLUMN email FOR ROLE analyst
+CREATE COLUMN POLICY ON tpch.main.customers COLUMN email TO analyst
   MASK USING (SHA256(CAST(email AS VARCHAR)));
 
 -- Pool access
@@ -1120,6 +1120,11 @@ SHOW GRANTS FOR ROLE analyst;
 SHOW GRANTS FOR USER alice;
 SHOW USERS;
 ```
+
+Row policies are named, as in PostgreSQL: `ALTER ROW POLICY analyst_rows ON tpch.main.orders USING (...)`
+changes one, `ALTER ... RENAME TO <name>` renames it, `DROP ROW POLICY analyst_rows ON tpch.main.orders`
+drops it. A policy may name the statements it covers, `FOR SELECT` (reads only) or `FOR ALL` (the
+default); several policies of one role on one table combine with OR.
 
 The prepared-statement path advertises the correct `(status, detail)` schema
 for a mutating admin statement (dispatch lives inside `execute`, which both

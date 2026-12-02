@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
+  (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
+  back needs a restore, so back up the control-plane database first.
+- **Scripts and clients must change.** Admin SQL using `FOR ROLE` in a policy statement or
+  `CREATE OR REPLACE ROW POLICY` is refused with a hint and must be rewritten. REST
+  (`/api/role/row-policy/create`) and MCP (`create_row_policy`) callers must send a `name`.
+
+### Added
+
+- **Breaking: row policies take PostgreSQL's syntax and are named.** `CREATE ROW POLICY <name> ON
+  <table> [FOR ALL | SELECT] TO <role> USING (...)` creates one; `ALTER ROW POLICY <name> ON <table>`
+  changes its role or predicate or (`RENAME TO`) its name; `DROP ROW POLICY <name> ON <table>` drops
+  it. A name is unique per tenant and table; several policies of one role on one table combine with
+  OR. `FOR ROLE` (row and column policies) and `CREATE OR REPLACE ROW POLICY` are refused with a hint;
+  column policies take `TO <role>`. Every stored row policy is named `<role>_all` (`_2`, ... on a
+  clash). REST, MCP, the manifest and `qod role row-policy` carry `name` and `command`; a manifest
+  entry without a name gets one the same way, so older backups import. `FOR INSERT`, `FOR UPDATE`,
+  `FOR DELETE` and `WITH CHECK` are parsed and refused until governed writes ship. Liquibase 0062 is
+  one way: back up the control-plane database first.
+- **Row policy names in the console, MCP and CLI.** The role's row-policy section shows name and
+  command, and the edit form renames a policy, moves it to another role and changes its predicate.
+  `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
+  predicate.
+
 ## 0.16.1
 
 ### Upgrading

@@ -269,8 +269,8 @@ for the full flag list of any command.
 | `permission grant` | Grant a table permission to a role. |
 | `permission revoke` | Revoke a table permission from a role. |
 | `row-policy list` | List row-level security predicates on a role. |
-| `row-policy create` | Add a row-level security predicate. |
-| `row-policy update` | Update a row-level security predicate. |
+| `row-policy create` | Add a named row-level security predicate (`--name`, optional `--command ALL\|SELECT`, `--with-check-sql`). |
+| `row-policy update` | Change a row policy's predicate (`--predicate-sql`), name (`--name`), role (`--role-id`) or `--with-check-sql`. |
 | `row-policy delete` | Delete a row-level security predicate. |
 | `column-policy list` | List column-level security policies on a role. |
 | `column-policy create` | Add a column-level security policy. |

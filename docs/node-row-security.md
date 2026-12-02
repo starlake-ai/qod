@@ -98,7 +98,8 @@ different signed policy vector is installed.
 - Ordinary users with an applicable policy on a target table cannot write it, INSERT
   included, even with an INSERT grant. A loader with an INSERT grant and no applicable
   row policy can insert. Superuser and internal connections bypass this RLS restriction;
-  read-only catalog rules still apply. A future write
+  read-only catalog rules still apply. `FOR SELECT` and `FOR ALL` policies behave alike on
+  the node; every policy filters reads, and its holder cannot write the table. A future write
   policy must distinguish visibility (`USING`) from validation of proposed values
   (`WITH CHECK`). The gateway's protected-write checks stay mounted too: they refuse
   the other writes to such a table before a node sees them, and pass a plain INSERT to
