@@ -25,7 +25,7 @@ class WriterSpecSpec extends AnyFlatSpec with Matchers:
 
   "WriterSpec.json" should "be the spec qod_split_write reads" in {
     Spec.json shouldBe parse(
-      """{"v":1,"sql":"SELECT count(*) AS c FROM t WHERE s = 'it''s'","snapshot":42,"fragments":2,
+      """{"v":2,"sql":"SELECT count(*) AS c FROM t WHERE s = 'it''s'","snapshot":42,"fragments":2,
         |"combine":"reaggregate","schema":[{"name":"c","type":"BIGINT"}],
         |"cuts":[{"ref":0,"column":"d","type":"DATE","columns":[],
         |"ranges":[{"lo":null,"hi":"2020-02-08","nulls":true},{"lo":"2020-02-08","hi":null,"nulls":false}]}]}""".stripMargin

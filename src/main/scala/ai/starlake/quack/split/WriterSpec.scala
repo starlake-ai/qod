@@ -15,7 +15,7 @@ final case class WriterCut(
     ranges: Vector[CutRange]
 )
 
-/** The spec `system.main.qod_split_write` reads (qod-node split_write.hpp, version 1): the
+/** The spec `system.main.qod_split_write` reads (qod-node split_write.hpp, version 2): the
   * statement, the snapshot every fragment is pinned to (None for no pin), the fragments, the
   * combine mode, the planning call's result schema and the cuts.
   */
@@ -68,5 +68,6 @@ final case class WriterSpec(
 
 object WriterSpec:
 
-  /** The spec version qod-node's writer reads (kSplitWriteVersion). */
-  val Version = 1
+  /** The spec version qod-node's writer reads (kSplitWriteVersion): 2 since plan E's run and cap.
+    */
+  val Version = 2

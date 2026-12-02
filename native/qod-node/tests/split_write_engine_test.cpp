@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -132,7 +133,7 @@ JsonValue Cut(int64_t ref, const std::string &column, const std::string &type, c
 
 std::string Spec(const std::string &sql, int64_t fragments, std::vector<JsonValue> cuts, int64_t snapshot = -1,
                  const std::string &combine = "", std::vector<JsonValue> schema = {}) {
-	return qod::CanonicalJson(qod::JsonObject({{"v", qod::JsonInt(1)},
+	return qod::CanonicalJson(qod::JsonObject({{"v", qod::JsonInt(qod::kSplitWriteVersion)},
 	                                           {"sql", qod::JsonString(sql)},
 	                                           {"fragments", qod::JsonInt(fragments)},
 	                                           {"snapshot", snapshot < 0 ? qod::JsonNull() : qod::JsonInt(snapshot)},
@@ -208,6 +209,11 @@ struct Written {
 	std::string error;
 	std::vector<std::string> fragments;
 	std::string combine;
+	//! A run's: one per fragment, and the cap's check (empty when absent).
+	std::vector<std::string> create;
+	std::vector<std::string> load;
+	std::vector<std::string> drop;
+	std::string over;
 };
 
 Written Write(duckdb::Connection &system, const std::string &spec) {
@@ -231,6 +237,17 @@ Written Write(duckdb::Connection &system, const std::string &spec) {
 		out.fragments.push_back(fragment.string);
 	}
 	out.combine = parsed.Get("combine", JsonValue::Kind::STRING).string;
+	for (auto key : {"create", "load", "drop"}) {
+		if (auto members = parsed.GetOptional(key, JsonValue::Kind::ARRAY)) {
+			auto &into = std::string(key) == "create" ? out.create : std::string(key) == "load" ? out.load : out.drop;
+			for (auto &member : members->array) {
+				into.push_back(member.string);
+			}
+		}
+	}
+	if (auto over = parsed.GetOptional("over", JsonValue::Kind::STRING)) {
+		out.over = over->string;
+	}
 	return out;
 }
 
@@ -293,6 +310,84 @@ void ExpectRefused(duckdb::Connection &system, const std::string &spec, const st
 		          << std::endl;
 		failures++;
 	}
+}
+
+//! `sql` split on `cut` in `mode` for run `run`, capped at `cap` (0 sends no cap; a negative one is sent).
+std::string RunSpec(duckdb::Connection &con, const std::string &sql, JsonValue cut, const std::string &mode,
+                    const std::string &run, int64_t cap) {
+	auto fragments = static_cast<int64_t>(cut.Get("ranges", JsonValue::Kind::ARRAY).array.size());
+	std::vector<JsonValue> cuts;
+	cuts.push_back(std::move(cut));
+	std::map<std::string, JsonValue> members = {{"v", qod::JsonInt(qod::kSplitWriteVersion)},
+	                                            {"sql", qod::JsonString(sql)},
+	                                            {"fragments", qod::JsonInt(fragments)},
+	                                            {"snapshot", qod::JsonNull()},
+	                                            {"combine", qod::JsonString(mode)},
+	                                            {"schema", qod::JsonArray(SchemaOf(con, sql))},
+	                                            {"cuts", qod::JsonArray(std::move(cuts))},
+	                                            {"run", qod::JsonString(run)}};
+	if (cap != 0) {
+		members["cap"] = qod::JsonInt(cap);
+	}
+	return qod::CanonicalJson(qod::JsonObject(std::move(members)));
+}
+
+//! What the manager does with a run's answer, on the system connection: each table created, each fragment's
+//! rows loaded into it (here by INSERT ... <fragment>, as the engine test has no quack client to send them),
+//! the combine compared with the single run, the check read, every table dropped.
+void ExpectRun(duckdb::Connection &system, duckdb::Connection &con, const Written &ran, const std::string &run,
+               const std::string &sql, bool ordered, const std::string &over, const std::string &what) {
+	if (!ran.error.empty()) {
+		std::cerr << "FAIL: " << what << ": " << ran.error << std::endl;
+		failures++;
+		return;
+	}
+	Expect(ran.create.size() == ran.fragments.size() && ran.load.size() == ran.fragments.size() &&
+	           ran.drop.size() == ran.fragments.size(),
+	       what + ": one table per fragment");
+	for (size_t f = 0; f < ran.create.size(); f++) {
+		auto table = "__qod_split.main.p_" + run + "_" + std::to_string(f);
+		Expect(ran.create[f].rfind("CREATE TABLE " + table + " (col0 ", 0) == 0, what + ": " + ran.create[f]);
+		Expect(ran.load[f].rfind("INSERT INTO " + table + " SELECT * FROM scan_data_from_quack_client('p_" + run +
+		                             "_" + std::to_string(f) + "', NULL::STRUCT(col0 ",
+		                         0) == 0,
+		       what + ": " + ran.load[f]);
+		Expect(ran.load[f].find("ordered := false") != std::string::npos, what + ": unordered");
+		Expect(ran.drop[f] == "DROP TABLE IF EXISTS " + table, what + ": " + ran.drop[f]);
+		Expect(ran.fragments[f].rfind("SELECT CAST(", 0) == 0, what + ": a typed fragment: " + ran.fragments[f]);
+		ExpectOk(system, ran.create[f], what + ": create");
+		// The fragment answers the table's declared types, column by column (plan E: the relayed bytes are
+		// read as the table's types, unchecked).
+		auto declared = Run(system, "DESCRIBE " + table);
+		auto answered = Run(system, "DESCRIBE " + ran.fragments[f]);
+		auto typed = declared.error.empty() && answered.error.empty() && declared.rows.size() == answered.rows.size();
+		for (size_t c = 0; typed && c < declared.rows.size(); c++) {
+			typed = declared.rows[c][1] == answered.rows[c][1];
+		}
+		Expect(typed, what + ": fragment " + std::to_string(f) + " answers its table's types");
+		ExpectOk(system, "INSERT INTO " + table + " " + ran.fragments[f], what + ": load");
+	}
+	ExpectSameAnswer(system, ran.combine, sql, ordered, what + " (run combine: " + ran.combine + ")");
+	// The client reads the run combine's column names as one node answers them.
+	auto named = Run(system, "DESCRIBE " + ran.combine);
+	auto wanted = Run(con, "DESCRIBE " + sql);
+	auto same_names = named.error.empty() && wanted.error.empty() && named.rows.size() == wanted.rows.size();
+	for (size_t c = 0; same_names && c < named.rows.size(); c++) {
+		same_names = named.rows[c][0] == wanted.rows[c][0];
+	}
+	Expect(same_names, what + ": the run combine's column names");
+	if (over.empty()) {
+		Expect(ran.over.empty(), what + ": no cap check");
+	} else {
+		auto checked = Run(system, ran.over);
+		Expect(checked.error.empty() && checked.rows.size() == 1 && checked.rows[0][0] == over,
+		       what + ": the cap check answers " + over + " (" + checked.error + ")");
+	}
+	for (auto &drop : ran.drop) {
+		ExpectOk(system, drop, what + ": drop");
+	}
+	auto left = Run(con, "SELECT count(*) FROM duckdb_tables() WHERE database_name = '__qod_split'");
+	Expect(left.error.empty() && left.rows.size() == 1 && left.rows[0][0] == "0", what + ": nothing left");
 }
 
 } // namespace
@@ -635,6 +730,106 @@ int main() {
 	           std::string::npos,
 	       "a connection that is no quack session is refused");
 
+	// ---- plan E: a run's partial tables, loads, cap and combine
+	ExpectOk(internal, "ATTACH ':memory:' AS __qod_split", "the internal catalog");
+	std::string run = "0123456789abcdef0123456789abcdef";
+	auto grouped = "SELECT k % 7 AS g, sum(v) AS s, count(*) AS c, avg(x) AS ax, max(d) AS mx FROM big GROUP BY k % 7";
+	auto ran = Write(system, RunSpec(internal, grouped, by_d, "reaggregate", run, 1000));
+	ExpectRun(system, internal, ran, run, grouped, false, "false", "a re-aggregate under the cap");
+	ran = Write(system, RunSpec(internal, grouped, by_d, "reaggregate", run, 2));
+	if (ran.error.empty()) {
+		for (auto &fragment : ran.fragments) {
+			Expect(fragment.find("LIMIT 3") != std::string::npos, "a capped fragment: " + fragment);
+		}
+		for (size_t f = 0; f < ran.fragments.size(); f++) {
+			ExpectOk(system, ran.create[f], "over the cap: create");
+			ExpectOk(system, "INSERT INTO __qod_split.main.p_" + run + "_" + std::to_string(f) + " " + ran.fragments[f],
+			         "over the cap: load");
+		}
+		auto checked = Run(system, ran.over);
+		Expect(checked.rows.size() == 1 && checked.rows[0][0] == "true", "seven groups pass a cap of 2");
+		for (auto &drop : ran.drop) {
+			ExpectOk(system, drop, "over the cap: drop");
+		}
+	} else {
+		Expect(false, "a capped re-aggregate is written: " + ran.error);
+	}
+	auto top = "SELECT k, d, v FROM big ORDER BY v DESC, k LIMIT 7 OFFSET 2";
+	ran = Write(system, RunSpec(internal, top, by_d, "concatenate", run, 1000));
+	ExpectRun(system, internal, ran, run, top, true, "false", "a concatenate of rows with ORDER BY and LIMIT");
+	auto rows = "SELECT k, v FROM big WHERE v > 20";
+	ran = Write(system, RunSpec(internal, rows, by_d, "concatenate", run, 1000000));
+	ExpectRun(system, internal, ran, run, rows, false, "false", "a concatenate of plain rows is capped");
+	auto by_day = "SELECT d, count(*) AS c, sum(v) AS s FROM big GROUP BY d";
+	ran = Write(system, RunSpec(internal, by_day, by_d, "concatenate", run, 2));
+	ExpectRun(system, internal, ran, run, by_day, false, "", "groups disjoint on the cut column are never capped");
+	auto same_name = "SELECT k % 7 AS k, count(*) AS c FROM big GROUP BY k % 7";
+	ran = Write(system, RunSpec(internal, same_name, by_d, "reaggregate", run, 0));
+	ExpectRun(system, internal, ran, run, same_name, false, "", "no cap asked");
+	ran = Write(system, RunSpec(internal,
+	                            "SELECT k % 7 AS g, count(*) AS c FROM big GROUP BY k % 7 HAVING count(*) > "
+	                            "(SELECT count(*) FROM u)",
+	                            by_d, "reaggregate", run, 0));
+	Expect(!ran.error.empty() && ran.combine.empty(), "a combine that would read another table is never answered");
+	ran = Write(system, RunSpec(internal,
+	                            "SELECT k % 7 AS g, sum(v) + length(current_setting('threads')::VARCHAR) AS s FROM big "
+	                            "GROUP BY k % 7",
+	                            by_d, "reaggregate", run, 0));
+	Expect(!ran.error.empty() && ran.combine.empty(),
+	       "a combine that would call a superuser-class function as the system principal is never answered");
+	// The system principal's session is not the caller's: a run combine that reads it is never answered.
+	// Each is written as a call, which ReachedNames reports (a bare current_user parses as a column: below).
+	for (auto call : {"current_database()", "current_schema()", "getvariable('qod')", "current_user()"}) {
+		ran = Write(system, RunSpec(internal,
+		                            std::string("SELECT k % 7 AS g, count(*)::VARCHAR || ") + call +
+		                                " AS c FROM big GROUP BY k % 7",
+		                            by_d, "reaggregate", run, 0));
+		Expect(ran.combine.empty() && ran.error.find("combine: the run combine reads the session") != std::string::npos,
+		       std::string("a run combine calling ") + call + " is refused: " + ran.error);
+	}
+	// A bare value function (current_user, session_user, user, current_role, ...) parses as a column and
+	// binds to the function only at bind time: plan D's re-aggregate refuses it first, as a column neither
+	// grouped nor aggregated, so it never reaches a run combine either.
+	ran = Write(system, RunSpec(internal,
+	                            "SELECT k % 7 AS g, count(*)::VARCHAR || current_user AS c FROM big GROUP BY k % 7",
+	                            by_d, "reaggregate", run, 0));
+	Expect(ran.combine.empty() && ran.error.find("qod_split_write: combine: ") != std::string::npos &&
+	           ran.error.find("is neither grouped nor aggregated") != std::string::npos,
+	       "a bare current_user is refused as a column: " + ran.error);
+	// A collation is not in a type's name: a partial column of a collated type would regroup without it (more
+	// groups than the 2 one node answers), so the run is refused, whether the collated key is a result column
+	// or only a partial's group column. A type compare with == would pass both (it ignores collations).
+	ExpectOk(internal,
+	         "CREATE TABLE labels AS SELECT range::INTEGER AS k, DATE '2020-01-01' + (range % 400)::INTEGER AS d, "
+	         "(['abc', 'ABC', 'Abc', 'xyz'])[range % 4 + 1] AS label FROM range(4000)",
+	         "table labels");
+	auto one_node = Run(internal, "SELECT count(*) FROM (SELECT count(*) FROM labels GROUP BY label COLLATE nocase)");
+	Expect(one_node.rows.size() == 1 && one_node.rows[0][0] == "2", "one node groups the labels under nocase in 2");
+	for (auto collated : {"SELECT count(*) AS c FROM labels GROUP BY label COLLATE nocase",
+	                      "SELECT label COLLATE nocase AS l, count(*) AS c FROM labels GROUP BY label COLLATE nocase"}) {
+		ran = Write(system, RunSpec(internal, collated, by_d, "reaggregate", run, 0));
+		Expect(ran.combine.empty() && ran.create.empty() && ran.error.find("qod_split_write: schema: column ") != std::string::npos &&
+		           ran.error.find("'s type does not survive its name (a collation)") != std::string::npos,
+		       std::string("a collated partial column is refused under schema (") + collated + "): " + ran.error);
+	}
+	// Two result columns of one name: answered with the names one node gives, or refused.
+	auto twice = "SELECT k, k FROM big WHERE v > 20";
+	ran = Write(system, RunSpec(internal, twice, by_d, "concatenate", run, 0));
+	if (ran.error.empty()) {
+		ExpectRun(system, internal, ran, run, twice, false, "", "two columns of one name");
+	} else {
+		Expect(ran.combine.empty(), "two columns of one name are refused whole: " + ran.error);
+	}
+	ExpectRefused(system, RunSpec(internal, grouped, by_d, "reaggregate", "0123", 0), "run: not 32 lowercase hex digits",
+	              "a short run id");
+	ExpectRefused(system, RunSpec(internal, grouped, by_d, "reaggregate", "0123456789ABCDEF0123456789ABCDEF", 0),
+	              "run: not 32 lowercase hex digits", "an upper-case run id");
+	ExpectRefused(system, RunSpec(internal, grouped, by_d, "", run, 0), "run: needs a combine", "a run with no combine");
+	ExpectRefused(system, RunSpec(internal, grouped, by_d, "reaggregate", run, -1), "cap: from 1 to 1000000000000",
+	              "a negative cap");
+	ExpectRefused(system, RunSpec(internal, grouped, by_d, "reaggregate", run, 1000000000001),
+	              "cap: from 1 to 1000000000000", "a cap past the limit");
+
 	// ---- a spec it cannot honour is refused, naming the member
 	ExpectRefused(system, Spec(q6, 3, {Cut(1, "d", "DATE", thirds)}), "cuts[0].ref", "a ref past the references");
 	ExpectRefused(system, Spec(q6, 2, {Cut(0, "d", "DATE", thirds)}), "cuts[0].ranges", "one range per fragment");
@@ -655,7 +850,8 @@ int main() {
 	ExpectRefused(system, Spec(q6, 2, {Cut(0, "d", "DATE", {{nullptr, "2020-02-01", true}, {"2020-01-01", nullptr, false}})}),
 	              "cuts[0].ranges[1]", "ranges that overlap");
 	ExpectRefused(system, Spec(q6, 0, {}), "fragments", "no fragment");
-	ExpectRefused(system, "{\"v\":2}", "v", "another version");
+	ExpectRefused(system, "{\"v\":3}", "v", "another version");
+	ExpectRefused(system, "{\"v\":1}", "v: not 2", "a plan D spec");
 
 	if (failures == 0) {
 		std::cout << "split_write_engine: all passed" << std::endl;

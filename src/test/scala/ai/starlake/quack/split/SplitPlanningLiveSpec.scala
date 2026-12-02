@@ -191,7 +191,7 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       Json.obj("lo" -> Json.fromString("2000"), "hi" -> Json.Null, "nulls" -> Json.False)
     )
     val spec = Json.obj(
-      "v"         -> Json.fromInt(1),
+      "v"         -> Json.fromInt(WriterSpec.Version),
       "sql"       -> Json.fromString(Statement),
       "snapshot"  -> Json.Null,
       "fragments" -> Json.fromInt(3),

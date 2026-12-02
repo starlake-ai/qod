@@ -24,8 +24,8 @@
 
 namespace qod {
 
-//! The version of the spec the writer reads and of the answer it gives.
-constexpr int64_t kSplitWriteVersion = 1;
+//! The version of the spec the writer reads and of the answer it gives (2: plan E's run and cap).
+constexpr int64_t kSplitWriteVersion = 2;
 
 //! The one column qod_split_write answers.
 constexpr const char *kSplitWriteColumn = "split_write";
@@ -33,15 +33,30 @@ constexpr const char *kSplitWriteColumn = "split_write";
 //! The most fragments one spec may ask for.
 constexpr int64_t kMaxSplitFragments = 256;
 
+//! The largest partial-row cap one spec may ask for.
+constexpr int64_t kMaxSplitCap = 1000000000000;
+
 //! The fragments and the combine of `spec_json`:
-//!   {"v":1, "sql":"...", "snapshot":4812 | null, "fragments":N,
+//!   {"v":2, "sql":"...", "snapshot":4812 | null, "fragments":N,
 //!    "combine":"" | "concatenate" | "reaggregate", "schema":[{"name":..,"type":..}] (the planning call's),
 //!    "cuts":[{"ref":0, "column":"d", "type":"DATE", "columns":["d", "v"] (optional),
-//!             "ranges":[{"lo":null, "hi":"2020-06-01", "nulls":true}, ...N]}]}
-//! answered as canonical JSON {"v":1,"fragments":["...", ...N],"combine":"..."}, the combine empty when
+//!             "ranges":[{"lo":null, "hi":"2020-06-01", "nulls":true}, ...N]}],
+//!    "run":"<32 lowercase hex digits>" (optional), "cap":1000000 (optional)}
+//! answered as canonical JSON {"v":2,"fragments":["...", ...N],"combine":"..."}, the combine empty when
 //! the spec names none (split_combine.hpp says what each mode writes). A range holds lo <= x < hi (an
-//! absent bound is open) and, with "nulls", the rows where x is NULL. Throws std::invalid_argument naming
-//! the member at fault.
+//! absent bound is open) and, with "nulls", the rows where x is NULL.
+//!
+//! With "cap", each fragment of a combine that takes it (SplitCombine::Capped) answers at most cap + 1
+//! rows. With "run" (plan E: the manager loads each fragment's rows into a table of kSplitCatalog on the
+//! coordinator), each fragment casts its columns to col0, col1, ... of the types fragment 0 binds to at the
+//! snapshot (a type whose name does not read back as itself, collation included, is refused under "schema"), and
+//! the answer adds, for fragment f and t = __qod_split.main.p_<run>_<f>: "create"[f], the table of those
+//! columns; "load"[f], the INSERT that reads them from the manager's SEND_DATA stream p_<run>_<f>;
+//! "drop"[f]; with a cap, "over", one BOOLEAN that is true when a table holds more than cap rows; and
+//! "combine" reads qod_partials as the union of the run's tables, renamed to fragment 0's column names,
+//! and nothing else, calls nothing that reads the session or that the parse screen refuses a user, and
+//! answers the planning call's columns over typed empty partials (refused otherwise). Every statement is
+//! the writer's: the manager composes none. Throws std::invalid_argument naming the member at fault.
 std::string WriteSplit(duckdb::ClientContext &context, const std::string &spec_json);
 
 } // namespace qod

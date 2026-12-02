@@ -1,5 +1,8 @@
 #include "split_write.hpp"
 
+#include "authz.hpp"
+#include "screen_rules.hpp"
+
 #include "json.hpp"
 #include "split_combine.hpp"
 #include "json_writer.hpp"
@@ -572,6 +575,50 @@ private:
 	std::vector<std::map<std::string, Placed>> scopes_;
 };
 
+//! Holds a fragment's top SELECT to at most cap + 1 rows, so no partial carries more than one row past the
+//! cap: a constant LIMIT the combine left there (concatenate's) is kept when it is no larger.
+void Cap(SelectNode &top, int64_t cap) {
+	for (auto &modifier : top.modifiers) {
+		if (modifier->type != ResultModifierType::LIMIT_MODIFIER) {
+			continue;
+		}
+		auto &limit = modifier->Cast<LimitModifier>();
+		int64_t value = 0;
+		if (limit.limit && limit.limit->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    limit.limit->Cast<ConstantExpression>().GetLiteral().TryGetInt64(value) && value <= cap) {
+			return;
+		}
+		limit.limit = ConstantExpression::Integer(cap + 1);
+		return;
+	}
+	auto limit = make_uniq<LimitModifier>();
+	limit->limit = ConstantExpression::Integer(cap + 1);
+	top.modifiers.push_back(std::move(limit));
+}
+
+//! The table of fragment `f` of `run` in the internal catalog, and its SEND_DATA stream.
+std::string PartialStream(const std::string &run, int64_t f) {
+	return "p_" + run + "_" + std::to_string(f);
+}
+
+std::string PartialTable(const std::string &run, int64_t f) {
+	return std::string(kSplitCatalog) + ".main." + PartialStream(run, f);
+}
+
+//! A run's fragment, its columns cast to the partial table's declared types: a worker then answers the
+//! table's types by construction, whatever its own bind of the fragment gives (plan E: the coordinator
+//! reads the relayed bytes as the table's types, unchecked). The cap's LIMIT stays inside.
+std::string Typed(const std::string &fragment, const std::vector<std::string> &types) {
+	std::string columns;
+	std::string casts;
+	for (size_t i = 0; i < types.size(); i++) {
+		auto c = "c" + std::to_string(i);
+		columns += (i == 0 ? "" : ", ") + c;
+		casts += (i == 0 ? "" : ", ") + std::string("CAST(") + c + " AS " + types[i] + ") AS col" + std::to_string(i);
+	}
+	return "SELECT " + casts + " FROM (" + fragment + ") AS qod_fragment(" + columns + ")";
+}
+
 //! The result columns of `statement` as DuckDB binds it on `context`: the binder alone, so no planner
 //! hook or optimizer runs and nothing executes. Refuses `member` when it does not bind, without the
 //! binder's message, which may name what only the system principal reaches.
@@ -602,6 +649,92 @@ void Compare(const vector<LogicalType> &types, const vector<Identifier> &names, 
 	}
 }
 
+//! The functions whose answer is the session's: in the run combine they would answer for the system
+//! principal's session, not the caller's (decision 1). Matched by a name's last part, so the pg_catalog
+//! macros of the same names too.
+const std::set<std::string> kSessionFunctions = {
+    "current_user",          "session_user",      "user",          "current_role",          "current_catalog",
+    "current_database",      "current_schema",    "current_schemas", "in_search_path",      "getvariable",
+    "current_query",         "current_query_id",  "current_connection_id", "current_transaction_id",
+    "txid_current",          "pg_my_temp_schema"};
+
+//! `combined` with qod_partials the union of the run's tables, their columns renamed to `names`, refused
+//! unless every table it reads is one of them, it holds nothing the planning call refuses but that union, it
+//! reads nothing of the session, the parse screen admits every name it calls for a user, and, over a typed
+//! empty stand-in of the partials (`types`), it answers the planning call's columns: what the system
+//! principal runs on the coordinator (decisions 1 and 8).
+std::string RunCombine(ClientContext &context, const std::string &combined, const std::string &run, int64_t fragments,
+                       const vector<Identifier> &names, const std::vector<std::string> &types,
+                       const std::vector<SplitColumn> &schema, const std::vector<LogicalType> &planned) {
+	std::string partials;
+	std::set<std::string> tables;
+	for (int64_t f = 0; f < fragments; f++) {
+		partials += (f == 0 ? "" : " UNION ALL ") + std::string("SELECT * FROM ") + PartialTable(run, f);
+		tables.insert(PartialStream(run, f));
+	}
+	Parser union_parser(context);
+	union_parser.ParseQuery(partials);
+	Parser parser(context);
+	parser.ParseQuery(combined);
+	auto &select = parser.statements[0]->Cast<SelectStatement>();
+	auto cte = make_uniq<CommonTableExpressionInfo>();
+	cte->query_node = std::move(union_parser.statements[0]->Cast<SelectStatement>().node);
+	cte->aliases = names;
+	select.node->cte_map.map.insert(Identifier(kSplitPartials), std::move(cte));
+	auto text = select.ToString();
+
+	AstWalk walk;
+	try {
+		walk = WalkSelect(context, text);
+	} catch (std::exception &) {
+		Refuse("combine", "the run combine does not parse");
+	}
+	if (!walk.lone_select || walk.recursive_cte || walk.table_function || walk.positional_or_asof || walk.unknown ||
+	    walk.time_travel || walk.refs.size() != static_cast<size_t>(fragments)) {
+		Refuse("combine", "the run combine reads more than the run's partials");
+	}
+	for (auto &ref : walk.refs) {
+		if (FoldIdentifier(ref.catalog) != kSplitCatalog || FoldIdentifier(ref.schema) != "main" ||
+		    tables.count(FoldIdentifier(ref.table)) == 0) {
+			Refuse("combine", "the run combine reads more than the run's partials");
+		}
+	}
+	for (auto &reached : ReachedNames(context, *walk.statements[0])) {
+		auto call = reached.kind == ReachedName::Kind::CALL || reached.kind == ReachedName::Kind::TABLE_CALL ||
+		            reached.kind == ReachedName::Kind::WINDOW_CALL;
+		if (call && kSessionFunctions.count(FoldIdentifier(reached.name.Name().GetIdentifierName())) > 0) {
+			Refuse("combine", "the run combine reads the session");
+		}
+	}
+	// The combine runs as the system principal over the statement's own expressions (its select list,
+	// HAVING and ORDER BY, rebuilt over the partials), which no fragment evaluated as the caller: it may call
+	// only what the parse screen admits for a principal that is neither superuser nor system, so the system
+	// principal runs nothing the caller could not (decision 1).
+	if (!ScreenStatement(context, text).refusal.empty()) {
+		Refuse("combine", "the run combine calls a function only a superuser may call");
+	}
+	// Over typed empty partials, the run combine answers the planning call's columns, which the client was
+	// told at prepare time (spec, step 3).
+	std::string stand_in;
+	for (size_t i = 0; i < types.size(); i++) {
+		stand_in += (i == 0 ? "" : ", ") + std::string("CAST(NULL AS ") + types[i] + ") AS col" + std::to_string(i);
+	}
+	Parser stand_in_parser(context);
+	stand_in_parser.ParseQuery("SELECT " + stand_in + " WHERE false");
+	Parser bound_parser(context);
+	bound_parser.ParseQuery(combined);
+	auto &bound = bound_parser.statements[0]->Cast<SelectStatement>();
+	auto empty = make_uniq<CommonTableExpressionInfo>();
+	empty->query_node = std::move(stand_in_parser.statements[0]->Cast<SelectStatement>().node);
+	empty->aliases = names;
+	bound.node->cte_map.map.insert(Identifier(kSplitPartials), std::move(empty));
+	vector<LogicalType> bound_types;
+	vector<Identifier> bound_names;
+	Bind(context, bound, "combine", "the run combine", bound_types, bound_names);
+	Compare(bound_types, bound_names, schema, planned, "combine", "the run combine");
+	return text;
+}
+
 } // namespace
 
 std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
@@ -625,6 +758,24 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 	auto snapshot = spec.GetOptional("snapshot", Kind::INTEGER);
 	if (snapshot && snapshot->integer < 0) {
 		Refuse("snapshot", "negative");
+	}
+	std::string run;
+	if (auto given = spec.GetOptional("run", Kind::STRING)) {
+		run = given->string;
+		auto hex = run.size() == 32;
+		for (auto c : run) {
+			hex = hex && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+		}
+		if (!hex) {
+			Refuse("run", "not 32 lowercase hex digits");
+		}
+	}
+	int64_t cap = 0;
+	if (auto given = spec.GetOptional("cap", Kind::INTEGER)) {
+		cap = given->integer;
+		if (cap < 1 || cap > kMaxSplitCap) {
+			Refuse("cap", "from 1 to " + std::to_string(kMaxSplitCap));
+		}
 	}
 
 	AstWalk probe;
@@ -697,6 +848,10 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 	if (!mode.empty()) {
 		combine = MakeSplitCombine(context, mode, statement, schema, cut_columns);
 	}
+	if (!run.empty() && !combine) {
+		Refuse("run", "needs a combine");
+	}
+	auto capped = cap > 0 && combine && combine->Capped();
 
 	// Fragment f; `pin` sets the snapshot's AT clauses. A fresh parse each time: the same text walks to the
 	// same references.
@@ -712,13 +867,46 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 			Wrap(*walk.refs[cut.ref].slot, cut, cut.ranges[static_cast<idx_t>(f)]);
 		}
 		if (combine) {
-			combine->Fragment(walk.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>());
+			auto &top = walk.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>();
+			combine->Fragment(top);
+			if (capped) {
+				Cap(top, cap);
+			}
 		}
 		return walk;
 	};
+	// Fragment 0 as a worker runs it, at the run's snapshot (its AT pins set): its result columns type the
+	// partial tables and name qod_partials' columns (plan E). Bound without the pins, a column whose type
+	// changed since the snapshot would declare its new type, and the coordinator would read the relayed
+	// bytes as a type they are not. Each type is written by its name, so a name that does not read back as
+	// the type (a collated VARCHAR prints VARCHAR, and the combine would regroup without the collation) is
+	// refused. The comparison is EqualsIncludingCollation, never ==: in DuckDB 2.0.1 LogicalType's == holds
+	// a VARCHAR equal to a collated one (StringTypeInfo::EqualsInternal ignores the collation), and
+	// EqualsIncludingCollation also walks a STRUCT's, a LIST's or a MAP's children.
+	vector<LogicalType> partial_types;
+	vector<Identifier> partial_names;
+	std::vector<std::string> partial_type_text;
+	if (!run.empty()) {
+		auto pinned = build(0, true);
+		Bind(context, *pinned.statements[0], "fragments", "fragment 0 at the run's snapshot", partial_types,
+		     partial_names);
+		for (idx_t i = 0; i < partial_types.size(); i++) {
+			auto text = partial_types[i].ToString();
+			auto same = false;
+			try {
+				same = TransformStringToLogicalType(text, context).EqualsIncludingCollation(partial_types[i]);
+			} catch (std::exception &) {
+			}
+			if (!same) {
+				Refuse("schema", "column " + std::to_string(i + 1) + "'s type does not survive its name (a collation)");
+			}
+			partial_type_text.push_back(text);
+		}
+	}
 	std::vector<JsonValue> written;
 	for (int64_t f = 0; f < fragments; f++) {
-		written.push_back(JsonString(build(f, true).statements[0]->ToString()));
+		auto text = build(f, true).statements[0]->ToString();
+		written.push_back(JsonString(run.empty() ? text : Typed(text, partial_type_text)));
 	}
 	auto combined = combine ? combine->Combine() : std::string();
 
@@ -753,7 +941,7 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		if (mode != "reaggregate" && !schema.empty()) {
 			Compare(types, names, schema, planned, "fragments", what);
 		}
-		if (combine && f == 0) {
+		if (combine && f == 0 && run.empty()) {
 			Parser parser(context);
 			parser.ParseQuery(combined);
 			auto &select = parser.statements[0]->Cast<SelectStatement>();
@@ -765,9 +953,38 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		}
 	}
 
-	return CanonicalJson(JsonObject({{"v", JsonInt(kSplitWriteVersion)},
-	                                 {"fragments", JsonArray(std::move(written))},
-	                                 {"combine", JsonString(combined)}}));
+	std::map<std::string, JsonValue> answer = {{"v", JsonInt(kSplitWriteVersion)},
+	                                           {"fragments", JsonArray(std::move(written))},
+	                                           {"combine", JsonString(combined)}};
+	if (!run.empty()) {
+		std::string columns;
+		std::string prototype;
+		for (idx_t i = 0; i < partial_type_text.size(); i++) {
+			columns += (i == 0 ? "" : ", ") + std::string("col") + std::to_string(i) + " " + partial_type_text[i];
+		}
+		prototype = "STRUCT(" + columns + ")";
+		std::vector<JsonValue> create;
+		std::vector<JsonValue> load;
+		std::vector<JsonValue> drop;
+		std::string counts;
+		for (int64_t f = 0; f < fragments; f++) {
+			auto table = PartialTable(run, f);
+			create.push_back(JsonString("CREATE TABLE " + table + " (" + columns + ")"));
+			load.push_back(JsonString("INSERT INTO " + table + " SELECT * FROM scan_data_from_quack_client('" +
+			                          PartialStream(run, f) + "', NULL::" + prototype + ", ordered := false)"));
+			drop.push_back(JsonString("DROP TABLE IF EXISTS " + table));
+			counts += (f == 0 ? "" : " UNION ALL ") + std::string("SELECT count(*) AS n FROM ") + table;
+		}
+		answer["create"] = JsonArray(std::move(create));
+		answer["load"] = JsonArray(std::move(load));
+		answer["drop"] = JsonArray(std::move(drop));
+		answer["combine"] = JsonString(
+		    RunCombine(context, combined, run, fragments, partial_names, partial_type_text, schema, planned));
+		if (capped) {
+			answer["over"] = JsonString("SELECT max(n) > " + std::to_string(cap) + " AS qod_over FROM (" + counts + ")");
+		}
+	}
+	return CanonicalJson(JsonObject(std::move(answer)));
 }
 
 } // namespace qod
