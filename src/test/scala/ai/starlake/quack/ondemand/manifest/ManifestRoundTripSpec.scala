@@ -8,6 +8,7 @@ import ai.starlake.quack.model.{
   FederatedSourceType,
   Pool,
   RoleDistribution,
+  SplitSettings,
   Tenant,
   TenantDb,
   TenantDbKind
@@ -101,7 +102,8 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
         podTemplateYaml = "apiVersion: v1\nkind: Pod\nspec:\n  nodeName: n1\n",
         // writeonly + dual = 2 write-capable nodes, so the floor must be >= 2.
         minNodes = Some(2),
-        maxNodes = Some(4)
+        maxNodes = Some(4),
+        split = SplitSettings(enabled = true, copartition = false, shuffle = true)
       )
     )
 
@@ -206,6 +208,8 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
     // into the Pool(...) build, not just the exporter's read side.
     restoredPool.minNodes shouldBe Some(2)
     restoredPool.maxNodes shouldBe Some(4)
+    // The distributed-query settings survive the round trip too.
+    restoredPool.split shouldBe SplitSettings(enabled = true, copartition = false, shuffle = true)
 
     // Step 7: second export from the imported store
     val manifest2 = exportOk(ManifestExporter.build(dst, ExportedAt, AdminVersion, Hostname))
@@ -729,6 +733,10 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
         |""".stripMargin
     val parsed = parser.parse(yaml).flatMap(_.as[ConfigManifest]).fold(throw _, identity)
     parsed.tenants.head.pools.head.suspended shouldBe false
+    // An older manifest has no split settings: the pool imports with split off.
+    parsed.tenants.head.pools.head.split shouldBe false
+    parsed.tenants.head.pools.head.splitCopartition shouldBe true
+    parsed.tenants.head.pools.head.splitShuffle shouldBe true
 
     val dst = new InMemoryControlPlaneStore()
     ManifestImporter.apply(parsed, dst, requireEncryption = false) shouldBe Right(())
