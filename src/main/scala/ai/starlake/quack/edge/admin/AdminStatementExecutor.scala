@@ -9,6 +9,8 @@ import ai.starlake.quack.ondemand.state.{
   RbacUser,
   RoleColumnPolicy,
   RoleRowPolicy,
+  RowPolicyCommand,
+  RowPolicyName,
   UserKind
 }
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
@@ -484,7 +486,9 @@ final class AdminStatementExecutor(
               PolicyScope.matchingRows(existing, ref.catalog, ref.schema, ref.table) match
                 case p :: others if orReplace =>
                   inOrder(
-                    supervisor.replaceRowPolicy(p.id, ref.catalog, ref.schema, ref.table, pred) ::
+                    supervisor
+                      .alterRowPolicy(p.id, None, None, Some(pred), None)
+                      .map(_.map(_ => ())) ::
                       others.map(o => supervisor.deleteRowPolicy(o.id))
                   ).map(_.map { _ =>
                     auditOk(
@@ -504,15 +508,25 @@ final class AdminStatementExecutor(
                     )
                   )
                 case Nil =>
-                  mut(supervisor.createRowPolicy(r.id, ref.catalog, ref.schema, ref.table, pred)) {
-                    p =>
-                      auditOk(
-                        ctx,
-                        AuditActions.RoleRowPolicySet,
-                        target = Some(p.id),
-                        Map("role" -> role, "table" -> ref.toString)
-                      )
-                      AdminResults.ok(s"row policy on $ref created")
+                  mut(
+                    supervisor.createRowPolicy(
+                      r.id,
+                      ref.catalog,
+                      ref.schema,
+                      ref.table,
+                      RowPolicyName.generated(role, RowPolicyCommand.All, _ => false),
+                      RowPolicyCommand.All,
+                      Some(pred),
+                      None
+                    )
+                  ) { p =>
+                    auditOk(
+                      ctx,
+                      AuditActions.RoleRowPolicySet,
+                      target = Some(p.id),
+                      Map("role" -> role, "table" -> ref.toString)
+                    )
+                    AdminResults.ok(s"row policy on $ref created")
                   }
             }
         }

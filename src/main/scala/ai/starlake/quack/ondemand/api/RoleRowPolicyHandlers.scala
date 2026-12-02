@@ -2,7 +2,7 @@ package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
 import ai.starlake.quack.ondemand.auth.SessionScope
-import ai.starlake.quack.ondemand.state.RoleRowPolicy
+import ai.starlake.quack.ondemand.state.{RoleRowPolicy, RowPolicyCommand}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
 import sttp.model.StatusCode
@@ -36,39 +36,66 @@ final class RoleRowPolicyHandlers(
         )
         IO.pure(Left(err))
       case None =>
-        sup
-          .createRowPolicy(
-            req.roleId,
-            req.catalogName,
-            req.schemaName,
-            req.tableName,
-            req.predicateSql
-          )
-          .map {
-            case Right(p) =>
-              audit.rest(
-                apiKey,
-                "control-plane",
-                AuditActions.RoleRowPolicySet,
-                "ok",
-                tenant = roleTenant,
-                target = Some(s"${req.roleId}/${req.tableName}"),
-                detail = Map("table" -> req.tableName)
-              )
-              Right(toDto(p))
-            case Left(err) =>
+        RowPolicyCommand.parse(req.command) match
+          case None =>
+            IO.pure(
               Left(
-                SupervisorErrorHttp
-                  .special(err)
-                  .getOrElse((StatusCode.BadRequest, ErrorResponse("invalid_policy", err.message)))
+                (
+                  StatusCode.BadRequest,
+                  ErrorResponse(
+                    "invalid_policy",
+                    s"unknown command ${req.command}; use ALL, SELECT, INSERT, UPDATE or DELETE"
+                  )
+                )
               )
-          }
+            )
+          case Some(command) =>
+            sup
+              .createRowPolicy(
+                req.roleId,
+                req.catalogName,
+                req.schemaName,
+                req.tableName,
+                req.name,
+                command,
+                Some(req.predicateSql),
+                req.withCheckSql
+              )
+              .map {
+                case Right(p) =>
+                  audit.rest(
+                    apiKey,
+                    "control-plane",
+                    AuditActions.RoleRowPolicySet,
+                    "ok",
+                    tenant = roleTenant,
+                    target = Some(s"${req.roleId}/${req.tableName}"),
+                    detail =
+                      Map("table" -> req.tableName, "name" -> req.name, "command" -> command.sql)
+                  )
+                  Right(toDto(p))
+                case Left(err) =>
+                  Left(
+                    SupervisorErrorHttp
+                      .special(err)
+                      .getOrElse(
+                        (StatusCode.BadRequest, ErrorResponse("invalid_policy", err.message))
+                      )
+                  )
+              }
 
   def update(req: UpdateRowPolicyRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[Unit] =
     val policyTenant = sup.tenantForRowPolicy(req.id)
-    TenantScopeCheck.rejectForResource(apiKey, policyTenant)(scopeOf) match
+    // A new role is gated like the policy: a caller moves a policy only to a role it may manage.
+    val refusal = TenantScopeCheck
+      .rejectForResource(apiKey, policyTenant)(scopeOf)
+      .orElse(
+        req.roleId
+          .flatMap(r => TenantScopeCheck.rejectForResource(apiKey, sup.tenantForRole(r))(scopeOf))
+      )
+    refusal match
       case Some(err) =>
         audit.rest(
           apiKey,
@@ -79,8 +106,8 @@ final class RoleRowPolicyHandlers(
         )
         IO.pure(Left(err))
       case None =>
-        sup.updateRowPolicy(req.id, req.predicateSql).map {
-          case Right(()) =>
+        sup.alterRowPolicy(req.id, req.name, req.roleId, req.predicateSql, req.withCheckSql).map {
+          case Right(_) =>
             audit.rest(
               apiKey,
               "control-plane",
@@ -151,5 +178,7 @@ final class RoleRowPolicyHandlers(
       p.catalogName,
       p.schemaName,
       p.tableName,
-      p.predicateSql
+      p.predicateSql,
+      p.command.sql,
+      p.name
     )

@@ -18,6 +18,7 @@ import ai.starlake.quack.ondemand.api.{
 }
 import ai.starlake.quack.ondemand.api.Dtos.given
 import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.state.{RowPolicyCommand, RowPolicyName}
 import cats.effect.IO
 import io.circe.{Json, JsonObject}
 import io.circe.syntax._
@@ -262,6 +263,9 @@ final class McpAccessTools(
             .create(
               CreateRowPolicyRequest(
                 roleId = roleId,
+                // Interim until the tool takes a name: one generated name per role and table,
+                // as before named policies.
+                name = RowPolicyName.generated(roleId, RowPolicyCommand.All, _ => false),
                 catalogName = str(args, "catalog").getOrElse("*"),
                 schemaName = str(args, "schema").getOrElse("*"),
                 tableName = str(args, "table").getOrElse("*"),
@@ -289,7 +293,7 @@ final class McpAccessTools(
         case Left(err)              => IO.pure(Left(err))
         case Right((id, predicate)) =>
           rowPolicies
-            .update(UpdateRowPolicyRequest(id, predicate), keyOf(principal))(scopeOf)
+            .update(UpdateRowPolicyRequest(id, Some(predicate)), keyOf(principal))(scopeOf)
             .map(res => bridge(res).map(_ => Json.obj("updated" -> Json.fromString(id))))
   )
 
