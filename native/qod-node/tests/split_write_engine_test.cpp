@@ -312,7 +312,8 @@ void ExpectRefused(duckdb::Connection &system, const std::string &spec, const st
 	}
 }
 
-//! `sql` split on `cut` in `mode` for run `run`, capped at `cap` (0 sends no cap; a negative one is sent; an empty `run` sends none).
+//! `sql` split on `cut` in `mode` for run `run`, capped at `cap` (0 sends no cap; a negative one is sent;
+//! an empty `run` sends none).
 std::string RunSpec(duckdb::Connection &con, const std::string &sql, JsonValue cut, const std::string &mode,
                     const std::string &run, int64_t cap) {
 	auto fragments = static_cast<int64_t>(cut.Get("ranges", JsonValue::Kind::ARRAY).array.size());
@@ -392,6 +393,48 @@ void ExpectRun(duckdb::Connection &system, duckdb::Connection &con, const Writte
 	Expect(left.error.empty() && left.rows.size() == 1 && left.rows[0][0] == "0", what + ": nothing left");
 }
 
+//! The run combine's table guard (M2.1), which no combine split_combine.hpp writes ever reaches: a combine
+//! reading anything but the run's own __qod_split.main tables is refused, whatever its count of references.
+void ExpectRunCombineGuard(duckdb::Connection &system) {
+	const std::string run = "0123456789abcdef0123456789abcdef";
+	const std::string other = "fedcba9876543210fedcba9876543210";
+	const duckdb::vector<duckdb::Identifier> names = {duckdb::Identifier("k")};
+	const std::vector<std::string> types = {"INTEGER"};
+	const std::vector<qod::SplitColumn> schema = {{"k", "INTEGER"}};
+	const std::vector<duckdb::LogicalType> planned = {duckdb::LogicalType::INTEGER};
+	auto combine = [&](const std::string &combined) {
+		std::string refused;
+		system.BeginTransaction();
+		try {
+			qod::RunCombine(*system.context, combined, run, 2, names, types, schema, planned);
+		} catch (std::invalid_argument &e) {
+			refused = e.what();
+		}
+		system.Rollback();
+		return refused;
+	};
+	Expect(combine("SELECT k FROM qod_partials").empty(), "the run combine over its own partials is written");
+	auto partials = [&](const std::string &a, const std::string &b) {
+		return "WITH qod_partials AS (SELECT * FROM " + a + " UNION ALL SELECT * FROM " + b + ") SELECT k FROM qod_partials";
+	};
+	const std::string mine0 = "__qod_split.main.p_" + run + "_0";
+	const std::string mine1 = "__qod_split.main.p_" + run + "_1";
+	for (auto &hostile : std::vector<std::string> {
+	         // one reference more than the run's tables
+	         "SELECT k FROM qod_partials UNION ALL SELECT k FROM memory.main.t",
+	         // the count of the run's tables, from another run, another schema or another catalog: a combine that
+	         // names its own qod_partials keeps it (the writer's CTE does not replace it)
+	         partials("__qod_split.main.p_" + other + "_0", "__qod_split.main.p_" + other + "_1"),
+	         partials("__qod_split.other.p_" + run + "_0", mine1),
+	         partials(mine0, "memory.main.p_" + run + "_1"),
+	         partials(mine0, "memory.main.t"),
+	     }) {
+		auto refused = combine(hostile);
+		Expect(refused.find("the run combine reads more than the run's partials") != std::string::npos,
+		       "the run combine's table guard refuses: " + hostile + " (" + refused + ")");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -414,6 +457,7 @@ int main() {
 	TagAsQuackSession(system);
 	duckdb::Connection alice(db);
 	TagAsQuackSession(alice);
+	ExpectRunCombineGuard(system);
 
 	std::vector<R> thirds = {{nullptr, "2020-01-20", true}, {"2020-01-20", "2020-02-15", false}, {"2020-02-15", nullptr, false}};
 
@@ -759,12 +803,12 @@ int main() {
 	auto top = "SELECT k, d, v FROM big ORDER BY v DESC, k LIMIT 7 OFFSET 2";
 	ran = Write(system, RunSpec(internal, top, by_d, "concatenate", run, 1000));
 	ExpectRun(system, internal, ran, run, top, true, "false", "a concatenate of rows with ORDER BY and LIMIT");
-	// A cap below the combine's own constant LIMIT replaces it: each fragment holds cap + 1 rows, and the
-	// combine still applies the OFFSET and LIMIT over what is left.
+	// A cap below the fragments' own constant LIMIT (the statement's limit plus its offset, 9) replaces it:
+	// each fragment holds cap + 1 rows, so the cap check reads true and the run would go to one node.
 	ran = Write(system, RunSpec(internal, top, by_d, "concatenate", run, 5));
 	if (ran.error.empty()) {
 		for (auto &fragment : ran.fragments) {
-			Expect(fragment.find("LIMIT 6") != std::string::npos && fragment.find("LIMIT 7") == std::string::npos,
+			Expect(fragment.find("LIMIT 6") != std::string::npos && fragment.find("LIMIT 9") == std::string::npos,
 			       "a cap under the LIMIT replaces it: " + fragment);
 		}
 		for (size_t f = 0; f < ran.fragments.size(); f++) {

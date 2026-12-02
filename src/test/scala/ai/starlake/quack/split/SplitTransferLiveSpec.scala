@@ -39,9 +39,10 @@ import scala.jdk.OptionConverters.*
   * the pool's USE, answers within the default `QOD_SPLIT_PLAN_TIMEOUT_MS`, and types the partials
   * as the run's snapshot does after a column's type changed. Then [[SplitRunner]] on the two nodes:
   * a run that completes, a run killed while its fragments run (the nodes stop working), a frozen
-  * worker (its heartbeat goes unanswered, the run fails), and a node killed mid-fragment (frozen
-  * with SIGSTOP once the run starts, then SIGKILLed), each leaving nothing in `__qod_split`. The
-  * killed node is the worker: that case runs last. Cancelled without a qod-node build.
+  * worker (its heartbeat goes unanswered, the run fails), and a worker killed before its fragment
+  * opens (frozen with SIGSTOP before the run starts, then SIGKILLed 2 s in, so its open is never
+  * answered), each leaving nothing in `__qod_split`. The killed node is the worker: that case runs
+  * last. Cancelled without a qod-node build.
   */
 class SplitTransferLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
@@ -650,7 +651,7 @@ class SplitTransferLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     eventually(internalTables(c) shouldBe "0")
   }
 
-  it should "end with task_failed when a fragment's node is killed mid-fragment" in {
+  it should "end with task_failed when a fragment's node is killed before its open" in {
     val (w, c) = both
     val pid    = pidOf(w)
     // Planned before the freeze: the planning call itself runs on the worker.

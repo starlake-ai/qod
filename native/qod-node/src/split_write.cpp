@@ -672,6 +672,8 @@ unique_ptr<SQLStatement> WithPartials(ClientContext &context, const std::string 
 	return std::move(parser.statements[0]);
 }
 
+} // namespace
+
 //! `combined` with qod_partials the union of the run's tables, their columns renamed to `names`, refused
 //! unless every table it reads is one of them, it holds nothing the planning call refuses but that union, it
 //! reads nothing of the session, the parse screen admits every name it calls for a user, and, over a typed
@@ -738,8 +740,6 @@ std::string RunCombine(ClientContext &context, const std::string &combined, cons
 	Compare(bound_types, bound_names, schema, planned, "combine", "the run combine");
 	return text;
 }
-
-} // namespace
 
 std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 	JsonValue spec;

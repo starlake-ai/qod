@@ -19,8 +19,10 @@
 // `* EXCLUDE (...)`) is refused too.
 
 #include "duckdb.hpp"
+#include "split_combine.hpp"
 
 #include <string>
+#include <vector>
 
 namespace qod {
 
@@ -46,17 +48,29 @@ constexpr int64_t kMaxSplitCap = 1000000000000;
 //! the spec names none (split_combine.hpp says what each mode writes). A range holds lo <= x < hi (an
 //! absent bound is open) and, with "nulls", the rows where x is NULL.
 //!
-//! "cap" needs a "run" (refused without one). With "cap", each fragment of a combine that takes it (SplitCombine::Capped) answers at most cap + 1
-//! rows. With "run" (plan E: the manager loads each fragment's rows into a table of kSplitCatalog on the
-//! coordinator), each fragment casts its columns to col0, col1, ... of the types fragment 0 binds to at the
-//! snapshot (a type whose name does not read back as itself, collation included, is refused under "schema"), and
-//! the answer adds, for fragment f and t = __qod_split.main.p_<run>_<f>: "create"[f], the table of those
-//! columns; "load"[f], the INSERT that reads them from the manager's SEND_DATA stream p_<run>_<f>;
-//! "drop"[f]; with a cap, "over", one BOOLEAN that is true when a table holds more than cap rows; and
-//! "combine" reads qod_partials as the union of the run's tables, renamed to fragment 0's column names,
-//! and nothing else, calls nothing that reads the session or that the parse screen refuses a user, and
-//! answers the planning call's columns over typed empty partials (refused otherwise). Every statement is
-//! the writer's: the manager composes none. Throws std::invalid_argument naming the member at fault.
+//! "cap" needs a "run" (refused without one). With "cap", each fragment of a combine that takes it
+//! (SplitCombine::Capped) answers at most cap + 1 rows. With "run" (plan E: the manager loads each
+//! fragment's rows into a table of kSplitCatalog on the coordinator), each fragment casts its columns to
+//! col0, col1, ... of the types fragment 0 binds to at the snapshot (a type whose name does not read back
+//! as itself, collation included, is refused under "schema"), and the answer adds, for fragment f and t =
+//! __qod_split.main.p_<run>_<f>: "create"[f], the table of those columns; "load"[f], the INSERT that reads
+//! them from the manager's SEND_DATA stream p_<run>_<f>; "drop"[f]; with a cap, "over", one BOOLEAN that is
+//! true when a table holds more than cap rows; and "combine" reads qod_partials as the union of the run's
+//! tables, renamed to fragment 0's column names, and nothing else, calls nothing that reads the session or
+//! that the parse screen refuses a user, and answers the planning call's columns over typed empty partials
+//! (refused otherwise). Every statement is the writer's: the manager composes none. Throws
+//! std::invalid_argument naming the member at fault.
 std::string WriteSplit(duckdb::ClientContext &context, const std::string &spec_json);
+
+//! The run combine WriteSplit answers for a run (plan E): `combined`, the combine split_combine.hpp wrote,
+//! over qod_partials as the union of the run's `fragments` tables, renamed to `names`, refused (throws
+//! std::invalid_argument naming "combine") unless every table it reads is one of them, it reads nothing of
+//! the session, the parse screen admits it for a user, and it answers `schema` (`planned`, its types) over
+//! typed empty partials (`types`). Declared here for its engine test: the table guard holds against a
+//! combine that split_combine.hpp never writes.
+std::string RunCombine(duckdb::ClientContext &context, const std::string &combined, const std::string &run,
+                       int64_t fragments, const duckdb::vector<duckdb::Identifier> &names,
+                       const std::vector<std::string> &types, const std::vector<SplitColumn> &schema,
+                       const std::vector<duckdb::LogicalType> &planned);
 
 } // namespace qod

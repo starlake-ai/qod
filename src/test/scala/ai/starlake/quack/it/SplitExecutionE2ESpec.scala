@@ -811,19 +811,21 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       )
       Thread.sleep(500)
       signal(frozen, "CONT") shouldBe 0
-      scala.concurrent.Await.result(answer, 120.seconds) shouldBe reference
-      alice("one", sql).map(_.split(",")(0)) shouldBe List("0", "1", "2")
-      // Every handle signs the statement's start set (decision 20), so the move ends no run: the
-      // frozen worker holds the run 1.5 s, well inside its lease, and it completes; the answer is
-      // the start set's, and a statement past its first byte is never rerun.
+      val got = scala.concurrent.Await.result(answer, 120.seconds)
+      // The premise first (M17.3), so a wrong guess of the pick reads as one, not as a wrong
+      // answer. The frozen node is a worker, never the router's pick (notPicked): the hold falls on
+      // a fragment of the run, after the statement started, not on its schema probe.
       val row = awaitNewRow("split", sql, before)
-      // The frozen node is a worker, never the router's pick (notPicked): the hold falls on a
-      // fragment of the run, after the statement started, not on its schema probe.
       coordinatorOf(row) should not be frozenNode
       runMode(row) shouldBe "split_scan"
       reason(row) shouldBe None
       // The frozen node took a task of the run: the run held is this one.
       taskNodes(row) should contain(frozenNode)
+      // Every handle signs the statement's start set (decision 20), so the move ends no run: the
+      // frozen worker holds the run 1.5 s, well inside its lease, and it completes; the answer is
+      // the start set's, and a statement past its first byte is never rerun.
+      got shouldBe reference
+      alice("one", sql).map(_.split(",")(0)) shouldBe List("0", "1", "2")
     finally
       signal(frozen, "CONT")
       if policy.nonEmpty then stack.post("/api/role/row-policy/delete", obj("id" -> s(policy)))
