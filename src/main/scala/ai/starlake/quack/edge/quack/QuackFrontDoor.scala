@@ -57,7 +57,11 @@ final class QuackFrontDoor(
       link: QuackNodeLink,
       response: Array[Byte],
       stamped: Boolean,
-      txReused: Boolean
+      txReused: Boolean,
+      // The system principal's statement (plan E: a split run's combine, whose text is the
+      // writer's, or an admin result, whose text is the manager's): its errors reach every caller
+      // without DuckDB's excerpt (decision 29).
+      systemAnswered: Boolean
   )
 
   private val Supported = Set(
@@ -356,7 +360,8 @@ final class QuackFrontDoor(
             cq,
             prep.sql,
             routed,
-            ai.starlake.quack.edge.policy.StatementExcerpt.withheldFor(Some(eff))
+            ai.starlake.quack.edge.policy.StatementExcerpt.withheldFor(Some(eff)) ||
+              routed.value.systemAnswered
           )
       }
       // A link the node answered on but no statement took (a cancel between the router's Ok and
@@ -656,7 +661,7 @@ final class QuackFrontDoor(
                   // stores its statement (`QuackSession.handoff`).
                   IO(if !reused then s.handoff.set(Some(link))) *> elapsed().map(ms =>
                     NodeOutcome.Ok(
-                      PrepareOutcome(link, resp, stamped, reused),
+                      PrepareOutcome(link, resp, stamped, reused, principal.system),
                       ms,
                       closer(s, link, cq, reused || opensTx)
                     )
