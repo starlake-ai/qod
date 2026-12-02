@@ -231,6 +231,16 @@ CASES = [
         {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "minNodes": 0, "maxNodes": 4},
     ),
     (
+        ["pool", "set-split", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--split", "--no-shuffle"],
+        "POST", "/api/pool/setSplit", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": True, "splitShuffle": False},
+    ),
+    (
+        ["pool", "set-split", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--no-split"],
+        "POST", "/api/pool/setSplit", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": False},
+    ),
+    (
         ["pool", "permission", "list", "--tenant", "acme"],
         "GET", "/api/pool/permission/list", {"tenant": "acme"}, None,
     ),

@@ -51,6 +51,9 @@ def list_(ctx: typer.Context):
         "cohorts": "--cohort",
         "minNodes": "--min-nodes",
         "maxNodes": "--max-nodes",
+        "split": "--split/--no-split",
+        "splitCopartition": "--split-copartition/--no-split-copartition",
+        "splitShuffle": "--split-shuffle/--no-split-shuffle",
     },
 )
 def create(
@@ -79,6 +82,15 @@ def create(
     ),
     min_nodes: Optional[int] = typer.Option(None, "--min-nodes", help="Autoscale floor (set with --max-nodes)"),
     max_nodes: Optional[int] = typer.Option(None, "--max-nodes", help="Autoscale ceiling (set with --min-nodes)"),
+    split: Optional[bool] = typer.Option(
+        None, "--split/--no-split", help="Let qualifying queries run on several nodes (default off)."
+    ),
+    split_copartition: Optional[bool] = typer.Option(
+        None, "--split-copartition/--no-split-copartition", help="Allow co-partitioned joins (default on)."
+    ),
+    split_shuffle: Optional[bool] = typer.Option(
+        None, "--split-shuffle/--no-split-shuffle", help="Allow one shuffle between nodes (default on)."
+    ),
 ):
     body = {
         **_key(tenant, db, pool),
@@ -115,6 +127,12 @@ def create(
         body["minNodes"] = min_nodes
     if max_nodes is not None:
         body["maxNodes"] = max_nodes
+    if split is not None:
+        body["split"] = split
+    if split_copartition is not None:
+        body["splitCopartition"] = split_copartition
+    if split_shuffle is not None:
+        body["splitShuffle"] = split_shuffle
     warn_init_sql(call(ctx, "POST", "/api/pool/create", body=body))
 
 
@@ -235,6 +253,46 @@ def set_autoscale(
     if max_nodes is not None:
         body["maxNodes"] = max_nodes
     call(ctx, "POST", "/api/pool/setAutoscale", body=body)
+
+
+@app.command("set-split")
+@covers(
+    "POST",
+    "/api/pool/setSplit",
+    {
+        "tenant": "--tenant",
+        "tenantDb": "--db",
+        "pool": "--pool",
+        "split": "--split/--no-split",
+        "splitCopartition": "--copartition/--no-copartition",
+        "splitShuffle": "--shuffle/--no-shuffle",
+    },
+)
+def set_split(
+    ctx: typer.Context,
+    tenant: str = TENANT,
+    db: str = DB,
+    pool: str = POOL,
+    split: Optional[bool] = typer.Option(
+        None, "--split/--no-split",
+        help="Let the pool's qualifying queries run on several nodes, or run every statement on one node.",
+    ),
+    copartition: Optional[bool] = typer.Option(
+        None, "--copartition/--no-copartition", help="Allow co-partitioned joins."
+    ),
+    shuffle: Optional[bool] = typer.Option(
+        None, "--shuffle/--no-shuffle", help="Allow one shuffle between nodes."
+    ),
+):
+    """Turn a pool's distributed queries on or off; a setting left out keeps its value."""
+    body = _key(tenant, db, pool)
+    if split is not None:
+        body["split"] = split
+    if copartition is not None:
+        body["splitCopartition"] = copartition
+    if shuffle is not None:
+        body["splitShuffle"] = shuffle
+    call(ctx, "POST", "/api/pool/setSplit", body=body)
 
 
 @app.command("set-pod-template")
