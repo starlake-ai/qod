@@ -243,7 +243,9 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   "the writer" should "take the planner's spec, with DuckLake's bounds of every candidate type" in {
     val sql      = "SELECT count(*) AS c FROM typed"
     val analysis = SplitAnalysis
-      .parse(withConnection(conn => as(conn, Alice, sql, NodeTask.Plan)).toOption.get.head.head)
+      .parse(
+        withConnection(conn => as(conn, Alice, sql, NodeTask.Plan)).fold(e => fail(e), _.head.head)
+      )
       .fold(e => fail(e), identity)
     analysis.refused shouldBe false
     analysis.tables.map(_.table) shouldBe List("typed")
@@ -269,8 +271,10 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
           withConnection(conn => as(conn, NodePrincipal.System, spec.call))
             .fold(e => fail(e), _.head.head)
         )
-        val fragments = written.hcursor.get[List[String]]("fragments").toOption.get
-        val counts    = withConnection(conn =>
+        val fragments = written.hcursor
+          .get[List[String]]("fragments")
+          .fold(e => fail(s"no fragments in $written: ${e.getMessage}"), identity)
+        val counts = withConnection(conn =>
           fragments.map(f => as(conn, Alice, f).fold(e => fail(e), _.head.head))
         )
         counts shouldBe List("301", "400", "300")

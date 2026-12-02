@@ -61,6 +61,25 @@ class ColumnChoiceSpec extends AnyFlatSpec with Matchers:
     out.map(c => (c.column.name, c.reason, c.fragments)) shouldBe Some(("g", "group_key", 4))
   }
 
+  it should "take a group key only when it scores at most twice the best" in {
+    // g starts at 0 in two files and at 10 in two: one bound, 10, two fragments. Each range opens
+    // two of the four files: score 0.5, twice Disjoint's 0.25 at four fragments.
+    val twice = List((0, 0), (0, 0), (10, 10), (10, 10)).zipWithIndex.map { case ((lo, hi), i) =>
+      FileSpan(i, 100, Some(b(lo)), Some(b(hi)), mayHoldNulls = false)
+    }
+    ColumnChoice
+      .choose(List(candidate("x", Disjoint), candidate("g", twice, groupKey = true)), 4, 1.5)
+      .map(c => (c.column.name, c.reason, c.fragments)) shouldBe Some(("g", "group_key", 2))
+    // The same bound, but the range from 10 opens all four files: score 0.75, more than twice the
+    // best, so the plain column cutting into four wins.
+    val more = List((0, 10), (0, 10), (10, 10), (10, 10)).zipWithIndex.map { case ((lo, hi), i) =>
+      FileSpan(i, 100, Some(b(lo)), Some(b(hi)), mayHoldNulls = false)
+    }
+    ColumnChoice
+      .choose(List(candidate("x", Disjoint), candidate("g", more, groupKey = true)), 4, 1.5)
+      .map(c => (c.column.name, c.reason, c.fragments)) shouldBe Some(("x", "best", 4))
+  }
+
   it should "take a partition column, then a sort key, then the best score" in {
     ColumnChoice
       .choose(

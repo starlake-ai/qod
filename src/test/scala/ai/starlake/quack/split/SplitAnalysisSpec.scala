@@ -61,10 +61,19 @@ class SplitAnalysisSpec extends AnyFlatSpec with Matchers with EitherValues:
       .parse("""{"refusal":"table_in_view","schema":[],"tables":[],"v":1}""")
       .fold(e => fail(e), identity)
     a.refused shouldBe true
-    a.refusal shouldBe "table_in_view"
-    a.tables shouldBe Nil
-    a.aggregate shouldBe "none"
-    a.windows shouldBe "none"
+    a shouldBe SplitAnalysis(
+      "table_in_view",
+      Nil,
+      Nil,
+      Nil,
+      "none",
+      Nil,
+      countDistinct = false,
+      "none",
+      Nil,
+      orderBy = false,
+      limit = false
+    )
   }
 
   it should "refuse another version" in {
@@ -78,8 +87,27 @@ class SplitAnalysisSpec extends AnyFlatSpec with Matchers with EitherValues:
     SplitAnalysis.parse("{").left.value should startWith("not JSON")
   }
 
-  it should "refuse an accepted analysis missing a member of its shape" in {
-    val without = Answer.replace("\"limit\":false,", "")
-    without should not include "\"limit\""
-    SplitAnalysis.parse(without).left.value should include("limit")
+  // Every member of an accepted analysis's shape besides `v`, `refusal` and `schema`.
+  private val ShapeMembers = List(
+    "tables",
+    "joins",
+    "aggregate",
+    "groups",
+    "countDistinct",
+    "windows",
+    "windowPartitions",
+    "orderBy",
+    "limit"
+  )
+
+  it should "refuse an accepted analysis missing any member of its shape" in {
+    val json = io.circe.parser.parse(Answer).fold(e => fail(e.getMessage), identity)
+    SplitAnalysis.decode(json).isRight shouldBe true
+    ShapeMembers.foreach { name =>
+      withClue(name) {
+        val without = json.mapObject(_.remove(name))
+        without.hcursor.downField(name).succeeded shouldBe false
+        SplitAnalysis.decode(without).left.value should include(s".$name:")
+      }
+    }
   }

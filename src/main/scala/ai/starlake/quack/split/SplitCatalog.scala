@@ -68,8 +68,10 @@ trait SplitCatalogReads:
   * so its answer belongs to that list. The catalog's statistics table has no index on the table or
   * the column, so each such read scans it whole: the planner reads a table's filter columns in one,
   * and the big table's candidates in one more, on the files its filters leave. An entry lives
-  * [[SplitCatalog.CacheMinutes]] from its read: the one in-place change DuckLake makes, its v1.1
-  * migration clearing the bounds of retyped columns, reaches the planner within that time.
+  * [[SplitCatalog.CacheMinutes]] from its read, a backstop for a later in-place rewrite of
+  * statistics: nothing is cached from a catalog before its v1.1 migration (the one in-place change
+  * DuckLake has made, clearing the bounds of retyped columns), since the statistics read selects
+  * `min_is_exact`, which that migration adds, so a catalog awaiting it fails every statistics read.
   *
   * The cache is one for the whole process, shared by every SplitCatalog and bounded by an estimate
   * of its heap bytes, [[SplitCatalog.MaxCacheBytes]] for the whole manager, however many catalogs

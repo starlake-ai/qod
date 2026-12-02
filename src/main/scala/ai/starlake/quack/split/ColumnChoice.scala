@@ -31,9 +31,10 @@ object ColumnChoice:
   /** The split column, by the spec's rungs, among the candidates that cut well into at most `n`
     * fragments: a group key scoring at most twice the best, a partition column, a sort key, else
     * the best score. When none does, the same into at most n - 1, down to 2: the range holding the
-    * NULLs opens every file that may hold one, so a column whose every file may cuts well only into
-    * few fragments (scoring (2N - 1) / N^2 on an even cut, at most 1.5 / N only at N = 2). The
-    * chosen cut's `fragments` is what the writer gets. None when no candidate cuts well at any N.
+    * NULLs opens every file that may hold one, so a column each of whose files may hold a NULL cuts
+    * well only into few fragments: it scores (2N - 1) / N^2 on an even cut, which the default
+    * maxOverlap of 1.5 admits only at N = 2. The chosen cut's `fragments` is what the writer gets.
+    * None when no candidate cuts well at any N.
     */
   def choose(candidates: List[Candidate], n: Int, maxOverlap: Double): Option[CutChoice] =
     (n to 2 by -1).iterator

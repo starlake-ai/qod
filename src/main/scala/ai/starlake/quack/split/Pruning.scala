@@ -46,7 +46,7 @@ object Pruning:
     }
 
   /** Bytes a value of an inlined row counts for when the table has no file rows to measure a row
-    * by: the width of a BIGINT, a DATE or a TIMESTAMP, the columns a split cuts on.
+    * by: a fixed 8 bytes per value, the width of a BIGINT or a TIMESTAMP.
     */
   val InlinedValueBytes: Long = 8L
 

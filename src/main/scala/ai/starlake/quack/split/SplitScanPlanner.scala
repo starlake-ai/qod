@@ -239,7 +239,10 @@ object SplitScanPlanner:
     * nesting; a join the cut reference is not under holds small tables only, which every fragment
     * reads whole. The types are those qod-node writes (split_plan.cpp, `JoinTypeText` and the cross
     * product): "inner", "cross", "left", "right", "full", "semi", "anti", "mark", "single",
-    * "right_semi", "right_anti", and "other" for any other join; a type not named here refuses.
+    * "right_semi", "right_anti", and "other" for any other join. Anything but inner and cross
+    * refuses when the cut reference sits on a side it can lose rows from (the right of left, semi,
+    * anti, mark and single, the left of right, right_semi and right_anti, either side of full);
+    * "other" and a type not named here refuse on either side.
     */
   private def joinRefusal(joins: List[JoinFacts], ref: Int): Option[String] =
     val unsafe = joins.exists { join =>
