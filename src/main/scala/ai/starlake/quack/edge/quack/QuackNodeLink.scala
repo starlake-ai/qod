@@ -14,6 +14,7 @@ import cats.effect.{IO, Outcome}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.net.URI
+import scala.concurrent.duration.FiniteDuration
 
 /** Why a node round trip failed, in the two classes the router already distinguishes: a transport
   * problem (5xx, refused, timeout) is retried once on another node, an `ERROR_RESPONSE` from the
@@ -66,7 +67,11 @@ final class QuackNodeLink(
     hold: NodeHold,
     /** The node process the link was opened on ([[RunningNode.sameProcessAs]]). */
     val node: RunningNode,
-    stillServes: () => Boolean
+    stillServes: () => Boolean,
+    /** Every request through `QuackTransport.send` (plan E): cancelled with its caller, a batch as
+      * its head and a slice. Only `QuackSplitNodes` opens such links.
+      */
+    cancelable: Boolean = false
 ) extends LazyLogging:
 
   private val minter = new java.util.concurrent.atomic.AtomicReference(authorize)
@@ -82,14 +87,31 @@ final class QuackNodeLink(
     * out are [[forward]] (which refuses a PREPARE), [[prepare]] and [[runDiscard]].
     */
   private def relay(bytes: Array[Byte]): IO[Either[LinkFailure, Array[Byte]]] =
-    // Never a byte to a process that replaced the link's under the same node id (`stillServes`):
-    // the connection id is the old process's, and the new one may have handed it to another
-    // client.
-    if !stillServes() then IO.pure(Left(LinkFailure.Permanent(QuackNodeLink.ProcessReplaced)))
-    else relayNow(bytes)
+    relayParts(bytes, Array.emptyByteArray, 0)
 
-  private def relayNow(bytes: Array[Byte]): IO[Either[LinkFailure, Array[Byte]]] =
-    transport.post(url, bytes).attempt.map {
+  // Never a byte to a process that replaced the link's under the same node id (`stillServes`):
+  // the connection id is the old process's, and the new one may have handed it to another
+  // client.
+  private def relayParts(
+      head: Array[Byte],
+      blob: Array[Byte],
+      from: Int
+  ): IO[Either[LinkFailure, Array[Byte]]] =
+    if !stillServes() then IO.pure(Left(LinkFailure.Permanent(QuackNodeLink.ProcessReplaced)))
+    else sent(head, blob, from)
+
+  /** One request, `head` then `blob` from `from`: through `send` on a cancelable link, posted
+    * joined on any other (only plan E's batches carry a blob).
+    */
+  private def sent(
+      head: Array[Byte],
+      blob: Array[Byte],
+      from: Int
+  ): IO[Either[LinkFailure, Array[Byte]]] =
+    val request =
+      if cancelable then transport.send(url, head, blob, from)
+      else transport.post(url, if from >= blob.length then head else head ++ blob.drop(from))
+    request.attempt.map {
       case Right(resp)                       => Right(resp)
       case Left(e: QuackWireError.Transient) => Left(LinkFailure.Transient(e.msg))
       case Left(e: QuackWireError.Permanent) => Left(LinkFailure.Permanent(e.msg))
@@ -204,6 +226,131 @@ final class QuackNodeLink(
             )
       }
 
+  // ---- plan E: a distributed query's transfer (QuackSplitNodes) -------------------------------
+
+  /** Start `sql` on this connection after a fresh session handle and leave its result on the node
+    * for [[fetchRaw]] and [[finish]]: a fragment, whose every batch then travels in a FETCH whose
+    * chunk blob the manager relays untouched, or a load, whose PREPARE must land before its first
+    * SEND_DATA (the scan registers its stream while it binds). No inline rows, so no batch rides in
+    * the PREPARE_RESPONSE. The node's ERROR_RESPONSE is `Right(Left(text))`, worded as DuckDB does;
+    * the result's uuid otherwise. A failed handle is [[LinkFailure.HandleFailed]] and `sql` was not
+    * sent.
+    */
+  def start(
+      sql: String,
+      clientQueryId: Long
+  ): IO[Either[LinkFailure, Either[String, QuackWire.Hugeint]]] =
+    authorized(clientQueryId).flatMap {
+      case Left(f)   => IO.pure(Left(f))
+      case Right(()) =>
+        val uuid = QuackNodeLink.randomUuid()
+        relay(
+          QuackWire.encodePrepareRequest(
+            nodeConnectionId,
+            clientQueryId,
+            QuackWire.PrepareRequest(sql, Some(uuid), Some(0L))
+          )
+        ).map {
+          case Left(f)     => Left(f)
+          case Right(resp) =>
+            QuackWire.messageType(resp) match
+              case QuackWire.Type.ErrorResponse   => Right(Left(errorText(resp)))
+              case QuackWire.Type.PrepareResponse =>
+                Right(Right(QuackNodeLink.nativeResultUuid(resp).getOrElse(uuid)))
+              case other =>
+                Left(LinkFailure.Permanent(s"unexpected response type $other after PREPARE"))
+        }
+    }
+
+  /** Batch `batch` (1-based) of the result `uuid`, as the node sent it: a FETCH_RESPONSE, carrying
+    * chunks or terminal ([[QuackWire.isTerminalFetch]]), or the node's ERROR_RESPONSE.
+    */
+  def fetchRaw(
+      uuid: QuackWire.Hugeint,
+      batch: Long,
+      clientQueryId: Long
+  ): IO[Either[LinkFailure, Array[Byte]]] =
+    relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, uuid, batch))
+
+  /** One batch of the load stream `streamId`: the chunk blob of `fetch` (`payload` read it), under
+    * `batchIndex`, dense from 1. The node's ERROR_RESPONSE is `Permanent(message)`.
+    */
+  def sendData(
+      clientQueryId: Long,
+      streamId: String,
+      batchIndex: Long,
+      fetch: Array[Byte],
+      payload: QuackWire.FetchPayload
+  ): IO[Either[LinkFailure, Unit]] =
+    acknowledgedParts(
+      QuackWire.encodeSendDataHead(
+        nodeConnectionId,
+        clientQueryId,
+        streamId,
+        payload.chunkCount,
+        None,
+        Some(batchIndex)
+      ),
+      fetch,
+      payload.blobStart
+    )
+
+  /** The end of the load stream `streamId`: `totalBatches` batches were sent. */
+  def endData(
+      clientQueryId: Long,
+      streamId: String,
+      totalBatches: Long
+  ): IO[Either[LinkFailure, Unit]] =
+    acknowledged(
+      QuackWire.encodeSendData(
+        nodeConnectionId,
+        clientQueryId,
+        streamId,
+        0L,
+        Some(totalBatches),
+        None,
+        Array.emptyByteArray,
+        0
+      )
+    )
+
+  /** The rest of the result `uuid` drained (a load's one-row answer); the node's error is
+    * `Permanent(message)`.
+    */
+  def finish(uuid: QuackWire.Hugeint, clientQueryId: Long): IO[Either[LinkFailure, Unit]] =
+    drain(uuid, clientQueryId, 1L)
+
+  /** Renew the connection's lease while a statement runs: the node checks the lease when the next
+    * message arrives, so a FETCH that waits past it would fail without one (decision 19).
+    */
+  def heartbeat(): IO[Either[LinkFailure, Unit]] =
+    acknowledged(QuackWire.encodeHeartbeat(nodeConnectionId))
+
+  /** Cancel every query of this connection (CANCEL_REQUEST, the wildcard uuid): the node aborts a
+    * statement in flight at once, where a DISCONNECT waits for the FETCH that holds the connection
+    * (decision 10). Best effort and bounded by `within` (on a cancelable link, which a timeout can
+    * cancel); it never fails its caller. Sent even when the process was replaced, like [[close]]'s
+    * DISCONNECT, as it carries no statement.
+    */
+  def cancel(within: FiniteDuration): IO[Unit] =
+    sent(QuackWire.encodeCancel(nodeConnectionId), Array.emptyByteArray, 0).void
+      .timeoutTo(within, IO.unit)
+      .handleError(_ => ())
+
+  private def acknowledged(bytes: Array[Byte]): IO[Either[LinkFailure, Unit]] =
+    acknowledgedParts(bytes, Array.emptyByteArray, 0)
+
+  private def acknowledgedParts(
+      head: Array[Byte],
+      blob: Array[Byte],
+      from: Int
+  ): IO[Either[LinkFailure, Unit]] =
+    relayParts(head, blob, from).map(_.flatMap { resp =>
+      if QuackWire.messageType(resp) == QuackWire.Type.ErrorResponse then
+        Left(LinkFailure.Permanent(errorMessage(resp)))
+      else Right(())
+    })
+
   /** The session handle prelude, drained. Any failure of the prelude itself is `HandleFailed`, and
     * the statement is not sent: a node error on it (the node refused the handle, and its text is
     * kept as is but for DuckDB's excerpt of the statement, which would carry the handle) and a
@@ -293,9 +440,7 @@ final class QuackNodeLink(
     */
   def close(): IO[Unit] =
     (IO(hold.release()) *>
-      transport
-        .post(url, QuackWire.encodeDisconnect(nodeConnectionId))
-        .void
+      sent(QuackWire.encodeDisconnect(nodeConnectionId), Array.emptyByteArray, 0).void
         .handleError { e =>
           logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${e.getMessage}")
         }).guarantee(IO(hold.release()))
@@ -344,12 +489,22 @@ object QuackNodeLink:
       clientQueryId: Long,
       authorize: () => String,
       hold: NodeHold,
-      stillServes: () => Boolean
+      stillServes: () => Boolean,
+      cancelable: Boolean = false
   ): IO[Either[LinkFailure, (QuackNodeLink, QuackWire.ConnectionResponse)]] =
     val url  = QuackProtocol.endpointToHttp(s"quack:${node.host}:${node.port}")
     val body = QuackWire.encodeConnectionRequest(hello.copy(authString = node.token), clientQueryId)
     val probe =
-      new QuackNodeLink(transport, url, "", NoStatements, NodeHold.none, node, AlwaysServes)
+      new QuackNodeLink(
+        transport,
+        url,
+        "",
+        NoStatements,
+        NodeHold.none,
+        node,
+        AlwaysServes,
+        cancelable
+      )
     val opened = probe.relay(body).map {
       case Left(f)     => Left(f)
       case Right(resp) =>
@@ -358,7 +513,19 @@ object QuackNodeLink:
             QuackWire.decodeConnectionResponse(resp) match
               case Right((connId, r)) if connId.nonEmpty =>
                 Right(
-                  (new QuackNodeLink(transport, url, connId, authorize, hold, node, stillServes), r)
+                  (
+                    new QuackNodeLink(
+                      transport,
+                      url,
+                      connId,
+                      authorize,
+                      hold,
+                      node,
+                      stillServes,
+                      cancelable
+                    ),
+                    r
+                  )
                 )
               case Right(_) => Left(LinkFailure.Permanent("node answered without a connection id"))
               case Left(e)  =>

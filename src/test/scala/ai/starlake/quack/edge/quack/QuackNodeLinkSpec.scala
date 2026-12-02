@@ -12,6 +12,7 @@ import java.net.URI
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration.*
 
 class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
 
@@ -506,3 +507,125 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
       "NODE1",
       InvalidIndex
     )
+
+  // ---- plan E: start, relay and load
+
+  private def opened(t: FakeTransport): QuackNodeLink =
+    QuackNodeLink
+      .open(t, node, hello, 5L, authorize, NodeHold.none, QuackNodeLink.AlwaysServes)
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+
+  "start" should "send the statement after its handle, with no inline rows, and answer its uuid" in:
+    val t    = new FakeTransport(connResp("NODE1"), prepareResp(false), prepareResp(true))
+    val link = opened(t)
+    link.start("SELECT 1", 6L).unsafeRunSync() shouldBe
+      Right(Right(QuackWire.Hugeint(0L, 77L)))
+    preparedSql(t) shouldBe List(handleSql, "SELECT 1")
+    val sent = decodePrepareRequest(frame(t.posted.last._2).toOption.get).toOption.get
+    sent.inlineRows shouldBe Some(0L)
+
+  it should "answer the node's error as its text, the link sound" in:
+    val t    = new FakeTransport(connResp("NODE1"), prepareResp(false), errorResp("no such table"))
+    val link = opened(t)
+    link
+      .start("SELECT * FROM nope", 6L)
+      .unsafeRunSync()
+      .map(_.left.map(_.contains("no such table"))) shouldBe
+      Right(Left(true))
+
+  it should "send nothing when the handle is refused" in:
+    val t    = new FakeTransport(connResp("NODE1"), errorResp("QoD: bad handle"))
+    val link = opened(t)
+    link
+      .start("SELECT 1", 6L)
+      .unsafeRunSync()
+      .left
+      .toOption
+      .get shouldBe a[LinkFailure.HandleFailed]
+    preparedSql(t) shouldBe List(handleSql)
+
+  "sendData" should "carry a fetched batch on to the stream, and endData close it" in:
+    val fetch = fetchResp(true)
+    val ok    = QuackWire.encodeSuccess()
+    val t     = new FakeTransport(connResp("NODE1"), ok, ok)
+    val link  = opened(t)
+    val p     = QuackWire.fetchPayload(fetch).toOption.get
+    link.sendData(6L, "p_r_0", 1L, fetch, p).unsafeRunSync() shouldBe Right(())
+    link.endData(6L, "p_r_0", 1L).unsafeRunSync() shouldBe Right(())
+    val batch = frame(t.posted(1)._2).toOption.get
+    batch.header shouldBe Header(Type.DataRequest, "NODE1", 6L)
+    t.posted(1)._2.takeRight(fetch.length - p.blobStart).toSeq shouldBe
+      fetch.drop(p.blobStart).toSeq
+    frame(t.posted(2)._2).toOption.get.header.msgType shouldBe Type.DataRequest
+
+  it should "answer the node's error as Permanent" in:
+    val t    = new FakeTransport(connResp("NODE1"), errorResp("No active data stream 'p_r_0'"))
+    val link = opened(t)
+    link.endData(6L, "p_r_0", 0L).unsafeRunSync() shouldBe
+      Left(LinkFailure.Permanent("No active data stream 'p_r_0'"))
+
+  "heartbeat" should "renew the lease on the link's connection" in:
+    val t    = new FakeTransport(connResp("NODE1"), QuackWire.encodeSuccess())
+    val link = opened(t)
+    link.heartbeat().unsafeRunSync() shouldBe Right(())
+    frame(t.posted.last._2).toOption.get.header shouldBe
+      Header(Type.HeartbeatRequest, "NODE1", InvalidIndex)
+
+  "fetchRaw" should "hand back the node's bytes as they are" in:
+    val fetch = fetchResp(true)
+    val t     = new FakeTransport(connResp("NODE1"), fetch)
+    val link  = opened(t)
+    link.fetchRaw(QuackWire.Hugeint(0L, 77L), 1L, 6L).unsafeRunSync().map(_.toSeq) shouldBe
+      Right(fetch.toSeq)
+
+  "cancel" should "send a CANCEL_REQUEST for every query of the connection" in:
+    val t    = new FakeTransport(connResp("NODE1"), QuackWire.encodeSuccess())
+    val link = opened(t)
+    link.cancel(1.second).unsafeRunSync()
+    frame(t.posted.last._2).toOption.get.header shouldBe
+      Header(Type.CancelRequest, "NODE1", InvalidIndex)
+
+  it should "never fail its caller" in:
+    val t    = new FakeTransport(connResp("NODE1"), new java.io.IOException("gone"))
+    val link = opened(t)
+    link.cancel(1.second).attempt.unsafeRunSync() shouldBe Right(())
+
+  /** A transport that records the parts each `send` receives. */
+  private final class PartsTransport(script: Array[Byte]*) extends QuackTransport:
+    private val queue                                       = script.iterator
+    val parts: ArrayBuffer[(Array[Byte], Array[Byte], Int)] = ArrayBuffer.empty
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]]  =
+      IO.raiseError(new IllegalStateException("posted"))
+    override def send(uri: URI, head: Array[Byte], blob: Array[Byte], from: Int): IO[Array[Byte]] =
+      IO { parts += ((head, blob, from)); queue.next() }
+
+  "a cancelable link" should "send every request through send, a batch as its head and the FETCH answer it came in" in:
+    val fetch = fetchResp(true)
+    val t     = new PartsTransport(connResp("NODE1"), QuackWire.encodeSuccess())
+    val link  = QuackNodeLink
+      .open(
+        t,
+        node,
+        hello,
+        5L,
+        authorize,
+        NodeHold.none,
+        QuackNodeLink.AlwaysServes,
+        cancelable = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+      ._1
+    val p = QuackWire.fetchPayload(fetch).toOption.get
+    link.sendData(6L, "p_r_0", 1L, fetch, p).unsafeRunSync() shouldBe Right(())
+    t.parts should have size 2
+    val (head, blob, from) = t.parts(1)
+    blob should be theSameInstanceAs fetch
+    from shouldBe p.blobStart
+    head.toSeq shouldBe QuackWire
+      .encodeSendDataHead("NODE1", 6L, "p_r_0", p.chunkCount, None, Some(1L))
+      .toSeq
