@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.manifest
 
-import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RoleRowPolicy}
+import ai.starlake.quack.edge.rls.RowPolicyDefinition
+import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RoleRowPolicy, RowPolicyCommand}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -85,3 +86,44 @@ class ManifestRowPolicyScopeSpec extends AnyFlatSpec with Matchers:
       result.left.toOption.get.exists(_.contains("must not be blank")) shouldBe true
       rowPolicies(store) shouldBe before
     }
+
+  "Named row policies" should "import names and commands, and export them" in {
+    val store = new InMemoryControlPlaneStore()
+    ManifestImporter.apply(
+      manifest(List(good.copy(name = Some("docs_owner"), command = "select"))),
+      store,
+      requireEncryption = false
+    ) shouldBe Right(())
+    rowPolicies(store).map(p => (p.name, p.command)) shouldBe
+      List(("docs_owner", RowPolicyCommand.Select))
+    val exported = ManifestExporter.build(store, Instant.EPOCH, "0.0.0", "test").toOption.get
+    exported.roles
+      .filter(_.name == "analyst")
+      .flatMap(_.rowPolicies.map(p => (p.name, p.command))) shouldBe
+      List((Some("docs_owner"), "SELECT"))
+  }
+
+  it should "name an entry without a name <role>_<command>, numbered on a clash" in {
+    val store = new InMemoryControlPlaneStore()
+    ManifestImporter.apply(
+      manifest(List(good, good.copy(predicateSql = "false"))),
+      store,
+      requireEncryption = false
+    ) shouldBe Right(())
+    rowPolicies(store).map(_.name).sorted shouldBe List("analyst_all", "analyst_all_2")
+  }
+
+  it should "refuse an unknown command, a write command, WITH CHECK and a duplicate name" in {
+    def errors(ps: List[ManifestRoleRowPolicy]) =
+      ManifestImporter
+        .apply(manifest(ps), new InMemoryControlPlaneStore(), requireEncryption = false)
+        .left
+        .toOption
+        .get
+    errors(List(good.copy(command = "UPSERT")))
+      .exists(_.contains("unknown command UPSERT")) shouldBe true
+    errors(List(good.copy(command = "INSERT", withCheckSql = Some("true"))))
+      .exists(_.contains(RowPolicyDefinition.GovernedWritesRefusal)) shouldBe true
+    errors(List(good.copy(name = Some("x")), good.copy(table = "DOCS", name = Some("X"))))
+      .exists(_.contains("two row policies named")) shouldBe true
+  }
