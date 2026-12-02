@@ -231,7 +231,11 @@ class AdminSqlParserSpec extends AnyFlatSpec with Matchers:
   it should "reject quoted \"IF\" \"EXISTS\" keyword lookalikes in DROP ROW POLICY" in:
     AdminSqlParser.parse("DROP ROW POLICY \"IF\" ON t") shouldBe
       Right(AdminCommand.DropRowPolicy("IF", TableRef("*", "*", "t"), false))
-    AdminSqlParser.parse("DROP ROW POLICY \"IF\" \"EXISTS\" ON t").isLeft shouldBe true
+    AdminSqlParser.parse("DROP ROW POLICY \"IF\" \"EXISTS\" ON t") shouldBe Left(
+      "expected ON, found 'EXISTS'"
+    )
+    AdminSqlParser.parse("DROP ROW POLICY for ON t") shouldBe
+      Right(AdminCommand.DropRowPolicy("for", TableRef("*", "*", "t"), false))
 
   it should "reject unbalanced or empty predicates" in:
     AdminSqlParser.parse("CREATE ROW POLICY p ON t TO r USING (a = (1)").isLeft shouldBe true
