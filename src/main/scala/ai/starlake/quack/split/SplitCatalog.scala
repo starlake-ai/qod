@@ -14,8 +14,9 @@ final case class CatalogColumn(id: Long, name: String, ducklakeType: String)
 /** A data file of a table visible at a snapshot. Compaction replaces files with one backdated to
   * the earliest of their begin snapshots, so at a snapshot older than the compaction a merged file
   * may also hold rows committed later: its counts are upper bounds. `pathHash` is Postgres's 64-bit
-  * `hashtextextended` of the file's path as the catalog stores it: DuckLake names every data file
-  * with a fresh UUID, so it tells apart files that share an id in two catalogs.
+  * `hashtextextended` of the file's path as the catalog stores it: DuckLake names each data file it
+  * writes with a fresh UUID, so for those it tells apart files that share an id in two catalogs (a
+  * file registered with `ducklake_add_data_files`, superuser only, keeps the caller's own path).
   */
 final case class DataFileInfo(id: Long, sizeBytes: Long, recordCount: Long, pathHash: Long)
 
@@ -86,9 +87,12 @@ trait SplitCatalogReads:
   * dropped one), starts its ids over; one restored from an older dump allocates again the ids given
   * since. So a key carries `catalogKey`, which the caller builds from the catalog's server and
   * database name, and the file's id and its path's hash ([[DataFileInfo.pathHash]]): DuckLake names
-  * every data file with a fresh UUID, so two files sharing an id under one key, from a branch or
-  * from a recreated or restored catalog, differ in their paths. The entries of a catalog no longer
-  * read leave by expiry or by the bound.
+  * each data file it writes with a fresh UUID, so two such files sharing an id under one key, from
+  * a branch or from a recreated or restored catalog, differ in their paths. A file added with
+  * `ducklake_add_data_files` keeps its own path, so a catalog recreated under the same key that
+  * re-adds the same external path at the same file id within the cache's expiry, after the file was
+  * rewritten in place, can read the old entry; the cost is sizing and cut bounds only, never which
+  * rows are read. The entries of a catalog no longer read leave by expiry or by the bound.
   *
   * An instance holds nothing but `ds` and `catalogKey`: drop it with the reader whose data source
   * it reads through. `CatalogReaders` closes a reader's Hikari pool on idle eviction and on a
