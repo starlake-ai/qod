@@ -4,12 +4,12 @@
 
 ### Upgrading
 
-- **Restart every node after upgrading: this release speaks node protocol 11** (session handle
-  version 9). A node an earlier release started refuses this manager's handles, the health probe's
+- **Restart every node after upgrading: this release speaks node protocol 12** (session handle
+  version 10). A node an earlier release started refuses this manager's handles, the health probe's
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
-  image, and fleet servers need this release's `qod fleet join`. Only a protocol 11 node refuses a
-  tenant's read of a table's `filename` column and keeps file names out of EXPLAIN ANALYZE (see
-  Security), which is why an older one may not serve.
+  image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol
+  refuses a tenant's read of a table's `filename` column, keeps file names out of EXPLAIN ANALYZE
+  (see Security) and reads the task a handle now carries, which is why an older one may not serve.
 
 ### Added
 
