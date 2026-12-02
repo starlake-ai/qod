@@ -56,7 +56,14 @@ class PruningSpec extends AnyFlatSpec with Matchers:
 
   "Pruning.bytesRead" should "add the kept files and the inlined rows at the files' bytes per row" in {
     // 300 rows in files of 3000 bytes: 10 bytes a row; 10 inlined rows add 100 bytes.
-    Pruning.bytesRead(Files, Files.take(1), Some(TableStats(310, 3000))) shouldBe 1100L
-    Pruning.bytesRead(Files, Files, None) shouldBe 3000L
-    Pruning.bytesRead(Nil, Nil, Some(TableStats(5, 0))) shouldBe 0L
+    Pruning.bytesRead(Files, Files.take(1), Some(TableStats(310, 3000)), columnCount = 3) shouldBe
+      1100L
+    Pruning.bytesRead(Files, Files, None, columnCount = 3) shouldBe 3000L
+    Pruning.bytesRead(Files, Nil, Some(TableStats(310, 3000)), columnCount = 3) shouldBe 100L
+  }
+
+  it should "measure the rows of a table with no data file at 8 bytes a value" in {
+    // 5 inlined rows of 3 columns.
+    Pruning.bytesRead(Nil, Nil, Some(TableStats(5, 0)), columnCount = 3) shouldBe 120L
+    Pruning.bytesRead(Nil, Nil, None, columnCount = 3) shouldBe 0L
   }
