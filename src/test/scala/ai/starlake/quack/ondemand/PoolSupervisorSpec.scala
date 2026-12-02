@@ -634,15 +634,22 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   // ---- splitSettings / setPoolSplit: the pool's distributed-query settings ----
 
   "PoolSupervisor.splitSettings" should "default to split off and persist a create's settings" in:
-    val sup = freshSupervisor()
+    val (sup, _, st) = freshSupervisorWithStore()
     sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
     sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
     val other = PoolKey(key.tenant, key.tenantDb, "other")
+    val chosen = SplitSettings(enabled = true, copartition = true, shuffle = false)
     sup
-      .createPool(other, RoleDistribution(0, 1, 0), split = SplitSettings(enabled = true, shuffle = false))
+      .createPool(other, RoleDistribution(0, 1, 0), split = chosen)
       .unsafeRunSync()
-    sup.splitSettings(other) shouldBe Some(SplitSettings(enabled = true, copartition = true, shuffle = false))
+    sup.splitSettings(other) shouldBe Some(chosen)
     sup.splitSettings(PoolKey("no", "such", "pool")) shouldBe None
+    val stored = storedPools(st).map(p => p.name -> p.split).toMap
+    stored(key.pool) shouldBe SplitSettings.Default
+    stored(other.pool) shouldBe chosen
+
+  private def storedPools(st: InMemoryControlPlaneStore): List[ai.starlake.quack.model.Pool] =
+    st.listTenants().flatMap(t => st.listTenantDbs(t.id)).flatMap(db => st.listPools(db.id))
 
   "PoolSupervisor.setPoolSplit" should "apply an update to the stored settings" in:
     val sup = freshSupervisor()
@@ -650,11 +657,28 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.setPoolSplit(key, _.copy(enabled = true)).unsafeRunSync().map(_.split) shouldBe
       Right(SplitSettings(enabled = true))
     sup.setPoolSplit(key, _.copy(copartition = false)).unsafeRunSync().isRight shouldBe true
-    sup.splitSettings(key) shouldBe Some(SplitSettings(enabled = true, copartition = false, shuffle = true))
+    sup.splitSettings(key) shouldBe
+      Some(SplitSettings(enabled = true, copartition = false, shuffle = true))
 
-  it should "return Left for an unknown pool" in:
+  it should "apply an update to the stored row, which a peer replica may have changed" in:
+    val (sup, _, st) = freshSupervisorWithStore()
+    sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    val peer = SplitSettings(enabled = true, copartition = true, shuffle = false)
+    // a peer replica wrote the row; this supervisor's cache is stale
+    st.upsertPool(storedPools(st).find(_.name == key.pool).get.copy(split = peer))
+    sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
+    val expected = SplitSettings(enabled = true, copartition = false, shuffle = false)
+    sup
+      .setPoolSplit(key, _.copy(copartition = false))
+      .unsafeRunSync()
+      .map(_.split) shouldBe Right(expected)
+    storedPools(st).find(_.name == key.pool).map(_.split) shouldBe Some(expected)
+    sup.splitSettings(key) shouldBe Some(expected)
+
+  it should "return NotFound for an unknown pool" in:
     val sup = freshSupervisor()
-    sup.setPoolSplit(PoolKey("no", "such", "pool"), identity).unsafeRunSync().isLeft shouldBe true
+    val r   = sup.setPoolSplit(PoolKey("no", "such", "pool"), identity).unsafeRunSync()
+    r should matchPattern { case Left(_: SupervisorError.NotFound) => }
 
   // ---- initSql: free-form per-pool SQL, on its own beside the federation blob ----
   //

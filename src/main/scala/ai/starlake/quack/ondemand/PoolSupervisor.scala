@@ -3861,7 +3861,9 @@ final class PoolSupervisor(
     poolIdByKey.get(key).flatMap(poolRows.get).map(_.split)
 
   /** Applies `update` to the pool's stored settings under the pool's advisory lock and publishes a
-    * topology change, so every replica reads the new settings from the pool's next statement.
+    * topology change, so every replica reads the new settings from the pool's next statement. It
+    * reads the stored row, not this replica's cache, because a peer's write may not have reached
+    * the cache yet and the full-row upsert would otherwise undo it.
     */
   def setPoolSplit(
       key: PoolKey,
@@ -3880,12 +3882,20 @@ final class PoolSupervisor(
                       s"pool entity missing for $key (control-plane out of sync)"
                     )
                   )
-                case Some(p) =>
-                  val updated = p.copy(split = update(p.split))
-                  store.upsertPool(updated)
-                  poolRows.put(updated.id, updated)
-                  publish.topologyChanged()
-                  Right(updated)
+                case Some(cached) =>
+                  store.listPools(cached.tenantDbId).find(_.id == cached.id) match
+                    case None =>
+                      Left(
+                        SupervisorError.Internal(
+                          s"pool entity missing for $key (control-plane out of sync)"
+                        )
+                      )
+                    case Some(p) =>
+                      val updated = p.copy(split = update(p.split))
+                      store.upsertPool(updated)
+                      poolRows.put(updated.id, updated)
+                      publish.topologyChanged()
+                      Right(updated)
         }
       }
     }
