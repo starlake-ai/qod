@@ -385,6 +385,8 @@ class ManifestImporterValidationSpec extends AnyFlatSpec with Matchers:
     val store = emptyStore
     ManifestImporter.validate(manifest, store) shouldBe a[Right[?, ?]]
     ManifestImporter.apply(manifest, store, requireEncryption = false) shouldBe a[Right[?, ?]]
+    val role = store.listRoles("acme").find(_.name == "analyst").get
+    store.listRowPolicies(role.id).map(_.name).sorted shouldBe List("analyst_all", "analyst_all_2")
   }
 
   it should "reject a role holding two column policies whose scopes fold alike" in {

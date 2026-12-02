@@ -52,7 +52,8 @@ object ManifestImporter extends LazyLogging:
   def validate(
       m: ConfigManifest,
       store: ControlPlaneStore,
-      tenantFilesRoot: Option[String] = None
+      tenantFilesRoot: Option[String] = None,
+      rbacOnly: Boolean = false
   ): ValidationResult =
     val errs = scala.collection.mutable.ListBuffer.empty[String]
 
@@ -192,10 +193,20 @@ object ManifestImporter extends LazyLogging:
         n,
         s"${p.catalog}.${p.schema}.${p.table}"
       )
-      explicit.groupBy(_._1).values.filter(_.size > 1).foreach { dups =>
-        errs += s"tenant '$tenant': two row policies named ${dups.head._2} on ${dups.head._3}"
-      }
-      val held = heldOutside(store, tenant, roles.map(_.name).toSet)
+      explicit
+        .groupBy(_._1)
+        .values
+        .filter(_.size > 1)
+        .toList
+        .map(_.head)
+        .sortBy(_._1.mkString("\u0000"))
+        .foreach { dup =>
+          errs += s"tenant '$tenant': two row policies named ${dup._2} on ${dup._3}"
+        }
+      val held = storedTenants
+        .find(t => t.id == tenant || t.displayName == tenant)
+        .map(t => heldOutside(store, t.id, roles.map(_.name).toSet, rbacOnly))
+        .getOrElse(Map.empty)
       explicit.foreach { (key, n, table) =>
         held.get(key).foreach { other =>
           errs += s"tenant '$tenant': row policy $n on $table is held by role '$other', " +
@@ -416,15 +427,17 @@ object ManifestImporter extends LazyLogging:
     */
   private def heldOutside(
       store: ControlPlaneStore,
-      tenant: String,
-      listed: Set[String]
+      tenantId: String,
+      listed: Set[String],
+      rbacOnly: Boolean
   ): Map[List[String], String] =
-    tenantIdFor(store, tenant).toList.flatMap { id =>
-      store
-        .listRoles(id)
-        .filterNot(r => listed.contains(r.name))
-        .flatMap(r => store.listRowPolicies(r.id).map(p => PolicyScope.of(p) -> r.name))
-    }.toMap
+    store
+      .listRoles(tenantId)
+      .filterNot(r => listed.contains(r.name))
+      // The RBAC-only import deletes every custom role it does not list: only built-ins stay.
+      .filter(r => !rbacOnly || r.builtin)
+      .flatMap(r => store.listRowPolicies(r.id).map(p => PolicyScope.of(p) -> r.name))
+      .toMap
 
   /** One error per manifest role holding two or more column policies whose names DuckDB reads as
     * one object (`PolicyScope`: ASCII letters folded only), naming the tenant, the role and the
@@ -432,7 +445,6 @@ object ManifestImporter extends LazyLogging:
     * policy per scope. Row policies are named and may share a table.
     */
   def policyScopeCollisions(m: ConfigManifest): List[String] =
-    import ai.starlake.quack.ondemand.rbac.PolicyScope
     m.roles.flatMap { r =>
       def error(what: String, key: List[String]) =
         s"role '${r.name}' in tenant '${r.tenant}': two or more $what on ${key.mkString(".")}, " +
@@ -573,7 +585,7 @@ object ManifestImporter extends LazyLogging:
       store: ControlPlaneStore
   ): ValidationResult =
     val m = bundle.toManifest(tenantId)
-    validate(m, store, None).flatMap { _ =>
+    validate(m, store, None, rbacOnly = true).flatMap { _ =>
       try
         store.atomically {
           val result = applyValidated(
@@ -582,7 +594,8 @@ object ManifestImporter extends LazyLogging:
             federatedStore = None,
             requireEncryption = false,
             tenantFilesRoot = None,
-            keepGroupPoolGrants = true
+            keepGroupPoolGrants = true,
+            rbacOnly = true
           )
           result.left.foreach(errs => throw ApplyRefused(errs))
           removeAbsentRbac(m, tenantId, store)
@@ -652,7 +665,8 @@ object ManifestImporter extends LazyLogging:
       federatedStore: Option[FederatedSourceStore],
       requireEncryption: Boolean,
       tenantFilesRoot: Option[String],
-      keepGroupPoolGrants: Boolean = false
+      keepGroupPoolGrants: Boolean = false,
+      rbacOnly: Boolean = false
   ): ValidationResult =
     locally {
       val errs = scala.collection.mutable.ListBuffer.empty[String]
@@ -661,8 +675,12 @@ object ManifestImporter extends LazyLogging:
       //    don't re-query the store on every iteration. The maps are
       //    mutated in lock-step with every upsert so the rest of apply()
       //    sees the live state.
-      val snap          = store.snapshot()
-      val takenByTenant =
+      val snap = store.snapshot()
+      // The tenants' ids, read once, after the tenant pass (the first role needing them).
+      lazy val tenantIdByName: Map[String, Option[String]] =
+        m.roles.map(_.tenant).distinct.map(n => n -> tenantIdFor(store, n)).toMap
+      def tenantIdOf(name: String): Option[String] = tenantIdByName.getOrElse(name, None)
+      val takenByTenant                            =
         scala.collection.mutable.Map.empty[String, scala.collection.mutable.Set[List[String]]]
       val tenantDbsByTenant =
         snap.tenantDbs
@@ -1108,12 +1126,12 @@ object ManifestImporter extends LazyLogging:
               }
               // Replace row policies: delete every existing then re-insert.
               store.listRowPolicies(roleId).foreach(p => store.deleteRowPolicy(p.id))
-              val taken = takenByTenant.getOrElseUpdate(
+              // Built once per tenant, and only when an entry needs a generated name.
+              def taken = takenByTenant.getOrElseUpdate(
                 tenantId, {
-                  val tenantRoles =
-                    m.roles.filter(r => tenantIdFor(store, r.tenant).contains(tenantId))
+                  val tenantRoles = m.roles.filter(r => tenantIdOf(r.tenant).contains(tenantId))
                   scala.collection.mutable.Set.from(
-                    heldOutside(store, mr.tenant, tenantRoles.map(_.name).toSet).keys ++
+                    heldOutside(store, tenantId, tenantRoles.map(_.name).toSet, rbacOnly).keys ++
                       tenantRoles.flatMap(
                         _.rowPolicies.flatMap(p =>
                           p.name.map(n => PolicyScope.rowPolicyKey(p.catalog, p.schema, p.table, n))
@@ -1138,7 +1156,8 @@ object ManifestImporter extends LazyLogging:
                       )
                   )
                 )
-                taken += PolicyScope.rowPolicyKey(mrp.catalog, mrp.schema, mrp.table, name)
+                if mrp.name.isEmpty then
+                  taken += PolicyScope.rowPolicyKey(mrp.catalog, mrp.schema, mrp.table, name)
                 store.insertRowPolicy(
                   RoleRowPolicy(
                     id = Names.newSurrogateId("rp"),

@@ -22,7 +22,7 @@ class ManifestRowPolicyPostgresSpec extends AnyFlatSpec with Matchers:
 
   private def withStore(test: PostgresControlPlaneStore => Unit): Unit =
     TestPostgres.ensureReachable()
-    val dbName = s"qodrowpol_${java.util.UUID.randomUUID().toString.take(8)}"
+    val dbName = s"qodrowpol_test_${java.util.UUID.randomUUID().toString.take(8)}"
     TestPostgres.psql("postgres", s"""CREATE DATABASE "$dbName"""")
     try
       val url = TestPostgres.dbUrl(dbName)
