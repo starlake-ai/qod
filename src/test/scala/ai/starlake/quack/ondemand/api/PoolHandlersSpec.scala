@@ -759,6 +759,67 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.Forbidden)
 
+  "setPoolSplit" should "turn distributed queries on and off, keeping what a request leaves out" in:
+    val h = freshHandlers
+    h.createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val on = h
+      .setPoolSplit(
+        SetPoolSplitRequest(
+          "acme",
+          "acme_default",
+          "sales",
+          split = Some(true),
+          splitShuffle = Some(false)
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    on.toOption.map(r => (r.split, r.splitCopartition, r.splitShuffle)) shouldBe
+      Some((true, true, false))
+    val off = h
+      .setPoolSplit(
+        SetPoolSplitRequest("acme", "acme_default", "sales", split = Some(false)),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    off.toOption.map(r => (r.split, r.splitCopartition, r.splitShuffle)) shouldBe
+      Some((false, true, false))
+
+  it should "answer 404 for an unknown pool" in:
+    val h   = freshHandlers
+    val out = h
+      .setPoolSplit(
+        SetPoolSplitRequest("acme", "acme_default", "nope", split = Some(true)),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    out.left.toOption.map(_._1) shouldBe Some(StatusCode.NotFound)
+
+  it should "refuse an admin of another tenant" in:
+    val h = freshHandlers
+    h.createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val out = h
+      .setPoolSplit(
+        SetPoolSplitRequest("acme", "acme_default", "sales", split = Some(true)),
+        None
+      )(_ => SessionScope(superuser = false, manageableTenants = Set("other")))
+      .unsafeRunSync()
+    out.left.toOption.map(_._2.error) shouldBe Some("tenant_forbidden")
+
+  "createPool" should "take the split settings and show them" in:
+    val h   = freshHandlers
+    val out = h
+      .createPool(
+        req(size = 1, dist = RoleDistribution(0, 1, 0))
+          .copy(split = true, splitCopartition = false),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    out.toOption.map(r => (r.split, r.splitCopartition, r.splitShuffle)) shouldBe
+      Some((true, false, true))
+
   // --- Task 8: catalog attach failures on NodeInfo ---------------------------
 
   "the node response" should "carry the attach failures looked up for the node's OWN incarnation" in:

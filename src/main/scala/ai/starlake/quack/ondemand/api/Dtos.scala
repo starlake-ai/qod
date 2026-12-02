@@ -83,7 +83,12 @@ final case class CreatePoolRequest(
       * clears them).
       */
     minNodes: Option[Int] = None,
-    maxNodes: Option[Int] = None
+    maxNodes: Option[Int] = None,
+    // Distributed-query settings: split off by default, co-partitioned joins and the shuffle allowed
+    // once it is on.
+    split: Boolean = false,
+    splitCopartition: Boolean = true,
+    splitShuffle: Boolean = true
 )
 
 /** One declared catalog that is not attached on a node, with the DuckDB error that says why.
@@ -185,7 +190,11 @@ final case class PoolResponse(
     // local data path with local files off as `blocked`, as it reads that from the row.
     // With any other `status`: each node the health probe holds out of routing, as it did not show
     // local files off (QOD_NODE_ALLOW_LOCAL_FILES=false), and the fix. Replica-local too.
-    statusDetail: Option[String] = None
+    statusDetail: Option[String] = None,
+    // The pool's distributed-query settings.
+    split: Boolean = false,
+    splitCopartition: Boolean = true,
+    splitShuffle: Boolean = true
 )
 
 /** POST /api/pool/setInitSql: replace a pool's initSql (CONTRACT Addendum 4 item 27). A tenant
@@ -224,6 +233,19 @@ final case class SetPoolAutoscaleRequest(
     pool: String,
     minNodes: Option[Int] = None,
     maxNodes: Option[Int] = None
+)
+
+/** POST /api/pool/setSplit: turns a pool's distributed queries on or off, and co-partitioned joins
+  * and the shuffle within them; a setting left out keeps its value. Applies from the pool's next
+  * statement, on every replica.
+  */
+final case class SetPoolSplitRequest(
+    tenant: String,
+    tenantDb: String,
+    pool: String,
+    split: Option[Boolean] = None,
+    splitCopartition: Option[Boolean] = None,
+    splitShuffle: Option[Boolean] = None
 )
 
 final case class ScalePoolRequest(
@@ -2038,6 +2060,7 @@ object Dtos:
   given Codec[SetPoolInitSqlRequest]        = deriveCodec
   given Codec[SetPoolTemplateRequest]       = deriveCodec
   given Codec[SetPoolAutoscaleRequest]      = ConfiguredCodec.derived
+  given Codec[SetPoolSplitRequest]          = ConfiguredCodec.derived
   given Codec[PoolListResponse]             = deriveCodec
   given Codec[ProfilePool]                  = deriveCodec
   given Codec[ProfilePoolsResponse]         = deriveCodec
