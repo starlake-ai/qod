@@ -65,6 +65,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   private final class FakeCatalog(
       sizes: Map[(String, String), Long] = Map(("main", "t") -> 4 * (1L << 30)),
       sizeDelayMs: Long = 0L,
+      sizeLatch: Option[CountDownLatch] = None,
       snapshot: Option[Long] = Some(7L),
       cached: Boolean = false
   ) extends SplitCatalogAccess:
@@ -75,6 +76,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     def currentSizes(names: Set[(String, String)]): Map[(String, String), Long] =
       sizeReads.incrementAndGet()
       if sizeDelayMs > 0 then Thread.sleep(sizeDelayMs)
+      sizeLatch.foreach(_.await(10, TimeUnit.SECONDS))
       sizes.filter { case (n, _) => names.contains(n) }
     def tableId(schema: String, table: String, snapshot: Long): Option[Long] = None
     def tableStats(tableId: Long): Option[TableStats]                        = None
@@ -125,7 +127,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       cfg = cfg,
       settingsOf = settingsOf.getOrElse((k: PoolKey) => Option.when(k == Key)(split)),
       catalogOf = _ => Option.when(catalogFound)(catalog),
-      planning = (n, use, sql, principal, within) =>
+      planning = (n, use, sql, principal, within, _) =>
         IO {
           planningCalls.incrementAndGet()
           planningArgs = Some((n, use, sql, principal, within))
@@ -139,7 +141,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         plannerArgs = Some((alias, snapshot, idle, settings))
         plannerEntered.countDown()
         if plannerDelayMs > 0 then Thread.sleep(plannerDelayMs)
-        if plannerThrows then throw new IllegalStateException("planner failed")
+        if plannerThrows then throw new IllegalStateException("secret_planner_text")
         planned
       }
     )
@@ -383,17 +385,20 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "give a size read up after 50 ms whatever QOD_SPLIT_PLAN_TIMEOUT_MS, and answer planner_busy while it still holds the catalog" in {
-    val h = new Harness(
-      cfg = SplitConfig(planTimeoutMs = 5000),
-      catalog = new FakeCatalog(sizeDelayMs = 1000L),
-      gateBound = SplitDecider.GateReadBound
-    )
-    SplitDecider.GateReadBound shouldBe 50.millis
-    val start = System.nanoTime()
-    h.decide() shouldBe Some(oneNode("timeout"))
-    (System.nanoTime() - start).nanos should be < 2.seconds
-    h.decide() shouldBe Some(oneNode("planner_busy"))
-    h.planningCalls.get() shouldBe 0
+    val release = new CountDownLatch(1)
+    try
+      val h = new Harness(
+        cfg = SplitConfig(planTimeoutMs = 5000),
+        catalog = new FakeCatalog(sizeLatch = Some(release)),
+        gateBound = SplitDecider.GateReadBound
+      )
+      SplitDecider.GateReadBound shouldBe 50.millis
+      val start = System.nanoTime()
+      h.decide() shouldBe Some(oneNode("timeout"))
+      (System.nanoTime() - start).nanos should be < 2.seconds
+      h.decide() shouldBe Some(oneNode("planner_busy"))
+      h.planningCalls.get() shouldBe 0
+    finally release.countDown()
   }
 
   it should "pass the gate on cached sizes without the catalog's permit while a planning run holds it" in {
@@ -517,7 +522,20 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     out.list.size shouldBe 1
     val text = out.list.get(0).getFormattedMessage
     text should include("planner failed with java.lang.IllegalStateException")
-    text should not include "planner failed\n"
+    text should not include "secret_planner_text"
+  }
+
+  it should "log a throw of the rule, after the planner, under step planning" in {
+    val (log, out) = recording("test.split.failurelog.planning")
+    val h          = new Harness(
+      planned = null,
+      failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    )
+    h.decide() shouldBe Some(oneNode("plan_failed"))
+    out.list.size shouldBe 1
+    val text = out.list.get(0).getFormattedMessage
+    text should include("split decision: planning failed with")
+    text should not include "planning_call"
   }
 
   it should "answer one node, never fail, when settingsOf throws or counting throws" in {

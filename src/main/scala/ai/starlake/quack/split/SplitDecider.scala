@@ -132,8 +132,10 @@ object SplitDecisions:
   * reader's two connections; a size answered from the cache takes no permit. A read past its bound
   * runs on and keeps the permit until it ends: each JDBC read waits up to the reader pool's 5 s
   * connection timeout, then runs up to [[SplitCatalog.QueryTimeoutSec]], and the catalog's
-  * decisions that need a read meanwhile answer `planner_busy`. Anything that fails answers one node
-  * (`plan_failed`). Each decision is counted ([[SplitInstruments]]).
+  * decisions that need a read meanwhile answer `planner_busy`. A failure answers one node with its
+  * step's reason (the gate's `unknown_size`, the planning call's and planner's `plan_failed`), a
+  * failure counting a decision keeps the decision, and each is logged without its message
+  * ([[SplitDecider.FailureLog]]). Each decision is counted ([[SplitInstruments]]).
   */
 final class SplitDecider(
     cfg: SplitConfig,
@@ -157,8 +159,9 @@ final class SplitDecider(
   def wants(poolKey: PoolKey): Boolean = cfg.enabled && settingsOf(poolKey).exists(_.enabled)
 
   /** None when the pool does not want it. Never fails: `wants`, the decision and its counting all
-    * run inside the IO, and whatever they throw answers one node (`plan_failed`), logged without
-    * its message ([[SplitDecider.FailureLog]]).
+    * run inside the IO, and a failure answers one node with its step's reason (the gate's
+    * `unknown_size`, the planning call's and planner's `plan_failed`), a failure counting a
+    * decision keeps it, and each is logged without its message ([[SplitDecider.FailureLog]]).
     */
   def decide(request: SplitRequest): IO[Option[SplitDecision]] =
     IO.defer {
@@ -259,7 +262,9 @@ final class SplitDecider(
       rate: Rate
   ): IO[SplitDecision] =
     val planned = IO
-      .defer(planning(r.node, r.use, r.sql, r.principal, within))
+      .defer(
+        planning(r.node, r.use, r.sql, r.principal, within, e => failureLog("planning_call", e))
+      )
       .handleError { e =>
         failureLog("planning_call", e)
         PlanningAnswer.Failed
@@ -275,7 +280,7 @@ final class SplitDecider(
             case Right(analysis)                     => measure(r, alias, cat, rate, analysis)
       }
     val onError: Throwable => SplitDecision = e =>
-      failureLog("planning_call", e)
+      failureLog("planning", e)
       oneNode(PlanFailed)
     bounded[SplitDecision](planned, within, onError, oneNode(Timeout))
 
@@ -337,10 +342,10 @@ final class SplitDecider(
       finally permit.release()
 
   /** `io` within `bound`: the answer is the run's (`onError` of a failure); past it `onTimeout`,
-    * and the run is cancelled in the background. A cancel of the caller cancels the run too, so
-    * nothing outlives the decision (Task 6's review). A blocking read or the planner cannot be
-    * interrupted, so it runs to its end (keeping the catalog's permit until then) and its result is
-    * dropped, though a size it read still fills the cache.
+    * and the run is cancelled in the background. A cancel of the caller cancels the run too, so the
+    * decision's own fibers do not outlive it. A blocking read or the planner cannot be interrupted,
+    * so it runs to its end, keeping the catalog's permit until then, and its result is dropped,
+    * though a size it read still fills the cache.
     */
   private def bounded[A](
       io: IO[A],
@@ -419,7 +424,14 @@ object SplitDecider:
     * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.planningCall]]).
     */
   type Planning =
-    (RunningNode, Option[String], String, NodePrincipal, FiniteDuration) => IO[PlanningAnswer]
+    (
+        RunningNode,
+        Option[String],
+        String,
+        NodePrincipal,
+        FiniteDuration,
+        Throwable => Unit
+    ) => IO[PlanningAnswer]
 
   /** [[SplitScanPlanner.plan]]'s signature. */
   type Planner =

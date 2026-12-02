@@ -300,14 +300,16 @@ final class QuackHttpAdapter(
     * node's response is in hand, reading its cell and closing its reader are uncancelable, so a
     * cancel landing then never leaks the node connection (whose heartbeat lease would keep it
     * open). No load, latency or health bookkeeping: the statement itself runs on this node next.
-    * The answer's text is never logged.
+    * The answer's text is never logged, and an exception is handed to `onFailure`, never logged
+    * here.
     */
   def planningCall(
       node: RunningNode,
       use: Option[String],
       sql: String,
       principal: NodePrincipal,
-      within: FiniteDuration
+      within: FiniteDuration,
+      onFailure: Throwable => Unit
   ): IO[PlanningAnswer] =
     val call = IO
       .uncancelable { poll =>
@@ -333,7 +335,11 @@ final class QuackHttpAdapter(
           case QuackResponse.Failed(_, _)                       => IO.pure(PlanningAnswer.Failed)
         }
       }
-      .handleError(_ => PlanningAnswer.Failed)
+      .handleError { e =>
+        try onFailure(e)
+        catch case scala.util.control.NonFatal(_) => ()
+        PlanningAnswer.Failed
+      }
     IO.uncancelable { poll =>
       call.start.flatMap { fiber =>
         poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(PlanningAnswer.TimedOut)))

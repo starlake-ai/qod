@@ -67,10 +67,11 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
   private def call(
       stub: Stub,
       use: Option[String] = Some("USE lake.main"),
-      within: FiniteDuration = 5.seconds
+      within: FiniteDuration = 5.seconds,
+      onFailure: Throwable => Unit = _ => ()
   ): PlanningAnswer =
     new QuackHttpAdapter(stub, new NodeLoadTracker, keys)
-      .planningCall(node, use, "SELECT 1", NodePrincipal.System, within)
+      .planningCall(node, use, "SELECT 1", NodePrincipal.System, within, onFailure)
       .unsafeRunSync()
 
   "planningCall" should "answer the analysis, the USE under a statement handle and the statement under a plan handle" in {
@@ -101,14 +102,42 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
     call(new Stub(rows("SELECT 'x' AS plan WHERE false"))) shouldBe PlanningAnswer.Failed
   }
 
+  it should "hand an exception of the call to onFailure and answer Failed, even when onFailure throws" in {
+    val boom                  = new RuntimeException("boom")
+    var seen: List[Throwable] = Nil
+    call(new Stub(IO.raiseError(boom)), onFailure = e => seen = e :: seen) shouldBe
+      PlanningAnswer.Failed
+    seen shouldBe List(boom)
+    call(
+      new Stub(IO.raiseError(boom)),
+      onFailure = _ => throw new IllegalStateException("callback")
+    ) shouldBe PlanningAnswer.Failed
+  }
+
+  /** A stub whose call is up: `started` completes once it has gone through the setup, and
+    * `cancelled` once the call is cancelled.
+    */
+  private def hanging(started: Deferred[IO, Unit], cancelled: Deferred[IO, Unit]): Stub =
+    new Stub(
+      (started.complete(()) >> IO.never[QuackResponse]).onCancel(cancelled.complete(()).void)
+    )
+
   it should "give up past its bound, cancelling the call" in {
     val start   = System.nanoTime()
     val program = for
+      started   <- Deferred[IO, Unit]
       cancelled <- Deferred[IO, Unit]
-      stub = new Stub(IO.never[QuackResponse].onCancel(cancelled.complete(()).void))
-      answer <- new QuackHttpAdapter(stub, new NodeLoadTracker, keys)
-        .planningCall(node, Some("USE lake.main"), "SELECT 1", NodePrincipal.System, 100.millis)
-      seen <- cancelled.get.timeout(2.seconds).attempt
+      answer    <- new QuackHttpAdapter(hanging(started, cancelled), new NodeLoadTracker, keys)
+        .planningCall(
+          node,
+          Some("USE lake.main"),
+          "SELECT 1",
+          NodePrincipal.System,
+          500.millis,
+          _ => ()
+        )
+      up   <- started.tryGet
+      seen <- if up.isEmpty then IO.pure(Right(())) else cancelled.get.timeout(2.seconds).attempt
     yield (answer, seen)
     val (answer, seen) = program.unsafeRunSync()
     answer shouldBe PlanningAnswer.TimedOut
@@ -118,17 +147,24 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
 
   it should "cancel the call when its caller is cancelled" in {
     val program = for
+      started   <- Deferred[IO, Unit]
       cancelled <- Deferred[IO, Unit]
-      stub = new Stub(IO.never[QuackResponse].onCancel(cancelled.complete(()).void))
-      outcome <- new QuackHttpAdapter(stub, new NodeLoadTracker, keys)
-        .planningCall(node, Some("USE lake.main"), "SELECT 1", NodePrincipal.System, 5.seconds)
-        .timeout(50.millis)
-        .attempt
-      seen <- cancelled.get.timeout(2.seconds).attempt
+      fiber     <- new QuackHttpAdapter(hanging(started, cancelled), new NodeLoadTracker, keys)
+        .planningCall(
+          node,
+          Some("USE lake.main"),
+          "SELECT 1",
+          NodePrincipal.System,
+          5.seconds,
+          _ => ()
+        )
+        .start
+      _       <- started.get.timeout(5.seconds)
+      _       <- fiber.cancel
+      seen    <- cancelled.get.timeout(2.seconds).attempt
+      outcome <- fiber.join
     yield (outcome, seen)
     val (outcome, seen) = program.unsafeRunSync()
-    outcome.left.toOption.exists(
-      _.isInstanceOf[java.util.concurrent.TimeoutException]
-    ) shouldBe true
+    outcome.isCanceled shouldBe true
     seen shouldBe Right(())
   }

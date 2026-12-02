@@ -60,7 +60,8 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
   }
 
   private def buildSupervisor(
-      dist: RoleDistribution = RoleDistribution(0, 0, 1)
+      dist: RoleDistribution = RoleDistribution(0, 0, 1),
+      tracker: NodeLoadTracker = new NodeLoadTracker
   ): PoolSupervisor = {
     val backend = new QuackBackend {
       def allowsLocalFiles = true
@@ -86,7 +87,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
     }
-    val sup = new PoolSupervisor(backend, new NodeLoadTracker, new InMemoryControlPlaneStore())
+    val sup = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup
       .createTenantDb(
@@ -104,12 +105,12 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
 
   private def setup(
       decisions: SplitDecisions,
-      dist: RoleDistribution = RoleDistribution(0, 0, 1)
+      dist: RoleDistribution = RoleDistribution(0, 0, 1),
+      tracker: NodeLoadTracker = new NodeLoadTracker
   ): (FlightSqlRouter, EventJournal, RecordingTelemetryStore, PoolSupervisor) = {
-    val sup     = buildSupervisor(dist)
+    val sup     = buildSupervisor(dist, tracker)
     val store   = new RecordingTelemetryStore
     val journal = new EventJournal(store)
-    val tracker = new NodeLoadTracker
     val client  = new QuackHttpClient(TestArrow.sharedAllocator) {
       override def query(
           endpoint: String,
@@ -221,7 +222,11 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         )
       )
     )
-    val (router, journal, store, _) = setup(decisions, RoleDistribution(0, 0, 2))
+    val tracker                       = new NodeLoadTracker
+    val (router, journal, store, sup) = setup(decisions, RoleDistribution(0, 0, 2), tracker)
+    val nodes                         = sup.snapshot(poolKey).get.nodes
+    nodes should have size 2
+    tracker.onStart(nodes.head.nodeId) // load on the first node: the router picks the other
     val routed = router.execute("split-5", "alice", poolKey, Sql).unsafeRunSync()
     routed.isRight shouldBe true
     val e = onlyRow(journal, store)
@@ -229,6 +234,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
     e.splitReason shouldBe Some("would_split")
     e.runMode shouldBe "one_node"
     e.nodeId shouldBe routed.toOption.get.nodeId
+    e.nodeId should not be nodes.head.nodeId
     decisions.requests.asScala.toList.map(_.node.nodeId) shouldBe List(e.nodeId)
   }
 

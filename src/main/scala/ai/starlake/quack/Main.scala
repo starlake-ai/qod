@@ -1643,8 +1643,7 @@ object Main extends IOApp with LazyLogging:
       val splitDecider = new ai.starlake.quack.split.SplitDecider(
         cfg = mgrCfg.split,
         settingsOf = sup.splitSettings,
-        catalogOf = key =>
-          scala.util.Try(catalogReaders.splitCatalog(key.tenant, key.tenantDb)).toOption,
+        catalogOf = key => Some(catalogReaders.splitCatalog(key.tenant, key.tenantDb)),
         planning = adapter.planningCall,
         stats = shapeStats,
         callers = new ai.starlake.quack.split.SplitCallers,

@@ -167,7 +167,7 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     given IORuntime = IORuntime.global
     val adapter = new QuackHttpAdapter(new QuackHttpClient(allocator), new NodeLoadTracker, keys)
     adapter
-      .planningCall(node.node, Some("USE memory.main"), Statement, Alice, 10.seconds)
+      .planningCall(node.node, Some("USE memory.main"), Statement, Alice, 10.seconds, _ => ())
       .unsafeRunSync() match
       case PlanningAnswer.Answered(text) =>
         val plan = json(text)
