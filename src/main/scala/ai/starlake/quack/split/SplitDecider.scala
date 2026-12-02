@@ -373,7 +373,14 @@ object SplitDecider:
     * quote the statement's tables or filter values) and never the exception itself, which slf4j
     * would print whole. Never throws.
     */
-  final class FailureLog(log: org.slf4j.Logger, clock: () => Long, everyMs: Long):
+  final class FailureLog(
+      log: org.slf4j.Logger,
+      clock: () => Long,
+      everyMs: Long,
+      // What failed, and what follows a failure: the decision's by default (plan C's line).
+      subject: String = "split decision",
+      consequence: String = "the statement runs on one node"
+  ):
     private val last = new ConcurrentHashMap[(String, String), java.lang.Long]()
 
     def apply(step: String, e: Throwable): Unit =
@@ -392,7 +399,7 @@ object SplitDecider:
         )
         if logged then
           log.error(
-            s"split decision: $step failed with ${key._2}; the statement runs on one node " +
+            s"$subject: $step failed with ${key._2}; $consequence " +
               s"(cause not shown: it can quote the statement)\n${FailureLog.frames(e)}"
           )
       catch case NonFatal(_) => ()
@@ -408,6 +415,18 @@ object SplitDecider:
         org.slf4j.LoggerFactory.getLogger(classOf[SplitDecider]),
         () => System.currentTimeMillis(),
         EveryMs
+      )
+
+    /** The run's (plan E): a failure ends the run, the nodes, the caller, the pin and the partial
+      * tables are given back, and before the answer's first byte the statement runs on one node.
+      */
+    lazy val run: FailureLog =
+      new FailureLog(
+        org.slf4j.LoggerFactory.getLogger(classOf[SplitRunner]),
+        () => System.currentTimeMillis(),
+        EveryMs,
+        "split run",
+        "the run gives back what it holds, and before its first byte the statement runs on one node"
       )
 
     /** The frames of `e` and of its causes (each `Caused by: <class>`), no message. */
