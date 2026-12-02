@@ -52,10 +52,23 @@ class WriterSpecSpec extends AnyFlatSpec with Matchers:
 
   private val Run = Spec.copy(run = Some("0123456789abcdef0123456789abcdef"), cap = Some(10L))
 
-  private def answer(fragments: Int, over: Boolean = true, v: Int = WriterSpec.Version): String =
-    val n = (0 until fragments).map(i => s""""s$i"""").mkString(",")
-    val o = if over then ""","over":"SELECT 1"""" else ""
-    s"""{"v":$v,"fragments":[$n],"combine":"SELECT 2","create":[$n],"load":[$n],"drop":[$n]$o}"""
+  private val Concat = Run.copy(combine = "concatenate")
+
+  /** An answer of `fragments` statements per list; `over` is the raw JSON of its `over` member, or
+    * none; `lists` replaces any list's JSON by key.
+    */
+  private def answer(
+      fragments: Int,
+      over: Option[String] = Some(""""SELECT 1""""),
+      v: Int = WriterSpec.Version,
+      lists: Map[String, String] = Map.empty
+  ): String =
+    val n            = (0 until fragments).map(i => s""""s$i"""").mkString(",")
+    def l(k: String) = lists.getOrElse(k, s"[$n]")
+    val o            = over.fold("")(x => s""","over":$x""")
+    s"""{"v":$v,"fragments":${l("fragments")},"combine":"SELECT 2","create":${l(
+        "create"
+      )},"load":${l("load")},"drop":${l("drop")}$o}"""
 
   "WriterAnswer.parse" should "read a run's statements, one per fragment" in {
     WriterAnswer.parse(answer(2), Run) shouldBe Some(
@@ -68,7 +81,19 @@ class WriterSpecSpec extends AnyFlatSpec with Matchers:
         Some("SELECT 1")
       )
     )
-    WriterAnswer.parse(answer(2, over = false), Run).map(_.over) shouldBe Some(None)
+  }
+
+  it should "take no check from a concatenate combine, whose node decides it from the group keys" in {
+    WriterAnswer.parse(answer(2, over = None), Concat).map(_.over) shouldBe Some(None)
+    WriterAnswer.parse(answer(2), Concat).map(_.over) shouldBe Some(Some("SELECT 1"))
+  }
+
+  it should "refuse a capped reaggregate answer with no check, an empty one or a null one" in {
+    WriterAnswer.parse(answer(2, over = None), Run) shouldBe None
+    WriterAnswer.parse(answer(2, over = Some("\"\"")), Run) shouldBe None
+    WriterAnswer.parse(answer(2, over = Some("null")), Run) shouldBe None
+    WriterAnswer.parse(answer(2, over = Some("7")), Concat) shouldBe None
+    WriterAnswer.parse(answer(2, over = Some("null")), Concat) shouldBe None
   }
 
   it should "refuse an answer it cannot hold to the spec" in {
@@ -78,4 +103,27 @@ class WriterSpecSpec extends AnyFlatSpec with Matchers:
     WriterAnswer.parse(answer(2).replace("SELECT 2", ""), Run) shouldBe None
     WriterAnswer.parse(answer(2), Run.copy(cap = None)) shouldBe None
     WriterAnswer.parse("not json", Run) shouldBe None
+  }
+
+  it should "refuse a list of the wrong size or with an empty element, whichever list it is" in {
+    val two = """["a","b"]"""
+    Seq("fragments", "create", "load", "drop").foreach { key =>
+      WriterAnswer.parse(answer(2, lists = Map(key -> """["a","b","c"]""")), Run) shouldBe None
+      WriterAnswer.parse(answer(2, lists = Map(key -> """["a"]""")), Run) shouldBe None
+      WriterAnswer.parse(answer(2, lists = Map(key -> """["a",""]""")), Run) shouldBe None
+      WriterAnswer.parse(answer(2, lists = Map(key -> two)), Run) should not be None
+    }
+    val without = answer(2).replace(""""load":["s0","s1"],""", "")
+    WriterAnswer.parse(without, Run) shouldBe None
+  }
+
+  it should "refuse the answer to a spec that has no run" in {
+    WriterAnswer.parse(answer(2), Run.copy(run = None)) shouldBe None
+  }
+
+  it should "print counts, never the statements" in {
+    val shown = WriterAnswer.parse(answer(2), Run).get.toString
+    shown should not include "SELECT"
+    shown should not include "s0"
+    shown should include("2")
   }

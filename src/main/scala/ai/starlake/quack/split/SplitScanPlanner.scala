@@ -47,7 +47,7 @@ final case class ScanPlan(
     cutTable: TableFacts,
     cut: CutChoice,
     fragmentBytes: Vector[Long],
-    smallTableBytes: Long = 0L
+    smallTableBytes: Long
 )
 
 /** The planner's answer: the bytes the statement reads after its filters (0 when a table could not

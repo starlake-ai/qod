@@ -86,7 +86,8 @@ object WriterSpec:
 /** The writer's answer to a run's spec (version 2): per fragment, the fragment, the CREATE of its
   * partial table, the load that fills it from the manager's stream and its DROP; the run combine,
   * which reads only the run's partial tables; and the partial-row check, a one-BOOLEAN SELECT, when
-  * the spec's cap applies to its combine. Its text is the statement's: never logged.
+  * the spec's cap applies to its combine. Its text is the statement's: never logged, and
+  * [[toString]] prints counts only.
   */
 final case class WriterAnswer(
     fragments: Vector[String],
@@ -95,20 +96,32 @@ final case class WriterAnswer(
     load: Vector[String],
     drop: Vector[String],
     over: Option[String]
-)
+):
+
+  override def toString: String =
+    s"WriterAnswer(fragments=${fragments.size}, create=${create.size}, load=${load.size}, " +
+      s"drop=${drop.size}, over=${over.isDefined})"
 
 object WriterAnswer:
 
-  /** `text` read against `spec`: None unless it is version 2, holds exactly one non-empty statement
-    * per fragment in each list, a non-empty combine, and a check only where `spec` sent a cap.
+  /** `text` read against `spec`: None unless `spec` names a run, the answer is version 2, holds
+    * exactly one non-empty statement per fragment in each list, a non-empty combine, and a check
+    * only where `spec` sent a cap. On a reaggregate combine the check is required: the node caps
+    * every such fragment at LIMIT cap+1 and always writes it, so an answer without one would
+    * combine truncated partials unchecked. A concatenate combine's is optional (the node decides it
+    * from the GROUP BY keys, which the spec does not carry). A check that is present must be a
+    * non-empty string.
     */
   def parse(text: String, spec: WriterSpec): Option[WriterAnswer] =
-    io.circe.parser.parse(text).toOption.flatMap { json =>
+    io.circe.parser.parse(text).toOption.filter(_ => spec.run.isDefined).flatMap { json =>
       val c                                         = json.hcursor
       def list(key: String): Option[Vector[String]] =
         c.get[Vector[String]](key)
           .toOption
           .filter(l => l.size == spec.fragments && l.forall(_.nonEmpty))
+      val over: Option[Option[String]] = c.downField("over").focus match
+        case None    => Some(None)
+        case Some(j) => j.asString.filter(_.nonEmpty).map(Some(_))
       for
         v         <- c.get[Int]("v").toOption if v == WriterSpec.Version
         fragments <- list("fragments")
@@ -116,7 +129,8 @@ object WriterAnswer:
         create    <- list("create")
         load      <- list("load")
         drop      <- list("drop")
-        over = c.get[String]("over").toOption.filter(_.nonEmpty)
-        if over.isEmpty || spec.cap.isDefined
-      yield WriterAnswer(fragments, combine, create, load, drop, over)
+        checked   <- over
+        if checked.isEmpty || spec.cap.isDefined
+        if checked.isDefined || !(spec.cap.isDefined && spec.combine == "reaggregate")
+      yield WriterAnswer(fragments, combine, create, load, drop, checked)
     }

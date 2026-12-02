@@ -48,7 +48,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       1.0,
       "test"
     ),
-    Vector(1L, 1L)
+    Vector(1L, 1L),
+    0L
   )
 
   // The analysis of Sql: an aggregate, so the node's first answer follows the whole run.

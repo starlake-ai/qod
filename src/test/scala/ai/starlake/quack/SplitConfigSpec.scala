@@ -47,3 +47,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     an[IllegalArgumentException] should be thrownBy SplitConfig(defaultSecPerGib = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(planTimeoutMs = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(maxPartialRows = 0)
+    an[IllegalArgumentException] should be thrownBy SplitConfig(
+      maxPartialRows = 1000000000001L
+    )
+    SplitConfig(maxPartialRows = 1000000000000L).maxPartialRows shouldBe 1000000000000L
