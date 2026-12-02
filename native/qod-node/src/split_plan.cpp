@@ -887,10 +887,15 @@ std::unique_ptr<SplitAnalysis> AnalyzeSplit(ClientContext &context, LogicalOpera
 		refusal = "caller_time_travel";
 	}
 
-	// Each reference resolved as the binder resolved it: every one was bound (no CTE goes unused), so
-	// these lookups name only what the statement's verdict covers. A view named in the statement, or a
-	// table the plan reads that no reference names (a table macro, a stored expression), is out of reach
-	// of the writer: neither the range nor the snapshot pin can be written into a stored definition.
+	// Each reference resolved as the binder would resolve it. Not every one was bound: no CTE goes
+	// unused, but a macro may drop an argument holding a subquery, whose references the plan then lacks
+	// and the verdict did not judge. Such a reference is refused like the rest (a missing name or a
+	// view as table_in_view, a table as unsupported_shape), and which of the two answers tells the
+	// caller only whether the name exists as a table, as binding `SELECT * FROM <name>` already does: a
+	// missing table's error is DuckDB's own "does not exist", an ungranted one's a QoD refusal. A view
+	// named in the statement, or a table the plan reads that no reference names (a table macro, a stored
+	// expression), is out of reach of the writer: neither the range nor the snapshot pin can be written
+	// into a stored definition.
 	std::vector<optional_ptr<TableCatalogEntry>> resolved;
 	std::map<std::array<std::string, 3>, idx_t> named;
 	std::map<std::array<std::string, 3>, idx_t> read;
