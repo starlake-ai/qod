@@ -1623,6 +1623,12 @@ object Main extends IOApp with LazyLogging:
         else ai.starlake.quack.spi.ManagerEventSink.fanout((sweepsFed :+ moduleEventBus.sink)*)
       }
 
+      // The snapshots running distributed queries read (plan E), kept from expiry.
+      val splitPins =
+        new ai.starlake.quack.ondemand.state.PostgresSplitPinStore(() =>
+          store.jdbcDataSource.getConnection
+        )
+
       // The distributed-query decision (plan C): this replica's shape statistics, loaded from
       // statement history while the kill switch is on, and the decider every door's statements ask.
       val shapeStats = new ai.starlake.quack.split.ShapeStats()
@@ -2671,7 +2677,8 @@ object Main extends IOApp with LazyLogging:
                   isLeader = () => coordinator.forall(_.isLeader),
                   haEnabled = mgrCfg.ha.enabled,
                   audit = auditRecorder,
-                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite)
+                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite),
+                  splitPins = splitPins
                 )
                 val maintenanceSchedulerFiber = maintenanceWiring.schedulerFiber
                 val maintenanceDrainFiber     = maintenanceWiring.drainFiber

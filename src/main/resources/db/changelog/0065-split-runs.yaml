@@ -1,0 +1,23 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0065-qodstate-split-pin
+      author: quack-on-demand
+      changes:
+        # Distributed queries (plan E): the snapshot a running split scan reads, held as a lease on
+        # the database's clock so that snapshot expiry keeps it while the fragments run
+        # (PinnedSetResolver.expiryFloor). A run removes its row when its fragments end; a row whose
+        # run died expires and is swept by the next run's start.
+        - createTable:
+            tableName: qodstate_split_pin
+            columns:
+              - column: { name: run_id,      type: TEXT,        constraints: { primaryKey: true, nullable: false } }
+              - column: { name: tenant,      type: TEXT,        constraints: { nullable: false } }
+              - column: { name: tenant_db,   type: TEXT,        constraints: { nullable: false } }
+              - column: { name: snapshot_id, type: BIGINT,      constraints: { nullable: false } }
+              - column: { name: expires_at,  type: TIMESTAMPTZ, constraints: { nullable: false } }
+        - createIndex:
+            tableName: qodstate_split_pin
+            indexName: idx_qodstate_split_pin_db
+            columns:
+              - column: { name: tenant }
+              - column: { name: tenant_db }
