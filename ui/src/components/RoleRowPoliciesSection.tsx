@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, errorMessage } from '../api/client';
-import type { RowPolicyDto, UpdateRowPolicyRequest } from '../api/types';
+import type { RoleResponse, RowPolicyDto, UpdateRowPolicyRequest } from '../api/types';
 import { DeleteIcon, EditIcon } from './Icons';
 
 /** Row-level policy tab body inside the Role edit modal.
@@ -11,7 +11,7 @@ import { DeleteIcon, EditIcon } from './Icons';
   * query time. Row-level security is enabled by default; QOD_RLS_ENABLED=false
   * on the manager disables it. `onCount` hears the policy count after every load,
   * so the tab title can show it. */
-export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: string; onCount?: (n: number) => void }) {
+export default function RoleRowPoliciesSection({ roleId, tenant, onCount }: { roleId: string; tenant?: string | null; onCount?: (n: number) => void }) {
   const [policies, setPolicies] = useState<RowPolicyDto[]>([]);
   const [error,    setError]    = useState<string | null>(null);
   const [adding,   setAdding]   = useState(false);
@@ -26,6 +26,9 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
   const [fPredicate, setFPredicate] = useState('');
   const [fName,      setFName]      = useState('');
   const [fCommand,   setFCommand]   = useState('ALL');
+  const [fRole,      setFRole]      = useState(roleId);
+  // The tenant's roles a policy can move to (built-ins refuse policies), loaded when an edit starts.
+  const [roles,       setRoles]      = useState<RoleResponse[]>([]);
 
   function reload() {
     setError(null);
@@ -46,6 +49,7 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
     setFPredicate('');
     setFName('');
     setFCommand('ALL');
+    setFRole(roleId);
     setError(null);
     setEditing(null);
   }
@@ -57,6 +61,10 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
     setFPredicate(p.predicateSql);
     setFName(p.name);
     setFCommand(p.command);
+    setFRole(p.roleId);
+    if (tenant) {
+      api.listRoles(tenant).then(r => setRoles(r.roles.filter(x => !x.builtin))).catch(() => {});
+    }
     setError(null);
     setEditing(p);
     setAdding(true);
@@ -72,7 +80,8 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
         const req: UpdateRowPolicyRequest = { id: editing.id };
         if (fPredicate.trim() !== editing.predicateSql) req.predicateSql = fPredicate.trim();
         if (fName.trim() !== editing.name) req.name = fName.trim();
-        if (req.predicateSql === undefined && req.name === undefined) {
+        if (fRole !== editing.roleId) req.roleId = fRole;
+        if (req.predicateSql === undefined && req.name === undefined && req.roleId === undefined) {
           setAdding(false);
           resetForm();
           return;
@@ -224,6 +233,16 @@ export default function RoleRowPoliciesSection({ roleId, onCount }: { roleId: st
               </label>
             </div>
           </div>
+          {editing && roles.length > 0 && (
+            <div style={{ marginBottom: 8 }}>
+              <label style={{ margin: 0 }}>
+                Role
+                <select value={fRole} onChange={ev => setFRole(ev.target.value)}>
+                  {roles.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                </select>
+              </label>
+            </div>
+          )}
           <div className="row" style={{ gap: 8, marginBottom: 8, flexWrap: 'wrap', alignItems: 'flex-start' }}>
             <div style={{ flex: '1 1 8rem', minWidth: 80 }}>
               <label style={{ margin: 0 }}>
