@@ -1206,5 +1206,6 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
           case other => unexpected(other, "Failed(Permanent)")
         transport.count(MessageType.PrepareRequest) shouldBe 1
         transport.handles shouldBe List("use1")
+        transport.steps.last shouldBe "disconnect"
       finally allocator.close()
     }

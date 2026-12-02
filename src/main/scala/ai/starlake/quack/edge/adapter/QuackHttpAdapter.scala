@@ -296,10 +296,11 @@ final class QuackHttpAdapter(
     * its rows. `use`, the pool's USE prelude, runs first as its own PREPARE under a statement
     * handle, since a planning call refuses more than a lone SELECT. Every request is bounded by
     * `within`, and so is the call: past it the answer is [[PlanningAnswer.TimedOut]] and the call
-    * is cancelled in the background. Once the node's response is in hand, reading its cell and
-    * closing its reader are uncancelable, so a cancel landing then never leaks the node connection
-    * (whose heartbeat lease would keep it open). No load, latency or health bookkeeping: the
-    * statement itself runs on this node next. The answer's text is never logged.
+    * is cancelled in the background, and a cancel of the caller cancels the call too. Once the
+    * node's response is in hand, reading its cell and closing its reader are uncancelable, so a
+    * cancel landing then never leaks the node connection (whose heartbeat lease would keep it
+    * open). No load, latency or health bookkeeping: the statement itself runs on this node next.
+    * The answer's text is never logged.
     */
   def planningCall(
       node: RunningNode,
@@ -333,9 +334,12 @@ final class QuackHttpAdapter(
         }
       }
       .handleError(_ => PlanningAnswer.Failed)
-    call.start.flatMap(fiber =>
-      fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(PlanningAnswer.TimedOut))
-    )
+    IO.uncancelable { poll =>
+      call.start.flatMap { fiber =>
+        poll(fiber.joinWithNever.timeoutTo(within, fiber.cancel.start.as(PlanningAnswer.TimedOut)))
+          .onCancel(fiber.cancel.start.void)
+      }
+    }
 
   /** Node ids whose canary ran: reported once until they enforce again. */
   private val unenforced = scala.collection.concurrent.TrieMap.empty[String, Unit]

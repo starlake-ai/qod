@@ -2,7 +2,7 @@ package ai.starlake.quack.edge.adapter
 
 import ai.starlake.quack.edge.authz.{NodeHandles, NodeKeys, NodePrincipal, NodeTask}
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode}
-import cats.effect.IO
+import cats.effect.{Deferred, IO}
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -101,8 +101,34 @@ class QuackHttpAdapterPlanningSpec extends AnyFlatSpec with Matchers:
     call(new Stub(rows("SELECT 'x' AS plan WHERE false"))) shouldBe PlanningAnswer.Failed
   }
 
-  it should "give up past its bound" in {
-    val start = System.nanoTime()
-    call(new Stub(IO.never), within = 100.millis) shouldBe PlanningAnswer.TimedOut
-    (System.nanoTime() - start).nanos should be < 2.seconds
+  it should "give up past its bound, cancelling the call" in {
+    val start   = System.nanoTime()
+    val program = for
+      cancelled <- Deferred[IO, Unit]
+      stub = new Stub(IO.never[QuackResponse].onCancel(cancelled.complete(()).void))
+      answer <- new QuackHttpAdapter(stub, new NodeLoadTracker, keys)
+        .planningCall(node, Some("USE lake.main"), "SELECT 1", NodePrincipal.System, 100.millis)
+      seen <- cancelled.get.timeout(2.seconds).attempt
+    yield (answer, seen)
+    val (answer, seen) = program.unsafeRunSync()
+    answer shouldBe PlanningAnswer.TimedOut
+    seen shouldBe Right(())
+    (System.nanoTime() - start).nanos should be < 5.seconds
+  }
+
+  it should "cancel the call when its caller is cancelled" in {
+    val program = for
+      cancelled <- Deferred[IO, Unit]
+      stub = new Stub(IO.never[QuackResponse].onCancel(cancelled.complete(()).void))
+      outcome <- new QuackHttpAdapter(stub, new NodeLoadTracker, keys)
+        .planningCall(node, Some("USE lake.main"), "SELECT 1", NodePrincipal.System, 5.seconds)
+        .timeout(50.millis)
+        .attempt
+      seen <- cancelled.get.timeout(2.seconds).attempt
+    yield (outcome, seen)
+    val (outcome, seen) = program.unsafeRunSync()
+    outcome.left.toOption.exists(
+      _.isInstanceOf[java.util.concurrent.TimeoutException]
+    ) shouldBe true
+    seen shouldBe Right(())
   }
