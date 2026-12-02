@@ -53,7 +53,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   "SplitCatalog" should "find a table and read its columns, files and statistics" in
     withCatalog("split", Seed) { (reader, _) =>
-      val catalog  = new SplitCatalog(reader.dataSource)
+      val catalog  = new SplitCatalog(reader.dataSource, currentDbName.get)
       val snapshot = catalog.currentSnapshot().get
       val facts    = catalog.tableId("tpch1", "facts", snapshot).get
       catalog.tableId("tpch1", "nope", snapshot) shouldBe None
@@ -69,7 +69,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   it should "read each file's NULL count as DuckLake stores it" in
     withCatalog("split", Seed) { (reader, _) =>
-      val catalog  = new SplitCatalog(reader.dataSource)
+      val catalog  = new SplitCatalog(reader.dataSource, currentDbName.get)
       val snapshot = catalog.currentSnapshot().get
       val facts    = catalog.tableId("tpch1", "facts", snapshot).get
       val k        = catalog.columns(facts, snapshot).find(_.name == "k").get
@@ -88,7 +88,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   it should "read a table's partition columns and sort keys" in
     withCatalog("split", Seed) { (reader, _) =>
-      val catalog  = new SplitCatalog(reader.dataSource)
+      val catalog  = new SplitCatalog(reader.dataSource, currentDbName.get)
       val snapshot = catalog.currentSnapshot().get
       val parts    = catalog.tableId("tpch1", "parts", snapshot).get
       val region   = catalog.columns(parts, snapshot).find(_.name == "region").get
@@ -101,7 +101,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   it should "see a table as it was at an earlier snapshot" in
     withCatalog("split", Seed) { (reader, _) =>
-      val catalog = new SplitCatalog(reader.dataSource)
+      val catalog = new SplitCatalog(reader.dataSource, currentDbName.get)
       val before  = catalog.currentSnapshot().get
       val facts   = catalog.tableId("tpch1", "facts", before).get
       catalog.files(facts, before) should have size 3
@@ -116,14 +116,14 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   it should "read an earlier snapshot the same through a fresh instance after more writes" in
     withCatalog("split", Seed) { (reader, _) =>
-      val before = new SplitCatalog(reader.dataSource).currentSnapshot().get
+      val before = new SplitCatalog(reader.dataSource, currentDbName.get).currentSnapshot().get
       runSqlOnCatalog(
         """INSERT INTO lake.tpch1.facts SELECT i, DATE '2020-03-01', 0, 0 FROM range(600, 800) r(i);
           |ALTER TABLE lake.tpch1.facts ADD COLUMN extra INTEGER;
           |CREATE TABLE lake.tpch1.later (k BIGINT);
           |""".stripMargin
       )
-      val catalog = new SplitCatalog(reader.dataSource)
+      val catalog = new SplitCatalog(reader.dataSource, currentDbName.get)
       val after   = catalog.currentSnapshot().get
       after should be > before
       val facts = catalog.tableId("tpch1", "facts", before).get
@@ -140,7 +140,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
 
   it should "follow a compaction at a snapshot it already read" in
     withCatalog("split", Seed) { (reader, _) =>
-      val catalog = new SplitCatalog(reader.dataSource)
+      val catalog = new SplitCatalog(reader.dataSource, currentDbName.get)
       val s       = catalog.currentSnapshot().get
       val facts   = catalog.tableId("tpch1", "facts", s).get
       val k       = catalog.columns(facts, s).find(_.name == "k").get
@@ -160,7 +160,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
     withCatalog("split", Seed) { (reader, _) =>
       runSqlOnCatalog("ALTER TABLE lake.tpch1.facts ADD COLUMN e BIGINT;")
       val recording        = Recording(reader.dataSource)
-      val catalog          = new SplitCatalog(recording)
+      val catalog          = new SplitCatalog(recording, currentDbName.get)
       val s                = catalog.currentSnapshot().get
       val facts            = catalog.tableId("tpch1", "facts", s).get
       val columns          = catalog.columns(facts, s)
@@ -187,10 +187,32 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       now(id("e")) should have size 1
     }
 
+  it should "share a catalog's statistics across its instances, and only that catalog's" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val recording = Recording(reader.dataSource)
+      val key       = currentDbName.get
+      val first     = new SplitCatalog(recording, key)
+      val s         = first.currentSnapshot().get
+      val facts     = first.tableId("tpch1", "facts", s).get
+      val k         = first.columns(facts, s).find(_.name == "k").get
+      val files     = first.files(facts, s)
+      val start     = recording.statements
+      first.columnStats(facts, List(k.id), files)(k.id) should have size 3
+      recording.statements - start shouldBe 1
+      // Another instance on the same catalog database reads nothing.
+      new SplitCatalog(recording, key).columnStats(facts, List(k.id), files)(k.id) should
+        have size 3
+      recording.statements - start shouldBe 1
+      // Another catalog database (a branch allocates its parent's next file ids) reads its own.
+      new SplitCatalog(recording, s"$key-branch").columnStats(facts, List(k.id), files)(k.id) should
+        have size 3
+      recording.statements - start shouldBe 2
+    }
+
   it should "bound every read as the catalog reader does" in
     withCatalog("split", Seed) { (reader, _) =>
       val recording = Recording(reader.dataSource)
-      val catalog   = new SplitCatalog(recording)
+      val catalog   = new SplitCatalog(recording, currentDbName.get)
       val s         = catalog.currentSnapshot().get
       val facts     = catalog.tableId("tpch1", "facts", s).get
       val parts     = catalog.tableId("tpch1", "parts", s).get
@@ -215,7 +237,7 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
         TestPostgres.pgPass
       )
       try
-        val catalog  = new SplitCatalog(OneConnection(conn))
+        val catalog  = new SplitCatalog(OneConnection(conn), currentDbName.get)
         val snapshot = catalog.currentSnapshot().get
         relay.mute()
         val started = System.nanoTime()
@@ -260,7 +282,9 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       // e is added after the files were written: no file holds a statistics row for it.
       runSqlOnCatalog("ALTER TABLE lake.tpch1.facts ADD COLUMN e BIGINT;")
       val recording = Recording(reader.dataSource)
-      val s         = new SplitCatalog(recording).currentSnapshot().get
+      // A catalog key per case, so that each starts with no statistic cached.
+      def cold(name: String) = new SplitCatalog(recording, s"${currentDbName.get}/$name")
+      val s                  = cold("snapshot").currentSnapshot().get
       def run(catalog: SplitCatalog, filters: List[TableFilter], keys: List[String]): (Int, Int) =
         val (statements, stats) = (recording.statements, recording.statsReads)
         val out                 = SplitScanPlanner.plan(
@@ -276,22 +300,22 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
         out.outcome.left.toOption.filterNot(_ == "no_split_column") shouldBe None
         (recording.statements - statements, recording.statsReads - stats)
       // No filter, one candidate.
-      run(new SplitCatalog(recording), Nil, List("k")) shouldBe ((7, 1))
+      run(cold("one"), Nil, List("k")) shouldBe ((7, 1))
       // Three filters keeping every file, four candidates (e among them).
-      val warm = new SplitCatalog(recording)
+      val warm = cold("warm")
       run(warm, AllKept, List("k", "d", "r", "e")) shouldBe ((8, 2))
       // Every statistic is cached, e's absence included.
       run(warm, AllKept, List("k", "d", "r", "e")) shouldBe ((6, 0))
       // k < 400 leaves the first two files: d is read on those two only.
-      val pruned = new SplitCatalog(recording)
+      val pruned = cold("pruned")
       val below  = List(TableFilter("k", "<", "BIGINT", List("400")))
       run(pruned, below, List("k", "d")) shouldBe ((8, 2))
       run(pruned, Nil, List("d")) shouldBe ((7, 1)) // the third file's d
       run(pruned, Nil, List("d")) shouldBe ((6, 0))
     }
 
-  "SplitCatalog.entryBytes" should "weigh a cached statistic by its bounds' text, under 16 MiB" in {
-    SplitCatalog.MaxCacheBytes shouldBe 16L * 1024 * 1024
+  "SplitCatalog.entryBytes" should "weigh a cached statistic by its bounds' text, under 64 MiB for the whole manager" in {
+    SplitCatalog.MaxCacheBytes shouldBe 64L * 1024 * 1024
     val none  = FileStat(1, None, None, exact = false, nullCount = None)
     val short = FileStat(1, Some("0"), Some("9"), exact = true, nullCount = Some(0))
     val long  =

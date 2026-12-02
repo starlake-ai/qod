@@ -60,20 +60,32 @@ trait SplitCatalogReads:
   * File lists are read at every call, never cached: compaction (`merge_adjacent_files`,
   * `flush_inlined_data`, `rewrite_data_files`, which QoD's maintenance runs on a schedule)
   * hard-deletes data-file rows and adds a merged file backdated to the earliest begin snapshot, so
-  * the files visible at a fixed snapshot change. Column statistics are cached by data file id and
-  * column id: DuckLake writes a file's statistics rows once, with the file, and never reuses a file
-  * id within a catalog, so a file without a row for a column (one added after the file was written)
-  * never gains one and its absence is cached too. [[columnStats]] takes the file list its caller
-  * read, answers from the cache and reads every missing pair of one table in one statement, so its
-  * answer belongs to that list. The catalog's statistics table has no index on the table or the
-  * column, so each such read scans it whole: the planner reads a table's filter columns in one, and
-  * the big table's candidates in one more, on the files its filters leave. The cache is bounded by
-  * an estimate of its heap bytes ([[SplitCatalog.MaxCacheBytes]]), and an entry lives
+  * the files visible at a fixed snapshot change. Column statistics are cached by catalog, data file
+  * id and column id: DuckLake writes a file's statistics rows once, with the file, and never reuses
+  * a file id within a catalog, so a file without a row for a column (one added after the file was
+  * written) never gains one and its absence is cached too. [[columnStats]] takes the file list its
+  * caller read, answers from the cache and reads every missing pair of one table in one statement,
+  * so its answer belongs to that list. The catalog's statistics table has no index on the table or
+  * the column, so each such read scans it whole: the planner reads a table's filter columns in one,
+  * and the big table's candidates in one more, on the files its filters leave. An entry lives
   * [[SplitCatalog.CacheMinutes]] from its read: the one in-place change DuckLake makes, its v1.1
   * migration clearing the bounds of retyped columns, reaches the planner within that time.
   *
-  * The cache keys carry no catalog identity, so one SplitCatalog serves one catalog database and is
-  * dropped with its tenant-db.
+  * The cache is one for the whole process, shared by every SplitCatalog and bounded by an estimate
+  * of its heap bytes, [[SplitCatalog.MaxCacheBytes]] for the whole manager, however many catalogs
+  * it plans on. Its keys carry `catalogKey`, which names the catalog database, as file ids are
+  * unique only within one: a branch's catalog copies its parent's `ducklake_*` tables,
+  * `next_file_id` included, so parent and branch allocate the same new ids for different files, and
+  * a database recreated under the same name starts its ids over. The caller builds it from the
+  * catalog's server and database name, and something that changes when the database is recreated
+  * (the tenant-db row's id: a recreated tenant-db gets a new one). The entries of a catalog no
+  * longer read leave by expiry or by the bound.
+  *
+  * An instance holds nothing but `ds` and `catalogKey`: drop it with the reader whose data source
+  * it reads through. `CatalogReaders` closes a reader's Hikari pool on idle eviction and on a
+  * tenant-db change or delete, and an instance kept longer reads a closed pool. [[tableId]] takes
+  * catalog-entry names (the planning call's `schema` and `table`, as DuckDB resolved them), never
+  * names from the statement's text: it compares them exactly.
   *
   * Every read goes through [[DuckLakeCatalogReader.boundedQuery]], as the catalog reader's
   * statement-path reads do: [[SplitCatalog.QueryTimeoutSec]] for the server to cancel the query,
@@ -82,16 +94,8 @@ trait SplitCatalogReads:
   * planner passes `DuckLakeCatalogReader.dataSource`); taking a connection is bounded by the pool
   * (5 s for the reader's). No read runs inside a cache computation.
   */
-final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
+final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalogReads:
   import SplitCatalog.*
-
-  // None: the file holds no statistics row for the column.
-  private val stats: Cache[(Long, Long), Option[FileStat]] = Caffeine
-    .newBuilder()
-    .maximumWeight(MaxCacheBytes)
-    .weigher((_: (Long, Long), v: Option[FileStat]) => v.fold(EntryBytes)(entryBytes))
-    .expireAfterWrite(CacheMinutes, TimeUnit.MINUTES)
-    .build[(Long, Long), Option[FileStat]]()
 
   def currentSnapshot(): Option[Long] =
     DuckLakeCatalogReader.maxSnapshotIdBounded(ds, QueryTimeoutSec)
@@ -141,19 +145,24 @@ final class SplitCatalog(ds: DataSource) extends SplitCatalogReads:
       files: List[DataFileInfo]
   ): Map[Long, List[FileStat]] =
     val columns = columnIds.distinct
-    val keys    = for column <- columns; file <- files yield (file.id, column)
+    val keys    = for column <- columns; file <- files yield StatKey(catalogKey, file.id, column)
     val cached  = stats.getAllPresent(keys.asJava).asScala.toMap
     val missing = keys.filterNot(cached.contains)
     val fresh   =
-      if missing.isEmpty then Map.empty[(Long, Long), Option[FileStat]]
+      if missing.isEmpty then Map.empty[StatKey, Option[FileStat]]
       else
-        val found = readStats(tableId, missing.map(_._2).distinct, missing.map(_._1).distinct)
-          .map((column, stat) => (stat.fileId, column) -> stat)
-          .toMap
+        val found =
+          readStats(tableId, missing.map(_.columnId).distinct, missing.map(_.fileId).distinct)
+            .map((column, stat) => StatKey(catalogKey, stat.fileId, column) -> stat)
+            .toMap
         missing.map(key => key -> found.get(key)).toMap
     fresh.foreach((key, stat) => stats.put(key, stat))
     val known = cached ++ fresh
-    columns.map(column => column -> files.flatMap(f => known.get((f.id, column)).flatten)).toMap
+    columns
+      .map(column =>
+        column -> files.flatMap(f => known.get(StatKey(catalogKey, f.id, column)).flatten)
+      )
+      .toMap
 
   def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
     read(
@@ -217,11 +226,14 @@ object SplitCatalog:
   /** Bound on each metadata read, in seconds: the planning runs on a statement's path. */
   val QueryTimeoutSec: Int = 3
 
-  /** Heap bytes the cached statistics of one SplitCatalog may take, by [[entryBytes]]. */
-  val MaxCacheBytes: Long = 16L * 1024 * 1024
+  /** Heap bytes the cached statistics of every SplitCatalog of the process may take together, by
+    * [[entryBytes]] (plan A may make it a setting).
+    */
+  val MaxCacheBytes: Long = 64L * 1024 * 1024
 
   /** Heap bytes of a cached statistic besides its bounds' text: the cache's entry and its map node,
-    * the key (two longs) and the statistic with its options; also what a cached absence weighs.
+    * the key (two longs and the catalog key's reference, the key's text being shared) and the
+    * statistic with its options; also what a cached absence weighs.
     */
   val EntryBytes: Int = 256
 
@@ -237,3 +249,15 @@ object SplitCatalog:
     EntryBytes + stat.min.fold(0)(textBytes) + stat.max.fold(0)(textBytes)
 
   private def textBytes(text: String): Int = TextBytes + 2 * text.length
+
+  /** A cached statistic's key: the catalog database, the data file and the column. */
+  private final case class StatKey(catalog: String, fileId: Long, columnId: Long)
+
+  // The process's one statistics cache, after the bounds it reads. None: the file holds no
+  // statistics row for the column.
+  private val stats: Cache[StatKey, Option[FileStat]] = Caffeine
+    .newBuilder()
+    .maximumWeight(MaxCacheBytes)
+    .weigher((_: StatKey, v: Option[FileStat]) => v.fold(EntryBytes)(entryBytes))
+    .expireAfterWrite(CacheMinutes, TimeUnit.MINUTES)
+    .build[StatKey, Option[FileStat]]()

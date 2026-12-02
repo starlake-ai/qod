@@ -39,7 +39,7 @@ class SplitScanPlannerCatalogSpec extends AnyFlatSpec with Matchers with Postgre
   // nearly equal size), so the bound is the third file's least date, whatever the exact sizes.
   "SplitScanPlanner on a catalog" should "cut on the group key at a file's least date" in
     withCatalog("splitplan", Seed) { (reader, _) =>
-      val catalog  = new SplitCatalog(reader.dataSource)
+      val catalog  = new SplitCatalog(reader.dataSource, currentDbName.get)
       val snapshot = catalog.currentSnapshot().get
       val out      = SplitScanPlanner.plan(
         Sql,
