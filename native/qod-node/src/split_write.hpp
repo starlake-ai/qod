@@ -46,7 +46,7 @@ constexpr int64_t kMaxSplitCap = 1000000000000;
 //! the spec names none (split_combine.hpp says what each mode writes). A range holds lo <= x < hi (an
 //! absent bound is open) and, with "nulls", the rows where x is NULL.
 //!
-//! With "cap", each fragment of a combine that takes it (SplitCombine::Capped) answers at most cap + 1
+//! "cap" needs a "run" (refused without one). With "cap", each fragment of a combine that takes it (SplitCombine::Capped) answers at most cap + 1
 //! rows. With "run" (plan E: the manager loads each fragment's rows into a table of kSplitCatalog on the
 //! coordinator), each fragment casts its columns to col0, col1, ... of the types fragment 0 binds to at the
 //! snapshot (a type whose name does not read back as itself, collation included, is refused under "schema"), and

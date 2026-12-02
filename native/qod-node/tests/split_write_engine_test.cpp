@@ -312,7 +312,7 @@ void ExpectRefused(duckdb::Connection &system, const std::string &spec, const st
 	}
 }
 
-//! `sql` split on `cut` in `mode` for run `run`, capped at `cap` (0 sends no cap; a negative one is sent).
+//! `sql` split on `cut` in `mode` for run `run`, capped at `cap` (0 sends no cap; a negative one is sent; an empty `run` sends none).
 std::string RunSpec(duckdb::Connection &con, const std::string &sql, JsonValue cut, const std::string &mode,
                     const std::string &run, int64_t cap) {
 	auto fragments = static_cast<int64_t>(cut.Get("ranges", JsonValue::Kind::ARRAY).array.size());
@@ -324,8 +324,10 @@ std::string RunSpec(duckdb::Connection &con, const std::string &sql, JsonValue c
 	                                            {"snapshot", qod::JsonNull()},
 	                                            {"combine", qod::JsonString(mode)},
 	                                            {"schema", qod::JsonArray(SchemaOf(con, sql))},
-	                                            {"cuts", qod::JsonArray(std::move(cuts))},
-	                                            {"run", qod::JsonString(run)}};
+	                                            {"cuts", qod::JsonArray(std::move(cuts))}};
+	if (!run.empty()) {
+		members["run"] = qod::JsonString(run);
+	}
 	if (cap != 0) {
 		members["cap"] = qod::JsonInt(cap);
 	}
@@ -757,6 +759,27 @@ int main() {
 	auto top = "SELECT k, d, v FROM big ORDER BY v DESC, k LIMIT 7 OFFSET 2";
 	ran = Write(system, RunSpec(internal, top, by_d, "concatenate", run, 1000));
 	ExpectRun(system, internal, ran, run, top, true, "false", "a concatenate of rows with ORDER BY and LIMIT");
+	// A cap below the combine's own constant LIMIT replaces it: each fragment holds cap + 1 rows, and the
+	// combine still applies the OFFSET and LIMIT over what is left.
+	ran = Write(system, RunSpec(internal, top, by_d, "concatenate", run, 5));
+	if (ran.error.empty()) {
+		for (auto &fragment : ran.fragments) {
+			Expect(fragment.find("LIMIT 6") != std::string::npos && fragment.find("LIMIT 7") == std::string::npos,
+			       "a cap under the LIMIT replaces it: " + fragment);
+		}
+		for (size_t f = 0; f < ran.fragments.size(); f++) {
+			ExpectOk(system, ran.create[f], "a replaced LIMIT: create");
+			ExpectOk(system, "INSERT INTO __qod_split.main.p_" + run + "_" + std::to_string(f) + " " + ran.fragments[f],
+			         "a replaced LIMIT: load");
+		}
+		auto checked = Run(system, ran.over);
+		Expect(checked.rows.size() == 1 && checked.rows[0][0] == "true", "more than 5 rows pass a cap of 5");
+		for (auto &drop : ran.drop) {
+			ExpectOk(system, drop, "a replaced LIMIT: drop");
+		}
+	} else {
+		Expect(false, "a concatenate under a smaller cap is written: " + ran.error);
+	}
 	auto rows = "SELECT k, v FROM big WHERE v > 20";
 	ran = Write(system, RunSpec(internal, rows, by_d, "concatenate", run, 1000000));
 	ExpectRun(system, internal, ran, run, rows, false, "false", "a concatenate of plain rows is capped");
@@ -775,8 +798,11 @@ int main() {
 	                            "SELECT k % 7 AS g, sum(v) + length(current_setting('threads')::VARCHAR) AS s FROM big "
 	                            "GROUP BY k % 7",
 	                            by_d, "reaggregate", run, 0));
-	Expect(!ran.error.empty() && ran.combine.empty(),
-	       "a combine that would call a superuser-class function as the system principal is never answered");
+	Expect(ran.combine.empty() &&
+	           ran.error.find("qod_split_write: combine: the run combine calls a function only a superuser may call") !=
+	               std::string::npos,
+	       "a combine that would call a superuser-class function as the system principal is never answered: " +
+	           ran.error);
 	// The system principal's session is not the caller's: a run combine that reads it is never answered.
 	// Each is written as a call, which ReachedNames reports (a bare current_user parses as a column: below).
 	for (auto call : {"current_database()", "current_schema()", "getvariable('qod')", "current_user()"}) {
@@ -825,6 +851,9 @@ int main() {
 	ExpectRefused(system, RunSpec(internal, grouped, by_d, "reaggregate", "0123456789ABCDEF0123456789ABCDEF", 0),
 	              "run: not 32 lowercase hex digits", "an upper-case run id");
 	ExpectRefused(system, RunSpec(internal, grouped, by_d, "", run, 0), "run: needs a combine", "a run with no combine");
+	ran = Write(system, RunSpec(internal, grouped, by_d, "reaggregate", "", 5));
+	Expect(ran.fragments.empty() && ran.error.find("qod_split_write: cap: needs a run") != std::string::npos,
+	       "a cap with no run is refused and answers no fragments: " + ran.error);
 	ExpectRefused(system, RunSpec(internal, grouped, by_d, "reaggregate", run, -1), "cap: from 1 to 1000000000000",
 	              "a negative cap");
 	ExpectRefused(system, RunSpec(internal, grouped, by_d, "reaggregate", run, 1000000000001),

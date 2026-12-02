@@ -658,6 +658,20 @@ const std::set<std::string> kSessionFunctions = {
     "current_query",         "current_query_id",  "current_connection_id", "current_transaction_id",
     "txid_current",          "pg_my_temp_schema"};
 
+//! `combined` parsed with qod_partials bound as the CTE `body`, its columns renamed to `names` when any: the
+//! one builder of the run combine's text, of its typed stand-in and of plan D's check, so the schema check
+//! binds what the answer returns apart from the body.
+unique_ptr<SQLStatement> WithPartials(ClientContext &context, const std::string &combined, unique_ptr<QueryNode> body,
+                                      const vector<Identifier> &names) {
+	Parser parser(context);
+	parser.ParseQuery(combined);
+	auto cte = make_uniq<CommonTableExpressionInfo>();
+	cte->query_node = std::move(body);
+	cte->aliases = names;
+	parser.statements[0]->Cast<SelectStatement>().node->cte_map.map.insert(Identifier(kSplitPartials), std::move(cte));
+	return std::move(parser.statements[0]);
+}
+
 //! `combined` with qod_partials the union of the run's tables, their columns renamed to `names`, refused
 //! unless every table it reads is one of them, it holds nothing the planning call refuses but that union, it
 //! reads nothing of the session, the parse screen admits every name it calls for a user, and, over a typed
@@ -674,14 +688,9 @@ std::string RunCombine(ClientContext &context, const std::string &combined, cons
 	}
 	Parser union_parser(context);
 	union_parser.ParseQuery(partials);
-	Parser parser(context);
-	parser.ParseQuery(combined);
-	auto &select = parser.statements[0]->Cast<SelectStatement>();
-	auto cte = make_uniq<CommonTableExpressionInfo>();
-	cte->query_node = std::move(union_parser.statements[0]->Cast<SelectStatement>().node);
-	cte->aliases = names;
-	select.node->cte_map.map.insert(Identifier(kSplitPartials), std::move(cte));
-	auto text = select.ToString();
+	auto select = WithPartials(context, combined, std::move(union_parser.statements[0]->Cast<SelectStatement>().node),
+	                           names);
+	auto text = select->ToString();
 
 	AstWalk walk;
 	try {
@@ -721,16 +730,11 @@ std::string RunCombine(ClientContext &context, const std::string &combined, cons
 	}
 	Parser stand_in_parser(context);
 	stand_in_parser.ParseQuery("SELECT " + stand_in + " WHERE false");
-	Parser bound_parser(context);
-	bound_parser.ParseQuery(combined);
-	auto &bound = bound_parser.statements[0]->Cast<SelectStatement>();
-	auto empty = make_uniq<CommonTableExpressionInfo>();
-	empty->query_node = std::move(stand_in_parser.statements[0]->Cast<SelectStatement>().node);
-	empty->aliases = names;
-	bound.node->cte_map.map.insert(Identifier(kSplitPartials), std::move(empty));
+	auto bound = WithPartials(context, combined, std::move(stand_in_parser.statements[0]->Cast<SelectStatement>().node),
+	                          names);
 	vector<LogicalType> bound_types;
 	vector<Identifier> bound_names;
-	Bind(context, bound, "combine", "the run combine", bound_types, bound_names);
+	Bind(context, *bound, "combine", "the run combine", bound_types, bound_names);
 	Compare(bound_types, bound_names, schema, planned, "combine", "the run combine");
 	return text;
 }
@@ -851,6 +855,9 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 	if (!run.empty() && !combine) {
 		Refuse("run", "needs a combine");
 	}
+	if (run.empty() && cap > 0) {
+		Refuse("cap", "needs a run");
+	}
 	auto capped = cap > 0 && combine && combine->Capped();
 
 	// Fragment f; `pin` sets the snapshot's AT clauses. A fresh parse each time: the same text walks to the
@@ -942,13 +949,9 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 			Compare(types, names, schema, planned, "fragments", what);
 		}
 		if (combine && f == 0 && run.empty()) {
-			Parser parser(context);
-			parser.ParseQuery(combined);
-			auto &select = parser.statements[0]->Cast<SelectStatement>();
-			auto partials = make_uniq<CommonTableExpressionInfo>();
-			partials->query_node = fragment.Cast<SelectStatement>().node->Copy();
-			select.node->cte_map.map.insert(Identifier(kSplitPartials), std::move(partials));
-			Bind(context, select, "combine", "the combine", types, names);
+			auto select =
+			    WithPartials(context, combined, fragment.Cast<SelectStatement>().node->Copy(), vector<Identifier>());
+			Bind(context, *select, "combine", "the combine", types, names);
 			Compare(types, names, schema, planned, "combine", "the combine");
 		}
 	}
