@@ -258,6 +258,43 @@ class HistoryScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
     } finally h.shutdown()
   }
 
+  it should "carry a statement's shape, run mode, bytes read and split reason" in {
+    val (h, _, store) = bootHarness()
+    try {
+      store.appendStatements(
+        List(
+          S1.copy(
+            ts = BaseTs.plusSeconds(10),
+            shape = Some("ab12"),
+            bytesRead = Some(4096L),
+            splitReason = Some("not_worth_it")
+          )
+        )
+      )
+      val token = h.mintToken(SecurityFixtures.RootUsername, SecurityFixtures.RootPassword)
+      val resp  = get(
+        h.httpClient,
+        s"${h.baseUrl}/api/history/statements",
+        apiKey = Some(token)
+      )
+      withClue(s"statements body: ${resp.body()}") {
+        resp.statusCode() shouldBe 200
+        def shapeOf(j: io.circe.Json) = j.hcursor.get[Option[String]]("shape").toOption.flatten
+        val rows                      = statementsOf(resp.body())
+        val (shaped, plain)           = rows.partition(j => shapeOf(j).contains("ab12"))
+        shaped should have size 1
+        val c = shaped.head.hcursor
+        c.get[String]("runMode") shouldBe Right("one_node")
+        c.get[Option[Long]]("bytesRead") shouldBe Right(Some(4096L))
+        c.get[Option[String]]("splitReason") shouldBe Right(Some("not_worth_it"))
+        c.get[Option[Int]]("fragments") shouldBe Right(None)
+        plain should have size 4
+        plain.map(_.hcursor.get[String]("runMode")).distinct shouldBe List(Right("one_node"))
+        plain.map(shapeOf).distinct shouldBe List(None)
+      }
+    } finally h.shutdown()
+  }
+
   it should "return only acme statements for alice (tenant admin)" in {
     val (h, _, _) = bootHarness()
     try {
