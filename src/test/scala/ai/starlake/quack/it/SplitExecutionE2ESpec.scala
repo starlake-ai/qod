@@ -731,13 +731,63 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   private def signal(pid: Long, sig: String): Int =
     Process(Seq("kill", s"-$sig", pid.toString)).!(ProcessLogger(_ => ()))
 
+  /** The routable nodes of `split` with the load the router picks by, as the pool's status lists it
+    * live: (`inFlight`, `avgDurationMs`, the EWMA latency).
+    */
+  private def splitLoads(): List[(String, (Int, Double))] =
+    stack
+      .get(s"/api/pool/$Acme/$lake/split/status")
+      .hcursor
+      .downField("nodes")
+      .as[List[Json]]
+      .fold(e => throw e, identity)
+      .map(_.hcursor)
+      .filter(n =>
+        n.get[Boolean]("healthy").contains(true) && n.get[Boolean]("draining").contains(false) &&
+          n.get[Boolean]("quarantined").contains(false)
+      )
+      .map { n =>
+        def field[T: io.circe.Decoder](name: String): T =
+          n.get[T](name).fold(e => throw e, identity)
+        field[String]("nodeId") -> (field[Int]("inFlight"), field[Double]("avgDurationMs"))
+      }
+
+  /** A node of `split` that runs a fragment of the next statement and is not its coordinator,
+    * whatever the cases before ran. The coordinator is the router's pick (`Router.pick`: the
+    * routable node of least `inFlight`, then least EWMA latency, a tie to the first in the pool's
+    * order; the lake lies on a local path, so no placement request applies), the same for the
+    * GetFlightInfo schema probe and the statement, as the probe books no load. A run of
+    * [[splitNodes]] first shows the pool's three nodes each taking a task; then nothing runs on
+    * `split` until the case's statement, so the loads read here are the ones it is picked by, and a
+    * node whose load is strictly above the least is never the pick, tie or not: the one of greatest
+    * load. When every load is equal (no latency booked apart), the next run of [[splitNodes]] books
+    * its latency on its coordinator, one of them, and the loads are read again.
+    */
+  private def notPicked(): String =
+    val order = Ordering.Tuple2(using Ordering.Int, Ordering.Double.TotalOrdering)
+    @scala.annotation.tailrec
+    def choose(left: Int): String =
+      val ran   = splitNodes()
+      val loads = splitLoads()
+      withClue(s"the routable nodes $loads, the nodes of the run $ran: ") {
+        ran.toSet shouldBe loads.map(_._1).toSet
+      }
+      val least = loads.map(_._2).min(using order)
+      loads.filter(l => order.gt(l._2, least)).maxByOption(_._2)(using order) match
+        case Some((node, _))  => node
+        case None if left > 1 => choose(left - 1)
+        case None             => fail(s"every node of split under one load after five runs: $loads")
+    choose(5)
+
+  private def coordinatorOf(row: Json): String = row.hcursor.get[String]("nodeId").getOrElse("")
+
   "a policy changed while a run is held" should "answer under the statement's own policy, never a mix" in {
     val sql = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
     // Every handle of a statement, its fragments' and its rerun's included, carries the policies
     // the statement started with; a statement that starts after the change reads the new ones.
     val reference = alice("one", sql)
     reference.map(_.split(",")(0)) shouldBe List("0", "1", "2", "3", "4")
-    val frozenNode = splitNodes().last
+    val frozenNode = notPicked()
     val frozen     = pidOf(frozenNode)
     val before     = history("split", sql).size
     var policy     = ""
@@ -763,11 +813,13 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       signal(frozen, "CONT") shouldBe 0
       scala.concurrent.Await.result(answer, 120.seconds) shouldBe reference
       alice("one", sql).map(_.split(",")(0)) shouldBe List("0", "1", "2")
-      // Every handle signs the statement's start set (decision 20), so the move ends no run: a
-      // frozen worker holds the run 1.5 s, well inside its lease, and it completes; a frozen
-      // picked node answers its planning call late, inside the planning bound. Either way the
-      // answer is the start set's, and a statement past its first byte is never rerun.
+      // Every handle signs the statement's start set (decision 20), so the move ends no run: the
+      // frozen worker holds the run 1.5 s, well inside its lease, and it completes; the answer is
+      // the start set's, and a statement past its first byte is never rerun.
       val row = awaitNewRow("split", sql, before)
+      // The frozen node is a worker, never the router's pick (notPicked): the hold falls on a
+      // fragment of the run, after the statement started, not on its schema probe.
+      coordinatorOf(row) should not be frozenNode
       runMode(row) shouldBe "split_scan"
       reason(row) shouldBe None
       // The frozen node took a task of the run: the run held is this one.
@@ -780,7 +832,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   "a node killed while it runs a fragment" should "never cost the caller a wrong answer or an error" in {
     val sql        = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
     val reference  = alice("one", sql)
-    val victimNode = splitNodes().last
+    val victimNode = notPicked()
     val victim     = pidOf(victimNode)
     val before     = history("split", sql).size
     signal(victim, "STOP") shouldBe 0
@@ -790,8 +842,9 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     signal(victim, "KILL") shouldBe 0
     scala.concurrent.Await.result(answer, 120.seconds) shouldBe reference
     val row = awaitNewRow("split", sql, before)
-    // The victim is fragment 2's node, and the router's pick, the coordinator, runs fragment 0, so
-    // the victim is a worker: its fragment fails and the run reruns on one node.
+    // The victim is a worker, never the router's pick (notPicked): its fragment fails and the run
+    // reruns on one node, the coordinator.
+    coordinatorOf(row) should not be victimNode
     runMode(row) shouldBe "split_scan_rerun"
     reason(row) shouldBe Some("task_failed")
     taskNodes(row) should contain(victimNode)
