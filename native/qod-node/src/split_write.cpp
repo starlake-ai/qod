@@ -43,6 +43,8 @@ struct Cut {
 	std::string column;
 	LogicalType type;
 	std::vector<Range> ranges;
+	//! The columns the subquery selects (the planning call's "columns"); empty: all of them.
+	std::vector<std::string> columns;
 };
 
 [[noreturn]] void Refuse(const std::string &member, const std::string &why) {
@@ -74,6 +76,15 @@ Cut ReadCut(ClientContext &context, const JsonValue &cut, idx_t index, idx_t ref
 		out.type = TransformStringToLogicalType(cut.Get("type", Kind::STRING).string, context);
 	} catch (std::exception &) {
 		Refuse(member + ".type", "not a type");
+	}
+	if (auto columns = cut.GetOptional("columns", Kind::ARRAY)) {
+		for (idx_t i = 0; i < columns->array.size(); i++) {
+			auto &column = columns->array[i];
+			if (column.kind != Kind::STRING || column.string.empty()) {
+				Refuse(member + ".columns[" + std::to_string(i) + "]", "not a column name");
+			}
+			out.columns.push_back(column.string);
+		}
 	}
 	auto &ranges = cut.Get("ranges", Kind::ARRAY).array;
 	if (static_cast<int64_t>(ranges.size()) != fragments) {
@@ -147,8 +158,10 @@ unique_ptr<ParsedExpression> RangePredicate(const Cut &cut, const Range &range) 
 	                                        make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, Column(cut)));
 }
 
-//! `(SELECT * FROM <ref> WHERE <range>) AS <ref's alias or table name>(<ref's column aliases>)`: the
-//! outer statement sees the same name and columns, and the range reads the table's own column names.
+//! `(SELECT <columns> FROM <ref> WHERE <range>) AS <ref's alias or table name>(<ref's column aliases>)`:
+//! the outer statement sees the same name and columns, and the range reads the table's own column names.
+//! The columns are the cut's (the ones the statement reads, in the table's order), else `*`, and `*`
+//! whenever the reference renames columns, since its aliases apply by position.
 void Wrap(unique_ptr<TableRef> &slot, const Cut &cut, const Range &range) {
 	auto predicate = RangePredicate(cut, range);
 	if (!predicate) {
@@ -160,7 +173,13 @@ void Wrap(unique_ptr<TableRef> &slot, const Cut &cut, const Range &range) {
 	base.alias = Identifier();
 	base.column_name_alias.clear();
 	auto select = make_uniq<SelectNode>();
-	select->select_list.push_back(make_uniq<StarExpression>());
+	if (cut.columns.empty() || !column_aliases.empty()) {
+		select->select_list.push_back(make_uniq<StarExpression>());
+	} else {
+		for (auto &column : cut.columns) {
+			select->select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(column)));
+		}
+	}
 	select->from_table = std::move(slot);
 	select->where_clause = std::move(predicate);
 	auto statement = make_uniq<SelectStatement>();
@@ -205,7 +224,7 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		Refuse("sql", "not a lone SELECT");
 	}
 	if (probe.set_operation || probe.recursive_cte || probe.table_function || probe.positional_or_asof ||
-	    probe.unknown || probe.time_travel) {
+	    probe.unknown || probe.time_travel || probe.unused_cte || probe.nested_modifiers) {
 		Refuse("sql", "a shape the planning call refuses");
 	}
 
@@ -228,6 +247,22 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		if (!cut_refs.insert(cuts.back().ref).second) {
 			Refuse("cuts[" + std::to_string(i) + "].ref", "cut twice");
 		}
+		// Several cuts are a co-partition: the same ranges of one type, so that a row of one table and
+		// the rows of another it joins on the cut columns fall in the same fragment.
+		if (i > 0) {
+			auto &first = cuts.front();
+			auto &cut = cuts.back();
+			auto same = cut.type == first.type;
+			for (idx_t r = 0; same && r < cut.ranges.size(); r++) {
+				auto &a = cut.ranges[r];
+				auto &b = first.ranges[r];
+				same = a.has_lo == b.has_lo && a.has_hi == b.has_hi && a.nulls == b.nulls &&
+				       (!a.has_lo || a.lo == b.lo) && (!a.has_hi || a.hi == b.hi);
+			}
+			if (!same) {
+				Refuse("cuts[" + std::to_string(i) + "]", "not the type and ranges of cuts[0]");
+			}
+		}
 	}
 
 	std::unique_ptr<SplitCombine> combine;
@@ -236,7 +271,7 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		for (auto &cut : cuts) {
 			auto &base = *probe.refs[cut.ref].ref;
 			auto binding = base.alias.empty() ? base.GetQualifiedName().Name() : base.alias;
-			cut_columns.push_back({binding.GetIdentifierName(), cut.column});
+			cut_columns.push_back({binding.GetIdentifierName(), cut.column, &base});
 		}
 		combine = MakeSplitCombine(context, mode, probe.statements[0]->Cast<SelectStatement>(), schema, cut_columns);
 	}

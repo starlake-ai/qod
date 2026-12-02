@@ -139,17 +139,22 @@ unique_ptr<SelectStatement> PartialsQuery(ClientContext &context) {
 	return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 }
 
-enum class Knows { Yes, No, Unknown };
+//! A base table the top FROM reads, with the name the statement reads it under.
+struct FromTable {
+	const BaseTableRef *ref = nullptr;
+	std::string binding;
+	optional_ptr<TableCatalogEntry> table;
+};
 
-//! Whether `name` is a column of a base table the top FROM reads: DuckDB binds a GROUP BY name to such
-//! a column before a select alias. Unknown when the FROM holds anything else (a subquery, a CTE, a
-//! table function, a reference with column aliases).
-Knows IsColumn(ClientContext &context, const SelectNode &top, const std::string &name) {
+//! The base tables of the top FROM, resolved as the binder resolves them; false when the FROM holds
+//! anything else (a subquery, a CTE, a table function, a view, a reference with column aliases), whose
+//! columns the writer cannot place from the text.
+bool FromTables(ClientContext &context, const SelectNode &top, std::vector<FromTable> &out) {
 	if (!top.from_table) {
-		return Knows::No;
+		return true;
 	}
 	std::vector<const BaseTableRef *> tables;
-	auto unknown = false;
+	auto known = true;
 	std::function<void(const TableRef &)> walk = [&](const TableRef &ref) {
 		if (ref.type == TableReferenceType::BASE_TABLE) {
 			tables.push_back(&ref.Cast<BaseTableRef>());
@@ -162,20 +167,20 @@ Knows IsColumn(ClientContext &context, const SelectNode &top, const std::string 
 				walk(*join.right);
 			}
 		} else if (ref.type != TableReferenceType::EMPTY_FROM) {
-			unknown = true;
+			known = false;
 		}
 	};
 	walk(*top.from_table);
 	for (auto *base : tables) {
 		auto &qualified = base->GetQualifiedName();
 		if (!base->column_name_alias.empty()) {
-			unknown = true;
+			known = false;
 			continue;
 		}
 		if (qualified.Catalog().empty() && qualified.Schema().empty()) {
 			for (auto &cte : top.cte_map.map) {
 				if (NameOf(cte.first) == NameOf(qualified.Name())) {
-					unknown = true;
+					known = false;
 				}
 			}
 		}
@@ -185,17 +190,41 @@ Knows IsColumn(ClientContext &context, const SelectNode &top, const std::string 
 			    EntryLookupInfo(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, qualified)),
 			    OnEntryNotFound::RETURN_NULL);
 			if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
-				unknown = true;
+				known = false;
 				continue;
 			}
-			if (entry->Cast<TableCatalogEntry>().ColumnExists(Identifier(name))) {
-				return Knows::Yes;
-			}
+			auto binding = base->alias.empty() ? qualified.Name() : base->alias;
+			out.push_back({base, binding.GetIdentifierName(), &entry->Cast<TableCatalogEntry>()});
 		} catch (std::exception &) {
-			unknown = true;
+			known = false;
 		}
 	}
-	return unknown ? Knows::Unknown : Knows::No;
+	return known;
+}
+
+enum class Knows { Yes, No, Unknown };
+
+//! Whether `name` is a column of a base table the top FROM reads: DuckDB binds a GROUP BY name to such
+//! a column before a select alias. Unknown when the FROM holds anything FromTables cannot place.
+Knows IsColumn(ClientContext &context, const SelectNode &top, const std::string &name) {
+	std::vector<FromTable> tables;
+	auto known = FromTables(context, top, tables);
+	for (auto &table : tables) {
+		if (table.table->ColumnExists(Identifier(name))) {
+			return Knows::Yes;
+		}
+	}
+	return known ? Knows::No : Knows::Unknown;
+}
+
+bool ContainsColumn(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return true;
+	}
+	auto found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](const ParsedExpression &child) { found = found || ContainsColumn(child); });
+	return found;
 }
 
 class Reaggregate : public SplitCombine {
@@ -203,6 +232,7 @@ public:
 	Reaggregate(ClientContext &context, SelectNode &top, const std::vector<SplitColumn> &schema,
 	            const std::vector<CutColumn> &cuts)
 	    : context_(context), cuts_(cuts) {
+		from_known_ = FromTables(context, top, from_);
 		if (top.qualify) {
 			Refuse("QUALIFY");
 		}
@@ -331,8 +361,9 @@ private:
 	//! no column of the FROM's tables is that item; GROUP BY ALL is every item with no aggregate.
 	void ResolveGroups(SelectNode &top) {
 		if (top.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
+			// GROUP BY ALL groups by every item with no aggregate, a constant excepted.
 			for (auto &item : top.select_list) {
-				if (!ContainsAggregate(context_, *item)) {
+				if (!ContainsAggregate(context_, *item) && ContainsColumn(*item)) {
 					AddGroup(*item);
 				}
 			}
@@ -390,16 +421,32 @@ private:
 	}
 
 	//! A count(DISTINCT x) adds up across fragments only when x is a cut column: then each value lies in
-	//! one fragment.
+	//! one fragment. x must be that column of a cut reference of the top FROM, as the binder places it:
+	//! by its qualifier, or else as the one FROM table that has a column of that name.
 	bool OnCutColumn(const ParsedExpression &expr) const {
-		if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		if (!from_known_ || expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 			return false;
 		}
 		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		if (names.size() > 2) {
+			return false;
+		}
 		auto column = NameOf(names.back());
-		auto binding = names.size() > 1 ? NameOf(names[names.size() - 2]) : std::string();
+		const FromTable *owner = nullptr;
+		idx_t owners = 0;
+		for (auto &table : from_) {
+			auto named = names.size() == 2 ? NameOf(names[0]) == NameOf(Identifier(table.binding))
+			                               : table.table->ColumnExists(Identifier(column));
+			if (named) {
+				owner = &table;
+				owners++;
+			}
+		}
+		if (owners != 1) {
+			return false;
+		}
 		for (auto &cut : cuts_) {
-			if (FoldIdentifier(cut.column) == column && (binding.empty() || FoldIdentifier(cut.binding) == binding)) {
+			if (cut.ref == owner->ref && FoldIdentifier(cut.column) == column) {
 				return true;
 			}
 		}
@@ -515,6 +562,8 @@ private:
 
 	ClientContext &context_;
 	std::vector<CutColumn> cuts_;
+	std::vector<FromTable> from_;
+	bool from_known_ = false;
 	std::set<std::string> aliases_;
 	std::vector<unique_ptr<ParsedExpression>> groups_;
 	std::vector<unique_ptr<ParsedExpression>> partials_;
@@ -537,11 +586,27 @@ int64_t LimitValue(const unique_ptr<ParsedExpression> &expr, const std::string &
 class Concatenate : public SplitCombine {
 public:
 	Concatenate(ClientContext &context, SelectNode &top, const std::vector<SplitColumn> &schema) : context_(context) {
-		if (top.groups.group_expressions.empty() && top.aggregate_handling != AggregateHandling::FORCE_AGGREGATES) {
+		// GROUP BY ALL groups nothing when its only items with no aggregate are constants.
+		auto grouped = !top.groups.group_expressions.empty();
+		if (top.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
 			for (auto &item : top.select_list) {
-				if (ContainsAggregate(context, *item)) {
-					Refuse("an aggregate with no GROUP BY answers one row per fragment");
+				grouped = grouped || (!ContainsAggregate(context, *item) && ContainsColumn(*item));
+			}
+		}
+		if (!grouped) {
+			auto aggregate = top.having != nullptr;
+			for (auto &item : top.select_list) {
+				aggregate = aggregate || ContainsAggregate(context, *item);
+			}
+			for (auto &modifier : top.modifiers) {
+				if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+					for (auto &order : modifier->Cast<OrderModifier>().orders) {
+						aggregate = aggregate || ContainsAggregate(context, *order.expression);
+					}
 				}
+			}
+			if (aggregate) {
+				Refuse("an aggregate with no GROUP BY answers one row per fragment");
 			}
 		}
 		for (auto &modifier : top.modifiers) {

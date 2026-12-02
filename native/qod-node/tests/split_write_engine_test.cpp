@@ -437,6 +437,11 @@ int main() {
 	ExpectRefused(system, Spec("SELECT * FROM big JOIN w ON big.k = w.k", 3,
 	                           {Cut(0, "k", "INTEGER", by_key), Cut(0, "k", "INTEGER", by_key)}),
 	              "cut twice", "one reference cut twice");
+	ExpectRefused(system,
+	              Spec("SELECT * FROM big JOIN w ON big.k = w.k", 3,
+	                   {Cut(0, "k", "INTEGER", by_key),
+	                    Cut(1, "k", "INTEGER", {{nullptr, "2500", true}, {"2500", "6000", false}, {"6000", nullptr, false}})}),
+	              "not the type and ranges of cuts[0]", "co-partitioned cuts on other ranges");
 
 	// The fragments and the combine pass the node's screen as an ordinary user, the partials in a temp table.
 	auto user_sql = "SELECT n, sum(v) AS s, count(*) AS c FROM big GROUP BY n HAVING sum(v) > 0 ORDER BY n LIMIT 4";
@@ -467,6 +472,49 @@ int main() {
 	        "may name a column or a select alias", "a GROUP BY name the writer cannot place");
 	refused("SELECT n, sum(v) AS s FROM big GROUP BY n", by_d, "sideways", "neither concatenate nor reaggregate",
 	        "an unknown mode");
+	refused("SELECT 1 AS one FROM big HAVING count(*) > 0", by_d, "concatenate", "one row per fragment",
+	        "an aggregate in HAVING alone does not concatenate");
+	refused("SELECT 'all' AS a, count(*) AS c FROM big GROUP BY ALL", by_d, "concatenate", "one row per fragment",
+	        "GROUP BY ALL over a constant groups nothing");
+	refused("SELECT count(DISTINCT k) AS dk FROM (SELECT k FROM big) s", by_k, "reaggregate",
+	        "on anything but a cut column", "count(DISTINCT) through a subquery");
+	ExpectRefused(system,
+	              Spec("SELECT count(DISTINCT w.k) AS dk FROM big JOIN w ON big.k = w.k", 3,
+	                   {Cut(0, "k", "INTEGER", by_key)}, -1, "reaggregate",
+	                   SchemaOf(internal, "SELECT count(DISTINCT w.k) AS dk FROM big JOIN w ON big.k = w.k")),
+	              "on anything but a cut column", "count(DISTINCT) of the other table's column");
+	ExpectCombined(system, internal, "SELECT count(DISTINCT big.k) AS dk FROM big JOIN w ON big.k = w.k",
+	               Cut(0, "k", "INTEGER", by_key), "reaggregate", false, "count(DISTINCT) of the cut table's column");
+	// GROUP BY ALL does not group by a constant: an empty input still answers one row.
+	ExpectCombined(system, internal, "SELECT 'all' AS a, count(*) AS c, sum(v) AS s FROM big WHERE k < 0 GROUP BY ALL",
+	               by_d, "reaggregate", false, "GROUP BY ALL over a constant, on no row");
+	ExpectRefused(system, Spec("SELECT k, d FROM (SELECT * FROM big ORDER BY d LIMIT 3) s", 3, {by_d}), "sql",
+	              "a nested LIMIT");
+	ExpectRefused(system, Spec("WITH x AS (SELECT * FROM w) SELECT count(*) FROM big", 3, {by_d}), "sql",
+	              "an unused CTE");
+
+	// A cut naming the columns the statement reads selects only those, so a column the caller may not
+	// read is not read; without them the subquery selects every column, and is refused.
+	auto read_two = "SELECT k % 5 AS g, sum(v) AS s FROM big GROUP BY k % 5";
+	auto two_columns = Cut(0, "d", "DATE", {{nullptr, "2020-04-01", true}, {"2020-04-01", "2020-09-15", false}, {"2020-09-15", nullptr, false}});
+	two_columns.object["columns"] = qod::JsonArray({qod::JsonString("k"), qod::JsonString("v")});
+	auto narrow = Write(system, Spec(read_two, 3, {two_columns}));
+	auto wide = Write(system, Spec(read_two, 3, {by_d}));
+	Expect(narrow.error.empty() && wide.error.empty(), "both are written: " + narrow.error + wide.error);
+	MintSpec deny_x;
+	deny_x.principal_id = "u-bob";
+	deny_x.exp = now_ms + 60000;
+	deny_x.column_policies.push_back(qod::ColumnPolicy {"cp-x", "memory", "main", "big", "x", "deny", ""});
+	duckdb::Connection bob(db);
+	TagAsQuackSession(bob);
+	for (auto &fragment : narrow.fragments) {
+		ExpectOk(bob, Prelude(MintWith(deny_x)), "bob's prelude");
+		ExpectOk(bob, fragment, "a fragment reading only the statement's columns: " + fragment);
+	}
+	if (!wide.fragments.empty()) {
+		ExpectOk(bob, Prelude(MintWith(deny_x)), "bob's prelude");
+		Expect(!Run(bob, wide.fragments[0]).error.empty(), "a fragment selecting every column reads the denied one");
+	}
 
 	// ---- the writer is the manager's: refused to anyone else
 	duckdb::Connection root(db);

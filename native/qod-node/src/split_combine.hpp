@@ -22,6 +22,7 @@
 #include "duckdb.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 
 #include <memory>
 #include <string>
@@ -42,6 +43,8 @@ struct SplitColumn {
 struct CutColumn {
 	std::string binding;
 	std::string column;
+	//! The cut reference, in the statement MakeSplitCombine reads.
+	const duckdb::BaseTableRef *ref = nullptr;
 };
 
 class SplitCombine {
