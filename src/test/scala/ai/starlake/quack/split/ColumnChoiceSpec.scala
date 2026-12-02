@@ -16,9 +16,21 @@ class ColumnChoiceSpec extends AnyFlatSpec with Matchers:
     FileSpan(i, 100, Some(b(i * 100)), Some(b(i * 100 + 99)), mayHoldNulls = false)
   )
 
-  /** Four files each spanning almost everything, with no NULL: never cuts well. */
+  /** Four files each spanning almost everything, each possibly holding a NULL: cuts well at no N
+    * (scores 0.8125 at N = 4, 0.9167 at 3, 1 at 2). Without the NULLs it would cut well at N = 2
+    * (score 0.75).
+    */
   private val Wide = (0 until 4).toList.map(i =>
-    FileSpan(i, 100, Some(b(i)), Some(b(1000 - i)), mayHoldNulls = false)
+    FileSpan(i, 100, Some(b(i)), Some(b(1000 - i)), mayHoldNulls = true)
+  )
+
+  /** Twelve files of 100 bytes holding [100 i, 100 i + 99], each possibly holding a NULL: the range
+    * holding the NULLs opens every file, so this scores 0.4375 at N = 4 (bounds 300, 600, 900) and
+    * 0.5556 at N = 3 (bounds 400, 800), above 1.5 / N, and 0.75 at N = 2 (bound 600), which cuts
+    * well.
+    */
+  private val Nullable = (0 until 12).toList.map(i =>
+    FileSpan(i, 100, Some(b(i * 100)), Some(b(i * 100 + 99)), mayHoldNulls = true)
   )
 
   private def candidate(
@@ -76,6 +88,25 @@ class ColumnChoiceSpec extends AnyFlatSpec with Matchers:
   it should "score only the first ten candidates" in {
     val many = List.fill(10)(candidate("w", Wide)) :+ candidate("x", Disjoint)
     ColumnChoice.choose(many, 4, 1.5) shouldBe None
+  }
+
+  it should "cut into fewer fragments when no column cuts well into N" in {
+    val out = ColumnChoice.choose(List(candidate("n", Nullable)), 4, 1.5)
+    out.map(c => (c.column.name, c.reason, c.fragments, c.score)) shouldBe
+      Some(("n", "best", 2, 0.75))
+    out.map(_.bounds.map(_.text)) shouldBe Some(Vector("600"))
+  }
+
+  it should "keep N when a column cuts well into N" in {
+    // The group key cuts well only into 2: the plain column cutting well into 4 wins.
+    ColumnChoice
+      .choose(List(candidate("g", Nullable, groupKey = true), candidate("x", Disjoint)), 4, 1.5)
+      .map(c => (c.column.name, c.reason, c.fragments)) shouldBe Some(("x", "best", 4))
+  }
+
+  it should "choose none when no column cuts well into any N" in {
+    ColumnChoice.choose(List(candidate("w", Wide)), 4, 1.5) shouldBe None
+    ColumnChoice.choose(List(candidate("n", Nullable)), 1, 1.5) shouldBe None
   }
 
   it should "carry the bounds and the files of the chosen column" in {

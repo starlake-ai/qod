@@ -388,6 +388,25 @@ class SplitScanPlannerSpec extends AnyFlatSpec with Matchers:
     scan.fragmentBytes shouldBe Vector(1000L, 3000L)
   }
 
+  it should "cut a column whose every file may hold a NULL into fewer fragments than idle nodes" in {
+    // Twelve files, k possibly NULL in each: the range holding the NULLs opens all twelve, so k
+    // cuts well at N = 2 only (score 0.75; 0.4375 at 4, 0.5556 at 3); r cuts at no N.
+    val base     = ranged(1, (0 until 12).toList.map(i => (i * 100L, i * 100L + 99)))
+    val nullable =
+      base.copy(stats =
+        base.stats.updated(K.id, base.stats(K.id).map(_.copy(nullCount = Some(10))))
+      )
+    val scan =
+      plan(analysis(List(ref(0, "facts"))), new Fake(Map(("main", "facts") -> nullable))).outcome
+        .fold(r => fail(r), identity)
+    (scan.cut.column.name, scan.cut.reason, scan.cut.score) shouldBe (("k", "best", 0.75))
+    scan.spec.fragments shouldBe 2
+    scan.spec.fragments shouldBe scan.cut.fragments
+    scan.spec.cuts.head.ranges.map(r => (r.lo.map(_.text), r.hi.map(_.text), r.nulls)) shouldBe
+      Vector((None, Some("600"), true), (Some("600"), None, false))
+    scan.fragmentBytes shouldBe Vector(12000L, 6000L)
+  }
+
   it should "split windows over groups only on a group key every PARTITION BY holds" in {
     val grouped = analysis(
       List(ref(0, "facts")),

@@ -164,8 +164,8 @@ object SplitScanPlanner:
                 val others  = tables.filterNot(_ eq table).map(_.bytes).sum
                 val inlined = table.bytes - table.kept.map(_.sizeBytes).sum
                 // The writer refuses a spec whose fragments differ from its cuts' ranges, so the
-                // count is the cut's (bounds + 1), never N: a column whose values run out cuts into
-                // fewer.
+                // count is the cut's (bounds + 1), never N: a column whose values run out, or that
+                // cuts well only into fewer (ColumnChoice tries N - 1 down to 2), cuts into fewer.
                 val spec = WriterSpec(
                   sql,
                   Some(snapshot),
