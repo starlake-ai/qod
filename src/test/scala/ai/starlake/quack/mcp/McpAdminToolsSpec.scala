@@ -3,7 +3,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.edge.{ActiveStatementRegistry, StatementHistoryStore}
-import ai.starlake.quack.model.{PoolKey, RoleDistribution, Tenant, TenantDbKind}
+import ai.starlake.quack.model.{PoolKey, RoleDistribution, SplitSettings, Tenant, TenantDbKind}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   ActiveStatementHandlers,
@@ -129,6 +129,22 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     )
     out.isRight shouldBe true
     f.sup.get(Key).get.nodes should have size 2
+  }
+
+  "set_pool_split" should "turn distributed queries on for a pool, keeping what it leaves out" in {
+    val f   = new Fixture
+    val out = f.call(
+      "set_pool_split",
+      McpSuperuserPat.principal,
+      "tenant"   -> Json.fromString(Tenant0),
+      "database" -> Json.fromString(TenantDb),
+      "pool"     -> Json.fromString(Pool),
+      "split"    -> Json.True,
+      "shuffle"  -> Json.False
+    )
+    out.isRight shouldBe true
+    f.sup.splitSettings(Key) shouldBe
+      Some(SplitSettings(enabled = true, copartition = true, shuffle = false))
   }
 
   it should "surface the outside_band refusal for a pool with a declared band" in {
