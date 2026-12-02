@@ -462,6 +462,17 @@ trait ControlPlaneStore:
       roleId: Option[String],
       predicateSql: Option[String]
   ): Either[RoleRowPolicy, Option[RoleRowPolicy]]
+
+  /** Takes the lock on row-policy names that [[insertRowPolicyIfNameFree]] and
+    * [[alterRowPolicyIfNameFree]] take, for each of `tenantIds`, one after another in one fixed
+    * order, each held until the calling thread's [[atomically]] transaction ends; outside one a
+    * lock would end with its own statement, so it throws. A writer of row-policy names that does
+    * not go through those two (the manifest import) takes it first in its transaction, before any
+    * write: a write that bumps a tenant's policy version row-locks the tenant, which an interactive
+    * writer holding the name lock waits for, so a name lock taken after such a write could deadlock
+    * with it.
+    */
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit
   def deleteRowPolicy(id: String): Boolean
   def getRowPolicy(id: String): Option[RoleRowPolicy]
   def listRowPolicies(roleId: String): List[RoleRowPolicy]

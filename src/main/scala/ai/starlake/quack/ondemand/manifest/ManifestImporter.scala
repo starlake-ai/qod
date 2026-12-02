@@ -183,37 +183,23 @@ object ManifestImporter extends LazyLogging:
         errs += s"role '${r.name}': tenant '${r.tenant}' not in YAML or DB"
     }
     errs ++= policyScopeCollisions(m)
-    m.roles.groupBy(_.tenant).foreach { (tenant, roles) =>
-      val explicit = for
-        r <- roles
-        p <- r.rowPolicies
-        n <- p.name
-      yield (
-        PolicyScope.rowPolicyKey(p.catalog, p.schema, p.table, n),
-        n,
-        s"${p.catalog}.${p.schema}.${p.table}"
+    // Rules 4 and 5 per tenant as apply resolves it (tenantIdFor): a stored tenant by its id,
+    // whichever of its id and display name a role names, since a hand-edited manifest may name one
+    // tenant both ways. A tenant not stored yet holds no policy outside the manifest.
+    m.roles
+      .groupBy(r =>
+        storedTenants.find(t => t.id == r.tenant || t.displayName == r.tenant) match
+          case Some(t) => (t.id, true)
+          case None    => (r.tenant, false)
       )
-      explicit
-        .groupBy(_._1)
-        .values
-        .filter(_.size > 1)
-        .toList
-        .map(_.head)
-        .sortBy(_._1.mkString("\u0000"))
-        .foreach { dup =>
-          errs += s"tenant '$tenant': two row policies named ${dup._2} on ${dup._3}"
-        }
-      val held = storedTenants
-        .find(t => t.id == tenant || t.displayName == tenant)
-        .map(t => heldOutside(store, t.id, roles.map(_.name).toSet, rbacOnly))
-        .getOrElse(Map.empty)
-      explicit.foreach { (key, n, table) =>
-        held.get(key).foreach { other =>
-          errs += s"tenant '$tenant': row policy $n on $table is held by role '$other', " +
-            "which this manifest does not list"
-        }
+      .toList
+      .sortBy(_._1._1)
+      .foreach { case ((tenant, stored), roles) =>
+        val held =
+          if stored then heldOutside(store, tenant, roles.map(_.name).toSet, rbacOnly)
+          else Map.empty
+        errs ++= rowPolicyNameErrors(tenant, roles, held)
       }
-    }
     m.groups.foreach { g =>
       if !knownTenants.contains(g.tenant) then
         errs += s"group '${g.name}': tenant '${g.tenant}' not in YAML or DB"
@@ -422,8 +408,10 @@ object ManifestImporter extends LazyLogging:
     }
     errs.toList
 
-  /** The stored row policies of `tenant`'s roles the manifest does not list (their policies stay),
-    * by folded table and name, to the role holding each. A tenant not stored yet holds none.
+  /** The stored row policies of the roles of stored tenant `tenantId` that the import keeps outside
+    * the manifest (their policies stay), by folded table and name, to the role holding each: the
+    * roles `listed` does not name and, in an RBAC-only import (`rbacOnly`), which deletes every
+    * custom role it does not list, only the built-ins among them.
     */
   private def heldOutside(
       store: ControlPlaneStore,
@@ -438,6 +426,78 @@ object ManifestImporter extends LazyLogging:
       .filter(r => !rbacOnly || r.builtin)
       .flatMap(r => store.listRowPolicies(r.id).map(p => PolicyScope.of(p) -> r.name))
       .toMap
+
+  /** The explicit row-policy names of `roles`: each one's key (folded table and name), the name as
+    * written and its table.
+    */
+  private def explicitRowPolicyNames(
+      roles: List[ManifestRole]
+  ): List[(List[String], String, String)] =
+    for
+      r <- roles
+      p <- r.rowPolicies
+      n <- p.name
+    yield (
+      PolicyScope.rowPolicyKey(p.catalog, p.schema, p.table, n),
+      n,
+      s"${p.catalog}.${p.schema}.${p.table}"
+    )
+
+  /** Rules 4 and 5 for the manifest roles `roles` of one tenant (`tenant`): no two explicit names
+    * one on one table, and none a policy kept outside the manifest holds (`held`, from
+    * [[heldOutside]]). [[validate]] checks them, and the write phase again under the tenant's lock
+    * on row-policy names.
+    */
+  private def rowPolicyNameErrors(
+      tenant: String,
+      roles: List[ManifestRole],
+      held: Map[List[String], String]
+  ): List[String] =
+    val explicit = explicitRowPolicyNames(roles)
+    val twice    = explicit
+      .groupBy(_._1)
+      .values
+      .filter(_.size > 1)
+      .toList
+      .map(_.head)
+      .sortBy(_._1.mkString("\u0000"))
+      .map { case (_, n, table) => s"tenant '$tenant': two row policies named $n on $table" }
+    val taken = explicit.flatMap { (key, n, table) =>
+      held
+        .get(key)
+        .map(other =>
+          s"tenant '$tenant': row policy $n on $table is held by role '$other', " +
+            "which this manifest does not list"
+        )
+    }
+    twice ++ taken
+
+  /** Takes, as the first statement of the import's transaction, the lock on row-policy names
+    * ([[ControlPlaneStore.lockRowPolicyNames]]) of every tenant the manifest's roles name, and
+    * answers their ids: a stored tenant by its id, one this import creates by the id the tenant
+    * pass gives it. No interactive writer reaches a tenant that does not exist, but one created
+    * meanwhile under that id (through REST) could receive a role and a named policy before this
+    * import commits; locked, that write waits. The role pass refuses a tenant it resolves to none
+    * of these ids rather than lock it after writing.
+    */
+  private def lockRowPolicyTenants(m: ConfigManifest, store: ControlPlaneStore): Set[String] =
+    val stored = store.listTenants()
+    val ids    = m.roles
+      .map(_.tenant)
+      .distinct
+      .flatMap { name =>
+        stored
+          .find(t => t.id == name || t.displayName == name)
+          .map(_.id)
+          .orElse(
+            m.tenants
+              .find(_.name == name)
+              .flatMap(t => scala.util.Try(Names.normalize(t.name, "tenant id")).toOption)
+          )
+      }
+      .toSet
+    store.lockRowPolicyNames(ids.toList.sorted)
+    ids
 
   /** One error per manifest role holding two or more column policies whose names DuckDB reads as
     * one object (`PolicyScope`: ASCII letters folded only), naming the tenant, the role and the
@@ -656,8 +716,8 @@ object ManifestImporter extends LazyLogging:
   private final case class ApplyRefused(errs: List[String])
       extends RuntimeException(errs.mkString("; "), null, false, false)
 
-  /** The write phase of [[apply]], on a manifest [[validate]] admitted. Runs inside the import's
-    * transaction.
+  /** The write phase of [[apply]] and [[applyRbac]], on a manifest [[validate]] admitted. Runs
+    * inside the import's transaction, which it starts by taking the row-policy name locks.
     */
   private def applyValidated(
       m: ConfigManifest,
@@ -671,6 +731,10 @@ object ManifestImporter extends LazyLogging:
     locally {
       val errs = scala.collection.mutable.ListBuffer.empty[String]
 
+      // First, before any write (lockRowPolicyTenants): the role pass checks rules 4 and 5 again
+      // and generates names under these locks.
+      val lockedTenants = lockRowPolicyTenants(m, store)
+
       // 0. Snapshot the existing graph ONCE so the per-tenant loops below
       //    don't re-query the store on every iteration. The maps are
       //    mutated in lock-step with every upsert so the rest of apply()
@@ -680,8 +744,28 @@ object ManifestImporter extends LazyLogging:
       lazy val tenantIdByName: Map[String, Option[String]] =
         m.roles.map(_.tenant).distinct.map(n => n -> tenantIdFor(store, n)).toMap
       def tenantIdOf(name: String): Option[String] = tenantIdByName.getOrElse(name, None)
-      val takenByTenant                            =
+      // The row-policy names of a tenant, read under its name lock, once per tenant, by its first
+      // role holding row policies: rules 4 and 5 again, by the tenant id each role resolves to (a
+      // policy committed since validation, or one tenant named two ways, would otherwise give a
+      // table two policies of one name), then the keys a generated name must avoid.
+      val takenByTenant =
         scala.collection.mutable.Map.empty[String, scala.collection.mutable.Set[List[String]]]
+      def takenNames(tenantId: String): scala.collection.mutable.Set[List[String]] =
+        takenByTenant.getOrElseUpdate(
+          tenantId, {
+            if !lockedTenants.contains(tenantId) then
+              throw ApplyRefused(
+                List(s"tenant '$tenantId' changed after manifest validation: import again")
+              )
+            val tenantRoles = m.roles.filter(r => tenantIdOf(r.tenant).contains(tenantId))
+            val held        = heldOutside(store, tenantId, tenantRoles.map(_.name).toSet, rbacOnly)
+            val refused     = rowPolicyNameErrors(tenantId, tenantRoles, held)
+            if refused.nonEmpty then throw ApplyRefused(refused)
+            scala.collection.mutable.Set.from(
+              held.keys ++ explicitRowPolicyNames(tenantRoles).map(_._1)
+            )
+          }
+        )
       val tenantDbsByTenant =
         snap.tenantDbs
           .groupBy(_.tenantId)
@@ -1126,20 +1210,9 @@ object ManifestImporter extends LazyLogging:
               }
               // Replace row policies: delete every existing then re-insert.
               store.listRowPolicies(roleId).foreach(p => store.deleteRowPolicy(p.id))
-              // Built once per tenant, and only when an entry needs a generated name.
-              def taken = takenByTenant.getOrElseUpdate(
-                tenantId, {
-                  val tenantRoles = m.roles.filter(r => tenantIdOf(r.tenant).contains(tenantId))
-                  scala.collection.mutable.Set.from(
-                    heldOutside(store, tenantId, tenantRoles.map(_.name).toSet, rbacOnly).keys ++
-                      tenantRoles.flatMap(
-                        _.rowPolicies.flatMap(p =>
-                          p.name.map(n => PolicyScope.rowPolicyKey(p.catalog, p.schema, p.table, n))
-                        )
-                      )
-                  )
-                }
-              )
+              val taken =
+                if mr.rowPolicies.isEmpty then scala.collection.mutable.Set.empty[List[String]]
+                else takenNames(tenantId)
               mr.rowPolicies.foreach { mrp =>
                 val cmd = RowPolicyCommand
                   .parse(mrp.command)

@@ -1949,6 +1949,37 @@ final class PostgresControlPlaneStore(
       ps.executeQuery().close()
     finally ps.close()
 
+  // In the order of the lock keys, not of the ids: two ids may hash to one key, and every taker of
+  // several of these locks still takes them in one order. The single-tenant writers above take
+  // the same key, hashtext of the id.
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit =
+    if ControlPlaneTx.joined(jdbcUrl).isEmpty then
+      throw new IllegalStateException(
+        "lockRowPolicyNames runs inside atomically: outside a transaction its locks would end " +
+          "with their own statement"
+      )
+    if tenantIds.nonEmpty then
+      withConn { c =>
+        val keys =
+          val ps = c.prepareStatement(
+            "SELECT DISTINCT hashtext(t) AS k FROM unnest(?::text[]) AS t ORDER BY k"
+          )
+          try
+            ps.setArray(1, c.createArrayOf("text", tenantIds.distinct.toArray[AnyRef]))
+            val rs = ps.executeQuery()
+            try drain(rs)(_.getInt("k"))
+            finally rs.close()
+          finally ps.close()
+        val lock =
+          c.prepareStatement("SELECT pg_advisory_xact_lock(hashtext('qod-row-policy-names'), ?)")
+        try
+          keys.foreach { k =>
+            lock.setInt(1, k)
+            lock.executeQuery().close()
+          }
+        finally lock.close()
+      }
+
   def listTenantRowPolicies(tenantId: String): List[RoleRowPolicy] = withConn { c =>
     val ps = c.prepareStatement(
       """SELECT rp.id, rp.role_id, rp.catalog_name, rp.schema_name, rp.table_name,

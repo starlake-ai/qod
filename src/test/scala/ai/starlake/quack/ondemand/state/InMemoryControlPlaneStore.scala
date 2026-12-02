@@ -691,6 +691,10 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
             case None        => rowPolicies.put(id, updated); Right(Some(updated))
     }
 
+  // No lock to take: this double has no transactions (see atomically), and its writers of names
+  // check and write under `synchronized`. Specs that pin the lock run on Postgres.
+  def lockRowPolicyNames(tenantIds: Seq[String]): Unit = ()
+
   def deleteRowPolicy(id: String): Boolean = rowPolicies.remove(id).isDefined
 
   def getRowPolicy(id: String): Option[RoleRowPolicy] = rowPolicies.get(id)

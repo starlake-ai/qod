@@ -1,8 +1,11 @@
 package ai.starlake.quack.ondemand.manifest
 
 import ai.starlake.quack.ondemand.state.{
+  ControlPlaneStore,
   LiquibaseRunner,
   PostgresControlPlaneStore,
+  RbacRole,
+  RoleRowPolicy,
   RowPolicyCommand
 }
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
@@ -77,3 +80,103 @@ class ManifestRowPolicyPostgresSpec extends AnyFlatSpec with Matchers:
     val role = store.listRoles("acme").find(_.name == "analyst").get
     store.listRowPolicies(role.id).map(_.name) shouldBe List("analyst_all")
   }
+
+  // Every writer of row-policy names holds the tenant's name lock while it checks and writes. The
+  // import takes it first in its transaction and checks rules 4 and 5 again under it, so a policy
+  // committed after validation, or one tenant named two ways, never gives a table two policies of
+  // one name.
+
+  private val docs = ManifestRoleRowPolicy("*", "main", "docs", "true")
+
+  /** Tenant acme, shown as "Acme Corp", with role other, which holds no policy; answers its id. */
+  private def seedOther(store: PostgresControlPlaneStore): String =
+    ManifestImporter.apply(
+      manifest(Nil).copy(
+        tenants = List(ManifestTenant(name = "acme", displayName = "Acme Corp")),
+        roles = List(ManifestRole(tenant = "acme", name = "other"))
+      ),
+      store,
+      requireEncryption = false
+    ) shouldBe Right(())
+    store.listRoles("acme").find(_.name == "other").get.id
+
+  private def interactiveX(roleId: String) =
+    RoleRowPolicy("rp-x", roleId, "*", "main", "docs", "true", RowPolicyCommand.All, "x")
+
+  private def policiesOnDocs(store: PostgresControlPlaneStore) =
+    store.listTenantRowPolicies("acme").filter(_.tableName == "docs").map(p => (p.roleId, p.name))
+
+  "The import's name lock" should
+    "refuse a name an interactive create committed after validation, writing nothing" in
+    withStore { store =>
+      val other = seedOther(store)
+      val m     = manifest(List(docs.copy(name = Some("x")))).copy(
+        tenants = List(ManifestTenant(name = "acme", displayName = "Renamed"))
+      )
+      ManifestImporter.validate(m, store) shouldBe Right(())
+      // The interactive create commits after validation, before the import's transaction opens.
+      val racing = new ControlPlaneStore:
+        export store.{atomically as _, *}
+        private var raced             = false
+        def atomically[A](f: => A): A =
+          if !raced then
+            raced = true
+            store.insertRowPolicyIfNameFree(interactiveX(other), "acme").isRight shouldBe true
+          store.atomically(f)
+      val result = ManifestImporter.apply(m, racing, requireEncryption = false)
+      result.left.toOption.get.exists(
+        _.contains("row policy x on *.main.docs is held by role 'other'")
+      ) shouldBe true
+      store.listTenants().find(_.id == "acme").map(_.displayName) shouldBe Some("Acme Corp")
+      store.listRoles("acme").exists(_.name == "analyst") shouldBe false
+      policiesOnDocs(store) shouldBe List((other, "x"))
+    }
+
+  it should "make an interactive create wait until the import commits" in withStore { store =>
+    val other   = seedOther(store)
+    val started = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val create  = new java.util.concurrent.FutureTask[Either[RoleRowPolicy, RoleRowPolicy]](() =>
+      store.insertRowPolicyIfNameFree(interactiveX(other), "acme")
+    )
+    // Once the import has written a role, an interactive create of the name starts on another
+    // connection, and the import goes on only when that create waits for the lock.
+    val pausing = new ControlPlaneStore:
+      export store.{upsertRole as _, *}
+      def upsertRole(r: RbacRole): Unit =
+        store.upsertRole(r)
+        if started.compareAndSet(false, true) then
+          new Thread(create).start()
+          TestPostgres.awaitAdvisoryLockWaiter(store.jdbcDataSource)
+    ManifestImporter.apply(
+      manifest(List(docs.copy(name = Some("x")))).copy(tenants = Nil),
+      pausing,
+      requireEncryption = false
+    ) shouldBe Right(())
+    create.get(30, java.util.concurrent.TimeUnit.SECONDS).left.map(_.name) shouldBe Left("x")
+    val analyst = store.listRoles("acme").find(_.name == "analyst").get.id
+    policiesOnDocs(store) shouldBe List((analyst, "x"))
+  }
+
+  "Rules 4 and 5" should "group a tenant named by its id and by its display name as one" in
+    withStore { store =>
+      seedOther(store)
+      val m = manifest(Nil).copy(
+        tenants = Nil,
+        roles = List(
+          ManifestRole(
+            tenant = "acme",
+            name = "a",
+            rowPolicies = List(docs.copy(name = Some("x")))
+          ),
+          ManifestRole(
+            tenant = "Acme Corp",
+            name = "b",
+            rowPolicies = List(docs.copy(name = Some("X")))
+          )
+        )
+      )
+      val errs = ManifestImporter.validate(m, store).left.toOption.get
+      errs.exists(_.contains("tenant 'acme': two row policies named")) shouldBe true
+      ManifestImporter.apply(m, store, requireEncryption = false).isLeft shouldBe true
+      store.listTenantRowPolicies("acme") shouldBe Nil
+    }

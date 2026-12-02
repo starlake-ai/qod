@@ -196,6 +196,25 @@ class RowPolicyNameStoreSpec extends AnyFlatSpec with Matchers:
     tasks.map(_.get(30, TimeUnit.SECONDS)).count(_.isRight) shouldBe 1
   }
 
+  it should "hold the names of the tenants lockRowPolicyNames locks until the transaction ends" in
+    withStore { s =>
+      val create = new FutureTask[Either[RoleRowPolicy, RoleRowPolicy]](() =>
+        s.insertRowPolicyIfNameFree(rp("p2", "r-b", "orders", "EMEA"), "acme")
+      )
+      s.atomically {
+        s.lockRowPolicyNames(List("globex", "acme", "acme"))
+        new Thread(create).start()
+        TestPostgres.awaitAdvisoryLockWaiter(s.jdbcDataSource)
+        s.insertRowPolicy(rp("p1", "r-a", "orders", "emea"))
+      }
+      create.get(30, TimeUnit.SECONDS).left.map(_.id) shouldBe Left("p1")
+      s.listTenantRowPolicies("acme").map(_.id) shouldBe List("p1")
+    }
+
+  it should "refuse to take the name locks outside a transaction" in withStore { s =>
+    an[IllegalStateException] should be thrownBy s.lockRowPolicyNames(List("acme"))
+  }
+
   it should "refuse a blank name, an unknown command and a row with neither clause" in withStore {
     s =>
       val base =
