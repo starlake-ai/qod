@@ -680,6 +680,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
     val peer = SplitSettings(enabled = true, copartition = true, shuffle = false)
     st.setPoolSplit(storedPools(st).find(_.name == key.pool).get.id, peer)
+    sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
     sup.setPoolAutoscale(key, Some((1, 3))).unsafeRunSync().isRight shouldBe true
     storedPools(st).find(_.name == key.pool).map(_.split) shouldBe Some(peer)
 

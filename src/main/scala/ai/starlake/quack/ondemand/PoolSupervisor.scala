@@ -3862,8 +3862,8 @@ final class PoolSupervisor(
 
   /** Applies `update` to the pool's stored settings under the pool's advisory lock and publishes a
     * topology change, so every replica reads the new settings from the pool's next statement. It
-    * reads the stored row, not this replica's cache, because a peer's write may not have reached
-    * the cache yet and the full-row upsert would otherwise undo it.
+    * applies `update` to the stored settings, not this replica's cache, which may not have seen a
+    * peer's change yet.
     */
   def setPoolSplit(
       key: PoolKey,
