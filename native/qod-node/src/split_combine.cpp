@@ -10,6 +10,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/result_modifier.hpp"
@@ -332,6 +333,88 @@ std::vector<const ParsedExpression *> GroupByAllItems(ClientContext &context, co
 	return items;
 }
 
+//! The group keys as the binder reads them, each with no alias: an ordinal is its select item; a name
+//! that is a select alias and no column of the FROM's tables is that item; GROUP BY ALL is
+//! GroupByAllItems. Empty when the statement does not group.
+std::vector<unique_ptr<ParsedExpression>> GroupKeys(ClientContext &context, const SelectNode &top) {
+	std::vector<unique_ptr<ParsedExpression>> keys;
+	auto add = [&](const ParsedExpression &expr) {
+		auto copy = expr.Copy();
+		copy->SetAlias(Identifier());
+		keys.push_back(std::move(copy));
+	};
+	if (top.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
+		for (auto *item : GroupByAllItems(context, top)) {
+			add(*item);
+		}
+		return keys;
+	}
+	for (auto &group : top.groups.group_expressions) {
+		int64_t ordinal = 0;
+		if (Ordinal(*group, ordinal)) {
+			if (ordinal < 1 || static_cast<idx_t>(ordinal) > top.select_list.size()) {
+				Refuse("GROUP BY " + std::to_string(ordinal) + " is past the select list");
+			}
+			add(*top.select_list[static_cast<idx_t>(ordinal - 1)]);
+			continue;
+		}
+		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    !group->Cast<ColumnRefExpression>().IsQualified()) {
+			auto name = NameOf(group->Cast<ColumnRefExpression>().GetColumnName());
+			const ParsedExpression *aliased = nullptr;
+			for (auto &item : top.select_list) {
+				if (item->HasAlias() && NameOf(item->GetAlias()) == name) {
+					aliased = item.get();
+				}
+			}
+			if (aliased) {
+				auto column = IsColumn(context, top, name);
+				if (column == Knows::Unknown) {
+					Refuse("GROUP BY " + name + " may name a column or a select alias");
+				}
+				add(column == Knows::Yes ? *group : *aliased);
+				continue;
+			}
+		}
+		add(*group);
+	}
+	return keys;
+}
+
+//! Whether `expr` is a cut column the top SELECT reads, as it names it: `binding.column`, or `column`
+//! alone (which binds only when no other table of the FROM has a column of that name).
+bool IsCutColumn(const ParsedExpression &expr, const std::vector<CutColumn> &cuts) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+	auto column = NameOf(names.back());
+	for (auto &cut : cuts) {
+		if (FoldIdentifier(cut.column) != column) {
+			continue;
+		}
+		if (names.size() == 1 || FoldIdentifier(cut.binding) == NameOf(names[names.size() - 2])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Refuses a window whose rows may lie in several fragments: one with no PARTITION BY on a cut column.
+void ScreenWindows(const ParsedExpression &expr, const std::vector<CutColumn> &cuts) {
+	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		auto on_cut = false;
+		for (auto &partition : expr.Cast<WindowExpression>().Partitions()) {
+			on_cut = on_cut || IsCutColumn(*partition, cuts);
+		}
+		if (!on_cut) {
+			Refuse("a window not partitioned by a cut column spans fragments");
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](const ParsedExpression &child) { ScreenWindows(child, cuts); });
+}
+
 class Reaggregate : public SplitCombine {
 public:
 	Reaggregate(ClientContext &context, SelectNode &top, const std::vector<SplitColumn> &schema,
@@ -373,7 +456,7 @@ public:
 			       std::to_string(top.select_list.size()));
 		}
 
-		ResolveGroups(top);
+		groups_ = GroupKeys(context_, top);
 		for (auto &item : top.select_list) {
 			Collect(*item);
 		}
@@ -462,52 +545,6 @@ public:
 	}
 
 private:
-	//! The group keys as expressions: an ordinal is its select item; a name that is a select alias and
-	//! no column of the FROM's tables is that item; GROUP BY ALL is every item with no aggregate.
-	void ResolveGroups(SelectNode &top) {
-		if (top.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
-			for (auto *item : GroupByAllItems(context_, top)) {
-				AddGroup(*item);
-			}
-			return;
-		}
-		for (auto &group : top.groups.group_expressions) {
-			int64_t ordinal = 0;
-			if (Ordinal(*group, ordinal)) {
-				if (ordinal < 1 || static_cast<idx_t>(ordinal) > top.select_list.size()) {
-					Refuse("GROUP BY " + std::to_string(ordinal) + " is past the select list");
-				}
-				AddGroup(*top.select_list[static_cast<idx_t>(ordinal - 1)]);
-				continue;
-			}
-			if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
-			    !group->Cast<ColumnRefExpression>().IsQualified()) {
-				auto name = NameOf(group->Cast<ColumnRefExpression>().GetColumnName());
-				const ParsedExpression *aliased = nullptr;
-				for (auto &item : top.select_list) {
-					if (item->HasAlias() && NameOf(item->GetAlias()) == name) {
-						aliased = item.get();
-					}
-				}
-				if (aliased) {
-					auto column = IsColumn(context_, top, name);
-					if (column == Knows::Unknown) {
-						Refuse("GROUP BY " + name + " may name a column or a select alias");
-					}
-					AddGroup(column == Knows::Yes ? *group : *aliased);
-					continue;
-				}
-			}
-			AddGroup(*group);
-		}
-	}
-
-	void AddGroup(const ParsedExpression &expr) {
-		auto copy = expr.Copy();
-		copy->SetAlias(Identifier());
-		groups_.push_back(std::move(copy));
-	}
-
 	void Collect(const ParsedExpression &expr) {
 		if (IsAggregateCall(context_, expr)) {
 			Register(expr.Cast<FunctionExpression>());
@@ -687,11 +724,38 @@ int64_t LimitValue(const unique_ptr<ParsedExpression> &expr, const std::string &
 
 class Concatenate : public SplitCombine {
 public:
-	Concatenate(ClientContext &context, SelectNode &top, const std::vector<SplitColumn> &schema) : context_(context) {
-		// GROUP BY ALL groups nothing when its only items with no aggregate are constants.
-		auto grouped = !top.groups.group_expressions.empty();
-		if (top.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
-			grouped = grouped || !GroupByAllItems(context, top).empty();
+	Concatenate(ClientContext &context, SelectNode &top, const std::vector<SplitColumn> &schema,
+	            const std::vector<CutColumn> &cuts)
+	    : context_(context) {
+		if (top.groups.grouping_sets.size() > 1) {
+			Refuse("grouping sets");
+		}
+		// GROUP BY ALL groups nothing when its only items with no aggregate are constants. A group lies in
+		// one fragment only when a key is a cut column: a constant key, or an expression over the cut
+		// column (date_trunc of it), gathers rows of several.
+		auto keys = GroupKeys(context, top);
+		auto grouped = !keys.empty();
+		if (grouped) {
+			auto on_cut = false;
+			for (auto &key : keys) {
+				on_cut = on_cut || IsCutColumn(*key, cuts);
+			}
+			if (!on_cut) {
+				Refuse("no GROUP BY key is a cut column, so a group may span fragments");
+			}
+		}
+		for (auto &item : top.select_list) {
+			ScreenWindows(*item, cuts);
+		}
+		if (top.qualify) {
+			ScreenWindows(*top.qualify, cuts);
+		}
+		for (auto &modifier : top.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					ScreenWindows(*order.expression, cuts);
+				}
+			}
 		}
 		if (!grouped) {
 			auto aggregate = top.having != nullptr;
@@ -812,9 +876,13 @@ std::unique_ptr<SplitCombine> MakeSplitCombine(ClientContext &context, const std
 		return std::make_unique<Reaggregate>(context, top, schema, cuts);
 	}
 	if (mode == "concatenate") {
-		return std::make_unique<Concatenate>(context, top, schema);
+		return std::make_unique<Concatenate>(context, top, schema, cuts);
 	}
 	Refuse("\"" + mode + "\" is neither concatenate nor reaggregate");
+}
+
+bool MayAggregate(ClientContext &context, const ParsedExpression &expr) {
+	return ContainsAggregate(context, expr);
 }
 
 } // namespace qod

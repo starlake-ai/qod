@@ -17,7 +17,8 @@
 // applies the LIMIT and OFFSET.
 //
 // Which mode is right is the manager's choice, read from the planning call: concatenate reproduces one
-// node's answer only when no group spans two fragments (a cut on a group key, or no aggregate).
+// node's answer only when no group and no window partition spans two fragments, so the writer refuses
+// it unless a group key, and every window's PARTITION BY, holds a cut column the top SELECT reads.
 
 #include "duckdb.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -39,11 +40,13 @@ struct SplitColumn {
 	std::string type;
 };
 
-//! A cut column, with the name the statement reads its reference under (its alias, else its table name).
+//! A cut column the top SELECT reads, under the name it reads it by: its reference's alias, else its
+//! table name, or the name of the subquery or CTE that passes it through.
 struct CutColumn {
 	std::string binding;
 	std::string column;
-	//! The cut reference, in the statement MakeSplitCombine reads.
+	//! The cut reference, in the statement MakeSplitCombine reads, when the column is read from it
+	//! directly; null when a subquery or a CTE passes it through.
 	const duckdb::BaseTableRef *ref = nullptr;
 };
 
@@ -56,11 +59,16 @@ public:
 	virtual std::string Combine() const = 0;
 };
 
-//! The combine of `statement` (a lone SELECT) in `mode`, "concatenate" or "reaggregate". Throws
-//! std::invalid_argument ("combine: ...") naming what the statement holds that the mode cannot reproduce.
+//! The combine of `statement` (a lone SELECT) in `mode`, "concatenate" or "reaggregate", `cuts` the cut
+//! columns its top SELECT reads. Throws std::invalid_argument ("combine: ...") naming what the
+//! statement holds that the mode cannot reproduce.
 std::unique_ptr<SplitCombine> MakeSplitCombine(duckdb::ClientContext &context, const std::string &mode,
                                                duckdb::SelectStatement &statement,
                                                const std::vector<SplitColumn> &schema,
                                                const std::vector<CutColumn> &cuts);
+
+//! Whether `expr` may aggregate: it calls an aggregate function, a system macro over one, or a function
+//! the system catalog does not place.
+bool MayAggregate(duckdb::ClientContext &context, const duckdb::ParsedExpression &expr);
 
 } // namespace qod

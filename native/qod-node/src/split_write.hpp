@@ -9,9 +9,14 @@
 // the snapshot. It runs nothing: the manager runs what it writes under the caller's own handle, so every
 // fragment is screened, decided and policed like any statement.
 //
-// The writer checks that each cut's ranges partition the column (every row, NULL included, falls in
-// exactly one range); which references may be cut, and how, is the manager's choice, read from the
-// analysis (a cut on the null-supplying side of an outer join would not reproduce one node's answer).
+// Which references to cut, and on which column, is the manager's choice, read from the analysis. The
+// writer refuses a choice whose fragments would not reproduce one node's answer: ranges that do not
+// partition the column (every row, NULL included, falls in exactly one range), several cuts on other
+// ranges or joined on anything but an equality of their cut columns, a cut on the side an outer join
+// extends with NULLs, a cut read by a subquery in an expression or under a nested aggregate on another
+// key, and no cut with several fragments. A cut reference keeps only the columns its cut lists (the
+// planning call's "columns"), so a statement that reads a reference by its layout (`#2`,
+// `* EXCLUDE (...)`) is refused too.
 
 #include "duckdb.hpp"
 
@@ -31,7 +36,7 @@ constexpr int64_t kMaxSplitFragments = 256;
 //! The fragments and the combine of `spec_json`:
 //!   {"v":1, "sql":"...", "snapshot":4812 | null, "fragments":N,
 //!    "combine":"" | "concatenate" | "reaggregate", "schema":[{"name":..,"type":..}] (the planning call's),
-//!    "cuts":[{"ref":0, "column":"d", "type":"DATE",
+//!    "cuts":[{"ref":0, "column":"d", "type":"DATE", "columns":["d", "v"] (optional),
 //!             "ranges":[{"lo":null, "hi":"2020-06-01", "nulls":true}, ...N]}]}
 //! answered as canonical JSON {"v":1,"fragments":["...", ...N],"combine":"..."}, the combine empty when
 //! the spec names none (split_combine.hpp says what each mode writes). A range holds lo <= x < hi (an

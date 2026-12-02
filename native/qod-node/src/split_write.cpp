@@ -12,12 +12,18 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/common_table_expression_info.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/at_clause.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -195,6 +201,375 @@ void Wrap(unique_ptr<TableRef> &slot, const Cut &cut, const Range &range) {
 	slot = std::move(subquery);
 }
 
+//! A cut column the rows of a FROM item, a CTE or a subquery show, under the name a query over them
+//! reads it by.
+struct Visible {
+	std::string binding;
+	std::string column;
+	//! The cut reference, when the column is read from it directly.
+	const BaseTableRef *ref = nullptr;
+};
+
+//! How the rows of a FROM item, a CTE or a subquery lie across the fragments: the same in every one
+//! (whole), or each in exactly one (partitioned), with the cut columns that tell them apart.
+struct Placed {
+	bool partitioned = false;
+	std::vector<Visible> visible;
+	//! One table and nothing joined to it: a * over it shows its cut column under that column's name.
+	bool lone = false;
+};
+
+//! Whether `expr` names one of `visible`: `binding.column`, or `column` alone, which binds only when no
+//! other table in reach has a column of that name.
+bool Shows(const std::vector<Visible> &visible, const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+	auto column = FoldIdentifier(names.back().GetIdentifierName());
+	for (auto &entry : visible) {
+		if (entry.column == column &&
+		    (names.size() == 1 || entry.binding == FoldIdentifier(names[names.size() - 2].GetIdentifierName()))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool HasColumn(const std::vector<Visible> &visible, const std::string &column) {
+	for (auto &entry : visible) {
+		if (entry.column == column) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool HasWindow(const ParsedExpression &expr) {
+	auto found = expr.GetExpressionClass() == ExpressionClass::WINDOW;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { found = found || HasWindow(child); });
+	return found;
+}
+
+void Conjuncts(const ParsedExpression &expr, std::vector<const ParsedExpression *> &out) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<ConjunctionExpression>().GetChildren()) {
+			Conjuncts(*child, out);
+		}
+		return;
+	}
+	out.push_back(&expr);
+}
+
+//! Where the cuts sit, and whether the fragments together produce each row of the statement's FROM
+//! exactly once. A cut reads its table in ranges, so its rows are partitioned. A join keeps them so when
+//! the other side is read whole and the join keeps the cut side's rows as they are (either side of an
+//! INNER JOIN, the left of a LEFT, SEMI or ANTI one, the right of a RIGHT one), or when both sides are
+//! cut and an equality of their cut columns joins them: the ranges being the same, a row and its
+//! partners lie in one fragment. A query nested in the statement (a CTE, a subquery in FROM) keeps them
+//! so when it works row by row, or groups on a cut column; a subquery in an expression (WHERE k IN
+//! (...), a scalar subquery) may read no cut table, since each fragment would see only its slice of it.
+//! Anything else is refused: the fragments' union would not be the statement's answer.
+class Placement {
+public:
+	Placement(ClientContext &context, std::map<const BaseTableRef *, const Cut *> cuts)
+	    : context_(context), cuts_(std::move(cuts)) {
+	}
+
+	//! The statement's top query: how its FROM lies across the fragments. Refuses unless every cut was
+	//! placed.
+	Placed Top(QueryNode &node) {
+		auto placed = Node(node, false);
+		if (placed_.size() != cuts_.size()) {
+			Refuse("cuts", "a cut the writer cannot place");
+		}
+		return placed;
+	}
+
+private:
+	Placed Node(QueryNode &node, bool nested) {
+		scopes_.emplace_back();
+		for (auto &entry : node.cte_map.map) {
+			Placed body;
+			if (entry.second && entry.second->query_node) {
+				body = Node(*entry.second->query_node, true);
+				if (!entry.second->aliases.empty()) {
+					body.visible.clear();
+				}
+			}
+			scopes_.back()[FoldIdentifier(entry.first.GetIdentifierName())] = std::move(body);
+		}
+		Placed placed;
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			placed = Select(node.Cast<SelectNode>(), nested);
+		}
+		for (auto &modifier : node.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					Expressions(*order.expression);
+				}
+			}
+		}
+		scopes_.pop_back();
+		return placed;
+	}
+
+	Placed Select(SelectNode &select, bool nested) {
+		Placed from;
+		if (select.from_table) {
+			from = From(*select.from_table);
+		}
+		if (select.where_clause) {
+			Expressions(*select.where_clause);
+		}
+		for (auto &item : select.select_list) {
+			Expressions(*item);
+		}
+		for (auto &group : select.groups.group_expressions) {
+			Expressions(*group);
+		}
+		if (select.having) {
+			Expressions(*select.having);
+		}
+		if (select.qualify) {
+			Expressions(*select.qualify);
+		}
+		if (!nested) {
+			return from;
+		}
+		if (!from.partitioned) {
+			return Placed {};
+		}
+		auto window = select.qualify != nullptr;
+		auto grouped = !select.groups.group_expressions.empty() || select.having ||
+		               select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES;
+		for (auto &item : select.select_list) {
+			window = window || HasWindow(*item);
+			grouped = grouped || MayAggregate(context_, *item);
+		}
+		if (window) {
+			Refuse("cuts", "a window over a cut table in a nested query");
+		}
+		if (grouped) {
+			auto on_cut = false;
+			for (auto &group : select.groups.group_expressions) {
+				on_cut = on_cut || Shows(from.visible, *group);
+			}
+			if (!on_cut || select.groups.grouping_sets.size() > 1 ||
+			    select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
+				Refuse("cuts", "a nested aggregate over a cut table, not grouped by its cut column");
+			}
+		}
+		Placed out;
+		out.partitioned = true;
+		for (auto &item : select.select_list) {
+			Pass(*item, from, out.visible);
+		}
+		return out;
+	}
+
+	//! The cut columns a select item passes through to the query over it, by the name it gives them.
+	static void Pass(const ParsedExpression &item, const Placed &from, std::vector<Visible> &out) {
+		if (item.GetExpressionClass() == ExpressionClass::STAR) {
+			auto &star = item.Cast<StarExpression>();
+			auto relation = FoldIdentifier(star.RelationName().GetIdentifierName());
+			if (star.IsColumns() || star.Expression() || (relation.empty() && !from.lone)) {
+				// COLUMNS(...) picks by name or by lambda, and a * over a join may show two columns of a name.
+				return;
+			}
+			for (auto &entry : from.visible) {
+				if (relation.empty() || entry.binding == relation) {
+					out.push_back({std::string(), entry.column, nullptr});
+				}
+			}
+			return;
+		}
+		if (Shows(from.visible, item)) {
+			Identifier name = item.HasAlias() ? item.GetAlias() : item.Cast<ColumnRefExpression>().GetColumnName();
+			out.push_back({std::string(), FoldIdentifier(name.GetIdentifierName()), nullptr});
+		}
+	}
+
+	//! Refuses a cut table read by a subquery in an expression.
+	void Expressions(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node &&
+			    Node(*subquery.SubqueryMutable()->node, true).partitioned) {
+				Refuse("cuts", "a cut table read by a subquery in an expression");
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { Expressions(child); });
+	}
+
+	Placed From(TableRef &ref) {
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE:
+			return Base(ref.Cast<BaseTableRef>());
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			auto left = join.left ? From(*join.left) : Placed {};
+			auto right = join.right ? From(*join.right) : Placed {};
+			if (join.condition) {
+				Expressions(*join.condition);
+			}
+			return Join(join, std::move(left), std::move(right));
+		}
+		case TableReferenceType::SUBQUERY: {
+			auto &subquery = ref.Cast<SubqueryRef>();
+			Placed placed;
+			if (subquery.subquery && subquery.subquery->node) {
+				placed = Node(*subquery.subquery->node, true);
+			}
+			Rename(placed, FoldIdentifier(subquery.alias.GetIdentifierName()), !subquery.column_name_alias.empty());
+			return placed;
+		}
+		default:
+			// Table functions and the like are refused by the walk; VALUES and an empty FROM are read whole.
+			return Placed {};
+		}
+	}
+
+	//! A CTE's rows, or a cut table's, or whole.
+	Placed Base(BaseTableRef &base) {
+		auto &name = base.GetQualifiedName();
+		auto binding = FoldIdentifier((base.alias.empty() ? name.Name() : base.alias).GetIdentifierName());
+		if (name.Catalog().empty() && name.Schema().empty()) {
+			auto folded = FoldIdentifier(name.Name().GetIdentifierName());
+			for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+				auto found = scope->find(folded);
+				if (found != scope->end()) {
+					auto placed = found->second;
+					Rename(placed, binding, !base.column_name_alias.empty());
+					return placed;
+				}
+			}
+		}
+		Placed placed;
+		placed.lone = true;
+		auto cut = cuts_.find(&base);
+		if (cut == cuts_.end()) {
+			return placed;
+		}
+		placed_.insert(&base);
+		placed.partitioned = true;
+		if (base.column_name_alias.empty()) {
+			// Column aliases rename by position, which the text does not tell.
+			placed.visible.push_back({binding, FoldIdentifier(cut->second->column), &base});
+		}
+		return placed;
+	}
+
+	static void Rename(Placed &placed, const std::string &binding, bool column_aliases) {
+		placed.lone = false;
+		if (column_aliases) {
+			placed.visible.clear();
+		}
+		for (auto &entry : placed.visible) {
+			entry.binding = binding;
+			entry.ref = nullptr;
+		}
+	}
+
+	Placed Join(const JoinRef &join, Placed left, Placed right) {
+		if (!left.partitioned && !right.partitioned) {
+			return Placed {};
+		}
+		Placed out;
+		out.partitioned = true;
+		auto keep = [&](const Placed &side) {
+			out.visible.insert(out.visible.end(), side.visible.begin(), side.visible.end());
+		};
+		if (left.partitioned && right.partitioned) {
+			if (join.ref_type != JoinRefType::REGULAR) {
+				Refuse("cuts", "a NATURAL or CROSS JOIN of two cut sides");
+			}
+			if (!CoPartitioned(join, left.visible, right.visible)) {
+				Refuse("cuts", "two cut sides joined on no equality of their cut columns");
+			}
+			// A side an outer join may extend with NULLs shows its cut column NULL in every fragment.
+			switch (join.type) {
+			case JoinType::INNER:
+				keep(left);
+				keep(right);
+				break;
+			case JoinType::LEFT:
+			case JoinType::SEMI:
+			case JoinType::ANTI:
+				keep(left);
+				break;
+			case JoinType::RIGHT:
+				keep(right);
+				break;
+			case JoinType::OUTER:
+				break;
+			default:
+				Refuse("cuts", "a join the writer cannot place a cut in");
+			}
+			return out;
+		}
+		// One side cut, the other read whole by every fragment: the join must keep the cut side's rows as
+		// they are, never extend the whole side's with NULLs or test them against a slice.
+		auto on_left = left.partitioned;
+		switch (join.type) {
+		case JoinType::INNER:
+			break;
+		case JoinType::LEFT:
+		case JoinType::SEMI:
+		case JoinType::ANTI:
+			if (!on_left) {
+				Refuse("cuts", "a LEFT, SEMI or ANTI JOIN cut on its right side alone");
+			}
+			break;
+		case JoinType::RIGHT:
+			if (on_left) {
+				Refuse("cuts", "a RIGHT JOIN cut on its left side alone");
+			}
+			break;
+		case JoinType::OUTER:
+			Refuse("cuts", "a FULL JOIN cut on one side alone");
+		default:
+			Refuse("cuts", "a join the writer cannot place a cut in");
+		}
+		keep(on_left ? left : right);
+		return out;
+	}
+
+	//! An equality of a cut column of each side among the join's conjuncts, or a USING column both cut.
+	static bool CoPartitioned(const JoinRef &join, const std::vector<Visible> &left, const std::vector<Visible> &right) {
+		for (auto &column : join.using_columns) {
+			auto name = FoldIdentifier(column.GetIdentifierName());
+			if (HasColumn(left, name) && HasColumn(right, name)) {
+				return true;
+			}
+		}
+		if (!join.condition) {
+			return false;
+		}
+		std::vector<const ParsedExpression *> conjuncts;
+		Conjuncts(*join.condition, conjuncts);
+		for (auto *conjunct : conjuncts) {
+			// `=`, never IS NOT DISTINCT FROM: a NULL key an outer join made matches nothing.
+			if (conjunct->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+				continue;
+			}
+			auto &comparison = conjunct->Cast<ComparisonExpression>();
+			if ((Shows(left, comparison.Left()) && Shows(right, comparison.Right())) ||
+			    (Shows(left, comparison.Right()) && Shows(right, comparison.Left()))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	ClientContext &context_;
+	std::map<const BaseTableRef *, const Cut *> cuts_;
+	std::set<const BaseTableRef *> placed_;
+	//! Per query node, its CTEs' rows by folded name.
+	std::vector<std::map<std::string, Placed>> scopes_;
+};
+
 } // namespace
 
 std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
@@ -271,15 +646,24 @@ std::string WriteSplit(ClientContext &context, const std::string &spec_json) {
 		}
 	}
 
+	// Each row of the statement's FROM in exactly one fragment, and the cut columns its top SELECT reads.
+	std::map<const BaseTableRef *, const Cut *> by_ref;
+	for (auto &cut : cuts) {
+		by_ref[probe.refs[cut.ref].ref] = &cut;
+	}
+	auto &statement = probe.statements[0]->Cast<SelectStatement>();
+	auto top = Placement(context, std::move(by_ref)).Top(*statement.node);
+	if (fragments > 1 && !top.partitioned) {
+		Refuse("cuts", "none splits the rows of the statement's FROM, so every fragment would answer it whole");
+	}
+	std::vector<CutColumn> cut_columns;
+	for (auto &visible : top.visible) {
+		cut_columns.push_back({visible.binding, visible.column, visible.ref});
+	}
+
 	std::unique_ptr<SplitCombine> combine;
 	if (!mode.empty()) {
-		std::vector<CutColumn> cut_columns;
-		for (auto &cut : cuts) {
-			auto &base = *probe.refs[cut.ref].ref;
-			auto binding = base.alias.empty() ? base.GetQualifiedName().Name() : base.alias;
-			cut_columns.push_back({binding.GetIdentifierName(), cut.column, &base});
-		}
-		combine = MakeSplitCombine(context, mode, probe.statements[0]->Cast<SelectStatement>(), schema, cut_columns);
+		combine = MakeSplitCombine(context, mode, statement, schema, cut_columns);
 	}
 
 	std::vector<JsonValue> written;

@@ -358,10 +358,11 @@ int main() {
 	               "the join's partial sums add up");
 	ExpectFragmentsRun(alice, written, "joined");
 
-	// ---- the snapshot pins every reference, cut or not, in a CTE or a subquery too
+	// ---- the snapshot pins every reference, cut or not, in a CTE or a subquery too (the cut is t's:
+	// the subqueries read u whole)
 	auto pinned = "WITH c AS (SELECT k FROM u) SELECT count(*) FROM t WHERE k IN (SELECT k FROM c) AND v > "
 	              "(SELECT min(w) FROM u)";
-	written = Write(system, Spec(pinned, 2, {Cut(0, "k", "INTEGER", {{nullptr, "50", true}, {"50", nullptr, false}})}, 4812));
+	written = Write(system, Spec(pinned, 2, {Cut(1, "k", "INTEGER", {{nullptr, "50", true}, {"50", nullptr, false}})}, 4812));
 	Expect(written.error.empty(), "a pinned statement is written: " + written.error);
 	for (auto &fragment : written.fragments) {
 		size_t pins = 0;
@@ -442,6 +443,51 @@ int main() {
 	                   {Cut(0, "k", "INTEGER", by_key),
 	                    Cut(1, "k", "INTEGER", {{nullptr, "2500", true}, {"2500", "6000", false}, {"6000", nullptr, false}})}),
 	              "not the type and ranges of cuts[0]", "co-partitioned cuts on other ranges");
+
+	// Every row of the FROM in exactly one fragment, or the writer refuses: two cut sides joined on
+	// anything but their cut columns, a cut on the side an outer join extends with NULLs, a cut read by
+	// a subquery in an expression, a cut under a nested aggregate on another key, or no cut at all.
+	auto by_z = Cut(1, "z", "INTEGER", by_key);
+	ExpectRefused(system, Spec("SELECT count(*) AS c FROM big JOIN w ON big.k = w.k", 3, {Cut(0, "k", "INTEGER", by_key), by_z}),
+	              "joined on no equality of their cut columns", "two cut sides joined on another column");
+	ExpectRefused(system, Spec("SELECT count(*) AS c FROM big JOIN w ON big.k < w.k", 3, both()),
+	              "joined on no equality of their cut columns", "two cut sides joined on an inequality");
+	ExpectRefused(system, Spec("SELECT count(*) AS c FROM big LEFT JOIN w ON big.k = w.k", 3, {Cut(1, "k", "INTEGER", by_key)}),
+	              "cut on its right side alone", "a LEFT JOIN cut on its right side");
+	ExpectRefused(system, Spec("SELECT count(*) AS c FROM big FULL JOIN w ON big.k = w.k", 3, {Cut(0, "k", "INTEGER", by_key)}),
+	              "a FULL JOIN cut on one side alone", "a FULL JOIN cut on one side");
+	ExpectRefused(system, Spec("SELECT count(*) AS c FROM big WHERE k IN (SELECT k FROM w)", 3, {Cut(1, "k", "INTEGER", by_key)}),
+	              "a subquery in an expression", "a cut read by an IN subquery");
+	ExpectRefused(system, Spec("SELECT count(*) AS c FROM big", 3, {}), "none splits", "no cut");
+	ExpectRefused(system,
+	              Spec("SELECT count(*) AS c FROM (SELECT n, sum(v) AS s FROM big GROUP BY n) g", 3, {Cut(0, "k", "INTEGER", by_key)}),
+	              "not grouped by its cut column", "a nested aggregate on another key");
+	ExpectRefused(system,
+	              Spec("SELECT count(*) AS c FROM (SELECT k, row_number() OVER (ORDER BY v) AS r FROM big) g", 3,
+	                   {Cut(0, "k", "INTEGER", by_key)}),
+	              "a window over a cut table in a nested query", "a nested window");
+	// A cut inside a CTE or a FROM subquery that works row by row, or groups on the cut column, keeps
+	// each row in one fragment.
+	ExpectCombined(system, internal, "WITH x AS (SELECT k, v FROM big WHERE v > 1) SELECT k % 7 AS g, sum(v) AS s FROM x GROUP BY k % 7",
+	               Cut(0, "k", "INTEGER", by_key), "reaggregate", false, "a cut in a CTE body");
+	ExpectCombined(system, internal, "SELECT count(*) AS groups, sum(s) AS total FROM (SELECT k, sum(v) AS s FROM big GROUP BY k) g",
+	               Cut(0, "k", "INTEGER", by_key), "reaggregate", false, "a nested aggregate grouped by the cut column");
+
+	// Concatenate keeps a group, or a window's partition, in one fragment only when it is keyed on a cut
+	// column the top SELECT reads, a CTE's passing it through included.
+	auto concatenated = [&](const std::string &sql, const std::string &needle, const std::string &what) {
+		ExpectRefused(system, Spec(sql, 3, {by_d}, -1, "concatenate", SchemaOf(internal, sql)), needle, what);
+	};
+	concatenated("SELECT n, count(*) AS c FROM big GROUP BY n", "no GROUP BY key is a cut column",
+	             "groups on another column do not concatenate");
+	concatenated("SELECT date_trunc('month', d) AS m, count(*) AS c FROM big GROUP BY m",
+	             "no GROUP BY key is a cut column", "groups on an expression of the cut column do not concatenate");
+	concatenated("SELECT k, row_number() OVER (ORDER BY k) AS r FROM big", "a window not partitioned",
+	             "a window over every row does not concatenate");
+	ExpectCombined(system, internal, "SELECT d, k, sum(v) OVER (PARTITION BY d) AS s FROM big", by_d, "concatenate", false,
+	               "a window partitioned by the cut column concatenates");
+	ExpectCombined(system, internal, "WITH x AS (SELECT d, v FROM big) SELECT d, count(*) AS c, sum(v) AS s FROM x GROUP BY d",
+	               by_d, "concatenate", false, "groups on the cut column a CTE passes through concatenate");
 
 	// The fragments and the combine pass the node's screen as an ordinary user, the partials in a temp table.
 	auto user_sql = "SELECT n, sum(v) AS s, count(*) AS c FROM big GROUP BY n HAVING sum(v) > 0 ORDER BY n LIMIT 4";
