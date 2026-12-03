@@ -120,8 +120,11 @@ int main() {
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);
-	con.Query("CREATE TABLE t AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS g, range * 0.5 AS v FROM range(100)");
-	con.Query("CREATE TABLE u AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS w FROM range(50)");
+	auto create_t =
+	    con.Query("CREATE TABLE t AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS g, range * 0.5 AS v FROM range(100)");
+	Expect(!create_t->HasError(), "setup: CREATE TABLE t: " + create_t->GetError());
+	auto create_u = con.Query("CREATE TABLE u AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS w FROM range(50)");
+	Expect(!create_u->HasError(), "setup: CREATE TABLE u: " + create_u->GetError());
 
 	// ---- what any data allows: no statistics propagation, no late materialization, no IN join
 	WithFacts(con, "SELECT k FROM t WHERE k > 1000", [&](qod::FactsPlan &facts) {
@@ -181,12 +184,29 @@ int main() {
 	ExpectRefusal(con, "SELECT current_query() AS q", "statement_text_function");
 	ExpectRefusal(con, "SELECT * FROM duckdb_prepared_statements()", "statement_text_function");
 	auto icu = con.Query("LOAD icu");
-	if (!icu->HasError()) {
-		ExpectRefusal(con, "SELECT TIMESTAMPTZ '2020-01-01 00:00:00+00' + to_hours(k) AS ts FROM t",
-		              "session_dependent_function");
-	} else {
-		std::cout << "session-dependent case skipped: LOAD icu failed: " << icu->GetError() << "\n";
-	}
+	Expect(!icu->HasError(), "LOAD icu: " + icu->GetError());
+	ExpectRefusal(con, "SELECT TIMESTAMPTZ '2020-01-01 00:00:00+00' + to_hours(k) AS ts FROM t",
+	              "session_dependent_function");
+	ExpectRefusal(con, "SELECT now() AS n, random() AS r", "volatile_function");
+
+	// ---- lambda bodies are walked
+	ExpectRefusal(con, "SELECT list_transform([TIMESTAMP '2020-01-01'], lambda x: x < now()) AS l FROM t",
+	              "session_dependent_function");
+	ExpectRefusal(con, "SELECT list_transform([TIMESTAMP '2020-01-01' + to_hours(k)], lambda x: x::TIMESTAMPTZ) AS l FROM t",
+	              "session_dependent_function");
+	ExpectRefusal(con, "SELECT list_transform([k], lambda x: x::VARCHAR || current_query()) AS l FROM t",
+	              "statement_text_function");
+	WithFacts(con, "SELECT list_transform([k], lambda x: x + 1) AS l FROM t", [&](qod::FactsPlan &facts) {
+		Expect(facts.refusal.empty() && facts.plan, "a lambda with no call is planned");
+	});
+	WithFacts(con,
+	          "SELECT CAST(TIMESTAMP '2020-01-01 10:00' AS TIMESTAMPTZ) AS a, CAST(TIMESTAMP '2020-01-01 10:00' AS TIMETZ) AS b",
+	          [&](qod::FactsPlan &facts) {
+		          Expect(facts.refusal.empty(), "two casts: no refusal \"" + facts.refusal + "\"");
+		          // DuckDB 2.0.1 folds the TIMETZ cast without a session call: only the TIMESTAMPTZ one is a time value.
+		          Expect(facts.time_values.size() == 1 && facts.time_values[0].type == "TIMESTAMP WITH TIME ZONE",
+			       "a cast to TIMESTAMPTZ is one time value, typed");
+	          });
 
 	// ---- time values: evaluated once, then folded into the plan
 	WithFacts(con, "SELECT current_date AS a, current_date AS b", [&](qod::FactsPlan &facts) {

@@ -4,7 +4,8 @@
 // plan 1): parsed and bound with a fresh binder, so none of the node's planner hooks runs and the plan holds
 // no policy boundary, decorrelated as DuckDB's planner does, then optimized by an allowlist of DuckDB's own
 // optimizers called directly, in RunBuiltInOptimizers' order. Only rewrites that hold for any data and leave a
-// plan SQL can express are run: statistics never decide anything here.
+// plan SQL can express are run: statistics never change an answer here (the two
+// optimizers that read estimates only choose an order).
 
 #include "duckdb.hpp"
 #include "duckdb/common/enums/optimizer_type.hpp"

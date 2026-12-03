@@ -17,6 +17,7 @@
 #include "duckdb/optimizer/outer_join_simplification.hpp"
 #include "duckdb/optimizer/remove_duplicate_groups.hpp"
 #include "duckdb/optimizer/remove_unused_columns.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/optimizer/topn_optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -220,6 +221,14 @@ public:
 		return "";
 	}
 
+	//! Evaluates, once, the foldable CONSISTENT_WITHIN_QUERY calls the walk found: only when the statement has
+	//! facts, so that nothing a refused statement names is evaluated. A failed evaluation is a refusal.
+	void Evaluate() {
+		for (auto *call : candidates_) {
+			Record(*call);
+		}
+	}
+
 	std::vector<TimeValue> values;
 
 private:
@@ -235,11 +244,22 @@ private:
 			if (stability == FunctionStability::VOLATILE) {
 				volatile_call = true;
 			} else if (stability == FunctionStability::CONSISTENT_WITHIN_QUERY) {
-				if (call.IsFoldable()) {
-					Record(call, name);
+				// Constant folding does not reach a lambda's body, so a call there cannot become a time value.
+				if (call.IsFoldable() && lambda_depth_ == 0) {
+					candidates_.push_back(&call);
 					return;
 				}
 				session_dependent = true;
+			}
+			// EnumerateChildren does not visit a lambda's body, which the call's bind info holds.
+			if (call.Function().HasBindLambdaCallback() && call.BindInfo()) {
+				auto *data = dynamic_cast<LambdaFunctionData *>(call.BindInfo().get());
+				auto body = data ? data->GetLambdaExpression() : nullptr;
+				if (body) {
+					lambda_depth_++;
+					Visit(const_cast<Expression &>(*body));
+					lambda_depth_--;
+				}
 			}
 			break;
 		}
@@ -250,6 +270,8 @@ private:
 			auto &window = expr.Cast<BoundWindowExpression>();
 			if (window.AggregateFunction()) {
 				Stability(window.AggregateFunction()->GetStability());
+			} else if (window.WindowFunction()) {
+				Stability(window.WindowFunction()->GetStability());
 			}
 			break;
 		}
@@ -267,9 +289,9 @@ private:
 		}
 	}
 
-	void Record(BoundFunctionExpression &call, const std::string &name) {
+	void Record(BoundFunctionExpression &call) {
 		TimeValue value;
-		value.function = name;
+		value.function = call.Function().GetName().GetIdentifierName();
 		value.type = call.GetReturnType().ToString();
 		for (auto &child : call.GetChildren()) {
 			Value arg;
@@ -286,7 +308,7 @@ private:
 		}
 		value.value = result.ToString();
 		for (auto &seen : values) {
-			if (seen.function == value.function && seen.args == value.args) {
+			if (seen.function == value.function && seen.type == value.type && seen.args == value.args) {
 				return;
 			}
 		}
@@ -294,6 +316,8 @@ private:
 	}
 
 	ClientContext &context_;
+	std::vector<BoundFunctionExpression *> candidates_;
+	int lambda_depth_ = 0;
 	bool statement_text = false;
 	bool volatile_call = false;
 	bool session_dependent = false;
@@ -321,6 +345,10 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	FunctionFacts functions(context);
 	functions.Walk(*bound.plan);
 	facts.refusal = functions.Refusal();
+	if (facts.refusal.empty()) {
+		functions.Evaluate();
+		facts.refusal = functions.Refusal();
+	}
 	if (!facts.refusal.empty()) {
 		return facts;
 	}
