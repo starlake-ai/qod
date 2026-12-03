@@ -293,12 +293,13 @@ Bound BindSql(ClientContext &context, const std::string &sql) {
 	} catch (StageRefusal &) {
 		throw;
 	} catch (std::exception &error) {
-		// Only a refusal of the statement reads so: an interrupt, an internal error or running out of memory is not
-		// the statement's.
+		// Only an interrupt, a fatal error or running out of memory is not the statement's. An internal error from the
+		// binder is a refusal here: this binder is called outside any ClientContext transaction wrapper, so catching it
+		// keeps it from reaching ApplyInvalidationPolicy, which would invalidate the database for it.
 		ErrorData data(error);
 		auto type = data.Type();
-		if (!dynamic_cast<Exception *>(&error) || type == ExceptionType::INTERRUPT || type == ExceptionType::INTERNAL ||
-		    type == ExceptionType::FATAL || type == ExceptionType::OUT_OF_MEMORY) {
+		if (!dynamic_cast<Exception *>(&error) || type == ExceptionType::INTERRUPT || type == ExceptionType::FATAL ||
+		    type == ExceptionType::OUT_OF_MEMORY) {
 			throw;
 		}
 		throw StageRefusal("unrenderable", "a task statement does not bind");
@@ -670,7 +671,9 @@ private:
 		if (index == get.names.size() || index >= table->column_name_alias.size()) {
 			throw StageRefusal("unrenderable", "a cut column the table lacks");
 		}
-		CheckBounds(cut, get.returned_types[index]);
+		if (task_ == 0) {
+			CheckBounds(cut, get.returned_types[index]);
+		}
 		auto column = Ident(table->alias.GetIdentifierName()) + "." +
 		              Ident(table->column_name_alias[index].GetIdentifierName());
 		auto &range = cut.ranges[static_cast<size_t>(task_)];
@@ -712,8 +715,14 @@ private:
 		if (cut.type != type.ToString()) {
 			BadGraph("a cut's type other than its column's");
 		}
+		if (static_cast<int64_t>(cut.ranges.size()) != stage_->tasks) {
+			BadGraph("a cut's ranges");
+		}
 		std::vector<Value> bounds;
 		for (size_t i = 0; i + 1 < cut.ranges.size(); i++) {
+			if (!cut.ranges[i].hi) {
+				BadGraph("a cut's bound not of its type");
+			}
 			auto value = Value(*cut.ranges[i].hi).TryCastAs(context_, type);
 			if (!value) {
 				BadGraph("a cut's bound not of its type");
@@ -829,7 +838,9 @@ private:
 	//! An aggregate's partial half: per group, each aggregate's partial result (an avg as a sum and a count).
 	std::string PartialAggregate(LogicalAggregate &aggregate) {
 		CheckSplittable(aggregate);
-		CheckPartialAggregate(aggregate);
+		if (task_ == 0) {
+			CheckPartialAggregate(aggregate);
+		}
 		auto &child = *aggregate.children[0];
 		auto input = InputAt(IdOf(aggregate), 0);
 		auto child_sql = input ? InputSql(*input, child) : Export(child, NamesOf(child));
@@ -1105,9 +1116,11 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 			Bad("an exchange's ids");
 		}
 		if (exchange.partitions < 1 || exchange.partitions > kMaxSplitFragments ||
-		    (exchange.kind != ExchangeKind::HASH && exchange.partitions != 1) ||
-		    (exchange.kind == ExchangeKind::HASH && exchange.keys.empty())) {
+		    (exchange.kind != ExchangeKind::HASH && exchange.partitions != 1)) {
 			Bad("an exchange's partitions");
+		}
+		if (exchange.kind == ExchangeKind::HASH && exchange.keys.empty()) {
+			Bad("a hash exchange's keys");
 		}
 		if (exchange.kind != ExchangeKind::HASH && !exchange.keys.empty()) {
 			Bad("keys on an exchange that does not hash");
@@ -1140,6 +1153,16 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 			auto &readers = graph.exchanges[static_cast<size_t>(input.exchange)].readers;
 			if (std::find(readers.begin(), readers.end(), stage.id) == readers.end()) {
 				Bad("an input of an exchange the stage does not read");
+			}
+		}
+	}
+	// Every stage an exchange lists as a reader reads it (StageGraph.check: "lists a reader that does not read it").
+	for (auto &exchange : graph.exchanges) {
+		for (auto reader : exchange.readers) {
+			auto &inputs = graph.stages[static_cast<size_t>(reader)].inputs;
+			if (std::none_of(inputs.begin(), inputs.end(),
+			                 [&](const StageInput &input) { return input.exchange == exchange.id; })) {
+				Bad("a reader that does not read its exchange");
 			}
 		}
 	}
@@ -1215,36 +1238,63 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 	return graph;
 }
 
-//! A type an exchange key or a cut names is written into the task statements (`CAST(... AS <type>)`): it must be
-//! a DuckDB type, written as DuckDB writes it, so that nothing but a type reaches them.
-bool CanonicalType(ClientContext &context, const std::string &text) {
+//! A type an exchange key or a cut names is written into the task statements (`CAST(... AS <type>)`). It is read
+//! as DuckDB reads a column's type (one column, no default, no generated expression, no collation) and the
+//! statement carries the parsed type's own text, never the graph's, so that nothing but a type reaches it and a
+//! spelling DuckDB writes otherwise (`TIMESTAMPTZ` as `TIMESTAMP WITH TIME ZONE`) still reads. Empty when the text
+//! is not exactly one type.
+std::optional<std::string> NormalizedType(ClientContext &context, const std::string &text) {
 	try {
-		return TransformStringToLogicalType(text, context).ToString() == text;
+		Parser parser(context);
+		auto columns = parser.ParseColumnList("dummy " + text);
+		if (columns.LogicalColumnCount() != 1) {
+			return std::nullopt;
+		}
+		auto &column = columns.GetColumn(LogicalIndex(0));
+		if (column.HasDefaultValue() || column.Generated()) {
+			return std::nullopt;
+		}
+		auto type = TransformStringToLogicalType(text, context);
+		auto written = type.ToString();
+		if (StringUtil::Contains(StringUtil::Upper(text), "COLLATE") ||
+		    StringUtil::Contains(StringUtil::Upper(written), "COLLATE") ||
+		    TransformStringToLogicalType(written, context) != type) {
+			return std::nullopt;
+		}
+		return written;
 	} catch (std::exception &) {
-		return false;
+		return std::nullopt;
 	}
 }
 
 std::vector<StageTask> RenderStages(ClientContext &context, FactsPlan &facts, const FactsIds &ids,
                                     const StageGraph &graph, const std::string &run, std::optional<int64_t> snapshot) {
-	for (auto &exchange : graph.exchanges) {
+	// The writer works on a copy whose key and cut types are the parsed types' own text.
+	StageGraph normalized = graph;
+	for (auto &exchange : normalized.exchanges) {
 		for (auto &key : exchange.keys) {
-			if (!CanonicalType(context, key.type)) {
+			auto type = NormalizedType(context, key.type);
+			if (!type) {
 				throw StageRefusal("bad stage graph", "an exchange key's type");
 			}
+			key.type = *type;
 		}
 	}
-	for (auto &stage : graph.stages) {
+	for (auto &stage : normalized.stages) {
 		for (auto &read : stage.reads) {
-			if (read.cut && !CanonicalType(context, read.cut->type)) {
-				throw StageRefusal("bad stage graph", "a cut's type");
+			if (read.cut) {
+				auto type = NormalizedType(context, read.cut->type);
+				if (!type) {
+					throw StageRefusal("bad stage graph", "a cut's type");
+				}
+				read.cut->type = *type;
 			}
 		}
 	}
 	if (!facts.plan) {
 		throw StageRefusal("unrenderable", "no plan");
 	}
-	return Renderer(context, facts, ids, graph, run, snapshot).Render();
+	return Renderer(context, facts, ids, normalized, run, snapshot).Render();
 }
 
 } // namespace qod

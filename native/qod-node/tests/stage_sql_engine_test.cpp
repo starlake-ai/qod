@@ -263,11 +263,12 @@ std::string Broadcast(const Planned &p, int64_t op, const std::string &small, co
 
 //! Everything under `op` hashed into two partitions on `key` (a column of `op`'s child) from three tasks cut
 //! on k, `op` and what sits up to the order's child run per partition, gathered into the order.
-std::string HashedUnder(const Planned &p, int64_t op, const std::string &key, const std::string &key_type) {
+std::string HashedUnder(const Planned &p, int64_t op, const std::string &key, const std::string &key_type,
+                        const std::string &table = "t", const std::string &cut_column = "k") {
 	auto child = p.Op(op).children[0];
 	auto order = p.Of("order")[0];
 	auto top = p.Op(order).children[0];
-	StageSpec scan {child, 3, p.Under(child, {}), {}, {Cut(p.Get("t"), "k", {250, 500})}, {}, {0}};
+	StageSpec scan {child, 3, p.Under(child, {}), {}, {Cut(p.Get(table), cut_column, {250, 500})}, {}, {0}};
 	StageSpec middle {top, 2, p.Under(top, {{op, 0}}), {}, {}, {{0, op, 0}}, {1}};
 	StageSpec last {p.root, 1, p.Under(p.root, {{order, 0}}), {}, {}, {{1, order, 0}}, {}};
 	return GraphJson({scan, middle, last},
@@ -366,6 +367,10 @@ int main() {
 		         "table t");
 		ExpectOk(setup, "CREATE TABLE u AS SELECT i::BIGINT AS k, 'name' || i::VARCHAR AS name FROM range(0, 1000, 3) r(i)",
 		         "table u");
+		ExpectOk(setup,
+		         "CREATE TABLE tzt AS SELECT i::BIGINT AS k, (TIMESTAMPTZ '2024-01-01 00:00:00+00' + to_hours(i)) AS ts "
+		         "FROM range(100) r(i)",
+		         "table tzt");
 		ExpectOk(setup,
 		         "CREATE TABLE v AS SELECT i::BIGINT AS a, (CASE WHEN i % 10 = 0 THEN i + 1 ELSE i END)::BIGINT AS b "
 		         "FROM range(0, 1000, 2) r(i)",
@@ -545,6 +550,39 @@ int main() {
 	Composes(node, "a union of three inputs", union_sql,
 	         [union_graph](const Planned &p) { return union_graph(p, false); }, true);
 
+	// A TIMESTAMPTZ key or cut is written `TIMESTAMPTZ` by the planner and `TIMESTAMP WITH TIME ZONE` by DuckDB: the
+	// statement carries DuckDB's own text, which a hash key's producer and consumer both render.
+	Composes(
+	    node, "a cut on a timestamptz column", "SELECT count(*) AS c, min(ts) AS lo, max(ts) AS hi, sum(k) AS s FROM tzt",
+	    [](const Planned &p) {
+		    auto aggregate = p.Of("aggregate")[0];
+		    return SplitInTwo(p, aggregate, 3, CutText(p.Get("tzt"), "ts", "TIMESTAMPTZ",
+		                                              {"2024-01-02 00:00:00+00", "2024-01-03 00:00:00+00"}));
+	    },
+	    false);
+	{
+		duckdb::Connection planner(node.db);
+		auto rendered = Render(planner, "SELECT count(*) AS c FROM tzt", [](const Planned &p) {
+			return SplitInTwo(p, p.Of("aggregate")[0], 3,
+			                  CutText(p.Get("tzt"), "ts", "TIMESTAMPTZ", {"2024-01-02 00:00:00+00", "2024-01-03 00:00:00+00"}));
+		});
+		Expect(rendered.error.empty(), "the timestamptz cut renders (" + rendered.error + ")");
+		for (auto &task : rendered.tasks) {
+			if (task.stage == 0) {
+				Expect(task.sql.find("AS TIMESTAMP WITH TIME ZONE)") != std::string::npos &&
+				           task.sql.find("AS TIMESTAMPTZ") == std::string::npos,
+				       "the timestamptz cut's task carries DuckDB's own type text: " + task.sql);
+			}
+		}
+	}
+	Composes(
+	    node, "a hash key typed timestamptz", "SELECT ts, count(*) AS c, sum(k) AS s FROM tzt GROUP BY ts ORDER BY ts",
+	    [](const Planned &p) { return HashedUnder(p, p.Of("aggregate")[0], "ts", "TIMESTAMPTZ", "tzt"); }, true);
+	// A spelling DuckDB parses to the column's type reads, and the statement carries the parsed type's text.
+	Composes(
+	    node, "a hash key typed in lower case", "SELECT g, count(*) AS c FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) { return HashedUnder(p, p.Of("aggregate")[0], "g", "varchar"); }, true);
+
 	// A window over a hash exchange on its partition, and a distinct over a hash exchange on its first column.
 	Composes(
 	    node, "a window",
@@ -681,7 +719,11 @@ int main() {
 	     "bad stage graph: an unknown member of a cut's range"},
 	    {"a missing member", ",\"slot\":0}", "}", "bad stage graph: \"slot\" is missing or null"},
 	    {"a member of the wrong kind", "\"tasks\":3", "\"tasks\":\"3\"", "bad stage graph: \"tasks\" is not an integer"},
-	    {"a cut's type not as DuckDB writes it", "\"type\":\"BIGINT\"", "\"type\":\"bigint\"",
+	    {"a cut's type that does not parse", "\"type\":\"BIGINT\"", "\"type\":\"BIGINT) OR (1=1\"",
+	     "QoD: bad stage graph: a cut's type"},
+	    {"a cut's type with a default", "\"type\":\"BIGINT\"", "\"type\":\"BIGINT DEFAULT 1\"",
+	     "QoD: bad stage graph: a cut's type"},
+	    {"a cut's type with a second column", "\"type\":\"BIGINT\"", "\"type\":\"BIGINT, b INTEGER\"",
 	     "QoD: bad stage graph: a cut's type"},
 	    // A member the format allows to be null must still be there.
 	    {"a missing cut", "{\"cut\":{\"column\":\"k\",\"ranges\":[{\"hi\":\"300\",\"lo\":null,\"nulls\":true},{\"hi\":"
@@ -747,7 +789,8 @@ int main() {
 		        return text.replace(at, end - at, "{\"col\":-1");
 	        },
 	        "bad stage graph: an exchange key's column");
-	for (auto type : {"VARCHAR) OR (1=1", "varchar", "VARCHAR COLLATE NOCASE", "no_such_type"}) {
+	for (auto type : {"VARCHAR) OR (1=1", "VARCHAR DEFAULT 'x'", "VARCHAR COLLATE NOCASE",
+	                  "VARCHAR, b INTEGER", "VARCHAR; SELECT 1", "no_such_type"}) {
 		Refused(node, std::string("a key type ") + type, "SELECT g, k, count(*) AS c FROM t GROUP BY g, k ORDER BY g, k",
 		        [type](const Planned &p) { return HashedUnder(p, p.Of("aggregate")[0], "g", type); },
 		        "QoD: bad stage graph: an exchange key's type");
@@ -790,10 +833,10 @@ int main() {
 		        StageSpec scan {aggregate, 3, p.Under(aggregate, {}), {{aggregate, "partial"}},
 		                        {Cut(p.Get("t"), "k", {300, 700})}, {}, {0, 1}};
 		        StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {},
-		                        {{0, aggregate, 0}}, {}};
+		                        {{0, aggregate, 0}, {1, p.root, 1}}, {}};
 		        return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}, {"gather", 0, {}, 1, {1}}});
 	        },
-	        "bad stage graph: a partial stage that does not feed one exchange");
+	        "bad stage graph: a partial's exchange read other than by its final");
 	Refused(node, "an operator in two stages", count_sql,
 	        with([](const Planned &p, StageSpec &, StageSpec &last, ExchangeSpec &) { last.ops.push_back(p.Get("t")); }),
 	        "bad stage graph: an operator that is neither whole in one stage nor a partial and a later final");
@@ -969,6 +1012,8 @@ int main() {
 	     })},
 	    {"an exchange's partitions", fake([](auto &, auto &e) { e[0].partitions = 2; })},
 	    {"an exchange's partitions", fake_hashed([](auto &, auto &e) { e[0].partitions = 0; })},
+	    {"a hash exchange's keys", fake_hashed([](auto &, auto &e) { e[0].keys.clear(); })},
+	    {"a reader that does not read its exchange", fake_hashed([](auto &s, auto &) { s[1].inputs.clear(); })},
 	    {"an exchange's partitions", fake_hashed([](auto &, auto &e) { e[0].partitions = 257; })},
 	    {"version", edited(fake(same), "\"v\":1}", "\"v\":2}")},
 	    {"the final stage last", edited(fake(same), "\"final\":1", "\"final\":0")},
