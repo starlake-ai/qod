@@ -100,7 +100,11 @@ struct StageSetting {
 	//! The setting holds a BOOLEAN; else a VARCHAR.
 	bool boolean;
 	//! The parser reads it, before a statement begins (ClientContext::GetParserOptions), so no pin made at a
-	//! statement's start reaches it: a stage task runs only while it is at `value`.
+	//! statement's start reaches it: a stage task runs only while it is at `value`. The check reads the value when
+	//! the handle is installed and again when the statement begins, not when the parser read it. Two windows are
+	//! left, residuals that both need a superuser and a connection the manager uses again under another handle: a
+	//! SET GLOBAL and a RESET GLOBAL between a statement's parse and its begin, and a SQL PREPARE parsed under a
+	//! plain handle with another value, then executed under a stage handle.
 	bool parsed;
 	//! Declared by an extension: where none declares it, nothing reads it and it is left alone.
 	bool extension;
@@ -110,7 +114,8 @@ struct StageSetting {
 const std::vector<StageSetting> &StageSettings();
 
 //! "session_setting" when `context` reads a listed setting at another value than its default, the session's own or
-//! the node's GLOBAL one (ClientContext::TryGetCurrentSetting: the session, then GLOBAL, then the default), else "".
+//! the node's GLOBAL one (ClientContext::TryGetCurrentSetting: the session, then GLOBAL, then the default), or when
+//! its session parses with a dialect or a grammar extension (ParserRefusal), else "".
 //! `default_collation` is not judged here: a statement that reads a string under one is `collated_column`.
 std::string SessionSettingRefusal(duckdb::ClientContext &context);
 
@@ -125,9 +130,11 @@ public:
 
 //! For as long as it lives, `context`'s session reads every listed setting at its default: each one a statement's
 //! bind, plan or run reads is set for the session, and given back when the pin ends (the session's own value, or
-//! none, so that the node's GLOBAL one applies again). A setting the parser reads cannot be set in time: the pin
-//! throws when the session reads it at another value. Throws StageSettingError, leaving nothing changed, for a
-//! setting it cannot hold.
+//! none, so that the node's GLOBAL one applies again). So a SET or a RESET of a pinned setting that a stage
+//! statement itself runs is undone when that statement ends. A setting the parser reads cannot be set in time: the
+//! pin throws when the session reads it at another value, or parses with a dialect (`current_dialect`) or a grammar
+//! extension (`active_grammar_extensions`). Throws StageSettingError, leaving nothing changed, for a setting it
+//! cannot hold.
 class SettingsPin {
 public:
 	explicit SettingsPin(duckdb::ClientContext &context);

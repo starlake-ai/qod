@@ -480,10 +480,21 @@ void ClockPin::Restore() {
 //     row of the subquery).
 //   legacy_disable_null_type: binder.cpp:413 (a NULL column's type, "NULL" or INTEGER).
 //   old_implicit_casting: types.cpp:1170 and cast_function_set.cpp:261 (which overload binds, what two types unify
-//     to).
+//     to). cast_function_set.cpp:263 reads the GLOBAL value alone where a cast's cost is asked with no context, which
+//     no session pin reaches; it adds one cast, from a type that is not BLOB to VARCHAR, at a cost above every
+//     other, and the exporter writes each cast out (CAST(x AS VARCHAR)), so a stage statement asks for none.
 //   json_geometry_format (json): json_create.cpp:113 (a GEOMETRY as WKT or GeoJSON, read when the function runs).
+//   parquet_can_have_nan (parquet): parquet_reader.cpp:1405 (ParquetOptions), read at parquet_reader.cpp:1871 and
+//     2145-2150 and parquet_statistics.cpp:113: whether a row group or a page of a file with no nan_count is pruned
+//     on its min and max under a FLOAT or DOUBLE filter, so which rows a filtered read answers.
 //   preserve_identifier_case: client_context.cpp:1545, the parser's (peg/matcher.hpp:206 folds a non-quoted
 //     identifier); the exporter writes a struct's field names unquoted (struct_pack(K := ...), STRUCT(K INTEGER)).
+//   allow_parser_override_extension: client_context.cpp:1550, parser.cpp:262 and parse_iterator.cpp:84 (whether a
+//     parser extension reads the statement before DuckDB's parser, or instead of it). Held with current_dialect and
+//     active_grammar_extensions (parser_context.cpp:27, ClientConfig members no setting index reaches:
+//     ParserRefusal), which change the grammar: none can change a parse without an extension that registers a
+//     parser, a dialect or a grammar, and none a node loads does (quack, ducklake, httpfs, iceberg, avro, postgres),
+//     so these three are refused, fail closed, should one ever do.
 // Left out, each for a reason that must hold again at a DuckDB bump:
 //   default_order, default_null_order: the exporter writes ASC or DESC and NULLS FIRST or LAST from the bound node,
 //     list_sort's and list_grade_up's included (their unbind writes both arguments). Both are settings a tenant's
@@ -495,12 +506,14 @@ void ClockPin::Restore() {
 //   schema, search_path: the exported names are qualified, and the handle signs the session's path.
 //   order_by_non_integer_literal, disable_timestamptz_casts, table_function_identifier_conversion,
 //     max_expression_depth, ignore_unknown_crs, pivot_limit: an error or none, never other rows.
-//   binary_as_string, enable_geoparquet_conversion, parquet_can_have_nan: the Parquet reader's; a stage reads catalog
-//     tables only, and a DuckLake scan answers the same under them (checked on 2.0.1).
+//   binary_as_string (parquet_reader.cpp:664 and 1403), enable_geoparquet_conversion (parquet_geometry.cpp:359): the
+//     type a Parquet file's column is read as when nothing says it. A stage reads catalog tables only
+//     (unsupported_source otherwise), whose columns' types the catalog gives. Run on 2.0.1 with ducklake: a table
+//     (b BLOB, g GEOMETRY) written to a Parquet file (data inlining off) answers the same values and types under
+//     binary_as_string = true and enable_geoparquet_conversion = false. Nothing else was run for them: a file
+//     another writer made, registered in a DuckLake catalog, is not covered by that run.
 //   preserve_insertion_order and every threshold, optimizer and debug setting: the plan's shape or the order of
 //     rows no ORDER BY fixes.
-//   allow_parser_override_extension, current_dialect, active_grammar_extensions: another parser or grammar, which
-//     needs an extension that registers one; none a node loads does.
 const std::vector<StageSetting> &StageSettings() {
 	static const std::vector<StageSetting> settings {
 	    {"default_collation", "", false, false, false},
@@ -511,7 +524,9 @@ const std::vector<StageSetting> &StageSettings() {
 	    {"legacy_disable_null_type", "false", true, false, false},
 	    {"old_implicit_casting", "false", true, false, false},
 	    {"json_geometry_format", "wkt", false, false, true},
+	    {"parquet_can_have_nan", "false", true, false, true},
 	    {"preserve_identifier_case", "preserve_case", false, true, false},
+	    {"allow_parser_override_extension", "DEFAULT", false, true, false},
 	};
 	return settings;
 }
@@ -530,6 +545,18 @@ bool ReadsDefault(ClientContext &context, const StageSetting &setting) {
 	return !value.IsNull() && StringUtil::CIEquals(value.ToString(), setting.value);
 }
 
+//! The setting under which `context`'s session parses with another grammar than DuckDB's own, "" for none.
+const char *ParserRefusal(ClientContext &context) {
+	auto &config = ClientConfig::GetConfig(context);
+	if (config.current_dialect) {
+		return "current_dialect";
+	}
+	if (!config.active_grammar_extensions.empty()) {
+		return "active_grammar_extensions";
+	}
+	return "";
+}
+
 } // namespace
 
 std::string SessionSettingRefusal(ClientContext &context) {
@@ -538,13 +565,16 @@ std::string SessionSettingRefusal(ClientContext &context) {
 			return "session_setting";
 		}
 	}
-	return "";
+	return *ParserRefusal(context) ? "session_setting" : "";
 }
 
 SettingsPin::SettingsPin(ClientContext &context) : context_(context) {
 	auto &config = DBConfig::GetConfig(context);
 	auto &local = ClientConfig::GetConfig(context).user_settings;
 	try {
+		if (auto grammar = ParserRefusal(context); *grammar) {
+			throw StageSettingError(grammar, "the session parses with it");
+		}
 		for (auto &setting : StageSettings()) {
 			Identifier name(setting.name);
 			ExtensionOption declared;

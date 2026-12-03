@@ -368,8 +368,8 @@ int main() {
 		ExpectOk(setup, "CREATE TABLE u AS SELECT i::BIGINT AS k, 'name' || i::VARCHAR AS name FROM range(0, 1000, 3) r(i)",
 		         "table u");
 		ExpectOk(setup,
-		         "CREATE TABLE tzt AS SELECT i::BIGINT AS k, (TIMESTAMPTZ '2024-01-01 00:00:00+00' + to_hours(i)) AS ts "
-		         "FROM range(100) r(i)",
+		         "CREATE TABLE tzt AS SELECT i::BIGINT AS k, (TIMESTAMPTZ '2024-01-01 00:00:00+00' + to_hours(i)) AS ts,"
+		         " (TIMESTAMP '2024-01-01 00:00:00' + to_hours(i)) AS nts FROM range(100) r(i)",
 		         "table tzt");
 		ExpectOk(setup,
 		         "CREATE TABLE v AS SELECT i::BIGINT AS a, (CASE WHEN i % 10 = 0 THEN i + 1 ELSE i END)::BIGINT AS b "
@@ -748,6 +748,15 @@ int main() {
 	for (auto &c : strict) {
 		Refused(node, c[0], count_sql, replaced(c[1], c[2]), c[3]);
 	}
+	// A type DuckDB reads, but not the column's own: TIMESTAMPTZ bounds would not order as a TIMESTAMP's values.
+	Refused(
+	    node, "a TIMESTAMPTZ cut on a TIMESTAMP column", "SELECT count(*) AS c FROM tzt",
+	    [](const Planned &p) {
+		    return SplitInTwo(p, p.Of("aggregate")[0], 3,
+		                      CutText(p.Get("tzt"), "nts", "TIMESTAMPTZ",
+		                              {"2024-01-02 00:00:00+00", "2024-01-03 00:00:00+00"}));
+	    },
+	    "QoD: bad stage graph: a cut's type other than its column's");
 	Refused(
 	    node, "a cut's bounds out of order", count_sql,
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {700, 300})); },

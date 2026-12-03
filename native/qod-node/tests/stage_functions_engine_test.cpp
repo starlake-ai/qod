@@ -12,6 +12,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -330,6 +331,9 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 	    {"old_implicit_casting", "true", "SELECT substring(42, 1, 1)", "error"},
 	    {"json_geometry_format", "'geojson'", "SELECT CAST(to_json(CAST('POINT (1 2)' AS GEOMETRY)) AS VARCHAR)",
 	     "VARCHAR|\"POINT (1 2)\""},
+	    // Read by the Parquet reader when it prunes a file with no nan_count: shown here as the value a statement of
+	    // the task reads, since no file a test writes lacks the count.
+	    {"parquet_can_have_nan", "true", "SELECT current_setting('parquet_can_have_nan')", "BOOLEAN|false"},
 	};
 	auto plain = [&](const std::string &what) { Install(superuser, HandleFor("root", true), what); };
 	auto staged = [&](const std::string &what) {
@@ -351,17 +355,25 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 		}
 		if (setting.parsed) {
 			parsed++;
-			Expect(name == "preserve_identifier_case", name + ": a parsed setting this test knows");
-			const std::string folded = "SELECT struct_pack(K := 1)";
-			Expect(Shape(superuser, folded) == "STRUCT(K INTEGER)|{'K': 1}", name + ": a field name as written");
+			// A statement whose answer shows the parse: a struct's field name for the identifier case, nothing for
+			// the parser override (no parser extension is loaded, so every value parses alike).
+			auto folds = name == "preserve_identifier_case";
+			Expect(folds || name == "allow_parser_override_extension", name + ": a parsed setting this test knows");
+			const std::string other = folds ? "'lowercase'" : "'fallback'";
+			const std::string probe = folds ? "SELECT struct_pack(K := 1)" : "SELECT 1";
+			const std::string written = folds ? "STRUCT(K INTEGER)|{'K': 1}" : "INTEGER|1";
+			const std::string moved = folds ? "STRUCT(k INTEGER)|{'k': 1}" : "INTEGER|1";
+			auto stage_prelude = [&] {
+				return qod_test::Prelude(HandleFor("root", true, false, "stage", Directive(kRun, {{10, 1}}, {})));
+			};
+			Expect(Shape(superuser, probe) == written, name + ": a statement as written");
 			for (std::string scope : {"GLOBAL", "SESSION"}) {
-				ExpectOk(superuser, "SET " + scope + " " + name + " = 'lowercase'", name + ": another " + scope);
-				Expect(Shape(superuser, folded) == "STRUCT(k INTEGER)|{'k': 1}",
-				       name + ": outside a stage task the " + scope + " value folds a field name");
-				auto handle = HandleFor("root", true, false, "stage", Directive(kRun, {{10, 1}}, {}));
-				ExpectRefused(superuser, qod_test::Prelude(handle), "its stage settings cannot be set",
+				ExpectOk(superuser, "SET " + scope + " " + name + " = " + other, name + ": another " + scope);
+				Expect(Shape(superuser, probe) == moved,
+				       name + ": outside a stage task the " + scope + " value applies");
+				ExpectRefused(superuser, stage_prelude(), "its stage settings cannot be set",
 				              name + ": a stage handle under another " + scope);
-				ExpectRefused(superuser, folded, "verified principal", name + ": nothing runs after the refusal");
+				ExpectRefused(superuser, probe, "verified principal", name + ": nothing runs after the refusal");
 				plain("a plain handle after the refused stage handle");
 				ExpectOk(superuser, "RESET " + scope + " " + name, name + ": " + scope + " reset");
 			}
@@ -369,12 +381,14 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 			// refused, and the next handle too until the value is back.
 			duckdb::Connection node_admin(db);
 			staged("a stage task before " + name + " moves");
-			Expect(Shape(superuser, folded) == "STRUCT(K INTEGER)|{'K': 1}", name + ": a stage statement, as written");
-			Expect(!node_admin.Query("SET GLOBAL " + name + " = 'lowercase'")->HasError(), name + ": moved meanwhile");
-			ExpectRefused(superuser, folded, "verified principal", name + ": a stage statement parsed under another");
+			Expect(Shape(superuser, probe) == written, name + ": a stage statement, as written");
+			Expect(!node_admin.Query("SET GLOBAL " + name + " = " + other)->HasError(), name + ": moved meanwhile");
+			ExpectRefused(superuser, probe, "verified principal", name + ": a stage statement parsed under another");
+			ExpectRefused(superuser, stage_prelude(), "its stage settings cannot be set",
+			              name + ": the next stage handle while the value is moved");
 			Expect(!node_admin.Query("RESET GLOBAL " + name)->HasError(), name + ": back");
 			staged("a stage task once " + name + " is back");
-			Expect(Shape(superuser, folded) == "STRUCT(K INTEGER)|{'K': 1}", name + ": a stage statement again");
+			Expect(Shape(superuser, probe) == written, name + ": a stage statement again");
 			continue;
 		}
 		const PinCase *found = nullptr;
@@ -418,8 +432,62 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 		ExpectOk(superuser, "RESET SESSION " + name, name + ": the session's own value reset");
 		Expect(Shape(superuser, sql) == found->at_default, name + ": the default again once the session's is reset");
 	}
-	Expect(pinned == cases.size() && parsed == 1 && qod::StageSettings().size() == cases.size() + 2,
+	Expect(pinned == cases.size() && parsed == 2 && qod::StageSettings().size() == cases.size() + 3,
 	       "every listed setting is exercised");
+
+	// Prepared statements and a text of several statements, under a node whose divisions check for zero where the
+	// default's do not (ieee_floating_point_ops off; error_on_division_by_zero at its default, on). The quack server
+	// runs a client's PREPARE through Connection::Query (quack_server.cpp, DriveQuery), which binds inside the
+	// statement's begin and end; Connection::Prepare binds before any statement begins, outside the pin, and its
+	// execution binds again inside it.
+	const std::string float_division = "SELECT CAST(1 AS DOUBLE) / CAST(0 AS DOUBLE)";
+	const std::string decimal_division = "SELECT 1.0 / 0.0";
+	const std::string decimal_quotient = "SELECT 7.5 / 2.5";
+	plain("a superuser for the prepared divisions");
+	std::map<std::string, std::string> at_default;
+	for (auto &sql : {float_division, decimal_division, decimal_quotient}) {
+		at_default[sql] = Shape(superuser, sql);
+		Expect(at_default[sql] != "error", sql + ": answers at the defaults, got " + at_default[sql]);
+	}
+	ExpectOk(superuser, "SET GLOBAL ieee_floating_point_ops = false", "a node whose float divisions check for zero");
+	Expect(Shape(superuser, float_division) == "error", "outside a stage task the node's value applies");
+	auto prepared_shape = [&](const std::string &sql) -> std::string {
+		auto prepared = superuser.Prepare(sql);
+		if (prepared->HasError()) {
+			return "error at prepare: " + prepared->GetError();
+		}
+		auto result = prepared->Execute();
+		if (result->HasError()) {
+			return "error at execute: " + result->GetError();
+		}
+		auto chunk = result->Fetch();
+		auto value = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : std::string();
+		return result->GetTypes()[0].ToString() + "|" + value;
+	};
+	for (auto &sql : {float_division, decimal_division, decimal_quotient}) {
+		staged("a stage task for a prepared division");
+		auto api = prepared_shape(sql);
+		Expect(api == at_default[sql], sql + ": Connection::Prepare then Execute answers as at the default: " + api);
+		staged("a stage task for a SQL PREPARE");
+		ExpectOk(superuser, "PREPARE pinned_division AS " + sql, sql + ": a SQL PREPARE in a stage task");
+		auto executed = Shape(superuser, "EXECUTE pinned_division");
+		Expect(executed == at_default[sql], sql + ": a SQL EXECUTE answers as at the default, got " + executed);
+		ExpectOk(superuser, "DEALLOCATE pinned_division", "the SQL PREPARE dropped");
+		// Several statements in one text: each begins and ends on its own, so each is pinned.
+		staged("a stage task for a text of two statements");
+		auto both = superuser.Query(sql + "; " + sql);
+		Expect(!both->HasError() && both->next && !both->next->HasError(),
+		       sql + ": both statements of one text run" + (both->HasError() ? ": " + both->GetError() : ""));
+		for (auto result = both.get(); result && !result->HasError(); result = result->next.get()) {
+			auto chunk = result->Fetch();
+			auto value = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : std::string();
+			auto shape = result->GetTypes()[0].ToString() + "|" + value;
+			Expect(shape == at_default[sql], sql + ": each statement of one text is pinned, got " + shape);
+		}
+	}
+	plain("a plain handle after the prepared divisions");
+	Expect(Shape(superuser, float_division) == "error", "the node's value applies again after the prepared divisions");
+	ExpectOk(superuser, "RESET GLOBAL ieee_floating_point_ops", "the node's float divisions reset");
 }
 
 } // namespace
@@ -570,7 +638,7 @@ int main() {
 	ExpectOk(superuser, "SET GLOBAL default_collation = ''", "the node's default collation reset");
 
 	// The session's own default collation, set outside the task with the node's at '': pinned empty for the task's
-	// statements, and the session's own again once they end (CollationPin gives the session's value back). A bare SET
+	// statements, and the session's own again once they end (SettingsPin gives the session's value back). A bare SET
 	// of default_collation is GLOBAL in DuckDB 2.0.1 (DefaultCollationSetting::Scope is GLOBAL_DEFAULT): SESSION here.
 	ExpectOk(superuser, "SET SESSION default_collation = 'nocase'", "a session's own default collation");
 	auto session_plain = ExpectOk(superuser, distinct_sql, "a DISTINCT under the session's own default collation");

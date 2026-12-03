@@ -390,7 +390,9 @@ int main() {
 	    {"legacy_disable_null_type", "true"},
 	    {"old_implicit_casting", "true"},
 	    {"json_geometry_format", "'geojson'"},
+	    {"parquet_can_have_nan", "true"},
 	    {"preserve_identifier_case", "'lowercase'"},
+	    {"allow_parser_override_extension", "'fallback'"},
 	};
 	auto shown = [&](const std::string &name) {
 		auto result = con.Query("SELECT current_setting('" + name + "')");

@@ -295,7 +295,8 @@ Bound BindSql(ClientContext &context, const std::string &sql) {
 	} catch (std::exception &error) {
 		// Only an interrupt, a fatal error or running out of memory is not the statement's. An internal error from the
 		// binder is a refusal here: this binder is called outside any ClientContext transaction wrapper, so catching it
-		// keeps it from reaching ApplyInvalidationPolicy, which would invalidate the database for it.
+		// keeps it from reaching ApplyInvalidationPolicy, which in DuckDB 2.0.1 would invalidate the transaction for it
+		// (only a fatal error invalidates the database).
 		ErrorData data(error);
 		auto type = data.Type();
 		if (!dynamic_cast<Exception *>(&error) || type == ExceptionType::INTERRUPT || type == ExceptionType::FATAL ||
@@ -1221,6 +1222,8 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 			continue;
 		}
 		if (stage.outputs.size() != 1) {
+			// No graph that passes the rules above is known to reach this (a second output's reader is refused "a
+			// partial's exchange read other than by its final"). Kept as the guard of outputs[0] below.
 			Bad("a partial stage that does not feed one exchange");
 		}
 		if (graph.exchanges[static_cast<size_t>(stage.outputs[0])].kind == ExchangeKind::BROADCAST) {
