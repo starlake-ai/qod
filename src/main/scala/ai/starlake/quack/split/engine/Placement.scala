@@ -62,7 +62,10 @@ object Placement:
         if carried.isEmpty then Opaque else Range(family, carried)
       case Opaque => Opaque
 
-  /** `p` with every plain pair's other side added (an inner join's pairs hold equal values). */
+  /** `p` with every plain pair's other side added (an inner join's pairs hold equal values).
+    * Applies only to an inner join's output: an outer join's NULL-extended side does not hold equal
+    * values.
+    */
   def joined(p: Placement, pairs: List[KeyPair]): Placement =
     def widen(cols: Set[Int]): Set[Int] =
       pairs.filter(_.plain).foldLeft(cols) { (acc, pair) =>
@@ -75,7 +78,8 @@ object Placement:
 
   /** Whether rows of `left` and `right` meet in the same task for a join on `pairs`: two hash
     * placements whose i-th keys are both sides of one pair hashed alike, or two range placements of
-    * one family on both sides of one plain pair. Equal task counts are the caller's to check.
+    * one family on both sides of one plain pair. A hash placement needs a nonempty key list. Equal
+    * task counts are the caller's to check.
     */
   def colocated(left: Placement, right: Placement, pairs: List[KeyPair]): Boolean =
     (left, right) match
@@ -91,7 +95,8 @@ object Placement:
 
   /** The keys `side` (a hash placement) is hashed on, as pairs of this join, if each of its keys is
     * one side of a pair hashed alike: the other side then matches by hashing those pairs' other
-    * columns. `leftSide` says which side of the pairs `side` is.
+    * columns. A hash placement needs a nonempty key list. `leftSide` says which side of the pairs
+    * `side` is.
     */
   def matchingPairs(
       side: Placement,

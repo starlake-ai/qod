@@ -53,7 +53,25 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     val two   = Hash(List(HashKey(Set(1), "BIGINT"), HashKey(Set(2), "BIGINT")))
     val one   = Hash(List(HashKey(Set(7), "BIGINT")))
     colocated(two, one, pairs) shouldBe false
-    colocated(one, two, pairs) shouldBe false
+    colocated(
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      Hash(List(HashKey(Set(7), "BIGINT"), HashKey(Set(8), "BIGINT"))),
+      pairs
+    ) shouldBe false
+
+  it should "not meet when only some positions match a pair" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"), KeyPair(2, None, 8, None, "BIGINT"))
+    colocated(
+      Hash(List(HashKey(Set(1), "BIGINT"), HashKey(Set(2), "BIGINT"))),
+      Hash(List(HashKey(Set(7), "BIGINT"), HashKey(Set(9), "BIGINT"))),
+      pairs
+    ) shouldBe false
+
+  it should "not meet ranges unless each side holds its own column of the pair" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"))
+    colocated(Range(3, Set(1)), Range(3, Set(9)), pairs) shouldBe false
+    colocated(Range(3, Set(9)), Range(3, Set(7)), pairs) shouldBe false
+    colocated(Range(3, Set(7)), Range(3, Set(1)), pairs) shouldBe false
 
   it should "not meet when the pair compares as another type than the keys hash" in:
     val pairs = List(KeyPair(1, Some("DOUBLE"), 7, Some("DOUBLE"), "DOUBLE"))
@@ -136,6 +154,11 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
       pairs,
       leftSide = true
     ) shouldBe None
+
+  it should "find nothing when a key is on the other side of the pair" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"))
+    matchingPairs(Hash(List(HashKey(Set(7), "BIGINT"))), pairs, leftSide = true) shouldBe None
+    matchingPairs(Hash(List(HashKey(Set(1), "BIGINT"))), pairs, leftSide = false) shouldBe None
 
   it should "find nothing for a hash placement with no keys" in:
     matchingPairs(
