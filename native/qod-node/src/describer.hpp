@@ -11,6 +11,7 @@
 
 #include <set>
 #include <string>
+#include <vector>
 
 namespace qod {
 
@@ -95,6 +96,22 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
                    const std::string *statement_text = nullptr,
                    const std::vector<RowPolicy> *row_policies = nullptr,
                    const std::vector<ColumnPolicy> *column_policies = nullptr);
+
+//! A call a statement reaches: its name, lowercased, and its argument count as written.
+struct ReachedCall {
+	std::string name;
+	duckdb::idx_t arguments = 0;
+};
+
+//! Every call `sql` reaches as the item 32 B walk reaches them (the walk Describe runs for a non-superuser),
+//! for the facts call: in its own text, a query() literal included, and transitively in every view, built-in
+//! macro and table macro and stored expression it reaches, a built-in macro listed with the calls of its body,
+//! and an unqualified column name the binder may bind as a call (current_schema, current_catalog:
+//! SqlValueFunction) as that call, whether or not a column holds the name. It throws where it cannot list them
+//! all (a statement the parse screen refuses, a macro that is not DuckDB's own, whose body it does not read) and
+//! where Describe would refuse a non-superuser (an unclassified name in a view's body, a shape it does not know):
+//! a caller treats a throw as calls it cannot know.
+std::vector<ReachedCall> ReachedCalls(duckdb::ClientContext &context, const std::string &sql);
 
 //! CONTRACT Addendum 4 item 32 B, for a statement that failed to bind (ClientContextState::OnPlanningError):
 //! the call names `statement` reaches, and the definitions of the views it reads, judged on `context` as

@@ -8,6 +8,7 @@
 #include "json.hpp"
 #include "json_writer.hpp"
 #include "locations.hpp"
+#include "plan_facts.hpp"
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
 #include "split_plan.hpp"
@@ -279,8 +280,8 @@ public:
 		return true;
 	}
 
-	//! The plan a planning call answers with (AnswerInstead): pre_optimize leaves it alone, since it
-	//! reads nothing and the statement it replaced was already decided.
+	//! The plan a planning call or a facts call answers with (AnswerInstead): pre_optimize leaves it
+	//! alone, since it reads nothing and the statement it replaced was already decided.
 	void RecordAnswer(const LogicalOperator *answer) {
 		std::lock_guard<std::mutex> guard(lock_);
 		answer_ = answer;
@@ -391,7 +392,7 @@ private:
 	//! The node's checks (its clock), set at the first install; outlives the connection.
 	NodeAuthz *authz_ = nullptr;
 	bool query_active_ = false;
-	//! The current statement's planning-call answer, if it is one (RecordAnswer).
+	//! The current statement's planning-call or facts-call answer, if it is one (RecordAnswer).
 	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
 	std::map<const PreparedStatementData *, Stored> prepared_;
@@ -1069,10 +1070,11 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 	session->Admit(Decide(gate, installed, described), plan);
 }
 
-//! Replaces `statement` with one row holding `answer` under the column kSplitPlanColumn: what a planning
-//! call answers instead of running the statement (split_plan.hpp).
+//! Replaces `statement` with one row holding `answer` under the column `column`: what a planning call
+//! (kSplitPlanColumn, split_plan.hpp) or a facts call (kPlanFactsColumn, plan_facts.hpp) answers instead of
+//! running the statement.
 void AnswerInstead(PlannerExtensionInput &input, BoundStatement &statement, const std::string &answer,
-                   SessionState &session) {
+                   SessionState &session, const char *column) {
 	auto &context = input.context;
 	vector<LogicalType> types {LogicalType::VARCHAR};
 	auto collection = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
@@ -1085,7 +1087,7 @@ void AnswerInstead(PlannerExtensionInput &input, BoundStatement &statement, cons
 	session.RecordAnswer(get.get());
 	statement.plan = std::move(get);
 	statement.types = types;
-	statement.names = {Identifier(kSplitPlanColumn)};
+	statement.names = {Identifier(column)};
 }
 
 void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
@@ -1116,6 +1118,17 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 			throw PermissionException("QoD: a planning call needs its statement's text");
 		}
 		analysis = AnalyzeSplit(context, *statement.plan, statement.types, statement.names, *text, installed);
+	}
+	// A facts call (the distributed engine's plan facts v2): the statement is decided below like any other; only
+	// then is its text planned again, without the node's policies, and answered in place of its rows.
+	auto facts_task = current && installed.task == "facts" && !IsPrelude(*statement.plan);
+	std::optional<std::string> facts_text;
+	if (facts_task) {
+		auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
+		facts_text = session ? session->StatementText(context) : std::nullopt;
+		if (!facts_text) {
+			throw PermissionException("QoD: a facts call needs its statement's text");
+		}
 	}
 	if (current && !IsPrelude(*statement.plan)) {
 		auto privileged = installed.principal.superuser || installed.principal.system;
@@ -1154,7 +1167,15 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 	if (plan_task) {
 		AnswerInstead(input, statement, AnswerSplit(context, *analysis),
-		              *context.registered_state->Get<SessionState>(SessionState::kKey));
+		              *context.registered_state->Get<SessionState>(SessionState::kKey), kSplitPlanColumn);
+	}
+	if (facts_task) {
+		// A privileged principal reads under no column policy (above), so its facts mark no column masked.
+		auto privileged = installed.principal.superuser || installed.principal.system;
+		AnswerInstead(input, statement,
+		              AnswerPlanFacts(context, *facts_text,
+		                              privileged ? std::vector<ColumnPolicy> {} : installed.column_policies),
+		              *context.registered_state->Get<SessionState>(SessionState::kKey), kPlanFactsColumn);
 	}
 }
 

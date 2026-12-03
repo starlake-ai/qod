@@ -108,7 +108,8 @@ final class QuackHttpAdapter(
 
   /** The prelude producer for statements of `principal` on `node`: a fresh session handle each
     * call, so a PREPARE sent long after another (a COMMIT) still carries a valid one. `onMint` is
-    * told each handle minted; `task` is the handle's task (a planning call's is [[NodeTask.Plan]]).
+    * told each handle minted; `task` is the handle's task (a planning call's is [[NodeTask.Plan]],
+    * a facts call's [[NodeTask.Facts]]).
     */
   def authorizer(
       node: RunningNode,

@@ -34,7 +34,8 @@ struct MintSpec {
 	std::string creds;
 	//! The session default path the manager expects (CONTRACT Addendum 4 item 22); empty: none.
 	std::string path;
-	//! The handle's task (node protocol 12): "" an ordinary statement, "plan" the planning call.
+	//! The handle's task (node protocol 12): "" an ordinary statement, "plan" the planning call,
+	//! "facts" the facts call.
 	std::string task;
 	//! The pool's read-only catalogs (decision 24), sorted as the manager writes them; empty: none.
 	std::vector<std::string> read_only;

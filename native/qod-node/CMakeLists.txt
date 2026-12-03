@@ -178,6 +178,7 @@ set(QOD_NODE_CORE_SOURCES
   src/crypto.cpp
   src/decide_client.cpp
   src/describer.cpp
+  src/facts_plan.cpp
   src/function_classes.cpp
   src/linked_function_classes.cpp
   src/functions_list.cpp
@@ -197,6 +198,7 @@ set(QOD_NODE_CORE_SOURCES
   src/protected_scan.cpp
   src/remote_path_guard.cpp
   src/options.cpp
+  src/plan_facts.cpp
   src/screen_rules.cpp
   src/split_ast.cpp
   src/split_combine.cpp
@@ -312,6 +314,14 @@ if(QOD_NODE_TESTS)
   add_test(NAME split_plan_engine COMMAND split_plan_engine_test)
   qod_node_test(split_write_engine_test)
   add_test(NAME split_write_engine COMMAND split_write_engine_test)
+  qod_node_test(facts_plan_test)
+  add_test(NAME facts_plan COMMAND facts_plan_test)
+  qod_node_test(plan_facts_test)
+  add_test(NAME plan_facts COMMAND plan_facts_test)
+  qod_node_test(plan_facts_engine_test)
+  add_test(NAME plan_facts_engine COMMAND plan_facts_engine_test)
+  qod_node_test(plan_facts_golden_test)
+  add_test(NAME plan_facts_golden COMMAND plan_facts_golden_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/plan-facts)
   qod_node_test(written_catalogs_test)
   add_test(NAME written_catalogs COMMAND written_catalogs_test)
   qod_node_test(internal_catalog_engine_test)
@@ -382,6 +392,8 @@ if(QOD_NODE_TESTS)
       add_test(NAME extra_extension COMMAND ${BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/extra_extension_test.sh
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/extra-extension-test $<TARGET_FILE:qod-node> ${DUCKDB_HOME}
         ${CMAKE_COMMAND})
+      # It builds a second full qod-node, past the 300 s default timeout the CI's ctest gives each test.
+      set_tests_properties(extra_extension PROPERTIES TIMEOUT 900)
     endif()
     add_test(NAME process COMMAND ${BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/process_test.sh
       $<TARGET_FILE:qod-node> $<TARGET_FILE:handle_tool>)

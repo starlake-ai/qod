@@ -59,7 +59,8 @@ struct Handle {
 	std::string path;
 	//! What the manager sends this handle for (node protocol 12): "" for an ordinary statement, "plan"
 	//! for the planning call of a distributed query, which the node answers with its analysis instead
-	//! of running it (split_plan.hpp). Required; any other value refuses the handle.
+	//! of running it (split_plan.hpp), "facts" for its facts call, answered with the statement's plan
+	//! facts v2 (plan_facts.hpp). Required; any other value refuses the handle.
 	std::string task;
 	//! The pool's read-only federated catalogs (decision 24): lowercased aliases of 1 to 128 characters
 	//! of [a-z0-9_], sorted ascending, none repeated, empty for none. Every principal's write, DDL,

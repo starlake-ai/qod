@@ -81,12 +81,43 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
     val plain = NodeHandles.mint("s" * 32, "n", "r", Alice, "p", 0L, Ctx0, "", "", Set.empty, 1000L)
     HandleInspector.payload(plain.text).hcursor.get[String]("task") shouldBe Right("")
     val plan = NodeHandles.mint(
-      "s" * 32, "n", "r", Alice, "p", 0L, Ctx0, "", "", Set.empty, 1000L, task = NodeTask.Plan
+      "s" * 32,
+      "n",
+      "r",
+      Alice,
+      "p",
+      0L,
+      Ctx0,
+      "",
+      "",
+      Set.empty,
+      1000L,
+      task = NodeTask.Plan
     )
     HandleInspector.payload(plan.text).hcursor.get[String]("task") shouldBe Right("plan")
     val key = NodeHandles.nodeKey("s" * 32, "n")
     NodeHandles.verify(plain.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Statement)
     NodeHandles.verify(plan.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Plan)
+  }
+
+  it should "write a facts call's task as facts" in {
+    val facts = NodeHandles.mint(
+      "s" * 32,
+      "n",
+      "r",
+      Alice,
+      "p",
+      0L,
+      Ctx0,
+      "",
+      "",
+      Set.empty,
+      1000L,
+      task = NodeTask.Facts
+    )
+    HandleInspector.payload(facts.text).hcursor.get[String]("task") shouldBe Right("facts")
+    val key = NodeHandles.nodeKey("s" * 32, "n")
+    NodeHandles.verify(facts.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Facts)
   }
 
   it should "carry the read-only catalogs sorted, and an empty array for none" in {
@@ -497,5 +528,6 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
   "NodeTask" should "read back only the tasks qod-node knows" in {
     NodeTask.fromWire("") shouldBe Some(NodeTask.Statement)
     NodeTask.fromWire("plan") shouldBe Some(NodeTask.Plan)
+    NodeTask.fromWire("facts") shouldBe Some(NodeTask.Facts)
     NodeTask.fromWire("fragment") shouldBe None
   }

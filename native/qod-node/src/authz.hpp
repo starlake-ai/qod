@@ -69,7 +69,7 @@ struct Installed {
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
 	//! The handle's task (node protocol 12): "plan" answers the next statement's analysis instead of
-	//! running it (split_plan.hpp); "" runs it.
+	//! running it (split_plan.hpp), "facts" its plan facts v2 (plan_facts.hpp); "" runs it.
 	std::string task;
 };
 
@@ -87,7 +87,8 @@ struct Admitted {
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
 	//! The handle's task (node protocol 12): a statement prepared as a planning call answers its
-	//! analysis, an ordinary one runs, so neither is executed under the other's handle without a rebind.
+	//! analysis, a facts call its plan facts, an ordinary one runs, so none is executed under another's
+	//! handle without a rebind.
 	std::string task;
 };
 
