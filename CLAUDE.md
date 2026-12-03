@@ -193,7 +193,10 @@ and `"facts"` for the facts call of the distributed engine, which qod-node answe
 plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
 DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
 statement, one row under the column `plan_facts`; a facts call does not run the statement. No manager
-path sends `"facts"` yet, and a protocol 12 node built before facts refuses it.
+path sends `"facts"` yet, and a protocol 12 node built before facts refuses it. The manager reads such an
+answer with `split.engine.PlanFacts` and `split.engine.EnginePlanner` plans it into a `StageGraph`
+(format version 1: stages, the gets each reads by range, hash, broadcast and gather exchanges), under the
+`engine` block (`QOD_ENGINE_*`); nothing calls the planner or runs a graph yet.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
