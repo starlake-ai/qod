@@ -150,6 +150,9 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val h1 = first.hcursor.get[String]("hash")
     h1.isRight shouldBe true
     h1 shouldBe second.hcursor.get[String]("hash")
+    // A refused answer has no hash, which would differ from any: the other statement is described.
+    other.hcursor.get[String]("refusal") shouldBe Right("")
+    other.hcursor.get[String]("hash").isRight shouldBe true
     h1 should not be other.hcursor.get[String]("hash")
   }
 
@@ -157,10 +160,9 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     decide.decide =
       (_, d) => if d.noSpaces.contains("\"name\":\"t\"") then Left("no grant on t") else Right(())
     try
-      withConnection(conn =>
-        as(conn, "SELECT max(v) AS mx FROM t", NodeTask.Facts)
-      ).left.toOption.get
-        .should(include("QoD: no grant on t"))
+      withConnection(conn => as(conn, "SELECT max(v) AS mx FROM t", NodeTask.Facts)) match
+        case Left(error)   => error should include("QoD: no grant on t")
+        case Right(answer) => fail(s"a refused statement's facts call answered $answer")
     finally decide.decide = (_, _) => Right(())
   }
 
