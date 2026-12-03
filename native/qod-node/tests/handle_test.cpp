@@ -296,6 +296,9 @@ int main(int argc, char **argv) {
 	auto plan = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
 	                    ",\"readOnly\":[]", ",\"task\":\"plan\"");
 	Expect(qod::VerifyHandle(Sign(plan), kKey, kNode, kNow).task == "plan", "a planning call's task");
+	auto facts = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+	                     ",\"readOnly\":[]", ",\"task\":\"facts\"");
+	Expect(qod::VerifyHandle(Sign(facts), kKey, kNode, kNow).task == "facts", "a facts call's task");
 	auto other_task = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
 	                          ",\"readOnly\":[]", ",\"task\":\"fragment\"");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(other_task), kKey, kNode, kNow); }, "bad task", "an unknown task");

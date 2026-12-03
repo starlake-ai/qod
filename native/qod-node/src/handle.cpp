@@ -68,7 +68,7 @@ Handle VerifyHandle(const std::string &text, const std::string &node_key, const 
 		handle.creds = json.Get("creds", JsonValue::Kind::STRING).string;
 		handle.path = json.Get("path", JsonValue::Kind::STRING).string;
 		handle.task = json.Get("task", JsonValue::Kind::STRING).string;
-		if (handle.task != "" && handle.task != "plan") {
+		if (handle.task != "" && handle.task != "plan" && handle.task != "facts") {
 			throw std::invalid_argument("bad task");
 		}
 		for (auto &alias : json.Get("readOnly", JsonValue::Kind::ARRAY).array) {
