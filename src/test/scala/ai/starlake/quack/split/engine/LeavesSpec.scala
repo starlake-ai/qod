@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.sql.IdentifierFold
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -47,11 +48,10 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     leaves.cuts.toList.flatMap((op, cuts) => cuts.map(c => (op, c))).groupBy(_._2.family)
 
   private def orderKeyJoin(
-      lineitemType: String = "BIGINT",
       ordersColumn: (String, String) = "o_orderkey" -> "BIGINT"
   ): PlanFacts =
     val b = new FactsBuilder
-    val l = b.get("lineitem", List("l_orderkey" -> lineitemType), 600000000L)
+    val l = b.get("lineitem", List("l_orderkey" -> "BIGINT"), 600000000L)
     val o = b.get("orders", List(ordersColumn), 150000000L)
     val j = b.join("inner", l, o, List(l.cols.head -> o.cols.head), 600000000L)
     b.build(b.projection(j, j.cols))
@@ -84,7 +84,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     shared.foreach { (op, cut) =>
       val out = cut.outputColumn.get
       facts.op(op).output should contain(out)
-      facts.column(out).name.map(_.toLowerCase) shouldBe Some(cut.column.name.toLowerCase)
+      IdentifierFold.same(facts.column(out).name.get, cut.column.name) shouldBe true
     }
 
   it should "name no output column for a cut on a column the get does not output" in:
@@ -195,3 +195,37 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     val facts = b.build(a)
     facts.column(p.cols.head).source shouldBe facts.column(t.cols.head).source
     facts.column(a.cols.head).source shouldBe Some(ColumnSource(0, "l_orderkey"))
+
+  it should "cut every member of a family on the anchor's bounds, not on its own" in:
+    val mib       = 1024L * 1024
+    val unaligned = new FakeCatalog(
+      List(
+        FakeCatalog.Table(
+          "lineitem",
+          600000000L,
+          96,
+          256 * mib,
+          List("l_orderkey" -> "int64"),
+          Some("l_orderkey"),
+          150000000L
+        ),
+        FakeCatalog.Table(
+          "orders",
+          150000000L,
+          20,
+          256 * mib,
+          List("o_orderkey" -> "int64"),
+          Some("o_orderkey"),
+          150000000L
+        )
+      )
+    )
+    val facts  = orderKeyJoin()
+    val family = cutsByFamily(facts, measure(facts, unaligned).toOption.get).values.find(_.size > 1)
+    family.map(_.map(_._1).toSet) shouldBe Some(Set(0, 1))
+    val byOp = family.get.toMap
+    byOp(1).bounds shouldBe byOp(0).bounds
+    val b   = new FactsBuilder
+    val o   = b.get("orders", List("o_orderkey" -> "BIGINT"), 150000000L)
+    val own = measure(b.build(b.projection(o, o.cols)), unaligned).toOption.get.cuts(0).head
+    own.bounds should not be byOp(1).bounds
