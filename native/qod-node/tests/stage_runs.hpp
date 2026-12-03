@@ -74,12 +74,14 @@ inline qod::StageClock ClockOf(const qod::FactsClock &facts) {
 	return clock;
 }
 
-//! Two cells alike: equal text, or two numbers within a relative 1e-9 (a DOUBLE summed in another order).
-inline bool SameCell(const std::string &a, const std::string &b) {
+//! Two cells of a column of `type` (as DuckDB writes it) alike: equal text or, for a DOUBLE or a FLOAT only, two
+//! numbers within a relative 1e-9 (summed in another order). A DECIMAL, an integer and every other type compare
+//! exactly.
+inline bool SameCell(const std::string &a, const std::string &b, const std::string &type) {
 	if (a == b) {
 		return true;
 	}
-	if (a.empty() || b.empty()) {
+	if ((type != "DOUBLE" && type != "FLOAT") || a.empty() || b.empty()) {
 		return false;
 	}
 	char *end_a = nullptr;
@@ -92,8 +94,10 @@ inline bool SameCell(const std::string &a, const std::string &b) {
 	return std::fabs(x - y) <= 1e-9 * std::max(std::fabs(x), std::fabs(y));
 }
 
-//! The same rows, in the same order when `ordered`, else as multisets.
-inline bool SameRows(std::vector<std::vector<std::string>> a, std::vector<std::vector<std::string>> b, bool ordered) {
+//! The same rows, in the same order when `ordered`, else as multisets; `types` are the columns' types as DuckDB
+//! writes them (the facts' schema types), one per column.
+inline bool SameRows(std::vector<std::vector<std::string>> a, std::vector<std::vector<std::string>> b, bool ordered,
+                     const std::vector<std::string> &types) {
 	if (!ordered) {
 		std::sort(a.begin(), a.end());
 		std::sort(b.begin(), b.end());
@@ -102,11 +106,11 @@ inline bool SameRows(std::vector<std::vector<std::string>> a, std::vector<std::v
 		return false;
 	}
 	for (size_t r = 0; r < a.size(); r++) {
-		if (a[r].size() != b[r].size()) {
+		if (a[r].size() != b[r].size() || a[r].size() != types.size()) {
 			return false;
 		}
 		for (size_t c = 0; c < a[r].size(); c++) {
-			if (!SameCell(a[r][c], b[r][c])) {
+			if (!SameCell(a[r][c], b[r][c], types[c])) {
 				return false;
 			}
 		}

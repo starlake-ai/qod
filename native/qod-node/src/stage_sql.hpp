@@ -98,12 +98,16 @@ struct StageGraph {
 };
 
 //! Reads a stage graph (format version 1) strictly, as the manager's own output: every object holds exactly its
-//! members, of their kinds (an absent optional one may be null), ids and counts in their ranges, nothing listed
-//! twice. Then checks what rendering relies on: ids in order, stages in graph order with the final one last (one
-//! task, no outputs), each input on an exchange the stage reads, a hash exchange's readers running one task per
-//! partition, keys only on a hash exchange, one range per task in a cut, and each operator split in two whole: its
-//! partial half the root of the stage that sends it, its final half reading exactly that exchange at the
-//! operator's input, nothing else reading it. Throws std::invalid_argument("bad stage graph: <rule>").
+//! members, of their kinds (a member the format allows to be null must be there all the same), ids and counts in
+//! their ranges, nothing listed twice (an exchange key included). Then checks what rendering relies on, as plan 2's
+//! planner writes it: ids in order, stages in graph order with the final one last (one task, no outputs), each
+//! input on an exchange the stage reads, a hash exchange's readers running one task per partition, keys only on a
+//! hash exchange, a cut's ranges one per task covering the column once in task order (the first open below and
+//! alone holding the NULLs, the last open above, each starting where the one before ends), each operator run once
+//! whole or split in two (its partial half the root of the stage that sends it, its final half in a later stage
+//! reading exactly that exchange at the operator's input, nothing else reading it), and each partial half sending
+//! into one exchange, gathered or hashed, from rows its tasks split between them (a cut read or a hash input when
+//! it runs more than one task). Throws std::invalid_argument("bad stage graph: <rule>").
 StageGraph ReadStageGraph(const JsonValue &graph);
 
 //! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph or caller_time_travel; the detail names an operator
@@ -130,8 +134,14 @@ struct StageTask {
 //! Every task's statement, stage by stage in graph order, each bound and checked. `facts` is the plan
 //! DescribePlanFacts described into `ids`; `snapshot` pins every table read (none: read as the session reads).
 //! Refuses `bad stage graph` first for an exchange key's or a cut's type that is not a DuckDB type as DuckDB
-//! writes it, since both are written into the task statements. Needs an active transaction on `context`. Throws
-//! StageRefusal.
+//! writes it, since both are written into the task statements; then, over the plan, for what the graph alone
+//! cannot show: a read of an operator that is not a get, a get the stage reaches but does not read, a read or an
+//! input the stage does not reach, an input whose producer stage is not rooted at the operator it replaces (for
+//! a cte_ref, its CTE's definition; for a final half, the operator itself), a cut of another type than its
+//! column's or with bounds not of that type or out of order, and a partial half the planner would not send so:
+//! a count of distinct values split but not alone, not over rows hashed right below it on exactly its value, or
+//! not gathered; another partial aggregate hashed on other than exactly its groups; a partial top-n or limit not
+//! gathered. Needs an active transaction on `context`. Throws StageRefusal.
 std::vector<StageTask> RenderStages(duckdb::ClientContext &context, FactsPlan &facts, const FactsIds &ids,
                                     const StageGraph &graph, const std::string &run,
                                     std::optional<int64_t> snapshot);

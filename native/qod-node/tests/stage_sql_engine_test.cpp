@@ -217,18 +217,28 @@ std::string Whole(int64_t op) {
 	return "{\"cut\":null,\"op\":" + std::to_string(op) + "}";
 }
 
-//! A read of `op` cut on `column` (BIGINT) into ranges at the bounds given: (-inf, b0) with the NULLs, [b0, b1),
-//! ..., [bn, +inf).
-std::string Cut(int64_t op, const std::string &column, const std::vector<int64_t> &bounds) {
+//! A read of `op` cut on `column` of `type` into ranges at the bounds given (as text): (-inf, b0) with the NULLs,
+//! [b0, b1), ..., [bn, +inf).
+std::string CutText(int64_t op, const std::string &column, const std::string &type,
+                    const std::vector<std::string> &bounds) {
 	std::string ranges;
 	for (size_t i = 0; i <= bounds.size(); i++) {
-		auto lo = i == 0 ? std::string("null") : "\"" + std::to_string(bounds[i - 1]) + "\"";
-		auto hi = i == bounds.size() ? std::string("null") : "\"" + std::to_string(bounds[i]) + "\"";
+		auto lo = i == 0 ? std::string("null") : "\"" + bounds[i - 1] + "\"";
+		auto hi = i == bounds.size() ? std::string("null") : "\"" + bounds[i] + "\"";
 		ranges += (i ? "," : "") + std::string("{\"hi\":") + hi + ",\"lo\":" + lo +
 		          ",\"nulls\":" + (i == 0 ? "true" : "false") + "}";
 	}
-	return "{\"cut\":{\"column\":\"" + column + "\",\"ranges\":[" + ranges + "],\"type\":\"BIGINT\"},\"op\":" +
-	       std::to_string(op) + "}";
+	return "{\"cut\":{\"column\":\"" + column + "\",\"ranges\":[" + ranges + "],\"type\":\"" + type +
+	       "\"},\"op\":" + std::to_string(op) + "}";
+}
+
+//! A read of `op` cut on `column` (BIGINT) at the bounds given.
+std::string Cut(int64_t op, const std::string &column, const std::vector<int64_t> &bounds) {
+	std::vector<std::string> text;
+	for (auto bound : bounds) {
+		text.push_back(std::to_string(bound));
+	}
+	return CutText(op, column, "BIGINT", text);
 }
 
 //! `inner` partial in a stage of `tasks` tasks reading `read`, gathered into a final stage holding the rest.
@@ -272,6 +282,8 @@ struct Rendered {
 	qod::StageGraph graph;
 	std::string run = NextRun();
 	qod::StageClock clock;
+	//! The statement's result types, as DuckDB writes them.
+	std::vector<std::string> types;
 };
 
 Rendered Render(duckdb::Connection &planner, const std::string &sql,
@@ -284,6 +296,9 @@ Rendered Render(duckdb::Connection &planner, const std::string &sql,
 		auto text = graph_of(planned);
 		out.graph = qod::ReadStageGraph(qod::ParseJson(text));
 		out.clock = ClockOf(planned.facts.clock);
+		for (auto &type : planned.facts.types) {
+			out.types.push_back(type.ToString());
+		}
 		out.tasks = qod::RenderStages(*planner.context, planned.facts, planned.ids, out.graph, out.run, snapshot);
 	} catch (std::exception &error) {
 		out.error = error.what();
@@ -326,7 +341,8 @@ void Composes(Node &node, const std::string &what, const std::string &sql,
 	}
 	auto expected = ExpectOk(plain, sql, what + ": the statement alone");
 	Expect(!expected.rows.empty(), what + ": the statement answers rows");
-	Expect(SameRows(answer.rows, expected.rows, ordered), what + ": the stages answer what the statement answers");
+	Expect(SameRows(answer.rows, expected.rows, ordered, rendered.types),
+	       what + ": the stages answer what the statement answers");
 }
 
 void Refused(Node &node, const std::string &what, const std::string &sql,
@@ -401,20 +417,30 @@ int main() {
 	    node, "a limit split", "SELECT count(*) AS c FROM (SELECT k FROM t LIMIT 5 OFFSET 3) s",
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("limit")[0], 3, Cut(p.Get("t"), "k", {300, 700})); }, false);
 
-	// count(DISTINCT n): hashed on n, counted per partition, the counts summed.
+	// count(DISTINCT n): hashed on n, counted per partition, the counts summed. A cast argument is hashed as the
+	// type it is cast to.
+	auto count_distinct = [](const std::string &key, const std::string &key_type) {
+		return [key, key_type](const Planned &p) {
+			auto aggregate = p.Of("aggregate")[0];
+			auto child = p.Op(aggregate).children[0];
+			StageSpec scan {child, 3, p.Under(child, {}), {}, {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
+			StageSpec count {aggregate, 2, {aggregate}, {{aggregate, "partial"}}, {}, {{0, aggregate, 0}}, {1}};
+			StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {},
+			                {{1, aggregate, 0}}, {}};
+			return GraphJson({scan, count, last},
+			                 {{"hash", 0, {{p.Column(child, key), key_type}}, 2, {1}}, {"gather", 1, {}, 1, {2}}});
+		};
+	};
+	Composes(node, "a count of distinct values", "SELECT count(DISTINCT n) AS c FROM t", count_distinct("n", "BIGINT"),
+	         false);
+	Composes(node, "a count of distinct values cast", "SELECT count(DISTINCT CAST(n AS VARCHAR)) AS c FROM t",
+	         count_distinct("n", "VARCHAR"), false);
+
+	// A cut on a column holding NULLs: the first range reads them too.
 	Composes(
-	    node, "a count of distinct values", "SELECT count(DISTINCT n) AS c FROM t",
-	    [](const Planned &p) {
-		    auto aggregate = p.Of("aggregate")[0];
-		    auto child = p.Op(aggregate).children[0];
-		    StageSpec scan {child, 3, p.Under(child, {}), {}, {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
-		    StageSpec count {aggregate, 2, {aggregate}, {{aggregate, "partial"}}, {}, {{0, aggregate, 0}}, {1}};
-		    StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{1, aggregate, 0}},
-		                    {}};
-		    return GraphJson({scan, count, last},
-		                     {{"hash", 0, {{p.Column(child, "n"), "BIGINT"}}, 2, {1}}, {"gather", 1, {}, 1, {2}}});
-	    },
-	    false);
+	    node, "a cut on a column holding NULLs",
+	    "SELECT count(*) AS c, sum(v) AS s, count(n) AS cn, sum(n) AS sn FROM t",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "n", {4, 9})); }, false);
 
 	// Joins: the small side read once and broadcast; or both sides hashed on the key.
 	auto join_sql = "SELECT t.g, count(*) AS c, sum(u.k) AS s, sum(t.v) AS sv FROM t JOIN u ON t.k = u.k "
@@ -423,26 +449,25 @@ int main() {
 	    node, "a broadcast join", join_sql,
 	    [](const Planned &p) { return Broadcast(p, p.Of("comparison_join")[0], "u", "t", p.Of("aggregate")[0]); },
 	    true);
-	Composes(
-	    node, "a hash join", join_sql,
-	    [](const Planned &p) {
-		    auto join = p.Of("comparison_join")[0];
-		    auto aggregate = p.Of("aggregate")[0];
-		    auto t_slot = p.SlotOf(join, p.Get("t"));
-		    auto u_slot = 1 - t_slot;
-		    auto t_side = p.Op(join).children[static_cast<size_t>(t_slot)];
-		    auto u_side = p.Op(join).children[static_cast<size_t>(u_slot)];
-		    StageSpec left {t_side, 3, p.Under(t_side, {}), {}, {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
-		    StageSpec right {u_side, 1, p.Under(u_side, {}), {}, {Whole(p.Get("u"))}, {}, {1}};
-		    StageSpec joined {aggregate, 2, p.Under(aggregate, {{join, 0}, {join, 1}}), {{aggregate, "partial"}}, {},
-		                      {{0, join, t_slot}, {1, join, u_slot}}, {2}};
-		    StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{2, aggregate, 0}},
-		                    {}};
-		    return GraphJson({left, right, joined, last}, {{"hash", 0, {{p.Column(t_side, "k"), "BIGINT"}}, 2, {2}},
-		                                                   {"hash", 1, {{p.Column(u_side, "k"), "BIGINT"}}, 2, {2}},
-		                                                   {"gather", 2, {}, 1, {3}}});
-	    },
-	    true);
+	// Both sides hashed on the key; `swapped` feeds each side's exchange into the other side's slot.
+	auto hash_join = [](const Planned &p, bool swapped) {
+		auto join = p.Of("comparison_join")[0];
+		auto aggregate = p.Of("aggregate")[0];
+		auto t_slot = p.SlotOf(join, p.Get("t"));
+		auto u_slot = 1 - t_slot;
+		auto t_side = p.Op(join).children[static_cast<size_t>(t_slot)];
+		auto u_side = p.Op(join).children[static_cast<size_t>(u_slot)];
+		StageSpec left {t_side, 3, p.Under(t_side, {}), {}, {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
+		StageSpec right {u_side, 1, p.Under(u_side, {}), {}, {Whole(p.Get("u"))}, {}, {1}};
+		StageSpec joined {aggregate, 2, p.Under(aggregate, {{join, 0}, {join, 1}}), {{aggregate, "partial"}}, {},
+		                  {{0, join, swapped ? u_slot : t_slot}, {1, join, swapped ? t_slot : u_slot}}, {2}};
+		StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{2, aggregate, 0}},
+		                {}};
+		return GraphJson({left, right, joined, last}, {{"hash", 0, {{p.Column(t_side, "k"), "BIGINT"}}, 2, {2}},
+		                                               {"hash", 1, {{p.Column(u_side, "k"), "BIGINT"}}, 2, {2}},
+		                                               {"gather", 2, {}, 1, {3}}});
+	};
+	Composes(node, "a hash join", join_sql, [hash_join](const Planned &p) { return hash_join(p, false); }, true);
 	Composes(
 	    node, "a semi join", "SELECT count(*) AS c, sum(v) AS s FROM t WHERE k IN (SELECT k FROM u WHERE k > 100)",
 	    [](const Planned &p) { return Broadcast(p, p.Of("comparison_join")[0], "u", "t", p.Of("aggregate")[0]); },
@@ -453,32 +478,40 @@ int main() {
 	    [](const Planned &p) { return Broadcast(p, p.Of("comparison_join")[0], "u", "t", p.Of("aggregate")[0]); },
 	    false);
 
-	// A set operation of three inputs, each its own stage, read at slots 0, 1 and 2.
-	Composes(
-	    node, "a union of three inputs",
-	    "SELECT g, count(*) AS c, sum(k) AS s FROM (SELECT g, k FROM t WHERE k < 100 UNION ALL SELECT g, k FROM t "
-	    "WHERE k BETWEEN 100 AND 499 UNION ALL SELECT g, k FROM t WHERE k >= 900) s GROUP BY g ORDER BY g",
-	    [](const Planned &p) {
-		    auto set = p.Of("set_operation")[0];
-		    auto &children = p.Op(set).children;
-		    std::vector<StageSpec> stages;
-		    std::vector<ExchangeSpec> exchanges;
-		    StageSpec last {p.root, 1, {}, {}, {}, {}, {}};
-		    std::set<std::pair<int64_t, int64_t>> cut;
-		    for (size_t slot = 0; slot < children.size(); slot++) {
-			    auto get = p.Under(children[slot], {}).front();
-			    auto tasks = slot == 1 ? 2 : 1;
-			    stages.push_back({children[slot], tasks, p.Under(children[slot], {}), {},
-			                      {tasks == 2 ? Cut(get, "k", {300}) : Whole(get)}, {}, {static_cast<int64_t>(slot)}});
-			    exchanges.push_back({"gather", static_cast<int64_t>(slot), {}, 1, {static_cast<int64_t>(children.size())}});
-			    last.inputs.push_back({static_cast<int64_t>(slot), set, static_cast<int64_t>(slot)});
-			    cut.insert({set, static_cast<int64_t>(slot)});
-		    }
-		    last.ops = p.Under(p.root, cut);
-		    stages.push_back(last);
-		    return GraphJson(stages, exchanges);
-	    },
-	    true);
+	// A set operation of three inputs, each its own stage, read at slots 0, 1 and 2. `misplaced` lists the second
+	// input's get in the first input's stage, which never reaches it.
+	auto union_sql = "SELECT g, count(*) AS c, sum(k) AS s FROM (SELECT g, k FROM t WHERE k < 100 UNION ALL SELECT g, k "
+	                 "FROM t WHERE k BETWEEN 100 AND 499 UNION ALL SELECT g, k FROM t WHERE k >= 900) s GROUP BY g "
+	                 "ORDER BY g";
+	auto union_graph = [](const Planned &p, bool misplaced) {
+		auto set = p.Of("set_operation")[0];
+		auto &children = p.Op(set).children;
+		std::vector<StageSpec> stages;
+		std::vector<ExchangeSpec> exchanges;
+		StageSpec last {p.root, 1, {}, {}, {}, {}, {}};
+		std::set<std::pair<int64_t, int64_t>> cut;
+		for (size_t slot = 0; slot < children.size(); slot++) {
+			auto get = p.Under(children[slot], {}).front();
+			auto tasks = slot == 1 ? 2 : 1;
+			stages.push_back({children[slot], tasks, p.Under(children[slot], {}), {},
+			                  {tasks == 2 ? Cut(get, "k", {300}) : Whole(get)}, {}, {static_cast<int64_t>(slot)}});
+			exchanges.push_back({"gather", static_cast<int64_t>(slot), {}, 1, {static_cast<int64_t>(children.size())}});
+			last.inputs.push_back({static_cast<int64_t>(slot), set, static_cast<int64_t>(slot)});
+			cut.insert({set, static_cast<int64_t>(slot)});
+		}
+		if (misplaced) {
+			auto get = p.Under(children[1], {}).front();
+			stages[0].ops.push_back(get);
+			stages[0].reads.push_back(Whole(get));
+			stages[1].ops = {children[1]};
+			stages[1].reads = {};
+		}
+		last.ops = p.Under(p.root, cut);
+		stages.push_back(last);
+		return GraphJson(stages, exchanges);
+	};
+	Composes(node, "a union of three inputs", union_sql,
+	         [union_graph](const Planned &p) { return union_graph(p, false); }, true);
 
 	// A window over a hash exchange on its partition, and a distinct over a hash exchange on its first column.
 	Composes(
@@ -505,27 +538,30 @@ int main() {
 	// inputs, or two exchanges, one per reference.
 	auto cte_sql = "WITH c AS MATERIALIZED (SELECT g, sum(v) AS s FROM t GROUP BY g) SELECT a.g, a.s, b.s AS s2 "
 	               "FROM c a JOIN c b ON a.g = b.g ORDER BY 1";
+	// `stray` adds an input at a slot the final stage's root does not have.
+	auto cte_graph = [](const Planned &p, bool two, bool stray) {
+		auto cte = p.Of("materialized_cte")[0];
+		auto definition = p.Op(cte).children[0];
+		auto refs = p.Of("cte_ref");
+		StageSpec once {definition, 1, p.Under(definition, {}), {}, {Whole(p.Get("t"))}, {}, {0}};
+		if (two) {
+			once.outputs.push_back(1);
+		}
+		// A materialized_cte is in no stage: at the plan's root, the final stage's root is its body.
+		auto root = p.root == cte ? p.Op(cte).children[1] : p.root;
+		StageSpec last {root, 1, p.Under(root, {}), {}, {}, {{0, refs[0], 0}, {two ? 1 : 0, refs[1], 0}}, {}};
+		if (stray) {
+			last.inputs.push_back({0, root, 9});
+		}
+		std::vector<ExchangeSpec> exchanges {{"gather", 0, {}, 1, {1}}};
+		if (two) {
+			exchanges.push_back({"gather", 0, {}, 1, {1}});
+		}
+		return GraphJson({once, last}, exchanges);
+	};
 	for (auto two : {false, true}) {
-		Composes(
-		    node, two ? "a CTE through two exchanges" : "a CTE through one exchange read twice", cte_sql,
-		    [two](const Planned &p) {
-			    auto cte = p.Of("materialized_cte")[0];
-			    auto definition = p.Op(cte).children[0];
-			    auto refs = p.Of("cte_ref");
-			    StageSpec once {definition, 1, p.Under(definition, {}), {}, {Whole(p.Get("t"))}, {}, {0}};
-			    if (two) {
-				    once.outputs.push_back(1);
-			    }
-			    // A materialized_cte is in no stage: at the plan's root, the final stage's root is its body.
-			    auto root = p.root == cte ? p.Op(cte).children[1] : p.root;
-			    StageSpec last {root, 1, p.Under(root, {}), {}, {}, {{0, refs[0], 0}, {two ? 1 : 0, refs[1], 0}}, {}};
-			    std::vector<ExchangeSpec> exchanges {{"gather", 0, {}, 1, {1}}};
-			    if (two) {
-				    exchanges.push_back({"gather", 0, {}, 1, {1}});
-			    }
-			    return GraphJson({once, last}, exchanges);
-		    },
-		    true);
+		Composes(node, two ? "a CTE through two exchanges" : "a CTE through one exchange read twice", cte_sql,
+		         [cte_graph, two](const Planned &p) { return cte_graph(p, two, false); }, true);
 	}
 
 	// A filter on zoned constants: planned under Asia/Tokyo, its tasks run on a session in America/New_York. The
@@ -562,34 +598,20 @@ int main() {
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "zz", {300, 700})); },
 	    "QoD: unrenderable: a cut column the table lacks");
 	Refused(
-	    node, "an exchange into a slot of other columns", join_sql,
+	    node, "an exchange key outside its stage's columns", "SELECT DISTINCT g, n % 3 AS m FROM t ORDER BY 1, 2",
 	    [](const Planned &p) {
-		    auto join = p.Of("comparison_join")[0];
-		    auto slot = p.SlotOf(join, p.Get("u"));
-		    // The u side's exchange fed from a stage reading t's aggregate input instead.
-		    auto other = p.Op(join).children[static_cast<size_t>(1 - slot)];
-		    StageSpec once {other, 1, p.Under(other, {}), {}, {Whole(p.Get("t"))}, {}, {0}};
-		    auto aggregate = p.Of("aggregate")[0];
-		    StageSpec last {p.root, 1, p.Under(p.root, {{join, slot}}), {}, {Whole(p.Get("t"))}, {{0, join, slot}}, {}};
-		    (void)aggregate;
-		    return GraphJson({once, last}, {{"gather", 0, {}, 1, {1}}});
+		    auto distinct = p.Of("distinct")[0];
+		    auto child = p.Op(distinct).children[0];
+		    auto order = p.Of("order")[0];
+		    auto top = p.Op(order).children[0];
+		    StageSpec scan {child, 3, p.Under(child, {}), {}, {Cut(p.Get("t"), "k", {250, 500})}, {}, {0}};
+		    StageSpec middle {top, 2, p.Under(top, {{distinct, 0}}), {}, {}, {{0, distinct, 0}}, {1}};
+		    StageSpec last {p.root, 1, p.Under(p.root, {{order, 0}}), {}, {}, {{1, order, 0}}, {}};
+		    // The hash key is the get's column, which the projection under the distinct does not pass on.
+		    return GraphJson({scan, middle, last}, {{"hash", 0, {{p.Op(p.Get("t")).output[0], "VARCHAR"}}, 2, {1}},
+		                                            {"gather", 1, {}, 1, {2}}});
 	    },
-	    "QoD: stage_schema");
-	Refused(
-	    node, "an exchange key outside its stage's columns", "SELECT g, count(*) AS c FROM t GROUP BY g",
-	    [](const Planned &p) {
-		    auto aggregate = p.Of("aggregate")[0];
-		    StageSpec scan {aggregate, 3, p.Under(aggregate, {}), {{aggregate, "partial"}},
-		                    {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
-		    StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{0, aggregate, 0}},
-		                    {}};
-		    StageSpec middle = last;
-		    middle.tasks = 2;
-		    middle.outputs = {1};
-		    // The hash key is the get's column, which the partial aggregate does not pass on.
-		    return GraphJson({scan, middle, last}, {{"hash", 0, {{p.Op(p.Get("t")).output[0], "BIGINT"}}, 2, {1}}});
-	    },
-	    "bad stage graph");
+	    "QoD: unrenderable: an exchange key outside its stage's columns");
 	Refused(
 	    node, "a final stage of two tasks", "SELECT count(*) AS c FROM t",
 	    [](const Planned &p) {
@@ -601,21 +623,6 @@ int main() {
 		    return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
 	    },
 	    "bad stage graph: a final stage of one task feeding nothing");
-	Refused(
-	    node, "an exchange key the stage does not answer", "SELECT g, count(*) AS c FROM t GROUP BY g ORDER BY g",
-	    [](const Planned &p) {
-		    auto aggregate = p.Of("aggregate")[0];
-		    auto order = p.Of("order")[0];
-		    auto top = p.Op(order).children[0];
-		    StageSpec scan {aggregate, 3, p.Under(aggregate, {}), {{aggregate, "partial"}},
-		                    {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
-		    StageSpec middle {top, 2, p.Under(top, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{0, aggregate, 0}},
-		                      {1}};
-		    StageSpec last {p.root, 1, p.Under(p.root, {{order, 0}}), {}, {}, {{1, order, 0}}, {}};
-		    return GraphJson({scan, middle, last}, {{"hash", 0, {{p.Op(p.Get("t")).output[0], "BIGINT"}}, 2, {1}},
-		                                            {"gather", 1, {}, 1, {2}}});
-	    },
-	    "QoD: unrenderable: an exchange key outside its stage's columns");
 
 	// The graph is read strictly: unknown and missing members, wrong kinds, bad ranges and repeats are refused, and a
 	// type written into the task statements must be one DuckDB writes.
@@ -644,10 +651,39 @@ int main() {
 	    {"a member of the wrong kind", "\"tasks\":3", "\"tasks\":\"3\"", "bad stage graph: \"tasks\" is not an integer"},
 	    {"a cut's type not as DuckDB writes it", "\"type\":\"BIGINT\"", "\"type\":\"bigint\"",
 	     "QoD: bad stage graph: a cut's type"},
+	    // A member the format allows to be null must still be there.
+	    {"a missing cut", "{\"cut\":{\"column\":\"k\",\"ranges\":[{\"hi\":\"300\",\"lo\":null,\"nulls\":true},{\"hi\":"
+	     "\"700\",\"lo\":\"300\",\"nulls\":false},{\"hi\":null,\"lo\":\"700\",\"nulls\":false}],\"type\":\"BIGINT\"},",
+	     "{", "bad stage graph: \"cut\" is missing"},
+	    {"a missing lower bound", "\"lo\":null,", "", "bad stage graph: \"lo\" is missing"},
+	    {"a missing upper bound", "\"hi\":null,", "", "bad stage graph: \"hi\" is missing"},
+	    // A cut's ranges cover the column's line once, in task order, the NULLs in the first.
+	    {"a first range bounded below", "\"lo\":null,", "\"lo\":\"0\",",
+	     "bad stage graph: a cut's first range bounded below"},
+	    {"a last range bounded above", "\"hi\":null,", "\"hi\":\"900\",",
+	     "bad stage graph: a cut's last range bounded above"},
+	    {"ranges with a gap", "\"lo\":\"700\"", "\"lo\":\"701\"", "bad stage graph: a cut's ranges not contiguous"},
+	    {"NULLs on no range", "\"nulls\":true", "\"nulls\":false",
+	     "bad stage graph: a cut's NULLs not on its first range alone"},
+	    {"NULLs on a later range", "\"lo\":\"300\",\"nulls\":false", "\"lo\":\"300\",\"nulls\":true",
+	     "bad stage graph: a cut's NULLs not on its first range alone"},
+	    // A cut's type is its column's, so that its bounds order as the column's values compare.
+	    {"a cut's type other than its column's", "\"type\":\"BIGINT\"", "\"type\":\"INTEGER\"",
+	     "QoD: bad stage graph: a cut's type other than its column's"},
 	};
 	for (auto &c : strict) {
 		Refused(node, c[0], count_sql, replaced(c[1], c[2]), c[3]);
 	}
+	Refused(
+	    node, "a cut's bounds out of order", count_sql,
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {700, 300})); },
+	    "QoD: bad stage graph: a cut's bounds out of order");
+	Refused(
+	    node, "a cut's bound that is not of its type", count_sql,
+	    [](const Planned &p) {
+		    return SplitInTwo(p, p.Of("aggregate")[0], 3, CutText(p.Get("t"), "k", "BIGINT", {"300", "x7"}));
+	    },
+	    "QoD: bad stage graph: a cut's bound");
 	auto with = [](const std::function<void(const Planned &, StageSpec &, StageSpec &, ExchangeSpec &)> &change) {
 		return [change](const Planned &p) {
 			auto aggregate = p.Of("aggregate")[0];
@@ -704,6 +740,226 @@ int main() {
 		        scan.modes = {{p.Get("t"), "partial"}};
 	        }),
 	        "bad stage graph: a partial operator below its stage's root");
+
+	// A partial runs over rows the stage's tasks split between them (a cut read or a hash exchange's partitions):
+	// over rows every task holds, its final would count them once per task. It feeds one exchange, gathered or
+	// hashed.
+	Refused(node, "a partial over rows every task holds", count_sql,
+	        with([](const Planned &p, StageSpec &scan, StageSpec &, ExchangeSpec &) {
+		        scan.reads = {Whole(p.Get("t"))};
+	        }),
+	        "bad stage graph: a partial over rows every task holds");
+	Refused(node, "a partial's exchange broadcast", count_sql,
+	        with([](const Planned &, StageSpec &, StageSpec &, ExchangeSpec &gather) { gather.kind = "broadcast"; }),
+	        "bad stage graph: a partial's exchange that neither gathers nor hashes");
+	Refused(node, "a partial feeding two exchanges", count_sql,
+	        [](const Planned &p) {
+		        auto aggregate = p.Of("aggregate")[0];
+		        StageSpec scan {aggregate, 3, p.Under(aggregate, {}), {{aggregate, "partial"}},
+		                        {Cut(p.Get("t"), "k", {300, 700})}, {}, {0, 1}};
+		        StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {},
+		                        {{0, aggregate, 0}}, {}};
+		        return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}, {"gather", 0, {}, 1, {1}}});
+	        },
+	        "bad stage graph: a partial stage that does not feed one exchange");
+	Refused(node, "an operator in two stages", count_sql,
+	        with([](const Planned &p, StageSpec &, StageSpec &last, ExchangeSpec &) { last.ops.push_back(p.Get("t")); }),
+	        "bad stage graph: an operator that is neither whole in one stage nor a partial and a later final");
+
+	// A partial aggregate is hashed on exactly its groups, in their order, as their own types; a partial top-n or
+	// limit is gathered.
+	auto group_hash = [](const std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)> &keys) {
+		return [keys](const Planned &p) {
+			auto aggregate = p.Of("aggregate")[0];
+			auto order = p.Of("order")[0];
+			auto top = p.Op(order).children[0];
+			StageSpec scan {aggregate, 3, p.Under(aggregate, {}), {{aggregate, "partial"}},
+			                {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
+			StageSpec middle {top, 2, p.Under(top, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{0, aggregate, 0}},
+			                  {1}};
+			StageSpec last {p.root, 1, p.Under(p.root, {{order, 0}}), {}, {}, {{1, order, 0}}, {}};
+			return GraphJson({scan, middle, last}, {{"hash", 0, keys(p), 2, {1}}, {"gather", 1, {}, 1, {2}}});
+		};
+	};
+	auto grouped_sql = "SELECT g, n, count(*) AS c, sum(v) AS s FROM t GROUP BY g, n ORDER BY g, n";
+	Composes(node, "an aggregate of two groups split around a hash exchange", grouped_sql,
+	         group_hash([](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[1], "BIGINT"}};
+	         }),
+	         true);
+	std::vector<std::pair<std::string, std::function<std::vector<std::pair<int64_t, std::string>>(const Planned &)>>>
+	    other_keys {
+	        {"a column of its input",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Get("t")).output[0], "VARCHAR"}, {p.Op(p.Get("t")).output[1], "BIGINT"}};
+	         }},
+	        {"its groups out of order",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[1], "BIGINT"}, {output[0], "VARCHAR"}};
+	         }},
+	        {"a group typed otherwise",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         auto &output = p.Op(p.Of("aggregate")[0]).output;
+		         return {{output[0], "VARCHAR"}, {output[1], "VARCHAR"}};
+	         }},
+	        {"one of its groups",
+	         [](const Planned &p) -> std::vector<std::pair<int64_t, std::string>> {
+		         return {{p.Op(p.Of("aggregate")[0]).output[0], "VARCHAR"}};
+	         }},
+	    };
+	for (auto &c : other_keys) {
+		Refused(node, "a partial aggregate hashed on " + c.first, grouped_sql, group_hash(c.second),
+		        "QoD: bad stage graph: a partial aggregate hashed on other than its groups");
+	}
+	for (auto &c : std::vector<std::vector<std::string>> {
+	         {"a top-n", "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 7 OFFSET 2", "top_n"},
+	         {"a limit", "SELECT count(*) AS c FROM (SELECT k FROM t LIMIT 5 OFFSET 3) s", "limit"}}) {
+		auto type = c[2];
+		Refused(node, c[0] + " hashed", c[1],
+		        [type](const Planned &p) {
+			        auto op = p.Of(type)[0];
+			        StageSpec scan {op, 3, p.Under(op, {}), {{op, "partial"}}, {Cut(p.Get("t"), "k", {300, 700})}, {},
+			                        {0}};
+			        StageSpec last {p.root, 1, p.Under(p.root, {{op, 0}}), {{op, "final"}}, {}, {{0, op, 0}}, {}};
+			        return GraphJson({scan, last}, {{"hash", 0, {{p.Op(op).output[0], "BIGINT"}}, 1, {1}}});
+		        },
+		        "QoD: bad stage graph: a partial top-n or limit that does not gather");
+	}
+
+	// A count of distinct values splits only alone (no group, no other aggregate, no filter, over a column), over
+	// rows hashed on that column as the count reads it, and its partial counts are gathered.
+	for (auto &c : std::vector<std::vector<std::string>> {
+	         {"beside another aggregate", "SELECT count(DISTINCT n) AS c, count(*) AS d FROM t"},
+	         {"grouped", "SELECT g, count(DISTINCT n) AS c FROM t GROUP BY g"},
+	         {"filtered", "SELECT count(DISTINCT n) FILTER (WHERE k > 5) AS c FROM t"},
+	         {"over an expression", "SELECT count(DISTINCT n + k) AS c FROM t"}}) {
+		Refused(node, "a count of distinct values " + c[0], c[1], count_distinct("n", "BIGINT"),
+		        "QoD: bad stage graph: a split count of distinct values not alone");
+	}
+	auto not_hashed = "QoD: bad stage graph: a split count of distinct values over rows not hashed on its value";
+	Refused(
+	    node, "a count of distinct values over a cut", "SELECT count(DISTINCT n) AS c FROM t",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    not_hashed);
+	Refused(node, "a count of distinct values hashed on another column",
+	        "SELECT count(DISTINCT n) AS c FROM t WHERE n > k", count_distinct("k", "BIGINT"), not_hashed);
+	Refused(node, "a count of distinct values hashed as another type", "SELECT count(DISTINCT n) AS c FROM t",
+	        count_distinct("n", "VARCHAR"), not_hashed);
+	Refused(node, "a count of distinct values hashed after its partial", "SELECT count(DISTINCT n) AS c FROM t",
+	        [](const Planned &p) {
+		        auto aggregate = p.Of("aggregate")[0];
+		        auto child = p.Op(aggregate).children[0];
+		        StageSpec scan {child, 3, p.Under(child, {}), {}, {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
+		        StageSpec count {aggregate, 2, {aggregate}, {{aggregate, "partial"}}, {}, {{0, aggregate, 0}}, {1}};
+		        StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {},
+		                        {{1, aggregate, 0}}, {}};
+		        return GraphJson({scan, count, last}, {{"hash", 0, {{p.Column(child, "n"), "BIGINT"}}, 2, {1}},
+		                                               {"hash", 1, {{p.Op(aggregate).output[0], "BIGINT"}}, 1, {2}}});
+	        },
+	        "QoD: bad stage graph: a split count of distinct values that does not gather");
+
+	// Every read and input a stage lists is one it reaches, and every get it reaches is one it reads; an input
+	// carries the rows of the operator it replaces (for a cte_ref, its CTE's definition).
+	Refused(node, "a read of an operator that is not a get", count_sql,
+	        with([](const Planned &p, StageSpec &scan, StageSpec &, ExchangeSpec &) {
+		        scan.reads.push_back(Whole(p.Of("aggregate")[0]));
+	        }),
+	        "QoD: bad stage graph: a read of an operator that is not a get");
+	Refused(node, "a read the stage does not reach", union_sql,
+	        [union_graph](const Planned &p) { return union_graph(p, true); },
+	        "QoD: bad stage graph: a read the stage does not reach");
+	Refused(node, "a get the stage does not read", count_sql,
+	        with([](const Planned &, StageSpec &scan, StageSpec &, ExchangeSpec &) {
+		        scan.tasks = 1;
+		        scan.reads = {};
+	        }),
+	        "QoD: bad stage graph: a get the stage does not read");
+	Refused(node, "an input the stage does not reach", cte_sql,
+	        [cte_graph](const Planned &p) { return cte_graph(p, false, true); },
+	        "QoD: bad stage graph: an input the stage does not reach");
+	Refused(node, "an exchange from a stage rooted elsewhere", join_sql,
+	        [hash_join](const Planned &p) { return hash_join(p, true); },
+	        "QoD: bad stage graph: an input from a stage rooted elsewhere");
+
+	// The reader's rules on the graph alone, over operator ids no plan names. Stage 0 cuts get 0 into two ranges
+	// and runs aggregate 1's partial half, gathered into the final stage, which runs its final half under
+	// projection 2.
+	auto fake = [](const std::function<void(std::vector<StageSpec> &, std::vector<ExchangeSpec> &)> &change) {
+		std::vector<StageSpec> stages {{1, 2, {0, 1}, {{1, "partial"}}, {Cut(0, "k", {5})}, {}, {0}},
+		                               {2, 1, {1, 2}, {{1, "final"}}, {}, {{0, 1, 0}}, {}}};
+		std::vector<ExchangeSpec> exchanges {{"gather", 0, {}, 1, {1}}};
+		change(stages, exchanges);
+		return GraphJson(stages, exchanges);
+	};
+	// Stage 0 cuts get 0, hashed on its column 0 into stage 1, gathered into the final stage.
+	auto fake_hashed = [](const std::function<void(std::vector<StageSpec> &, std::vector<ExchangeSpec> &)> &change) {
+		std::vector<StageSpec> stages {{0, 2, {0}, {}, {Cut(0, "k", {5})}, {}, {0}},
+		                               {1, 2, {1}, {}, {}, {{0, 1, 0}}, {1}},
+		                               {2, 1, {2}, {}, {}, {{1, 2, 0}}, {}}};
+		std::vector<ExchangeSpec> exchanges {{"hash", 0, {{0, "BIGINT"}}, 2, {1}}, {"gather", 1, {}, 1, {2}}};
+		change(stages, exchanges);
+		return GraphJson(stages, exchanges);
+	};
+	auto same = [](std::vector<StageSpec> &, std::vector<ExchangeSpec> &) {};
+	auto edited = [](std::string text, const std::string &from, const std::string &to) {
+		auto at = text.find(from);
+		Expect(at != std::string::npos && text.find(from, at + 1) == std::string::npos, "one \"" + from + "\" to edit");
+		return at == std::string::npos ? text : text.replace(at, from.size(), to);
+	};
+	auto read = [](const std::string &text) {
+		try {
+			qod::ReadStageGraph(qod::ParseJson(text));
+		} catch (std::exception &error) {
+			return std::string(error.what());
+		}
+		return std::string();
+	};
+	auto read_refused = [read](const std::string &what, const std::string &text, const std::string &needle) {
+		auto error = read(text);
+		Expect(error.find(needle) != std::string::npos,
+		       what + ": expected \"" + needle + "\", got \"" + (error.empty() ? "no error" : error) + "\"");
+	};
+	Expect(read(fake(same)).empty(), "the fake graph reads (" + read(fake(same)) + ")");
+	Expect(read(fake_hashed(same)).empty(), "the hashed fake graph reads (" + read(fake_hashed(same)) + ")");
+	std::vector<std::pair<std::string, std::string>> existing {
+	    {"a reader twice", fake([](auto &, auto &e) { e[0].readers = {1, 1}; })},
+	    {"an input slot twice", fake([](auto &s, auto &) { s[1].inputs = {{0, 1, 0}, {0, 1, 0}}; })},
+	    {"a read twice", fake([](auto &s, auto &) { s[0].reads = {Cut(0, "k", {5}), Whole(0)}; })},
+	    {"an operator twice in one stage", fake([](auto &s, auto &) { s[0].ops = {0, 0, 1}; })},
+	    {"a stage's tasks", fake([](auto &s, auto &) { s[0].tasks = 0; })},
+	    {"a stage's tasks", fake([](auto &s, auto &) { s[0].tasks = 257; })},
+	    {"too many stages", fake([](auto &s, auto &) {
+		     for (int64_t i = 2; i < 257; i++) {
+			     s.push_back({i + 1, 1, {i + 1}, {}, {}, {}, {}});
+		     }
+	     })},
+	    {"an exchange's partitions", fake([](auto &, auto &e) { e[0].partitions = 2; })},
+	    {"an exchange's partitions", fake_hashed([](auto &, auto &e) { e[0].partitions = 0; })},
+	    {"an exchange's partitions", fake_hashed([](auto &, auto &e) { e[0].partitions = 257; })},
+	    {"version", edited(fake(same), "\"v\":1}", "\"v\":2}")},
+	    {"the final stage last", edited(fake(same), "\"final\":1", "\"final\":0")},
+	    {"stage ids in order", edited(fake(same), "{\"id\":1,\"inputs\"", "{\"id\":7,\"inputs\"")},
+	    {"a reader after its producer", fake([](auto &, auto &e) { e[0].readers = {0}; })},
+	    {"a reader's tasks", fake_hashed([](auto &s, auto &) { s[1].tasks = 3; })},
+	    {"a reader's tasks", fake_hashed([](auto &s, auto &e) {
+		     e[0] = {"gather", 0, {}, 1, {1}};
+		     s[1].tasks = 2;
+	     })},
+	};
+	for (auto &c : existing) {
+		read_refused("the reader's rule \"" + c.first + "\"", c.second, "bad stage graph: " + c.first);
+	}
+	read_refused("an exchange key twice",
+	             fake_hashed([](auto &, auto &e) { e[0].keys = {{0, "BIGINT"}, {0, "BIGINT"}}; }),
+	             "bad stage graph: an exchange key twice");
+	// A partial of two tasks whose only input is a broadcast: every task holds the same rows.
+	read_refused("a partial over a broadcast",
+	             GraphJson({{0, 1, {0}, {}, {Whole(0)}, {}, {0}}, {1, 2, {1}, {{1, "partial"}}, {}, {{0, 1, 0}}, {1}},
+	                        {2, 1, {1, 2}, {{1, "final"}}, {}, {{1, 1, 0}}, {}}},
+	                       {{"broadcast", 0, {}, 1, {1}}, {"gather", 1, {}, 1, {2}}}),
+	             "bad stage graph: a partial over rows every task holds");
 
 	if (failures != 0) {
 		std::cerr << failures << " failure(s)" << std::endl;

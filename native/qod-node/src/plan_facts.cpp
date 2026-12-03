@@ -886,13 +886,13 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 		return Refused(walker.refusal);
 	}
 	walker.FillGetKeys();
-	if (ids) {
-		ids->operators = walker.visited;
-		ids->columns = walker.ColumnIds();
-	}
 	auto result = walker.operators[static_cast<size_t>(root)]["output"];
 	if (result.array.size() != facts.names.size()) {
 		return Refused("unknown_operator");
+	}
+	if (ids) {
+		ids->operators = walker.visited;
+		ids->columns = walker.ColumnIds();
 	}
 	std::vector<JsonValue> operators;
 	for (auto &op : walker.operators) {

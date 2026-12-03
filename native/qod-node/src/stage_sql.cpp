@@ -4,6 +4,7 @@
 #include "stage_functions.hpp"
 
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -19,12 +20,19 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_expression_sql_exporter.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/logical_plan_sql_exporter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 
+#include <algorithm>
+#include <map>
 #include <set>
 
 namespace qod {
@@ -57,9 +65,39 @@ void Members(const JsonValue &json, std::initializer_list<const char *> names, c
 	}
 }
 
-std::optional<std::string> OptionalText(const JsonValue &object, const std::string &key) {
-	auto found = object.GetOptional(key, JsonValue::Kind::STRING);
+//! A member the format allows to be null: it must be there all the same (the manager writes an absent value as
+//! null), null or of `kind`.
+const JsonValue *Nullable(const JsonValue &object, const std::string &key, JsonValue::Kind kind) {
+	if (!object.object.count(key)) {
+		Bad("\"" + key + "\" is missing");
+	}
+	return object.GetOptional(key, kind);
+}
+
+std::optional<std::string> NullableText(const JsonValue &object, const std::string &key) {
+	auto found = Nullable(object, key, JsonValue::Kind::STRING);
 	return found ? std::optional<std::string>(found->string) : std::nullopt;
+}
+
+//! A cut's ranges as the planner writes them (StageGraph.rangesOk): the first open below and holding the NULLs,
+//! the last open above, each starting where the one before ends, none but the first holding the NULLs.
+void CheckRanges(const std::vector<CutRange> &ranges) {
+	if (ranges.front().lo) {
+		Bad("a cut's first range bounded below");
+	}
+	if (ranges.back().hi) {
+		Bad("a cut's last range bounded above");
+	}
+	for (size_t i = 0; i + 1 < ranges.size(); i++) {
+		if (!ranges[i].hi || ranges[i].hi != ranges[i + 1].lo) {
+			Bad("a cut's ranges not contiguous");
+		}
+	}
+	for (size_t i = 0; i < ranges.size(); i++) {
+		if (ranges[i].nulls != (i == 0)) {
+			Bad("a cut's NULLs not on its first range alone");
+		}
+	}
 }
 
 GraphStage ReadStage(const JsonValue &json) {
@@ -99,19 +137,20 @@ GraphStage ReadStage(const JsonValue &json) {
 		if (!read_ops.insert(out.op).second) {
 			Bad("a read twice");
 		}
-		if (auto cut = read.GetOptional("cut", JsonValue::Kind::OBJECT)) {
+		if (auto cut = Nullable(read, "cut", JsonValue::Kind::OBJECT)) {
 			Members(*cut, {"column", "ranges", "type"}, "a cut");
 			StageCut c;
 			c.column = cut->Get("column", JsonValue::Kind::STRING).string;
 			c.type = cut->Get("type", JsonValue::Kind::STRING).string;
 			for (auto &range : cut->Get("ranges", JsonValue::Kind::ARRAY).array) {
 				Members(range, {"hi", "lo", "nulls"}, "a cut's range");
-				c.ranges.push_back({OptionalText(range, "lo"), OptionalText(range, "hi"),
+				c.ranges.push_back({NullableText(range, "lo"), NullableText(range, "hi"),
 				                    range.Get("nulls", JsonValue::Kind::BOOLEAN).boolean});
 			}
 			if (static_cast<int64_t>(c.ranges.size()) != stage.tasks) {
 				Bad("a cut with one range per task");
 			}
+			CheckRanges(c.ranges);
 			out.cut = std::move(c);
 		}
 		stage.reads.push_back(std::move(out));
@@ -155,7 +194,13 @@ GraphExchange ReadExchange(const JsonValue &json) {
 		if (Int(key, "col") < 0) {
 			Bad("an exchange key's column");
 		}
-		exchange.keys.push_back({Int(key, "col"), key.Get("type", JsonValue::Kind::STRING).string});
+		ExchangeKey out {Int(key, "col"), key.Get("type", JsonValue::Kind::STRING).string};
+		for (auto &seen : exchange.keys) {
+			if (seen.col == out.col && seen.type == out.type) {
+				Bad("an exchange key twice");
+			}
+		}
+		exchange.keys.push_back(std::move(out));
 	}
 	exchange.partitions = Int(json, "partitions");
 	for (auto &reader : json.Get("readers", JsonValue::Kind::ARRAY).array) {
@@ -204,16 +249,11 @@ std::string Builtin(const std::string &name) {
 }
 
 std::string IssueDetail(const vector<LogicalPlanVerificationIssue> &issues) {
-	static const char *codes[] = {"invalid_binding",          "type_mismatch",         "unsupported_operator",
-	                              "unsupported_expression",   "unsupported_function",  "unsupported_source",
-	                              "unsupported_extension",    "malformed_extension_result",
-	                              "unsupported_export_feature", "internal_invariant"};
 	if (issues.empty()) {
 		return "export";
 	}
 	auto &issue = issues[0];
-	auto code = static_cast<size_t>(issue.code);
-	std::string out = code < sizeof(codes) / sizeof(codes[0]) ? codes[code] : "export";
+	auto out = StringUtil::Lower(EnumUtil::ToString(issue.code));
 	if (issue.construct) {
 		auto &construct = *issue.construct;
 		if (construct.logical_operator) {
@@ -256,7 +296,15 @@ Bound BindSql(ClientContext &context, const std::string &sql) {
 		out.names = bound.names;
 	} catch (StageRefusal &) {
 		throw;
-	} catch (std::exception &) {
+	} catch (std::exception &error) {
+		// Only a refusal of the statement reads so: an interrupt, an internal error or running out of memory is not
+		// the statement's.
+		ErrorData data(error);
+		auto type = data.Type();
+		if (!dynamic_cast<Exception *>(&error) || type == ExceptionType::INTERRUPT || type == ExceptionType::INTERNAL ||
+		    type == ExceptionType::FATAL || type == ExceptionType::OUT_OF_MEMORY) {
+			throw;
+		}
 		throw StageRefusal("unrenderable", "a task statement does not bind");
 	}
 	return out;
@@ -320,10 +368,16 @@ public:
 		StageCheck check(context_);
 		for (auto &stage : graph_.stages) {
 			stage_ = &stage;
+			reached_reads_.clear();
+			reached_inputs_.clear();
+			CheckReads();
 			auto final_stage = stage.id == graph_.final_stage;
 			for (int64_t task = 0; task < stage.tasks; task++) {
 				task_ = task;
 				auto body = RenderBody(final_stage);
+				if (task == 0) {
+					CheckReached();
+				}
 				std::string sql;
 				if (final_stage) {
 					sql = body;
@@ -342,6 +396,34 @@ public:
 	}
 
 private:
+	[[noreturn]] static void BadGraph(const std::string &rule) {
+		throw StageRefusal("bad stage graph", rule);
+	}
+
+	//! A stage reads only gets.
+	void CheckReads() const {
+		for (auto &read : stage_->reads) {
+			if (Op(read.op).type != LogicalOperatorType::LOGICAL_GET) {
+				BadGraph("a read of an operator that is not a get");
+			}
+		}
+	}
+
+	//! Every read and input the stage lists is one its first task's statement reached (each task reaches the same
+	//! ones).
+	void CheckReached() const {
+		for (auto &read : stage_->reads) {
+			if (!reached_reads_.count(read.op)) {
+				BadGraph("a read the stage does not reach");
+			}
+		}
+		for (auto &input : stage_->inputs) {
+			if (!reached_inputs_.count({input.op, input.slot})) {
+				BadGraph("an input the stage does not reach");
+			}
+		}
+	}
+
 	LogicalOperator &Op(int64_t id) const {
 		if (id < 0 || id >= static_cast<int64_t>(ids_.operators.size())) {
 			throw StageRefusal("unrenderable", "an operator id outside the plan");
@@ -420,9 +502,13 @@ private:
 			return Input(*input, op);
 		}
 		if (op.type == LogicalOperatorType::LOGICAL_GET) {
-			if (auto read = ReadOf(id)) {
-				return Leaf(op.Cast<LogicalGet>(), *read);
+			// The planner reads every get it places (a whole read or a cut): one with no read would be planned as
+			// nothing, so its rows' distribution is unknown.
+			auto read = ReadOf(id);
+			if (!read) {
+				BadGraph("a get the stage does not read");
 			}
+			return Leaf(op.Cast<LogicalGet>(), *read);
 		}
 		return std::nullopt;
 	}
@@ -492,9 +578,46 @@ private:
 		return found->second;
 	}
 
+	//! The definition of the CTE `ref` reads.
+	LogicalOperator &Definition(const LogicalCTERef &ref) const {
+		for (auto op : ids_.operators) {
+			if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+			    op->Cast<LogicalMaterializedCTE>().table_index.index == ref.cte_index.index) {
+				return *op->children[0];
+			}
+		}
+		throw StageRefusal("unrenderable", "a cte_ref without its definition");
+	}
+
+	//! The operator a stage whose rows `input` carries is rooted at (Assembly.rootOf): the final half's own
+	//! partial half for an operator run as a final; a cte_ref's definition (a CteRead); otherwise the child the
+	//! input replaces (a Move). A materialized_cte is in no stage, so a stage under one is rooted at its body.
+	void CheckProducer(const StageInput &input) const {
+		auto &owner = Op(input.op);
+		const LogicalOperator *op = &owner;
+		if (ModeOf(input.op) != StageOpMode::FINAL) {
+			if (owner.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+				op = &Definition(owner.Cast<LogicalCTERef>());
+			} else if (input.slot < static_cast<int64_t>(owner.children.size())) {
+				op = owner.children[static_cast<size_t>(input.slot)].get();
+			} else {
+				throw StageRefusal("unrenderable", "an input at a slot its operator lacks");
+			}
+		}
+		while (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			op = op->children[1].get();
+		}
+		auto found = id_of_.find(op);
+		if (found == id_of_.end() || found->second != graph_.stages[static_cast<size_t>(ExchangeOf(input).from)].root) {
+			BadGraph("an input from a stage rooted elsewhere");
+		}
+	}
+
 	//! The rows `op` would give, read from the exchange: the producer's columns, positionally, named after
 	//! `op`'s columns.
 	std::string InputSql(const StageInput &input, LogicalOperator &op) {
+		reached_inputs_.insert({input.op, input.slot});
+		CheckProducer(input);
 		auto &schema = SchemaOf(input);
 		if (schema.types.size() != op.types.size()) {
 			throw StageRefusal("stage_schema", "an exchange's width");
@@ -523,6 +646,7 @@ private:
 
 	//! The get alone, its table pinned to the snapshot and, for a cut, read over the task's range only.
 	LogicalPlanSQLExportRelation Leaf(LogicalGet &get, const StageRead &read) {
+		reached_reads_.insert(read.op);
 		if (get.at_clause) {
 			throw StageRefusal("caller_time_travel", "");
 		}
@@ -550,6 +674,7 @@ private:
 		if (index == get.names.size() || index >= table->column_name_alias.size()) {
 			throw StageRefusal("unrenderable", "a cut column the table lacks");
 		}
+		CheckBounds(cut, get.returned_types[index]);
 		auto column = Ident(table->alias.GetIdentifierName()) + "." +
 		              Ident(table->column_name_alias[index].GetIdentifierName());
 		auto &range = cut.ranges[static_cast<size_t>(task_)];
@@ -585,26 +710,130 @@ private:
 		return relation;
 	}
 
+	//! A cut is of its column's type, so that its bounds order as the column's values compare, and its bounds are
+	//! values of that type in order (equal bounds leave a range empty, which is no wrong row).
+	void CheckBounds(const StageCut &cut, const LogicalType &type) const {
+		if (cut.type != type.ToString()) {
+			BadGraph("a cut's type other than its column's");
+		}
+		std::vector<Value> bounds;
+		for (size_t i = 0; i + 1 < cut.ranges.size(); i++) {
+			auto value = Value(*cut.ranges[i].hi).TryCastAs(context_, type);
+			if (!value) {
+				BadGraph("a cut's bound not of its type");
+			}
+			bounds.push_back(*value);
+		}
+		for (size_t i = 0; i + 1 < bounds.size(); i++) {
+			if (bounds[i + 1] < bounds[i]) {
+				BadGraph("a cut's bounds out of order");
+			}
+		}
+	}
+
 	static bool Decomposable(const std::string &name) {
 		static const std::set<std::string> names {"sum",     "count",     "count_star", "min",    "max",
 		                                          "avg",     "any_value", "bool_and",   "bool_or"};
 		return names.count(name) != 0;
 	}
 
+	//! The column a key reads, unwrapped from a cast (plan facts' KeyColumn); null for any other expression.
+	static const Expression *KeyColumn(const Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			return &expr;
+		}
+		if (BoundCastExpression::IsCast(expr)) {
+			auto &child = BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>());
+			if (child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				return &child;
+			}
+		}
+		return nullptr;
+	}
+
+	//! The planner splits a count of distinct values only alone (Search.aggregate's countDistinct): no group,
+	//! one call, count, distinct, no filter, no order, over one column (cast or not).
+	static bool LoneCountDistinct(const LogicalAggregate &aggregate) {
+		if (!aggregate.groups.empty() || aggregate.expressions.size() != 1) {
+			return false;
+		}
+		auto &call = aggregate.expressions[0]->Cast<BoundAggregateExpression>();
+		auto &children = call.GetChildren();
+		return call.Function().GetName().GetIdentifierName() == "count" && call.IsDistinct() && !call.GetFilter() &&
+		       !call.GetOrderBys() && children.size() == 1 && KeyColumn(*children[0]);
+	}
+
 	//! Grouping sets never reach here: the facts call refuses them (grouping_sets).
 	static void CheckSplittable(const LogicalAggregate &aggregate) {
+		auto distinct = false;
 		for (auto &expression : aggregate.expressions) {
 			auto &call = expression->Cast<BoundAggregateExpression>();
 			auto name = call.Function().GetName().GetIdentifierName();
 			if (!Decomposable(name) || (call.IsDistinct() && name != "count") || call.GetOrderBys()) {
 				throw StageRefusal("unrenderable", "a split aggregate " + name);
 			}
+			distinct = distinct || call.IsDistinct();
+		}
+		if (distinct && !LoneCountDistinct(aggregate)) {
+			BadGraph("a split count of distinct values not alone");
+		}
+	}
+
+	//! The exchange a partial half sends into: the one its stage feeds (ReadStageGraph checks there is one).
+	const GraphExchange &PartialExchange() const {
+		return graph_.exchanges[static_cast<size_t>(stage_->outputs[0])];
+	}
+
+	//! Where an aggregate's partial results go, as the planner sends them (Search.aggregate): a count of distinct
+	//! values over rows hashed on exactly its value (as keysOf casts it) into one stage, its counts gathered;
+	//! any other partial gathered, or hashed on exactly its groups in their order, typed as outputKeys types them.
+	void CheckPartialAggregate(LogicalAggregate &aggregate) {
+		auto &exchange = PartialExchange();
+		if (LoneCountDistinct(aggregate)) {
+			if (exchange.kind != ExchangeKind::GATHER) {
+				BadGraph("a split count of distinct values that does not gather");
+			}
+			auto &child = *aggregate.children[0];
+			auto &argument = *aggregate.expressions[0]->Cast<BoundAggregateExpression>().GetChildren()[0];
+			auto &column = KeyColumn(argument)->Cast<BoundColumnRefExpression>();
+			auto bindings = child.GetColumnBindings();
+			std::optional<std::string> type;
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				if (bindings[i] == column.Binding()) {
+					type = child.types[i].ToString();
+				}
+			}
+			if (&column != &argument) {
+				type = BoundCastExpression::TargetType(argument.Cast<BoundFunctionExpression>()).ToString();
+			}
+			// Only the input hashed right below the aggregate: a child already hashed on the value further down
+			// (Search.hashed reusing a placement) is refused, conservatively.
+			auto input = InputAt(IdOf(aggregate), 0);
+			auto hashed = input && ExchangeOf(*input).kind == ExchangeKind::HASH ? &ExchangeOf(*input) : nullptr;
+			if (!type || !hashed || hashed->keys.size() != 1 || hashed->keys[0].col != ColumnId(column.Binding()) ||
+			    hashed->keys[0].type != *type) {
+				BadGraph("a split count of distinct values over rows not hashed on its value");
+			}
+			return;
+		}
+		if (exchange.kind != ExchangeKind::HASH) {
+			return;
+		}
+		auto same = exchange.keys.size() == aggregate.groups.size();
+		for (idx_t i = 0; same && i < aggregate.groups.size(); i++) {
+			auto &key = exchange.keys[i];
+			same = key.col == ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(i))) &&
+			       key.type == aggregate.types[i].ToString();
+		}
+		if (!same) {
+			BadGraph("a partial aggregate hashed on other than its groups");
 		}
 	}
 
 	//! An aggregate's partial half: per group, each aggregate's partial result (an avg as a sum and a count).
 	std::string PartialAggregate(LogicalAggregate &aggregate) {
 		CheckSplittable(aggregate);
+		CheckPartialAggregate(aggregate);
 		auto &child = *aggregate.children[0];
 		auto input = InputAt(IdOf(aggregate), 0);
 		auto child_sql = input ? InputSql(*input, child) : Export(child, NamesOf(child));
@@ -658,6 +887,7 @@ private:
 		if (!input) {
 			throw StageRefusal("unrenderable", "a final aggregate without its input");
 		}
+		reached_inputs_.insert({input->op, input->slot});
 		auto &schema = SchemaOf(*input);
 		std::vector<std::string> items;
 		std::string group_by;
@@ -670,7 +900,8 @@ private:
 		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
 			auto &call = aggregate.expressions[i]->Cast<BoundAggregateExpression>();
 			auto function = call.Function().GetName().GetIdentifierName();
-			auto column = "q." + Ident(Col(ColumnId(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i)))));
+			auto name = Col(ColumnId(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i))));
+			auto column = "q." + Ident(name);
 			auto type = aggregate.types[groups + i];
 			std::string item;
 			if (function == "count" || function == "count_star") {
@@ -682,9 +913,8 @@ private:
 				if (type.id() != LogicalTypeId::DOUBLE) {
 					throw StageRefusal("unrenderable", "a split avg that is not DOUBLE");
 				}
-				auto base = column.substr(0, column.size() - 1);
-				item = Builtin("/") + "(CAST(" + Builtin("sum") + "(" + base + "_s\") AS DOUBLE), CAST(" +
-				       Builtin("sum") + "(" + base + "_n\") AS DOUBLE))";
+				item = Builtin("/") + "(CAST(" + Builtin("sum") + "(q." + Ident(name + "_s") + ") AS DOUBLE), CAST(" +
+				       Builtin("sum") + "(q." + Ident(name + "_n") + ") AS DOUBLE))";
 			} else {
 				item = Builtin(function) + "(" + column + ")";
 			}
@@ -747,6 +977,10 @@ private:
 				return PartialAggregate(root.Cast<LogicalAggregate>());
 			}
 			if (root.type == LogicalOperatorType::LOGICAL_TOP_N || root.type == LogicalOperatorType::LOGICAL_LIMIT) {
+				// Search.splitInTwo gathers the kept rows: hashed, each final task would keep its own first rows.
+				if (PartialExchange().kind != ExchangeKind::GATHER) {
+					BadGraph("a partial top-n or limit that does not gather");
+				}
 				Widened widened(root);
 				return Export(root, NamesOf(root));
 			}
@@ -827,6 +1061,9 @@ private:
 	const GraphStage *stage_ = nullptr;
 	int64_t task_ = 0;
 	Schema body_schema_;
+	//! What the stage's first task reached of its reads (by get) and inputs (by operator and slot).
+	std::set<int64_t> reached_reads_;
+	std::set<std::pair<int64_t, int64_t>> reached_inputs_;
 };
 
 } // namespace
@@ -938,6 +1175,45 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 			if (partial && (input.op != *partial || input.slot != 0 || stage.ops.at(input.op) != StageOpMode::FINAL)) {
 				Bad("a partial's exchange read other than by its final");
 			}
+		}
+	}
+	// Each operator runs once whole, or as a partial and a final in a later stage (StageGraph.check): an operator
+	// run twice would answer its rows twice.
+	std::map<int64_t, std::vector<std::pair<StageOpMode, int64_t>>> uses;
+	for (auto &stage : graph.stages) {
+		for (auto &op : stage.ops) {
+			uses[op.first].push_back({op.second, stage.id});
+		}
+	}
+	for (auto &use : uses) {
+		auto &list = use.second;
+		auto once = list.size() == 1 && list[0].first == StageOpMode::WHOLE;
+		auto split = list.size() == 2 && list[0].first == StageOpMode::PARTIAL && list[1].first == StageOpMode::FINAL;
+		if (!once && !split) {
+			Bad("an operator that is neither whole in one stage nor a partial and a later final");
+		}
+	}
+	// A partial half sends into one exchange, gathered or hashed (Search.aggregate's split and countDistinct,
+	// Search.splitInTwo), from rows its tasks split between them: a cut read, or a hash exchange's partitions (the
+	// planner's Dist.Spread comes only from those). Over rows every task holds (whole reads and broadcasts), its
+	// final would count them once per task.
+	for (auto &stage : graph.stages) {
+		if (stage.ops.at(stage.root) != StageOpMode::PARTIAL) {
+			continue;
+		}
+		if (stage.outputs.size() != 1) {
+			Bad("a partial stage that does not feed one exchange");
+		}
+		if (graph.exchanges[static_cast<size_t>(stage.outputs[0])].kind == ExchangeKind::BROADCAST) {
+			Bad("a partial's exchange that neither gathers nor hashes");
+		}
+		auto cut = std::any_of(stage.reads.begin(), stage.reads.end(),
+		                       [](const StageRead &read) { return read.cut.has_value(); });
+		auto hashed = std::any_of(stage.inputs.begin(), stage.inputs.end(), [&](const StageInput &input) {
+			return graph.exchanges[static_cast<size_t>(input.exchange)].kind == ExchangeKind::HASH;
+		});
+		if (stage.tasks > 1 && !cut && !hashed) {
+			Bad("a partial over rows every task holds");
 		}
 	}
 	return graph;
