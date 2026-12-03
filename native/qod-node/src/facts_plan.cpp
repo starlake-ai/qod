@@ -2,6 +2,7 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/build_probe_side_optimizer.hpp"
 #include "duckdb/optimizer/constant_or_null_simplification.hpp"
@@ -17,7 +18,6 @@
 #include "duckdb/optimizer/outer_join_simplification.hpp"
 #include "duckdb/optimizer/remove_duplicate_groups.hpp"
 #include "duckdb/optimizer/remove_unused_columns.hpp"
-#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/optimizer/topn_optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -254,6 +254,11 @@ private:
 			// EnumerateChildren does not visit a lambda's body, which the call's bind info holds.
 			if (call.Function().HasBindLambdaCallback() && call.BindInfo()) {
 				auto *data = dynamic_cast<LambdaFunctionData *>(call.BindInfo().get());
+				if (!data) {
+					// Bind info of another type holds a body this walk cannot read: fail closed, as for a value
+					// the walk cannot evaluate.
+					session_dependent = true;
+				}
 				auto body = data ? data->GetLambdaExpression() : nullptr;
 				if (body) {
 					lambda_depth_++;

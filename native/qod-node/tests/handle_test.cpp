@@ -290,7 +290,7 @@ int main(int argc, char **argv) {
 	v9.replace(v9.find("\"v\":10"), 6, "\"v\":9");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(v9), kKey, kNode, kNow); }, "version", "version 9, without a task");
 
-	// ---- node protocol 12: every handle carries its task, "" or "plan"
+	// ---- node protocol 12: every handle carries its task, "", "plan" or "facts"
 	auto plain = qod::VerifyHandle(Sign(Payload()), kKey, kNode, kNow);
 	Expect(plain.task.empty(), "an ordinary statement's task is empty");
 	auto plan = Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",

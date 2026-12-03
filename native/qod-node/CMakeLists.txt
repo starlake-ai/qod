@@ -392,6 +392,8 @@ if(QOD_NODE_TESTS)
       add_test(NAME extra_extension COMMAND ${BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/extra_extension_test.sh
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/extra-extension-test $<TARGET_FILE:qod-node> ${DUCKDB_HOME}
         ${CMAKE_COMMAND})
+      # It builds a second full qod-node, past the 300 s default timeout the CI's ctest gives each test.
+      set_tests_properties(extra_extension PROPERTIES TIMEOUT 900)
     endif()
     add_test(NAME process COMMAND ${BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/process_test.sh
       $<TARGET_FILE:qod-node> $<TARGET_FILE:handle_tool>)

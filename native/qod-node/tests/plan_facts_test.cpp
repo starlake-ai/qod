@@ -129,6 +129,7 @@ int main() {
 	duckdb::Connection con(db);
 	con.Query("CREATE TABLE t AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS g, range * 0.5 AS v FROM range(100)");
 	con.Query("CREATE TABLE u AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS w FROM range(50)");
+	con.Query("CREATE TABLE ev AS SELECT range::INTEGER AS k, {'a': (range % 10)::INTEGER} AS s FROM range(100)");
 	con.Query("CREATE VIEW pv AS SELECT k, g FROM t");
 	con.Query("CREATE SECURE VIEW sv AS SELECT k FROM t");
 
@@ -338,6 +339,15 @@ int main() {
 	Expect(dynamic_gets.size() == 1 && Text(dynamic_gets[0]->object.at("filters")) == "[]",
 	       "a top-n's dynamic filter is not reported: " +
 	           (dynamic_gets.size() == 1 ? Text(dynamic_gets[0]->object.at("filters")) : std::string("no get")));
+	for (auto &sql : {std::string("SELECT k FROM ev WHERE s.a = 5"),
+	                  std::string("SELECT k FROM ev WHERE s.a BETWEEN 2 AND 8"),
+	                  std::string("SELECT k FROM ev WHERE s.a IN (1, 2, 3)")}) {
+		auto struct_facts = FactsOf(con, sql);
+		auto struct_gets = Ops(struct_facts, "get");
+		Expect(struct_gets.size() == 1 && Text(struct_gets[0]->object.at("filters")) == "[]",
+		       sql + ": a struct field's filter is left out: " +
+		           (struct_gets.size() == 1 ? Text(struct_gets[0]->object.at("filters")) : std::string("no get")));
+	}
 	auto intersect_facts = FactsOf(con, "SELECT k FROM t INTERSECT SELECT k FROM u");
 	auto intersected = Ops(intersect_facts, "set_operation");
 	Expect(intersected.size() == 1 && intersected[0]->object.at("setOp").string == "intersect", "INTERSECT");

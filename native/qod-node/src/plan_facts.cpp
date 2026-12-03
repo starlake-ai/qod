@@ -165,6 +165,12 @@ bool IsValue(const Expression &expr) {
 	       !expr.Cast<BoundConstantExpression>().GetValue().IsNull();
 }
 
+//! Whether `expr`, the column side of a scan's table filter, is the filtered column itself. A struct field
+//! (a struct_extract over it), a cast or any other expression of it is not, and its filter is left out.
+bool IsBareColumn(const Expression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_REF;
+}
+
 JsonValue Comparison(const std::string &column, const std::string &op, const Value &value) {
 	return JsonObject({{"column", JsonString(column)},
 	                   {"op", JsonString(op)},
@@ -192,8 +198,7 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 		auto &between = expr.Cast<BoundFunctionExpression>();
 		auto &lower = BoundBetweenExpression::LowerBound(between);
 		auto &upper = BoundBetweenExpression::UpperBound(between);
-		if (ExpressionFilter::IsSimpleFilterColumnRef(BoundBetweenExpression::Input(between)) && IsValue(lower) &&
-		    IsValue(upper)) {
+		if (IsBareColumn(BoundBetweenExpression::Input(between)) && IsValue(lower) && IsValue(upper)) {
 			out.push_back(Comparison(column, BoundBetweenExpression::LowerInclusive(between) ? ">=" : ">",
 			                         lower.Cast<BoundConstantExpression>().GetValue()));
 			out.push_back(Comparison(column, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<",
@@ -202,11 +207,16 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 		return;
 	}
 	if (expression_class == ExpressionClass::BOUND_FUNCTION && BoundComparisonExpression::IsComparison(expr)) {
+		auto &compared = expr.Cast<BoundFunctionExpression>();
 		ExpressionType comparison;
-		auto constant =
-		    ExpressionFilter::TryGetColumnConstantComparison(expr.Cast<BoundFunctionExpression>(), comparison);
+		auto constant = ExpressionFilter::TryGetColumnConstantComparison(compared, comparison);
+		if (!constant) {
+			return;
+		}
+		auto &left = BoundComparisonExpression::Left(compared);
+		auto &column_side = constant.get() == &left ? BoundComparisonExpression::Right(compared) : left;
 		auto op = ComparisonName(comparison);
-		if (constant && !constant->GetValue().IsNull() &&
+		if (IsBareColumn(column_side) && !constant->GetValue().IsNull() &&
 		    (op == "=" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
 			out.push_back(Comparison(column, op, constant->GetValue()));
 		}
@@ -214,7 +224,7 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 	}
 	if (type == ExpressionType::COMPARE_IN && expression_class == ExpressionClass::BOUND_OPERATOR) {
 		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-		if (children.size() < 2 || !ExpressionFilter::IsSimpleFilterColumnRef(*children[0])) {
+		if (children.size() < 2 || !IsBareColumn(*children[0])) {
 			return;
 		}
 		std::vector<JsonValue> values;
@@ -590,7 +600,9 @@ private:
 		std::vector<JsonValue> filters;
 		for (auto &entry : get.table_filters) {
 			idx_t slot = entry.GetIndex();
-			if (slot >= ids.size() || ids[slot].IsVirtualColumn()) {
+			// A slot that reads part of its column (a struct field the scan extracts, which DuckDB 2.0.1 filters
+			// through a bare reference to the field) filters that field, not the column: struct filters are left out.
+			if (slot >= ids.size() || ids[slot].IsVirtualColumn() || ids[slot].HasChildren()) {
 				continue;
 			}
 			auto column_name = get.GetColumnName(ids[slot]).GetIdentifierName();
@@ -773,7 +785,8 @@ JsonValue WithoutUnhashed(const JsonValue &facts) {
 	return out;
 }
 
-JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts, const std::vector<ColumnPolicy> &column_policies) {
+JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
+                            const std::vector<ColumnPolicy> &column_policies) {
 	if (!facts.refusal.empty()) {
 		return Refused(facts.refusal);
 	}

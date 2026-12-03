@@ -8,9 +8,9 @@
 #include "json.hpp"
 #include "json_writer.hpp"
 #include "locations.hpp"
+#include "plan_facts.hpp"
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
-#include "plan_facts.hpp"
 #include "split_plan.hpp"
 #include "split_write.hpp"
 
@@ -280,8 +280,8 @@ public:
 		return true;
 	}
 
-	//! The plan a planning call answers with (AnswerInstead): pre_optimize leaves it alone, since it
-	//! reads nothing and the statement it replaced was already decided.
+	//! The plan a planning call or a facts call answers with (AnswerInstead): pre_optimize leaves it
+	//! alone, since it reads nothing and the statement it replaced was already decided.
 	void RecordAnswer(const LogicalOperator *answer) {
 		std::lock_guard<std::mutex> guard(lock_);
 		answer_ = answer;
@@ -392,7 +392,7 @@ private:
 	//! The node's checks (its clock), set at the first install; outlives the connection.
 	NodeAuthz *authz_ = nullptr;
 	bool query_active_ = false;
-	//! The current statement's planning-call answer, if it is one (RecordAnswer).
+	//! The current statement's planning-call or facts-call answer, if it is one (RecordAnswer).
 	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
 	std::map<const PreparedStatementData *, Stored> prepared_;
@@ -1170,7 +1170,11 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		              *context.registered_state->Get<SessionState>(SessionState::kKey), kSplitPlanColumn);
 	}
 	if (facts_task) {
-		AnswerInstead(input, statement, AnswerPlanFacts(context, *facts_text, installed.column_policies),
+		// A privileged principal reads under no column policy (above), so its facts mark no column masked.
+		auto privileged = installed.principal.superuser || installed.principal.system;
+		AnswerInstead(input, statement,
+		              AnswerPlanFacts(context, *facts_text,
+		                              privileged ? std::vector<ColumnPolicy> {} : installed.column_policies),
 		              *context.registered_state->Get<SessionState>(SessionState::kKey), kPlanFactsColumn);
 	}
 }
