@@ -186,6 +186,8 @@ void TableFilterFacts(const Expression &expr, const std::string &column, std::ve
 		}
 		return;
 	}
+	// In DuckDB 2.0.1 the filter combiner already lowers BETWEEN to two comparisons, a dense IN to a range and pushes
+	// any other IN as an optional filter; the branches below stay for filters that reach a scan otherwise.
 	if (type == ExpressionType::COMPARE_BETWEEN && expression_class == ExpressionClass::BOUND_FUNCTION) {
 		auto &between = expr.Cast<BoundFunctionExpression>();
 		auto &lower = BoundBetweenExpression::LowerBound(between);
@@ -510,10 +512,17 @@ private:
 		out["schema"] = JsonString(schema);
 		out["table"] = JsonString(name);
 		out["kind"] = JsonString(table->ParentCatalog().GetCatalogType());
+		// The table's own spelling of each column a matching policy covers, once; a column the table lacks adds nothing.
 		std::set<std::string> masked;
 		for (auto &policy : policies_) {
-			if (ColumnPolicyMatches(policy, catalog, schema, name)) {
-				masked.insert(policy.column);
+			if (!ColumnPolicyMatches(policy, catalog, schema, name)) {
+				continue;
+			}
+			for (auto &definition : table->GetColumns().Logical()) {
+				auto table_column = definition.Name().GetIdentifierName();
+				if (StringUtil::CIEquals(table_column, policy.column)) {
+					masked.insert(table_column);
+				}
 			}
 		}
 		std::vector<JsonValue> masked_json;
@@ -535,13 +544,20 @@ private:
 			idx_t slot = get.projection_ids.empty() ? i : get.projection_ids[i].GetIndex();
 			auto column_name = get.GetColumnName(ids[slot]).GetIdentifierName();
 			auto column = IdOf(bindings[i], i < get.types.size() ? get.types[i] : LogicalType(LogicalTypeId::SQLNULL));
-			columns[static_cast<size_t>(column)]["name"] = JsonString(column_name);
+			if (!column_name.empty()) {
+				columns[static_cast<size_t>(column)]["name"] = JsonString(column_name);
+			}
+			if (ids[slot].IsVirtualColumn()) {
+				// rowid, or the placeholder a scan adds when nothing is read: not a table column, never a key.
+				columns[static_cast<size_t>(column)]["virtual"] = JsonBool(true);
+				continue;
+			}
 			SetLineage(column, Lineage {id, column_name});
 		}
 		std::vector<JsonValue> filters;
 		for (auto &entry : get.table_filters) {
 			idx_t slot = entry.GetIndex();
-			if (slot >= ids.size()) {
+			if (slot >= ids.size() || ids[slot].IsVirtualColumn()) {
 				continue;
 			}
 			auto column_name = get.GetColumnName(ids[slot]).GetIdentifierName();

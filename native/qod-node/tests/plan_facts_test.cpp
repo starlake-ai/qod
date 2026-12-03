@@ -283,6 +283,73 @@ int main() {
 	           Text(masked_gets[0]->object.at("filters")) == R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
 	       "a filter on a masked column is not reported");
 
+	// ---- masked names follow the table's spelling
+	std::vector<qod::ColumnPolicy> spelled {{"p1", "memory", "main", "t", "V", "mask", "0"},
+	                                        {"p2", "memory", "main", "t", "v", "mask", "0"},
+	                                        {"p3", "memory", "main", "t", "nope", "mask", "0"}};
+	auto spelled_facts = FactsOf(con, "SELECT count(*) AS c FROM t WHERE v > 3 AND k < 50", spelled);
+	auto spelled_gets = Ops(spelled_facts, "get");
+	Expect(spelled_gets.size() == 1 && Text(spelled_gets[0]->object.at("masked")) == R"(["v"])",
+	       "masked names: the table's spelling, once, none for a missing column: " +
+	           (spelled_gets.size() == 1 ? Text(spelled_gets[0]->object.at("masked")) : std::string("no get")));
+	Expect(spelled_gets.size() == 1 &&
+	           Text(spelled_gets[0]->object.at("filters")) == R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
+	       "a filter on a column masked under another spelling is not reported");
+
+	// ---- virtual columns are not table columns
+	auto counted = FactsOf(con, "SELECT count(*) AS c FROM t");
+	auto counted_gets = Ops(counted, "get");
+	Expect(counted_gets.size() == 1, "count(*) reads one get");
+	if (counted_gets.size() == 1) {
+		auto &output = counted_gets[0]->object.at("output").array;
+		Expect(!output.empty(), "the get outputs something");
+		for (auto &id : output) {
+			auto &column = Column(counted, id.integer);
+			Expect(column.object.count("virtual") == 1 && column.object.at("virtual").boolean &&
+			           column.object.count("source") == 0,
+			       "a virtual column is marked and has no source: " + Text(column));
+		}
+	}
+	auto rowid_facts = FactsOf(con, "SELECT count(*) AS c FROM t WHERE rowid < 10");
+	auto rowid_gets = Ops(rowid_facts, "get");
+	Expect(rowid_gets.size() == 1 && Text(rowid_gets[0]->object.at("filters")) == "[]",
+	       "a filter on a virtual column is left out: " +
+	           (rowid_gets.size() == 1 ? Text(rowid_gets[0]->object.at("filters")) : std::string("no get")));
+
+	// ---- filters are hints
+	auto flipped = FactsOf(con, "SELECT k FROM t WHERE 50 > k");
+	auto flipped_gets = Ops(flipped, "get");
+	Expect(flipped_gets.size() == 1 &&
+	           Text(flipped_gets[0]->object.at("filters")) == R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
+	       "50 > k is reported as k < 50: " +
+	           (flipped_gets.size() == 1 ? Text(flipped_gets[0]->object.at("filters")) : std::string("no get")));
+	auto dynamic = FactsOf(con, "SELECT k, v FROM t ORDER BY v DESC LIMIT 5");
+	auto dynamic_gets = Ops(dynamic, "get");
+	Expect(dynamic_gets.size() == 1 && Text(dynamic_gets[0]->object.at("filters")) == "[]",
+	       "a top-n's dynamic filter is not reported: " +
+	           (dynamic_gets.size() == 1 ? Text(dynamic_gets[0]->object.at("filters")) : std::string("no get")));
+	auto intersect_facts = FactsOf(con, "SELECT k FROM t INTERSECT SELECT k FROM u");
+	auto intersected = Ops(intersect_facts, "set_operation");
+	Expect(intersected.size() == 1 && intersected[0]->object.at("setOp").string == "intersect", "INTERSECT");
+	auto offset_facts = FactsOf(con, "SELECT k FROM t ORDER BY k LIMIT 5 OFFSET 3");
+	auto offset_top = Ops(offset_facts, "top_n");
+	Expect(offset_top.size() == 1 && offset_top[0]->object.at("limit").integer == 5 &&
+	           offset_top[0]->object.at("offset").integer == 3,
+	       "a top-n of 5 offset 3");
+	auto any = FactsOf(con, "SELECT t.k FROM t JOIN u ON t.k < u.k OR t.g = u.w");
+	Expect(Ops(any, "any_join").size() == 1,
+	       "an any join: " + (RefusalOf(any).empty() ? std::string("planned otherwise") : RefusalOf(any)));
+	auto timed = FactsOf(con, "SELECT current_date AS d, k FROM t");
+	Expect(timed.object.at("timeValues").array.size() >= 1, "a time value is reported");
+	if (!timed.object.at("timeValues").array.empty()) {
+		auto timed_hash = timed.object.at("hash").string;
+		auto timed_changed = timed;
+		timed_changed.object.at("timeValues").array[0].object["value"] = qod::JsonString("1999-01-01");
+		timed_changed.object.erase("hash");
+		Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(timed_changed)))) == timed_hash,
+		       "time values are left out of the hash");
+	}
+
 	// ---- the hash
 	auto first = FactsOf(con, "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g");
 	auto again = FactsOf(con, "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g");
@@ -322,6 +389,17 @@ int main() {
 		Expect(lake_gets.size() == 1 && Text(lake_gets[0]->object.at("filters")) ==
 		                                   R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
 		       "a filter pushed into a DuckLake scan");
+		auto lake_count = FactsOf(con, "SELECT count(*) AS c FROM lake.main.t");
+		auto lake_count_gets = Ops(lake_count, "get");
+		Expect(lake_count_gets.size() == 1, "a DuckLake count reads one get");
+		if (lake_count_gets.size() == 1) {
+			for (auto &id : lake_count_gets[0]->object.at("output").array) {
+				auto &column = Column(lake_count, id.integer);
+				Expect(column.object.count("virtual") == 1 && column.object.count("name") == 0 &&
+				           column.object.count("source") == 0,
+				       "a DuckLake placeholder column: virtual, no name, no source: " + Text(column));
+			}
+		}
 		ExpectRefusal(con, "SELECT * FROM lake.main.t AT (VERSION => 1)", "caller_time_travel");
 		con.Query("DETACH lake");
 		std::filesystem::remove_all(dir);
