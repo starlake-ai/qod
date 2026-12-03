@@ -60,6 +60,10 @@ public:
 	ClockPin(duckdb::ClientContext &context, const FactsClock &clock);
 	~ClockPin();
 
+	//! From here on the pin puts nothing back, and its end touches neither the session nor the transaction: for an
+	//! owner destroyed with its context, whose settings and transaction may already be gone.
+	void Release();
+
 	ClockPin(const ClockPin &) = delete;
 	ClockPin &operator=(const ClockPin &) = delete;
 
@@ -79,6 +83,7 @@ private:
 	duckdb::timestamp_t start_;
 	duckdb::timestamp_t pinned_;
 	std::vector<Saved> saved_;
+	bool released_ = false;
 };
 
 struct FactsPlan {

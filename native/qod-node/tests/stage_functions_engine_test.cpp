@@ -64,14 +64,18 @@ void StoreUnit(duckdb::DuckDB &db) {
 	text.data[0].Append(duckdb::Value("x"));
 	text.CheckCardinality(1);
 	other.Append(text);
-	bool refused = false;
+	std::string refusal;
 	try {
 		store.Append(kRun, 0, 2, other);
-	} catch (std::invalid_argument &) {
-		refused = true;
+	} catch (duckdb::InvalidInputException &error) {
+		refusal = error.what();
+	} catch (std::exception &error) {
+		refusal = std::string("not an InvalidInputException: ") + error.what();
 	}
-	Expect(refused && other.Count() == 1 && store.Rows(kRun, 0, 2) == 0,
-	       "rows of other columns than the exchange's are refused and left with the caller");
+	Expect(refusal.find("QoD: exchange_incomplete") != std::string::npos && other.Count() == 1 &&
+	           store.Rows(kRun, 0, 2) == 0,
+	       "rows of other columns than the exchange's are refused exchange_incomplete and left with the caller, "
+	       "got \"" + refusal + "\"");
 	duckdb::ColumnDataCollection kept(buffers, types);
 	kept.Append(chunk);
 	store.Append(kOtherRun, 3, 0, kept);
@@ -82,6 +86,211 @@ void StoreUnit(duckdb::DuckDB &db) {
 	again.Append(text);
 	store.Append(kRun, 0, 1, again);
 	Expect(store.Rows(kRun, 0, 1) == 1, "a closed run's exchange takes new columns");
+}
+
+//! The buffer-managed bytes of every ColumnDataCollection of the database, in memory or spilled.
+int64_t ColumnDataBytes(duckdb::DuckDB &db) {
+	for (auto &info : duckdb::BufferManager::GetBufferManager(*db.instance).GetMemoryUsageInfo()) {
+		if (info.tag == duckdb::MemoryTag::COLUMN_DATA) {
+			return static_cast<int64_t>(info.size + info.evicted_data);
+		}
+	}
+	return 0;
+}
+
+const std::string kParallelRun = "0123456789abcdef0123456789abcdef";
+
+// Parallel sends: a table of eight row groups read by four threads through a hash exchange of 256 partitions. Every
+// row reaches its partition once, the answers add up to what each partition holds, and the store holds about one block
+// per partition: the threads' rows share each partition's blocks, never a block per thread and partition.
+void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Connection &user) {
+	const int64_t rows = 8 * 122880;
+	const int64_t partitions = 256;
+	auto partition_of = "CAST(hash(c0) % " + std::to_string(partitions) + " AS BIGINT)";
+	Install(superuser, HandleFor("root", true), "a superuser for the parallel sends");
+	ExpectOk(superuser,
+	         "CREATE TABLE parallel_rows AS SELECT i::BIGINT AS c0, 'v' || (i % 7)::VARCHAR AS c1 FROM range(" +
+	             std::to_string(rows) + ") t(i)",
+	         "a table of eight row groups");
+	ExpectOk(superuser, "SET threads = 4", "four threads");
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kParallelRun, {{30, partitions}}, {})),
+	        "a parallel producer");
+	auto before = ColumnDataBytes(db);
+	auto sent = ExpectOk(user,
+	                     "SELECT \"partition\", sum(rows)::BIGINT, count(*) FILTER (WHERE rows > 0) "
+	                     "FROM system.main.qod_exchange_send((SELECT c0, c1, " +
+	                         partition_of + " FROM parallel_rows), " + Quoted(kParallelRun) +
+	                         ", [30]) GROUP BY 1 ORDER BY 1",
+	                     "a send on four threads");
+	auto held = ColumnDataBytes(db) - before;
+	ExpectOk(superuser, "RESET threads", "the node's threads back");
+	Expect(sent.rows.size() == static_cast<size_t>(partitions), "one answer per partition");
+	int64_t total = 0;
+	int64_t pairs = 0;
+	int64_t filled = 0;
+	std::vector<std::vector<int64_t>> reads;
+	for (auto &row : sent.rows) {
+		auto count = std::stoll(row[1]);
+		total += count;
+		pairs += std::stoll(row[2]);
+		filled += count > 0 ? 1 : 0;
+		reads.push_back({30, std::stoll(row[0]), count});
+	}
+	Expect(total == rows, "the answers count every row once: " + std::to_string(total));
+	Expect(filled > 0 && pairs >= 2 * filled,
+	       "several threads sent to each partition: " + std::to_string(pairs) + " (thread, partition) pairs for " +
+	           std::to_string(filled) + " partitions");
+	auto block = static_cast<int64_t>(duckdb::BufferManager::GetBufferManager(*db.instance).GetBlockSize());
+	Expect(held > 0 && held <= filled * block * 5 / 4,
+	       "the store holds about one block per partition: " + std::to_string(held) + " bytes, " +
+	           std::to_string(held / block) + " blocks for " + std::to_string(filled) + " partitions sent by " +
+	           std::to_string(pairs) + " (thread, partition) pairs");
+
+	// Every partition reads back the rows the answers counted, each in its own partition, none twice.
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kParallelRun, {}, reads)),
+	        "the parallel consumers");
+	int64_t read = 0;
+	int64_t misplaced = 0;
+	int64_t repeated = 0;
+	int64_t sum = 0;
+	for (auto &partition : reads) {
+		auto p = std::to_string(partition[1]);
+		auto answer = ExpectOk(user,
+		                       "SELECT count(*), count(DISTINCT c0), count(*) FILTER (WHERE " + partition_of + " <> " +
+		                           p + "), COALESCE(sum(c0), 0)::BIGINT FROM system.main.qod_input(" +
+		                           Quoted(kParallelRun) + ", 30, " + p +
+		                           ", CAST(NULL AS STRUCT(\"c0\" BIGINT, \"c1\" VARCHAR)))",
+		                       "partition " + p + " of the parallel send");
+		if (answer.rows.size() != 1) {
+			continue;
+		}
+		auto count = std::stoll(answer.rows[0][0]);
+		Expect(count == partition[2], "partition " + p + " holds what the answers counted");
+		read += count;
+		repeated += count - std::stoll(answer.rows[0][1]);
+		misplaced += std::stoll(answer.rows[0][2]);
+		sum += std::stoll(answer.rows[0][3]);
+	}
+	Expect(read == rows && repeated == 0 && misplaced == 0 && sum == rows * (rows - 1) / 2,
+	       "every row arrives once, in its partition: " + std::to_string(read) + " rows, " +
+	           std::to_string(repeated) + " repeated, " + std::to_string(misplaced) + " misplaced");
+}
+
+const std::string kPreparedRun = "fedcba9876543210fedcba9876543210";
+
+// A statement prepared under one stage directive and executed under another binds again under the new one: refused
+// when the new directive does not list what it reads or sends, and reading or sending only by what the new one says.
+void PreparedUnderAnotherDirective(duckdb::Connection &con, const std::string &principal, bool superuser, bool system,
+                                   const std::string &who) {
+	auto stage = [&](const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
+	                 const std::vector<std::vector<int64_t>> &reads, const std::string &what) {
+		Install(con, HandleFor(principal, superuser, system, "stage", Directive(run, sends, reads)), who + ": " + what);
+	};
+	auto execute = [&](duckdb::PreparedStatement &prepared, const std::string &needle, const std::string &what) {
+		Answer answer;
+		auto result = prepared.Execute();
+		try {
+			while (!result->HasError()) {
+				auto chunk = result->Fetch();
+				if (!chunk || chunk->size() == 0) {
+					break;
+				}
+				for (duckdb::idx_t r = 0; r < chunk->size(); r++) {
+					std::vector<std::string> row;
+					for (duckdb::idx_t c = 0; c < chunk->ColumnCount(); c++) {
+						row.push_back(chunk->GetValue(c, r).ToString());
+					}
+					answer.rows.push_back(std::move(row));
+				}
+			}
+		} catch (std::exception &error) {
+			answer.error = duckdb::ErrorData(error).Message();
+		}
+		if (answer.error.empty() && result->HasError()) {
+			answer.error = result->GetError();
+		}
+		if (needle.empty()) {
+			Expect(answer.error.empty(), who + ": " + what + ": " + answer.error);
+		} else {
+			Expect(answer.error.find(needle) != std::string::npos,
+			       who + ": " + what + ": expected \"" + needle + "\", got \"" +
+			           (answer.error.empty() ? "no error" : answer.error) + "\"");
+		}
+		return answer;
+	};
+
+	stage(kPreparedRun, {}, {{40, 0, 10}}, "a consumer of partition 0");
+	auto input = con.Prepare(Input(kPreparedRun, 40, 0));
+	Expect(!input->HasError(), who + ": qod_input prepared under its directive: " + input->GetError());
+	if (!input->HasError()) {
+		stage(kPreparedRun, {}, {{40, 1, 10}}, "a consumer of partition 1");
+		execute(*input, "QoD: qod_input runs only", "executed under a directive naming another partition");
+		stage(kPreparedRun, {}, {{41, 0, 10}}, "a consumer of exchange 41");
+		execute(*input, "QoD: qod_input runs only", "executed under a directive naming another exchange");
+		stage(kOtherRun, {}, {{40, 0, 10}}, "a consumer of another run");
+		execute(*input, "QoD: qod_input runs only", "executed under a directive naming another run");
+		stage(kPreparedRun, {}, {{40, 0, 11}}, "a consumer counting 11 rows");
+		execute(*input, "QoD: exchange_incomplete", "executed under a directive counting other rows");
+		stage(kPreparedRun, {}, {{40, 1, 10}, {40, 0, 10}}, "a consumer of both partitions");
+		auto read = execute(*input, "", "executed under a directive listing its partition among others");
+		Expect(read.rows.size() == 1 && read.rows[0][0] == "10" && read.rows[0][1] == "135",
+		       who + ": the rebound statement reads its own partition");
+	}
+
+	// The same through SQL's PREPARE and EXECUTE, whose verdict the node keeps with the statement it prepared.
+	stage(kPreparedRun, {}, {{40, 0, 10}}, "a consumer of partition 0 for a SQL PREPARE");
+	ExpectOk(con, "PREPARE stage_input AS " + Input(kPreparedRun, 40, 0), who + ": a SQL PREPARE of qod_input");
+	stage(kPreparedRun, {}, {{40, 1, 10}}, "a consumer of partition 1 for a SQL EXECUTE");
+	ExpectRefused(con, "EXECUTE stage_input", "QoD: qod_input runs only",
+	              who + ": a SQL EXECUTE under a directive naming another partition");
+	stage(kPreparedRun, {}, {{40, 0, 11}}, "a consumer counting 11 rows for a SQL EXECUTE");
+	ExpectRefused(con, "EXECUTE stage_input", "QoD: exchange_incomplete",
+	              who + ": a SQL EXECUTE under a directive counting other rows");
+	stage(kPreparedRun, {}, {{40, 0, 10}}, "a consumer of partition 0 for a SQL EXECUTE");
+	auto executed = ExpectOk(con, "EXECUTE stage_input", who + ": a SQL EXECUTE under its partition's directive");
+	Expect(executed.rows.size() == 1 && executed.rows[0][0] == "10",
+	       who + ": a SQL EXECUTE reads its partition under a directive that lists it");
+	ExpectOk(con, "DEALLOCATE stage_input", who + ": the SQL PREPARE dropped");
+
+	stage(kPreparedRun, {{42, 3}}, {}, "a producer of exchange 42");
+	auto send = con.Prepare(
+	    Send(kPreparedRun, "SELECT i::BIGINT AS c0, 'x' AS c1, (i % 3)::BIGINT AS p FROM range(30) t(i)", "[42]"));
+	Expect(!send->HasError(), who + ": qod_exchange_send prepared under its directive: " + send->GetError());
+	if (!send->HasError()) {
+		stage(kPreparedRun, {{43, 3}}, {}, "a producer of exchange 43");
+		execute(*send, "QoD: qod_exchange_send runs only", "executed under a directive naming another exchange");
+		stage(kOtherRun, {{42, 3}}, {}, "a producer of another run");
+		execute(*send, "QoD: qod_exchange_send runs only", "executed under a directive naming another run");
+		stage(kPreparedRun, {{42, 2}}, {}, "a producer of two partitions");
+		execute(*send, "partition number out of range", "executed under a directive with fewer partitions");
+	}
+}
+
+// The send list's limits: an exchange named twice, and more than 2048 partitions in all, the most one answer holds.
+void PartitionLimits(duckdb::Connection &user) {
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kRun, {{4, 3}}, {})), "a producer for the limits");
+	ExpectRefused(user,
+	              Send(kRun, "SELECT 1::BIGINT AS c0, 'x' AS c1, 0::BIGINT AS p, 0::BIGINT AS q", "[4, 4]"),
+	              "QoD: qod_exchange_send names an exchange twice", "an exchange named twice");
+	std::vector<std::pair<int64_t, int64_t>> sends;
+	std::string columns;
+	std::string exchanges;
+	for (int64_t e = 50; e < 59; e++) {
+		sends.push_back({e, 256});
+		columns += ", 0::BIGINT AS p" + std::to_string(e);
+		exchanges += (exchanges.empty() ? "[" : ", ") + std::to_string(e);
+	}
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kRun, sends, {})), "a producer of 2304 partitions");
+	ExpectRefused(user, Send(kRun, "SELECT 1::BIGINT AS c0, 'x' AS c1" + columns, exchanges + "]"),
+	              "QoD: qod_exchange_send feeds too many partitions at once", "nine exchanges of 256 partitions");
+	sends.pop_back();
+	columns = columns.substr(0, columns.rfind(','));
+	exchanges = exchanges.substr(0, exchanges.rfind(','));
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kRun, sends, {})), "a producer of 2048 partitions");
+	auto full = ExpectOk(user, Send(kRun, "SELECT 1::BIGINT AS c0, 'x' AS c1" + columns, exchanges + "]"),
+	                     "eight exchanges of 256 partitions");
+	Expect(full.rows.size() == 2048,
+	       "2048 partitions in all answer, one row each: " + std::to_string(full.rows.size()));
 }
 
 } // namespace
@@ -172,6 +381,20 @@ int main() {
 	                  ", 4, 1, CAST(NULL AS STRUCT(\"c0\" VARCHAR, \"c1\" VARCHAR)))",
 	              "exchange_incomplete: the rows held differ in their columns", "declared columns the rows lack");
 
+	PartitionLimits(user);
+
+	// Statements prepared under one directive and executed under another, for every principal.
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kPreparedRun, {{40, 3}}, {})),
+	        "the prepared statements' producer");
+	ExpectOk(user,
+	         Send(kPreparedRun, "SELECT i::BIGINT AS c0, 'x' AS c1, (i % 3)::BIGINT AS p FROM range(30) t(i)", "[40]"),
+	         "the prepared statements' rows");
+	PreparedUnderAnotherDirective(user, "u-1", false, false, "a tenant user");
+	PreparedUnderAnotherDirective(superuser, "root", true, false, "a superuser");
+	PreparedUnderAnotherDirective(system, "system", false, true, "the system principal");
+
+	ParallelSends(node.db, superuser, user);
+
 	// Every statement of a stage task runs under its directive's clock: now() at the facts call's instant, casts
 	// under its TimeZone; the session's own settings come back once the statement ends.
 	Install(superuser, HandleFor("root", true), "a superuser again");
@@ -202,7 +425,7 @@ int main() {
 
 	// Every statement of a stage task compares strings under no default collation, whatever the node's GLOBAL one or
 	// the session's: the facts call refused every statement that reads a string under the caller's, so a worker's own
-	// would collate a DISTINCT the caller's plan did not. The session's own value comes back after the statement.
+	// would collate a DISTINCT the caller's plan did not.
 	Install(superuser, HandleFor("root", true), "a superuser for the collation");
 	auto distinct_sql = "SELECT DISTINCT s FROM (VALUES ('abc'), ('ABC')) AS v(s) ORDER BY s";
 	ExpectOk(superuser, "SET GLOBAL default_collation = 'nocase'", "a node-wide default collation");
@@ -212,14 +435,27 @@ int main() {
 	auto staged = ExpectOk(superuser, distinct_sql, "a DISTINCT in a stage task");
 	Expect(staged.rows.size() == 2, "a stage task compares strings under no default collation: 2 rows, got " +
 	                                    std::to_string(staged.rows.size()));
-	ExpectOk(superuser, "SET default_collation = 'nocase'", "a session's own default collation");
-	auto session_staged = ExpectOk(superuser, distinct_sql, "a DISTINCT in a stage task, the session's own set");
-	Expect(session_staged.rows.size() == 2, "the session's own default collation is pinned too: 2 rows");
 	Install(superuser, HandleFor("root", true), "a plain handle after the stage task");
-	auto session_own = ExpectOk(superuser, distinct_sql, "a DISTINCT after the stage task");
-	Expect(session_own.rows.size() == 1, "the session's own default collation comes back: 1 row");
-	ExpectOk(superuser, "RESET default_collation", "the session's own default collation reset");
+	auto global_after = ExpectOk(superuser, distinct_sql, "a DISTINCT after the stage task");
+	Expect(global_after.rows.size() == 1, "the node's default collation applies again after the task: 1 row");
 	ExpectOk(superuser, "SET GLOBAL default_collation = ''", "the node's default collation reset");
+
+	// The session's own default collation, set outside the task with the node's at '': pinned empty for the task's
+	// statements, and the session's own again once they end (CollationPin gives the session's value back). A bare SET
+	// of default_collation is GLOBAL in DuckDB 2.0.1 (DefaultCollationSetting::Scope is GLOBAL_DEFAULT): SESSION here.
+	ExpectOk(superuser, "SET SESSION default_collation = 'nocase'", "a session's own default collation");
+	auto session_plain = ExpectOk(superuser, distinct_sql, "a DISTINCT under the session's own default collation");
+	Expect(session_plain.rows.size() == 1, "outside a stage task the session's default collation applies: 1 row");
+	Install(superuser, HandleFor("root", true, false, "stage", Directive(kRun, {{10, 1}}, {})),
+	        "a stage task over the session's collation");
+	auto session_staged = ExpectOk(superuser, distinct_sql, "a DISTINCT in a stage task, the session's own set");
+	Expect(session_staged.rows.size() == 2, "the session's own default collation is pinned empty too: 2 rows, got " +
+	                                            std::to_string(session_staged.rows.size()));
+	Install(superuser, HandleFor("root", true), "a plain handle after the stage task over the session's collation");
+	auto session_own = ExpectOk(superuser, distinct_sql, "a DISTINCT after the stage task");
+	Expect(session_own.rows.size() == 1, "the session's own default collation comes back after the task: 1 row, got " +
+	                                         std::to_string(session_own.rows.size()));
+	ExpectOk(superuser, "RESET SESSION default_collation", "the session's own default collation reset");
 
 	// The writer's checks bind task statements with no directive; they never run.
 	Install(system, HandleFor("system", false, true), "the system principal again");

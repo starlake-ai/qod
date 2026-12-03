@@ -150,26 +150,72 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 	return std::move(data);
 }
 
-//! One thread's rows, per exchange and partition, until the thread ends: then they move to the store at once.
+//! One thread's rows, per exchange and partition, until the thread ends: then they move to the store at once. Each
+//! collection allocates from its partition's shared allocator (ExchangeStore::Allocator), so the threads that send to
+//! one partition fill its blocks together.
 struct SendLocalState : public LocalTableFunctionState {
 	std::vector<std::vector<unique_ptr<ColumnDataCollection>>> rows;
 	std::vector<std::vector<unique_ptr<ColumnDataAppendState>>> appends;
+	//! The input's row columns (the partition columns left off), referenced per chunk, and one partition's slice.
+	vector<column_t> row_columns;
+	DataChunk row_chunk;
+	DataChunk slice;
+	//! The routing of one chunk to one exchange's partitions, kept across chunks and exchanges: each row's partition,
+	//! each partition's row count and start, the partitions the chunk reached in the order it reached them, and the
+	//! rows ordered by partition (a counting sort, as PartitionedColumnData builds its selection).
+	std::vector<idx_t> partition_of;
+	std::vector<idx_t> counts;
+	std::vector<idx_t> starts;
+	std::vector<idx_t> reached;
+	SelectionVector order;
 	bool finished = false;
 };
 
+//! The send runs on as many threads as its input does: an in-out function's pipeline takes the least of its source's
+//! and its global state's MaxThreads (Pipeline::TryGetMaxThreads), and a GlobalTableFunctionState answers 1.
+struct SendGlobalState : public GlobalTableFunctionState {
+	idx_t MaxThreads() const override {
+		return GlobalTableFunctionState::MAX_THREADS;
+	}
+};
+
 unique_ptr<GlobalTableFunctionState> SendInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-	return make_uniq<GlobalTableFunctionState>();
+	return make_uniq<SendGlobalState>();
 }
 
 unique_ptr<LocalTableFunctionState> SendInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
                                                   GlobalTableFunctionState *global) {
 	auto &data = input.bind_data->Cast<SendBindData>();
 	auto local = make_uniq<SendLocalState>();
+	idx_t most = 0;
 	for (auto partitions : data.partitions) {
 		local->rows.emplace_back(static_cast<size_t>(partitions));
 		local->appends.emplace_back(static_cast<size_t>(partitions));
+		most = MaxValue<idx_t>(most, static_cast<idx_t>(partitions));
 	}
+	for (idx_t c = 0; c < data.row_types.size(); c++) {
+		local->row_columns.push_back(c);
+	}
+	local->row_chunk.InitializeEmpty(data.row_types);
+	local->slice.InitializeEmpty(data.row_types);
+	local->partition_of.resize(STANDARD_VECTOR_SIZE);
+	local->counts.assign(most, 0);
+	local->starts.assign(most, 0);
+	local->reached.reserve(most);
+	local->order.Initialize(STANDARD_VECTOR_SIZE);
 	return std::move(local);
+}
+
+//! Appends `rows` to this thread's collection for partition `partition` of the exchange at `e`.
+void SendTo(const SendBindData &data, SendLocalState &local, idx_t e, idx_t partition, DataChunk &rows) {
+	auto &target = local.rows[e][partition];
+	if (!target) {
+		auto allocator = data.store->Allocator(data.run, data.exchanges[e], static_cast<int64_t>(partition));
+		target = make_uniq<ColumnDataCollection>(std::move(allocator), data.row_types);
+		local.appends[e][partition] = make_uniq<ColumnDataAppendState>();
+		target->InitializeAppend(*local.appends[e][partition]);
+	}
+	target->Append(*local.appends[e][partition], rows);
 }
 
 OperatorResultType SendRows(ExecutionContext &context, TableFunctionInput &input_p, DataChunk &input,
@@ -177,21 +223,18 @@ OperatorResultType SendRows(ExecutionContext &context, TableFunctionInput &input
 	auto &data = input_p.bind_data->Cast<SendBindData>();
 	auto &local = input_p.local_state->Cast<SendLocalState>();
 	auto count = input.size();
-	DataChunk rows;
-	rows.InitializeEmpty(data.row_types);
-	vector<column_t> row_columns;
-	for (idx_t c = 0; c < data.row_types.size(); c++) {
-		row_columns.push_back(c);
-	}
-	rows.ReferenceColumns(input, row_columns);
+	local.row_chunk.ReferenceColumns(input, local.row_columns);
 	for (idx_t e = 0; e < data.exchanges.size(); e++) {
 		auto partitions = static_cast<idx_t>(data.partitions[e]);
 		auto &column = input.data[data.row_types.size() + e];
 		UnifiedVectorFormat format;
 		column.ToUnifiedFormat(format);
 		auto values = UnifiedVectorFormat::GetData<int64_t>(format);
-		std::vector<SelectionVector> selections(partitions);
-		std::vector<idx_t> sizes(partitions, 0);
+		// The last chunk's counts, cleared here: a refused chunk leaves its own behind.
+		for (auto partition : local.reached) {
+			local.counts[partition] = 0;
+		}
+		local.reached.clear();
 		for (idx_t row = 0; row < count; row++) {
 			auto index = format.sel->get_index(row);
 			if (!format.validity.RowIsValid(index) || values[index] < 0 ||
@@ -199,25 +242,30 @@ OperatorResultType SendRows(ExecutionContext &context, TableFunctionInput &input
 				throw InvalidInputException("QoD: qod_exchange_send got a partition number out of range");
 			}
 			auto partition = static_cast<idx_t>(values[index]);
-			if (sizes[partition] == 0) {
-				selections[partition].Initialize(STANDARD_VECTOR_SIZE);
+			local.partition_of[row] = partition;
+			if (local.counts[partition]++ == 0) {
+				local.reached.push_back(partition);
 			}
-			selections[partition].set_index(sizes[partition]++, row);
 		}
-		for (idx_t p = 0; p < partitions; p++) {
-			if (sizes[p] == 0) {
-				continue;
-			}
-			auto &target = local.rows[e][p];
-			if (!target) {
-				target = make_uniq<ColumnDataCollection>(data.store->Buffers(), data.row_types);
-				local.appends[e][p] = make_uniq<ColumnDataAppendState>();
-				target->InitializeAppend(*local.appends[e][p]);
-			}
-			DataChunk slice;
-			slice.InitializeEmpty(data.row_types);
-			slice.Slice(rows, selections[p], sizes[p]);
-			target->Append(*local.appends[e][p], slice);
+		if (local.reached.size() == 1) {
+			SendTo(data, local, e, local.reached[0], local.row_chunk);
+			continue;
+		}
+		idx_t start = 0;
+		for (auto partition : local.reached) {
+			local.starts[partition] = start;
+			start += local.counts[partition];
+		}
+		for (idx_t row = 0; row < count; row++) {
+			local.order.set_index(local.starts[local.partition_of[row]]++, row);
+		}
+		start = 0;
+		for (auto partition : local.reached) {
+			auto size = local.counts[partition];
+			SelectionVector selection(local.order.data() + start, size);
+			local.slice.Slice(local.row_chunk, selection, size);
+			SendTo(data, local, e, partition, local.slice);
+			start += size;
 		}
 	}
 	return OperatorResultType::NEED_MORE_INPUT;
@@ -239,7 +287,12 @@ OperatorFinalizeResultType SendFinal(ExecutionContext &context, TableFunctionInp
 			if (collection) {
 				local.appends[e][p].reset();
 				sent = static_cast<int64_t>(collection->Count());
-				bytes = static_cast<int64_t>(collection->SizeInBytes());
+				// The bytes of this thread's own chunks: SizeInBytes would read the shared allocator, which other
+				// threads may still fill.
+				ColumnDataChunkCursor chunks(*collection);
+				while (chunks.Next()) {
+					bytes += static_cast<int64_t>(chunks.AllocationSize());
+				}
 				data.store->Append(data.run, data.exchanges[e], static_cast<int64_t>(p), *collection);
 				collection.reset();
 			}

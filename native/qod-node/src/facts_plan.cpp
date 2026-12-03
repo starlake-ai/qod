@@ -413,6 +413,11 @@ ClockPin::~ClockPin() {
 	Restore();
 }
 
+void ClockPin::Release() {
+	released_ = true;
+	saved_.clear();
+}
+
 void ClockPin::Set(const char *name, const std::string &text) {
 	auto &global = DBConfig::GetConfig(context_).user_settings;
 	ExtensionOption option;
@@ -442,6 +447,9 @@ void ClockPin::Set(const char *name, const std::string &text) {
 }
 
 void ClockPin::Restore() {
+	if (released_) {
+		return;
+	}
 	auto &local = ClientConfig::GetConfig(context_).user_settings;
 	for (auto saved = saved_.rbegin(); saved != saved_.rend(); ++saved) {
 		if (saved->was_set) {

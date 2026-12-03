@@ -25,9 +25,7 @@ namespace qod {
 
 constexpr const char *kExchangeSendFunction = "qod_exchange_send";
 constexpr const char *kInputFunction = "qod_input";
-//! The refusal of qod_input when the rows held differ from the producers' count: a lost or late stream is
-//! never a short answer.
-constexpr const char *kExchangeIncomplete = "QoD: exchange_incomplete";
+// qod_input refuses kExchangeIncomplete (exchange_store.hpp) when the rows held differ from the producers' count.
 
 //! The refusal of `function` outside its stage task.
 std::string StageFunctionRefusal(const std::string &function);

@@ -116,6 +116,9 @@ public:
 	}
 
 	~CollationPin() {
+		if (released_) {
+			return;
+		}
 		auto &local = ClientConfig::GetConfig(context_).user_settings;
 		if (was_set_) {
 			local.SetUserSetting(index_, saved_);
@@ -127,11 +130,17 @@ public:
 	CollationPin(const CollationPin &) = delete;
 	CollationPin &operator=(const CollationPin &) = delete;
 
+	//! From here on the pin's end leaves the session alone (ClockPin::Release).
+	void Release() {
+		released_ = true;
+	}
+
 private:
 	ClientContext &context_;
 	idx_t index_ = 0;
 	bool was_set_ = false;
 	Value saved_;
+	bool released_ = false;
 };
 
 //! The principal installed on one connection by its qod_session calls. It stays for the
@@ -139,6 +148,19 @@ private:
 class SessionState : public ClientContextState {
 public:
 	static constexpr const char *kKey = "qod_node_session";
+
+	//! Gives no pin's settings back. The state goes with its ClientContext's registered_state, which is declared
+	//! before config and transaction and so outlives them (client_context.hpp); a context that ends normally ended
+	//! its query first (Destroy, then QueryEnd, which drops the pins), but on an exception unwind ~ClientContext skips
+	//! Destroy, and a pin still held would restore into members already destroyed.
+	~SessionState() override {
+		if (collation_pin_) {
+			collation_pin_->Release();
+		}
+		if (clock_pin_) {
+			clock_pin_->Release();
+		}
+	}
 
 	//! Installs or refreshes `handle` (already verified for this node). Throws PermissionException
 	//! when it may not install here, or was used before.
