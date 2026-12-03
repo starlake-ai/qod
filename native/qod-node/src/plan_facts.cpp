@@ -346,10 +346,13 @@ private:
 	//! child at any depth and the body of every lambda a bound function holds (ExpressionIterator treats a lambda as a
 	//! leaf, so the body is read from the function's bind info, nested lambdas included); the columns a get reads; and
 	//! every filter a get pushed into its scan, single-column and multi-column (the optimizer decides whether a
-	//! comparison stays in a LogicalFilter or moves there, and the outcome must not depend on it). A lambda or a
-	//! filter this walk cannot read is refused. DuckDB applies a collation to a DISTINCT, a DISTINCT ON and a set
-	//! operation's DISTINCT only when it plans them physically, and the facts' type names no collation, so a split
-	//! plan would hash and compare such a column as plain VARCHAR, and an exchange would carry it without it.
+	//! comparison stays in a LogicalFilter or moves there, and the outcome must not depend on it). A lambda whose bind
+	//! info is not DuckDB's own lambda data, and a filter slot that holds no expression filter, are refused. The
+	//! predicate an optional pushed filter wraps (its function's bind data) is not read: such a filter only prunes, and
+	//! DuckDB 2.0.1 pushes one beside the predicate it copies, which stays in the plan and is walked. DuckDB applies a
+	//! collation to a DISTINCT, a DISTINCT ON and a set operation's DISTINCT only when it plans them physically, and
+	//! the facts' type names no collation, so a split plan would hash and compare such a column as plain VARCHAR, and
+	//! an exchange would carry it without it.
 	void JudgeCollations(LogicalOperator &op) {
 		for (auto &type : op.types) {
 			JudgeCollation(type);

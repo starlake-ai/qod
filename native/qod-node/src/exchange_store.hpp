@@ -12,6 +12,11 @@
 // (ColumnDataAllocator::AllocateData, Pin), so each thread appends to its own collection built on it, unlocked, and
 // Append moves the finished collection's segments into the partition (ColumnDataCollection::Combine, which asks
 // nothing of the two collections' allocators).
+//
+// Memory: a collection allocates a whole vector of 2048 rows on its first row, and a producer keeps one collection
+// per thread and partition until it appends them, so a producer task holds up to threads x partitions x 2048 x row
+// width before any of its rows reach the store. That allocation goes through the buffer manager too: past
+// memory_limit the task fails, the process does not.
 
 #include "duckdb.hpp"
 #include "duckdb/common/types/column/column_data_allocator.hpp"
@@ -35,10 +40,12 @@ public:
 	explicit ExchangeStore(duckdb::DatabaseInstance &db);
 
 	//! The allocator of partition `partition` of `exchange` of `run`: build every collection bound for that partition
-	//! on it (ColumnDataCollection(allocator, types)), one per thread. It lives as long as a collection built on it
-	//! does, so a producer that fails before its Append leaves nothing behind. A collection built on it reads the
-	//! whole allocator's size in SizeInBytes and AllocationSize (and asserts in a debug build): count its own bytes by
-	//! its chunks (ColumnDataChunkCursor).
+	//! on it (ColumnDataCollection(allocator, types)), one per thread. The store holds it only weakly: it lives as long
+	//! as some collection built on it does, the partition's own included. The blocks are the allocator's, so what a
+	//! producer that fails before its Append allocated is freed when the allocator goes: at once when that producer
+	//! alone held it, else with the partition (Close) once the other producers are done. A collection built on it reads
+	//! the whole allocator's size in SizeInBytes and AllocationSize (and asserts in a debug build): count its own bytes
+	//! by its chunks (ColumnDataChunkCursor).
 	duckdb::shared_ptr<duckdb::ColumnDataAllocator> Allocator(const std::string &run, int64_t exchange,
 	                                                          int64_t partition);
 

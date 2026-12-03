@@ -489,10 +489,11 @@ void ClockPin::Restore() {
 //     on its min and max under a FLOAT or DOUBLE filter, so which rows a filtered read answers.
 //   binary_as_string (parquet; parquet_reader.cpp:664 and 1403), enable_geoparquet_conversion (parquet;
 //     parquet_geometry.cpp:359): the type a Parquet file's column is read as when nothing says it. Pinned as a
-//     precaution. A stage reads catalog tables only, whose columns' types the catalog gives, and one run on 2.0.1
-//     with ducklake (a table (b BLOB, g GEOMETRY) written to a Parquet file, data inlining off) answered the same
-//     values and types under binary_as_string = true and enable_geoparquet_conversion = false; but that run does
-//     not cover a Parquet file another writer made and registered in a DuckLake catalog, so neither is excluded.
+//     precaution. Both are session class, so a tenant user can set one; the facts then refuse session_setting and the
+//     statement stays on one node. A stage reads catalog tables only, whose columns' types the catalog gives, and one
+//     run on 2.0.1 with ducklake (a table (b BLOB, g GEOMETRY) written to a Parquet file, data inlining off) answered
+//     the same values and types under binary_as_string = true and enable_geoparquet_conversion = false; but that run
+//     does not cover a Parquet file another writer made and registered in a DuckLake catalog, so neither is excluded.
 //   preserve_identifier_case: client_context.cpp:1545, the parser's (peg/matcher.hpp:206 folds a non-quoted
 //     identifier); the exporter writes a struct's field names unquoted (struct_pack(K := ...), STRUCT(K INTEGER)).
 //   allow_parser_override_extension: client_context.cpp:1550, parser.cpp:262 and parse_iterator.cpp:84 (whether a

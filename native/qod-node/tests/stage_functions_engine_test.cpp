@@ -102,18 +102,19 @@ int64_t ColumnDataBytes(duckdb::DuckDB &db) {
 
 const std::string kParallelRun = "0123456789abcdef0123456789abcdef";
 
-// Parallel sends: a table of eight row groups read by four threads through a hash exchange of 256 partitions. Every
-// row reaches its partition once, the answers add up to what each partition holds, and the store holds about one block
-// per partition: the threads' rows share each partition's blocks, never a block per thread and partition.
+// Parallel sends: a table of 32 row groups (enough that a small runner still reads it on several threads) read by
+// four threads through a hash exchange of 256 partitions. Every row reaches its partition once, the answers add up to
+// what each partition holds, and the store holds about two blocks per partition, which its rows fill one and a half
+// of: the threads' rows share each partition's blocks, never a block per thread and partition.
 void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Connection &user) {
-	const int64_t rows = 8 * 122880;
+	const int64_t rows = 32 * 122880;
 	const int64_t partitions = 256;
 	auto partition_of = "CAST(hash(c0) % " + std::to_string(partitions) + " AS BIGINT)";
 	Install(superuser, HandleFor("root", true), "a superuser for the parallel sends");
 	ExpectOk(superuser,
 	         "CREATE TABLE parallel_rows AS SELECT i::BIGINT AS c0, 'v' || (i % 7)::VARCHAR AS c1 FROM range(" +
 	             std::to_string(rows) + ") t(i)",
-	         "a table of eight row groups");
+	         "a table of 32 row groups");
 	ExpectOk(superuser, "SET threads = 4", "four threads");
 	Install(user, HandleFor("u-1", false, false, "stage", Directive(kParallelRun, {{30, partitions}}, {})),
 	        "a parallel producer");
@@ -143,8 +144,8 @@ void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Co
 	       "several threads sent to each partition: " + std::to_string(pairs) + " (thread, partition) pairs for " +
 	           std::to_string(filled) + " partitions");
 	auto block = static_cast<int64_t>(duckdb::BufferManager::GetBufferManager(*db.instance).GetBlockSize());
-	Expect(held > 0 && held <= filled * block * 5 / 4,
-	       "the store holds about one block per partition: " + std::to_string(held) + " bytes, " +
+	Expect(held > 0 && held <= filled * block * 5 / 2,
+	       "the store holds about two blocks per partition: " + std::to_string(held) + " bytes, " +
 	           std::to_string(held / block) + " blocks for " + std::to_string(filled) + " partitions sent by " +
 	           std::to_string(pairs) + " (thread, partition) pairs");
 
@@ -332,7 +333,10 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 	    {"json_geometry_format", "'geojson'", "SELECT CAST(to_json(CAST('POINT (1 2)' AS GEOMETRY)) AS VARCHAR)",
 	     "VARCHAR|\"POINT (1 2)\""},
 	    // Read by the Parquet reader when it prunes a file with no nan_count: shown here as the value a statement of
-	    // the task reads, since no file a test writes lacks the count.
+	    // the task reads, since no file a test writes lacks the count. The pin reaches a DuckLake read's Parquet
+	    // options: DuckLake builds them per bind, from the binding statement's context
+	    // (DuckLakeTableEntry::GetScanFunctionById -> BindDuckLakeScan -> parquet_scan's bind,
+	    // src/storage/ducklake_table_entry.cpp:380-433 on ducklake main).
 	    {"parquet_can_have_nan", "true", "SELECT current_setting('parquet_can_have_nan')", "BOOLEAN|false"},
 	    // The type a Parquet column is read as when nothing says it: shown the same way, as a catalog table's
 	    // columns have their types from the catalog.
