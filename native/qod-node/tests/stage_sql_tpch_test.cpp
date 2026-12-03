@@ -12,8 +12,8 @@
 
 #include "json.hpp"
 
+#include <cstdlib>
 #include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -52,18 +52,21 @@ int main(int argc, char **argv) {
 	duckdb::Connection system(node.db);
 	TagAsQuackSession(system);
 	int composed = 0;
+	int written_facts = 0;
 	for (auto &row : queries.rows) {
 		auto number = std::stoi(row[0]);
 		auto &sql = row[1];
 		auto name = Name(number);
 		Install(user, HandleFor("u-1", false, false, "facts"), name + ": facts handle");
 		auto answer = ExpectOk(user, sql, name + ": the facts call");
+		Expect(answer.rows.size() == 1, name + ": the facts call answers one row");
 		if (answer.rows.size() != 1) {
 			continue;
 		}
 		auto facts = qod::ParseJson(answer.rows[0][0]);
 		if (!write_facts.empty()) {
 			std::ofstream(write_facts + "/" + name + ".facts") << answer.rows[0][0] << "\n";
+			written_facts++;
 			continue;
 		}
 		std::ifstream in(fixtures + "/" + name + ".graph");
@@ -97,9 +100,16 @@ int main(int argc, char **argv) {
 		auto graph = qod::ReadStageGraph(qod::ParseJson(graph_text));
 		auto staged = RunStages(user, graph, tasks, run, stage_clock, name);
 		auto expected = ExpectOk(setup, sql, name + ": the query alone");
+		// `ordered` is a text search for "order by", which holds for the 22 TPC-H queries; ties under a query's sort
+		// keys are compared positionally.
 		auto ordered = sql.find("order by") != std::string::npos || sql.find("ORDER BY") != std::string::npos;
 		Expect(!expected.rows.empty(), name + ": the query answers rows");
-		if (SameRows(staged.rows, expected.rows, ordered)) {
+		auto described = ExpectOk(setup, "DESCRIBE " + sql, name + ": the query's columns");
+		std::vector<std::string> types;
+		for (auto &column : described.rows) {
+			types.push_back(column[1]);
+		}
+		if (SameRows(staged.rows, expected.rows, ordered, types)) {
 			composed++;
 		} else {
 			Expect(false, name + ": the stages answer what the query answers (" + std::to_string(staged.rows.size()) +
@@ -108,9 +118,10 @@ int main(int argc, char **argv) {
 		std::cout << name << ": " << graph.stages.size() << " stages, " << tasks.size() << " tasks" << std::endl;
 	}
 	if (!write_facts.empty()) {
-		std::cout << "stage_sql_tpch: wrote " << queries.rows.size() << " facts to " << write_facts << std::endl;
+		std::cout << "stage_sql_tpch: wrote " << written_facts << " facts to " << write_facts << std::endl;
 		return failures ? 1 : 0;
 	}
+	Expect(composed == 22, "22 queries composed, got " + std::to_string(composed));
 	if (failures != 0) {
 		std::cerr << failures << " failure(s)" << std::endl;
 		return 1;
