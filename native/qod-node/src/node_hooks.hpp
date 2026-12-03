@@ -52,4 +52,7 @@ void RegisterNodeAuthz(duckdb::DatabaseInstance &db, std::shared_ptr<NodeAuthz> 
 //! prelude refused). What the plan verdicts' decide calls carry.
 bool SessionSnapshot(duckdb::ClientContext &context, int64_t now_ms, Installed &out);
 
+//! Whether `context` is a connection of the quack front door (tagged by its authentication hook).
+bool InQuackSession(duckdb::ClientContext &context);
+
 } // namespace qod

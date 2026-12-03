@@ -198,6 +198,15 @@ reads such an answer and `split.engine.EnginePlanner` plans it into a `StageGrap
 stages, the gets each reads whole or by range, hash, broadcast and gather exchanges) or a reason to stay
 on one node, reading the `engine` block (`QOD_ENGINE_*`) plus `QOD_SPLIT_SMALL_TABLE_BYTES` and
 `QOD_SPLIT_MAX_OVERLAP`; nothing calls the planner or runs a graph yet.
+`"stage"` runs one task of a distributed run under the handle's `stage` directive (`StageDirective`: the
+run, the exchanges it sends with their partitions, the partitions it reads with the rows each holds, and
+the facts call's `clock`), every statement of the task under that clock (`ClockPin`) and with the
+bind-time settings that could change its rows held at DuckDB's defaults (`SettingsPin`,
+`default_collation` included; a facts call made while another of them differs is refused
+`session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
+only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
+in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
+statement from a stage graph (`stage_sql.hpp`). No manager path sends `"stage"` yet either.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 

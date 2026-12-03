@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <set>
 #include <string>
 #include <thread>
@@ -307,6 +308,147 @@ int main() {
 	// A setting's value can be a secret: refused, so the answer holds no value (only v and refusal).
 	ExpectRefusal(con, "SELECT current_setting('threads') AS s", "session_dependent_function");
 	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");
+
+	// ---- collations: DuckDB applies a column's collation to a DISTINCT and to a set operation's DISTINCT only when
+	// it plans them physically, while the facts' type is plain VARCHAR, so a split plan would compare the column
+	// case-sensitively. Every statement whose plan reads a collated string is refused, whatever reads it.
+	con.Query("CREATE TABLE nc (k INTEGER, l VARCHAR COLLATE NOCASE, m VARCHAR)");
+	con.Query("INSERT INTO nc SELECT range, (['abc', 'ABC', 'Abc'])[range % 3 + 1], 'm' || (range % 3) FROM range(30)");
+	auto one_node = con.Query("SELECT count(*) FROM (SELECT DISTINCT l FROM nc)");
+	auto one_chunk = one_node->HasError() ? nullptr : one_node->Fetch();
+	Expect(one_chunk && one_chunk->size() == 1 && one_chunk->GetValue(0, 0).ToString() == "1",
+	       "one node's DISTINCT of a NOCASE column keeps one of 'abc', 'ABC' and 'Abc'");
+	ExpectRefusal(con, "SELECT DISTINCT l FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT l FROM nc INTERSECT SELECT l FROM nc WHERE k < 10", "collated_column");
+	ExpectRefusal(con, "SELECT l FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE l = 'ABC'", "collated_column");
+	ExpectRefusal(con, "SELECT DISTINCT m COLLATE NOCASE AS m FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT count(DISTINCT m COLLATE NOCASE) AS c FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT DISTINCT [l] AS s FROM nc", "collated_column");
+	for (auto sql : {"SELECT DISTINCT m FROM nc", "SELECT k, m FROM nc WHERE m = 'm1' AND k < 20",
+	                 "SELECT m FROM nc INTERSECT SELECT m FROM nc WHERE k < 10"}) {
+		auto plain = FactsOf(con, sql);
+		Expect(RefusalOf(plain).empty(), std::string(sql) + ": a table's other columns are described, refusal \"" +
+		                                     RefusalOf(plain) + "\"");
+	}
+	// The session's default collation applies to every string the plan reads.
+	con.Query("SET default_collation = 'nocase'");
+	ExpectRefusal(con, "SELECT DISTINCT m FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT DISTINCT {'a': m} AS s FROM nc WHERE k < 10", "collated_column");
+	Expect(RefusalOf(FactsOf(con, "SELECT count(*) AS c FROM nc WHERE k < 10")).empty(),
+	       "a statement reading no string is described under a default collation");
+	con.Query("RESET default_collation");
+	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "described again once it is reset");
+
+	// A collation a get pushes into its scan filters is judged too: the optimizer decides where the comparison stays.
+	ExpectRefusal(con, "SELECT k FROM nc WHERE m COLLATE NOCASE = 'M1'", "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE m COLLATE NOCASE IN ('M1', 'M2')", "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE k IN (SELECT k FROM nc WHERE m COLLATE NOCASE = 'M1')",
+	              "collated_column");
+	Expect(RefusalOf(FactsOf(con, "SELECT k FROM nc WHERE m = 'm1' AND k IN (SELECT k FROM nc WHERE m IN ('m1', 'm2'))"))
+	           .empty(),
+	       "a pushed filter with no collation is described");
+
+	// A collation inside a lambda's body, which the expression iterator does not enter, nested lambdas included.
+	ExpectRefusal(con, "SELECT k, len(list_filter([m], lambda x: x COLLATE NOCASE = 'M1')) AS f FROM nc",
+	              "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE len(list_filter([m], lambda x: x COLLATE NOCASE = 'M1')) > 0",
+	              "collated_column");
+	ExpectRefusal(con,
+	              "SELECT k, len(list_transform([[m]], lambda y: list_filter(y, lambda x: x COLLATE NOCASE = 'M1'))) "
+	              "AS f FROM nc",
+	              "collated_column");
+	Expect(RefusalOf(FactsOf(con, "SELECT k, len(list_filter([m], lambda x: x = 'm1')) AS f FROM nc")).empty(),
+	       "a lambda over a plain string is described");
+
+	// A string nested in a column that is itself no collated string, under a default collation.
+	con.Query("CREATE TABLE nest (k INTEGER, a VARCHAR[], s STRUCT(x VARCHAR))");
+	con.Query("INSERT INTO nest VALUES (1, ['a'], {'x': 'b'})");
+	Expect(RefusalOf(FactsOf(con, "SELECT k FROM nest")).empty(), "a table with nested strings is described, not read");
+	con.Query("SET default_collation = 'nocase'");
+	ExpectRefusal(con, "SELECT a FROM nest", "collated_column");
+	ExpectRefusal(con, "SELECT s FROM nest", "collated_column");
+	con.Query("RESET default_collation");
+
+	// The GLOBAL default collation, and a session value that overrides it.
+	con.Query("SET GLOBAL default_collation = 'nocase'");
+	ExpectRefusal(con, "SELECT DISTINCT m FROM nc", "collated_column");
+	con.Query("SET default_collation = ''");
+	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "a session's empty collation overrides GLOBAL");
+	con.Query("RESET default_collation");
+	con.Query("SET GLOBAL default_collation = ''");
+	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "described again once GLOBAL is reset");
+
+	// ---- the settings a stage task reads at their defaults (StageSettings): a statement planned under another
+	// value, the session's own or the node's GLOBAL one, is refused before anything is described, and described as
+	// before once the value is back. default_collation is judged by what the plan reads (collated_column, above).
+	const std::map<std::string, std::string> other_values {
+	    {"ieee_floating_point_ops", "false"},
+	    {"error_on_division_by_zero", "false"},
+	    {"dialect_compatibility_mode", "'spark'"},
+	    {"scalar_subquery_error_on_multiple_rows", "false"},
+	    {"legacy_disable_null_type", "true"},
+	    {"old_implicit_casting", "true"},
+	    {"json_geometry_format", "'geojson'"},
+	    {"parquet_can_have_nan", "true"},
+	    {"binary_as_string", "true"},
+	    {"enable_geoparquet_conversion", "false"},
+	    {"preserve_identifier_case", "'lowercase'"},
+	    {"allow_parser_override_extension", "'fallback'"},
+	};
+	auto shown = [&](const std::string &name) {
+		auto result = con.Query("SELECT current_setting('" + name + "')");
+		auto chunk = result->HasError() ? nullptr : result->Fetch();
+		return chunk && chunk->size() == 1 ? chunk->GetValue(0, 0).ToString() : std::string("<undeclared>");
+	};
+	auto set = [&](const std::string &sql) {
+		auto result = con.Query(sql);
+		Expect(!result->HasError(), sql + ": " + (result->HasError() ? result->GetError() : ""));
+	};
+	const std::string settled = "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g";
+	auto at_defaults = FactsOf(con, settled);
+	Expect(RefusalOf(at_defaults).empty(), "at the defaults a statement is described");
+	auto hash_at_defaults = at_defaults.object.at("hash").string;
+	Expect(qod::StageSettings().size() == other_values.size() + 1 &&
+	           std::string(qod::StageSettings()[0].name) == "default_collation",
+	       "the test knows every listed setting");
+	for (auto &setting : qod::StageSettings()) {
+		std::string name = setting.name;
+		auto value = shown(name);
+		if (setting.extension && value == "<undeclared>") {
+			std::cout << "SKIP: no loaded extension declares " << name << std::endl;
+			continue;
+		}
+		Expect(duckdb::StringUtil::CIEquals(value, setting.value),
+		       name + ": DuckDB's default is \"" + value + "\", the list says \"" + setting.value + "\"");
+		auto other = other_values.find(name);
+		if (other == other_values.end()) {
+			Expect(name == "default_collation", name + ": no other value to test");
+			continue;
+		}
+		for (std::string scope : {"SESSION", "GLOBAL"}) {
+			set("SET " + scope + " " + name + " = " + other->second);
+			ExpectRefusal(con, settled, "session_setting");
+			ExpectRefusal(con, "SELECT 42 AS answer", "session_setting");
+			set("RESET " + scope + " " + name);
+			Expect(duckdb::StringUtil::CIEquals(shown(name), setting.value), name + ": " + scope + " is back");
+			auto again = FactsOf(con, settled);
+			Expect(RefusalOf(again).empty() && again.object.at("hash").string == hash_at_defaults,
+			       name + ": described as before once " + scope + " is reset");
+		}
+		// The value the binder would read decides: the session's own default over another GLOBAL value.
+		set("SET GLOBAL " + name + " = " + other->second);
+		set("SET SESSION " + name + " = '" + setting.value + "'");
+		Expect(RefusalOf(FactsOf(con, settled)).empty(), name + ": a session's default overrides GLOBAL");
+		set("RESET SESSION " + name);
+		ExpectRefusal(con, settled, "session_setting");
+		set("RESET GLOBAL " + name);
+		Expect(RefusalOf(FactsOf(con, settled)).empty(), name + ": described once GLOBAL is reset");
+	}
+	// A refusal that needs no setting still comes first where the statement is no lone SELECT.
+	set("SET ieee_floating_point_ops = false");
+	ExpectRefusal(con, "SELECT 1; SELECT 2", "not_a_lone_select");
+	set("RESET ieee_floating_point_ops");
 
 	// ---- masked columns: listed, and never reported as a filter
 	std::vector<qod::ColumnPolicy> mask {{"cp", "memory", "main", "t", "v", "mask", "0"}};

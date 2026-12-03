@@ -309,6 +309,88 @@ int main(int argc, char **argv) {
 	                       ",\"readOnly\":[]", "");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(no_task), kKey, kNode, kNow); }, "task", "a handle without a task");
 
+	// ---- a stage task (the distributed SELECT engine, plan 3): task "stage" carries its directive, no other task one
+	const std::string kRun = "0123456789abcdef0123456789abcdef";
+	auto stage_task = [&](const std::string &stage) {
+		return Payload(kNode, kNow + 60000, "\"acme\"", ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"",
+		               ",\"readOnly\":[]", ",\"task\":\"stage\"" + stage);
+	};
+	const std::string kClock = "\"clock\":{\"calendar\":\"gregorian\",\"start\":1761200000000000,\"timeZone\":\"Europe/Paris\"},";
+	auto directed = qod::VerifyHandle(
+	    Sign(stage_task(",\"stage\":{" + kClock + "\"run\":\"" + kRun +
+	                    "\",\"sends\":[{\"exchange\":2,\"partitions\":8}],\"reads\":[{\"exchange\":0,"
+	                    "\"partition\":3,\"rows\":120},{\"exchange\":1,\"partition\":0,\"rows\":0}]}")),
+	    kKey, kNode, kNow);
+	Expect(directed.task == "stage" && directed.stage.run == kRun, "a stage task's run");
+	Expect(directed.stage.clock.start == 1761200000000000 && directed.stage.clock.time_zone == "Europe/Paris" &&
+	           directed.stage.clock.calendar == "gregorian",
+	       "a stage task's clock");
+	Expect(directed.stage.sends.size() == 1 && directed.stage.sends[0].exchange == 2 &&
+	           directed.stage.sends[0].partitions == 8,
+	       "a stage task's sends");
+	Expect(directed.stage.receives.size() == 2 && directed.stage.receives[0].exchange == 0 &&
+	           directed.stage.receives[0].partition == 3 && directed.stage.receives[0].rows == 120 &&
+	           directed.stage.receives[1].rows == 0,
+	       "a stage task's reads");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task("")), kKey, kNode, kNow); }, "bad stage directive",
+	              "a stage task without a directive");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":null")), kKey, kNode, kNow); },
+	              "bad stage directive", "a stage task with a null directive");
+	auto facts_with_stage = Payload(kNode, kNow + 60000, "\"acme\"",
+	                                ",\"ctx\":\"" + kCtx + "\",\"creds\":\"\",\"path\":\"\"", ",\"readOnly\":[]",
+	                                ",\"task\":\"facts\",\"stage\":{" + kClock + "\"run\":\"" + kRun +
+	                                    "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(facts_with_stage), kKey, kNode, kNow); }, "bad stage directive",
+	              "a directive on another task");
+	auto bad_stage = [&](const std::string &stage, const std::string &what) {
+		ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + stage)), kKey, kNode, kNow); },
+		              "bad stage directive", what);
+	};
+	auto with = [&](const std::string &run, const std::string &sends, const std::string &reads) {
+		return "{" + kClock + "\"run\":\"" + run + "\",\"sends\":" + sends + ",\"reads\":" + reads + "}";
+	};
+	auto timed = [&](const std::string &clock) {
+		return "{\"clock\":" + clock + ",\"run\":\"" + kRun + "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}";
+	};
+	Expect(qod::VerifyHandle(Sign(stage_task(",\"stage\":" +
+	                                         timed("{\"calendar\":\"\",\"start\":0,\"timeZone\":\"\"}"))),
+	                         kKey, kNode, kNow)
+	               .stage.clock.time_zone.empty(),
+	       "a clock without zone or calendar (no ICU on the planning node)");
+	bad_stage(timed("{\"calendar\":\"gregorian\",\"start\":0,\"timeZone\":\"Europe/Paris'\"}"),
+	          "a zone holding a quote");
+	bad_stage(timed("{\"calendar\":\"gregorian\",\"start\":0,\"timeZone\":\"" + std::string(65, 'a') + "\"}"),
+	          "a zone past 64 characters");
+	bad_stage(timed("{\"calendar\":\"greg orian\",\"start\":0,\"timeZone\":\"UTC\"}"), "a calendar holding a space");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + timed("{\"calendar\":\"gregorian\",\"start\":\"0\",\"timeZone\":\"UTC\"}"))),
+	                                    kKey, kNode, kNow); },
+	              "\"start\" is not an integer", "a start that is no number");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":{\"run\":\"" + kRun +
+	                                                   "\",\"sends\":[{\"exchange\":0,\"partitions\":1}],\"reads\":[]}")),
+	                                    kKey, kNode, kNow); },
+	              "\"clock\" is missing", "a directive without its clock");
+	bad_stage(with(kRun.substr(1), "[{\"exchange\":0,\"partitions\":1}]", "[]"), "a short run");
+	bad_stage(with("0123456789ABCDEF0123456789ABCDEF", "[{\"exchange\":0,\"partitions\":1}]", "[]"),
+	          "an uppercase run");
+	bad_stage(with(kRun, "[]", "[]"), "nothing to send or read");
+	bad_stage(with(kRun, "[{\"exchange\":0,\"partitions\":0}]", "[]"), "no partition");
+	bad_stage(with(kRun, "[{\"exchange\":0,\"partitions\":257}]", "[]"), "more partitions than tasks");
+	bad_stage(with(kRun, "[{\"exchange\":-1,\"partitions\":1}]", "[]"), "a negative exchange");
+	bad_stage(with(kRun, "[{\"exchange\":4096,\"partitions\":1}]", "[]"), "an exchange id past the bound");
+	bad_stage(with(kRun, "[{\"exchange\":0,\"partitions\":1},{\"exchange\":0,\"partitions\":2}]", "[]"),
+	          "one exchange fed twice");
+	bad_stage(with(kRun, "[]", "[{\"exchange\":0,\"partition\":256,\"rows\":1}]"), "a partition past the bound");
+	bad_stage(with(kRun, "[]", "[{\"exchange\":0,\"partition\":0,\"rows\":-1}]"), "negative rows");
+	bad_stage(with(kRun, "[]",
+	               "[{\"exchange\":0,\"partition\":1,\"rows\":1},{\"exchange\":0,\"partition\":1,\"rows\":1}]"),
+	          "one partition read twice");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":{" + kClock + "\"run\":\"" + kRun +
+	                                                   "\",\"sends\":[]}")),
+	                                    kKey, kNode, kNow); },
+	              "\"reads\" is missing", "a directive without reads");
+	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":[]")), kKey, kNode, kNow); }, "stage",
+	              "a directive that is no object");
+
 	// ---- the session context digest
 	Expect(qod::VerifyHandle(Sign(PayloadWithCtx("\"" + kCtx + "\"")), kKey, kNode, kNow).ctx == kCtx,
 	       "the handle's ctx");

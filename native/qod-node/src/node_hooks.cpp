@@ -5,14 +5,17 @@
 #include "credentials.hpp"
 #include "crypto.hpp"
 #include "describer.hpp"
+#include "facts_plan.hpp"
 #include "json.hpp"
 #include "json_writer.hpp"
 #include "locations.hpp"
 #include "plan_facts.hpp"
+#include "plan_write.hpp"
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
 #include "split_plan.hpp"
 #include "split_write.hpp"
+#include "stage_functions.hpp"
 
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -97,6 +100,19 @@ class SessionState : public ClientContextState {
 public:
 	static constexpr const char *kKey = "qod_node_session";
 
+	//! Gives no pin's settings back. The state goes with its ClientContext's registered_state, which is declared
+	//! before config and transaction and so outlives them (client_context.hpp); a context that ends normally ended
+	//! its query first (Destroy, then QueryEnd, which drops the pins), but on an exception unwind ~ClientContext skips
+	//! Destroy, and a pin still held would restore into members already destroyed.
+	~SessionState() override {
+		if (settings_pin_) {
+			settings_pin_->Release();
+		}
+		if (clock_pin_) {
+			clock_pin_->Release();
+		}
+	}
+
 	//! Installs or refreshes `handle` (already verified for this node). Throws PermissionException
 	//! when it may not install here, or was used before.
 	void Install(NodeAuthz &authz, const Handle &handle, const std::string &text) {
@@ -123,7 +139,8 @@ public:
 		                      handle.read_only,
 		                      handle.row_policies,
 		                      handle.column_policies,
-		                      handle.task};
+		                      handle.task,
+		                      handle.stage};
 		installed_ = true;
 		authz_ = &authz;
 	}
@@ -262,7 +279,8 @@ public:
 		                     current_.read_only,
 		                     current_.row_policies,
 		                     current_.column_policies,
-		                     current_.task};
+		                     current_.task,
+		                     current_.stage};
 	}
 
 	//! True when the current statement already runs under a verdict for the plan `fingerprint`
@@ -292,11 +310,30 @@ public:
 		return plan && plan == answer_;
 	}
 
+	//! A stage task's statement runs under its directive's clock (StageClock), from its start to its end: every
+	//! task of a run reads now() and its kin at the facts call's instant, and binds casts and hashes under its
+	//! TimeZone and Calendar, so that two workers put one key in one partition; it reads every setting of
+	//! StageSettings() at DuckDB's default, the default collation's none included (SettingsPin), whatever the
+	//! session's or the node's GLOBAL value. The session's own settings are back once the statement ends. A pin that
+	//! cannot be made leaves the connection unready: the statement is refused like one with no principal, until a
+	//! prelude succeeds again.
 	void QueryBegin(ClientContext &context) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = true;
 		pending_.reset();
 		answer_ = nullptr;
+		settings_pin_.reset();
+		clock_pin_.reset();
+		if (installed_ && ready_ && authz_ && current_.task == "stage" && current_.exp > authz_->Now()) {
+			try {
+				clock_pin_ = std::make_unique<ClockPin>(context, StageFactsClock(current_.stage.clock));
+				settings_pin_ = std::make_unique<SettingsPin>(context);
+			} catch (std::exception &) {
+				settings_pin_.reset();
+				clock_pin_.reset();
+				ready_ = false;
+			}
+		}
 	}
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
@@ -304,6 +341,16 @@ public:
 		query_active_ = false;
 		pending_.reset();
 		answer_ = nullptr;
+		settings_pin_.reset();
+		clock_pin_.reset();
+	}
+
+	static FactsClock StageFactsClock(const StageClock &clock) {
+		FactsClock out;
+		out.start = clock.start;
+		out.time_zone = clock.time_zone;
+		out.calendar = clock.calendar;
+		return out;
 	}
 
 	//! A statement that failed to bind, for a principal that is neither superuser nor system: the
@@ -395,6 +442,10 @@ private:
 	//! The current statement's planning-call or facts-call answer, if it is one (RecordAnswer).
 	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
+	//! The clock of the stage task statement running now (QueryBegin), none otherwise.
+	std::unique_ptr<ClockPin> clock_pin_;
+	//! The default settings of the stage task statement running now (QueryBegin), none otherwise.
+	std::unique_ptr<SettingsPin> settings_pin_;
 	std::map<const PreparedStatementData *, Stored> prepared_;
 	//! The digest the user credential secrets were last made from, their prints (UserSecretPrints)
 	//! and their scopes.
@@ -472,6 +523,27 @@ unique_ptr<FunctionData> SessionBind(ClientContext &context, TableFunctionBindIn
 	} catch (std::exception &) {
 		throw PermissionException("QoD: policy snapshot unavailable; retry" +
 								  UnavailableMarker(authz.NodeKey(), handle.nonce));
+	}
+	if (handle.task == "stage") {
+		// The clock every statement of the task will run under (SessionState::QueryBegin): refused here when its
+		// zone or calendar cannot be set, so that no statement of the task runs under the session's own.
+		try {
+			ClockPin check(context, SessionState::StageFactsClock(handle.stage.clock));
+		} catch (std::exception &) {
+			throw PermissionException(kHandleRefused + std::string("its stage clock cannot be set"));
+		}
+		// The settings every statement of the task reads at their defaults (StageSettings), refused here likewise:
+		// one the node cannot set, or one the parser reads that the session or the node holds at another value.
+		try {
+			SettingsPin check(context);
+		} catch (StageSettingError &error) {
+			throw PermissionException(kHandleRefused +
+			                          std::string(error.setting == "default_collation"
+			                                          ? "its stage collation cannot be set"
+			                                          : "its stage settings cannot be set"));
+		} catch (std::exception &) {
+			throw PermissionException(kHandleRefused + std::string("its stage settings cannot be set"));
+		}
 	}
 	session->Install(authz, handle, text);
 	// Decision 16: no replacement scan for a user session, whatever the spelling (FROM 'x.parquet',
@@ -937,7 +1009,7 @@ Admitted Decide(Gate &gate, const Installed &installed, const Described &describ
 	Admitted admitted {
 	    described.fingerprint, installed.principal.id, installed.policy_version, installed.ctx,
 	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies,
-	    installed.task};
+	    installed.task,        installed.stage};
 	if (installed.principal.superuser || installed.principal.system) {
 		return admitted;
 	}
@@ -1206,6 +1278,10 @@ void PostOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &p
 
 } // namespace
 
+bool InQuackSession(ClientContext &context) {
+	return IsQuackSession(context);
+}
+
 bool SessionSnapshot(ClientContext &context, int64_t now_ms, Installed &out) {
 	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
 	return session && session->Snapshot(now_ms, out);
@@ -1226,6 +1302,10 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 	                          SplitWriteInit);
 	split_write.function_info = make_shared_ptr<AuthzTableInfo>(authz);
 	loader.RegisterFunction(split_write);
+
+	// The distributed engine's task relations, over this database's exchange store.
+	RegisterStageFunctions(loader, authz, std::make_shared<ExchangeStore>(db));
+	RegisterPlanWrite(loader, authz);
 
 	ScalarFunction screen("qod_screen", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                      ScreenFunction, nullptr, nullptr, nullptr, LogicalType(LogicalTypeId::INVALID),

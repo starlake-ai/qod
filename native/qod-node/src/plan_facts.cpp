@@ -5,6 +5,8 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -17,6 +19,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -253,11 +256,22 @@ class FactsWalker {
 public:
 	FactsWalker(ClientContext &context, const std::vector<ColumnPolicy> &policies)
 	    : context_(context), policies_(policies) {
+		Value collation;
+		if (context.TryGetCurrentSetting(Identifier("default_collation"), collation) && !collation.IsNull()) {
+			default_collation_ = collation.ToString();
+		}
 	}
 
 	std::string refusal;
 	std::vector<std::map<std::string, JsonValue>> operators;
 	std::vector<std::map<std::string, JsonValue>> columns;
+	//! The operator each id names, in id order.
+	std::vector<LogicalOperator *> visited;
+
+	//! The id of each column binding described.
+	const std::map<std::pair<idx_t, idx_t>, int64_t> &ColumnIds() const {
+		return ids_;
+	}
 
 	//! Describes `op` after its children; answers its id. Its own type is judged before its children, so that an
 	//! outer refusal (a recursive CTE) is not hidden by what it holds (its recursive reference); its members after.
@@ -265,6 +279,7 @@ public:
 		std::string why;
 		auto type = PlanFactsOperatorName(op.type, why);
 		Refuse(why);
+		JudgeCollations(op);
 		int64_t cte = -1;
 		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 			cte = next_cte_++;
@@ -304,6 +319,7 @@ public:
 			Members(op, id, cte, delim, out);
 		}
 		operators.push_back(std::move(out));
+		visited.push_back(&op);
 		return id;
 	}
 
@@ -322,6 +338,73 @@ private:
 	void Refuse(const std::string &why) {
 		if (refusal.empty() && !why.empty()) {
 			refusal = why;
+		}
+	}
+
+	//! A string compared under a collation (its type's, or the session's default_collation) is refused wherever the
+	//! plan reads one (`collated_column`). Walked: an operator's output types; every expression of an operator, each
+	//! child at any depth and the body of every lambda a bound function holds (ExpressionIterator treats a lambda as a
+	//! leaf, so the body is read from the function's bind info, nested lambdas included); the columns a get reads; and
+	//! every filter a get pushed into its scan, single-column and multi-column (the optimizer decides whether a
+	//! comparison stays in a LogicalFilter or moves there, and the outcome must not depend on it). A lambda whose bind
+	//! info is not DuckDB's own lambda data, and a filter slot that holds no expression filter, are refused. The
+	//! predicate an optional pushed filter wraps (its function's bind data) is not read: such a filter only prunes, and
+	//! DuckDB 2.0.1 pushes one beside the predicate it copies, which stays in the plan and is walked. DuckDB applies a
+	//! collation to a DISTINCT, a DISTINCT ON and a set operation's DISTINCT only when it plans them physically, and
+	//! the facts' type names no collation, so a split plan would hash and compare such a column as plain VARCHAR, and
+	//! an exchange would carry it without it.
+	void JudgeCollations(LogicalOperator &op) {
+		for (auto &type : op.types) {
+			JudgeCollation(type);
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = op.Cast<LogicalGet>();
+			for (auto &column : get.GetColumnIds()) {
+				JudgeCollation(get.GetColumnType(column));
+			}
+		}
+		std::function<void(Expression &)> judge = [&](Expression &expr) {
+			JudgeCollation(expr.GetReturnType());
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &call = expr.Cast<BoundFunctionExpression>();
+				if (call.Function().HasBindLambdaCallback() && call.BindInfo()) {
+					auto *data = dynamic_cast<LambdaFunctionData *>(call.BindInfo().get());
+					if (!data) {
+						Refuse("collated_column");
+					} else if (data->GetLambdaExpression()) {
+						judge(const_cast<Expression &>(*data->GetLambdaExpression()));
+					}
+				}
+			}
+			ExpressionIterator::EnumerateChildren(expr, judge);
+		};
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *child) { judge(**child); });
+		if (op.type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = op.Cast<LogicalGet>();
+			auto judge_filter = [&](TableFilter &filter) {
+				if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
+					Refuse("collated_column");
+					return;
+				}
+				judge(*ExpressionFilter::GetExpressionFilter(filter, "plan facts").expr);
+			};
+			for (auto &entry : get.table_filters) {
+				judge_filter(entry.Filter());
+			}
+			for (auto &filter : get.table_filters.GetMultiColumnFilters()) {
+				judge_filter(*filter);
+			}
+		}
+	}
+
+	//! A string nested in a struct, a list, a map or an array is compared under its collation too.
+	void JudgeCollation(const LogicalType &type) {
+		auto collated = TypeVisitor::Contains(type, [&](const LogicalType &child) {
+			return child.id() == LogicalTypeId::VARCHAR &&
+			       (!default_collation_.empty() || !StringType::GetCollation(child).empty());
+		});
+		if (collated) {
+			Refuse("collated_column");
 		}
 	}
 
@@ -759,6 +842,8 @@ private:
 
 	ClientContext &context_;
 	const std::vector<ColumnPolicy> &policies_;
+	//! The session's default_collation: every string the plan reads compares under it when not empty.
+	std::string default_collation_;
 	std::map<std::pair<idx_t, idx_t>, int64_t> ids_;
 	std::map<int64_t, Lineage> lineage_;
 	std::map<int64_t, std::set<std::string>> key_columns_;
@@ -794,7 +879,7 @@ JsonValue WithoutUnhashed(const JsonValue &facts) {
 }
 
 JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
-                            const std::vector<ColumnPolicy> &column_policies) {
+                            const std::vector<ColumnPolicy> &column_policies, FactsIds *ids) {
 	if (!facts.refusal.empty()) {
 		return Refused(facts.refusal);
 	}
@@ -807,6 +892,10 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 	auto result = walker.operators[static_cast<size_t>(root)]["output"];
 	if (result.array.size() != facts.names.size()) {
 		return Refused("unknown_operator");
+	}
+	if (ids) {
+		ids->operators = walker.visited;
+		ids->columns = walker.ColumnIds();
 	}
 	std::vector<JsonValue> operators;
 	for (auto &op : walker.operators) {

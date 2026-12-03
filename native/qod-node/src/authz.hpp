@@ -69,8 +69,11 @@ struct Installed {
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
 	//! The handle's task (node protocol 12): "plan" answers the next statement's analysis instead of
-	//! running it (split_plan.hpp), "facts" its plan facts v2 (plan_facts.hpp); "" runs it.
+	//! running it (split_plan.hpp), "facts" its plan facts v2 (plan_facts.hpp), "stage" runs one task of a
+	//! distributed run under `stage`; "" runs it.
 	std::string task;
+	//! A stage task's directive (task "stage"): what qod_input and qod_exchange_send admit.
+	StageDirective stage;
 };
 
 //! What one verdict admitted: the plan it was taken for and the session it holds for.
@@ -90,6 +93,9 @@ struct Admitted {
 	//! analysis, a facts call its plan facts, an ordinary one runs, so none is executed under another's
 	//! handle without a rebind.
 	std::string task;
+	//! A stage task's directive: a statement prepared for one run, exchange or partition never executes
+	//! for another without a rebind, which binds qod_input and qod_exchange_send again.
+	StageDirective stage;
 };
 
 constexpr int64_t kNeverExpires = std::numeric_limits<int64_t>::max();
@@ -110,7 +116,7 @@ bool ExpiredInPlanning(const Admitted *pending, const Installed &current, int64_
 
 //! True when a prepared statement must be bound (described and decided) again before it executes:
 //! no verdict is stored with it (`stored` null), or the stored one was taken for another principal,
-//! policy version, session context, set of read-only catalogs, policies or task than `current`, or has
+//! policy version, session context, set of read-only catalogs, policies, task or stage directive than `current`, or has
 //! expired at `now_ms`.
 bool RebindRequired(const Admitted *stored, const Installed &current, int64_t now_ms);
 

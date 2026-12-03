@@ -131,10 +131,13 @@ jobs:
             -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME"
           cmake --build native/qod-node/build --config Release
           # The row and column policy engine tests run their DuckLake cases only when LOAD ducklake
-          # works: install it with the release CLI (the tests load from the same ~/.duckdb) and make
-          # a failed LOAD a test failure rather than a skip.
+          # works, and the stage SQL composition test its TPC-H queries only when LOAD tpch works:
+          # install both with the release CLI (the tests load from the same ~/.duckdb) and make a
+          # failed LOAD a test failure rather than a skip.
           "$DUCKDB_CLI" -c 'INSTALL ducklake;'
+          "$DUCKDB_CLI" -c 'INSTALL tpch;'
           export QOD_NODE_REQUIRE_DUCKLAKE=1
+          export QOD_NODE_REQUIRE_TPCH=1
           ctest --test-dir native/qod-node/build --output-on-failure --timeout 300
 
       # The spill folder's foreign-owner cases chown to another user, so they need root: the run above
@@ -281,6 +284,7 @@ jobs:
             -DQOD_NODE_DUCKDB_STATIC=ON -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME" \
             -DQOD_NODE_DUCKDB_VERSION="$version" -DQOD_NODE_DUCKDB_SOURCE_ID="$source_id"
           cmake --build native/qod-node/build --config Release
+          # The DuckLake and TPC-H composition cases skip here: this leg installs neither extension.
           ctest --test-dir native/qod-node/build -C Release --output-on-failure --timeout 300
           source scripts/release/qod-node-build-info.sh
           qod_node_check_marker native/qod-node/build/Release/qod-node.exe
