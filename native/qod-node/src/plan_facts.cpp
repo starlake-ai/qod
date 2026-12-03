@@ -6,6 +6,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -333,12 +334,14 @@ private:
 	}
 
 	//! A string compared under a collation (its type's, or the session's default_collation) is refused wherever the
-	//! plan reads one (`collated_column`): an operator's output types, every expression of an operator at any depth,
-	//! the columns a get reads, and the expressions of the filters a get pushed into its scan (the optimizer decides
-	//! whether a comparison stays in a LogicalFilter or moves there, and the outcome must not depend on it).
-	//! DuckDB applies a collation to a DISTINCT, a DISTINCT ON and a set operation's DISTINCT only when it plans them
-	//! physically, and the facts' type names no collation, so a split plan would hash and compare such a column as
-	//! plain VARCHAR, and an exchange would carry it without its collation.
+	//! plan reads one (`collated_column`). Walked: an operator's output types; every expression of an operator, each
+	//! child at any depth and the body of every lambda a bound function holds (ExpressionIterator treats a lambda as a
+	//! leaf, so the body is read from the function's bind info, nested lambdas included); the columns a get reads; and
+	//! every filter a get pushed into its scan, single-column and multi-column (the optimizer decides whether a
+	//! comparison stays in a LogicalFilter or moves there, and the outcome must not depend on it). A lambda or a
+	//! filter this walk cannot read is refused. DuckDB applies a collation to a DISTINCT, a DISTINCT ON and a set
+	//! operation's DISTINCT only when it plans them physically, and the facts' type names no collation, so a split
+	//! plan would hash and compare such a column as plain VARCHAR, and an exchange would carry it without it.
 	void JudgeCollations(LogicalOperator &op) {
 		for (auto &type : op.types) {
 			JudgeCollation(type);
@@ -351,14 +354,36 @@ private:
 		}
 		std::function<void(Expression &)> judge = [&](Expression &expr) {
 			JudgeCollation(expr.GetReturnType());
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &call = expr.Cast<BoundFunctionExpression>();
+				if (call.Function().HasBindLambdaCallback() && call.BindInfo()) {
+					auto *data = dynamic_cast<LambdaFunctionData *>(call.BindInfo().get());
+					if (!data) {
+						Refuse("collated_column");
+					} else if (data->GetLambdaExpression()) {
+						judge(const_cast<Expression &>(*data->GetLambdaExpression()));
+					}
+				}
+			}
 			ExpressionIterator::EnumerateChildren(expr, judge);
 		};
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *child) { judge(**child); });
 		if (op.type == LogicalOperatorType::LOGICAL_GET) {
-			for (auto &entry : op.Cast<LogicalGet>().table_filters) {
-				judge(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr);
+			auto &get = op.Cast<LogicalGet>();
+			auto judge_filter = [&](TableFilter &filter) {
+				if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
+					Refuse("collated_column");
+					return;
+				}
+				judge(*ExpressionFilter::GetExpressionFilter(filter, "plan facts").expr);
+			};
+			for (auto &entry : get.table_filters) {
+				judge_filter(entry.Filter());
+			}
+			for (auto &filter : get.table_filters.GetMultiColumnFilters()) {
+				judge_filter(*filter);
 			}
 		}
-		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *child) { judge(**child); });
 	}
 
 	//! A string nested in a struct, a list, a map or an array is compared under its collation too.

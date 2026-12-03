@@ -348,6 +348,18 @@ int main() {
 	           .empty(),
 	       "a pushed filter with no collation is described");
 
+	// A collation inside a lambda's body, which the expression iterator does not enter, nested lambdas included.
+	ExpectRefusal(con, "SELECT k, len(list_filter([m], lambda x: x COLLATE NOCASE = 'M1')) AS f FROM nc",
+	              "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE len(list_filter([m], lambda x: x COLLATE NOCASE = 'M1')) > 0",
+	              "collated_column");
+	ExpectRefusal(con,
+	              "SELECT k, len(list_transform([[m]], lambda y: list_filter(y, lambda x: x COLLATE NOCASE = 'M1'))) "
+	              "AS f FROM nc",
+	              "collated_column");
+	Expect(RefusalOf(FactsOf(con, "SELECT k, len(list_filter([m], lambda x: x = 'm1')) AS f FROM nc")).empty(),
+	       "a lambda over a plain string is described");
+
 	// A string nested in a column that is itself no collated string, under a default collation.
 	con.Query("CREATE TABLE nest (k INTEGER, a VARCHAR[], s STRUCT(x VARCHAR))");
 	con.Query("INSERT INTO nest VALUES (1, ['a'], {'x': 'b'})");
