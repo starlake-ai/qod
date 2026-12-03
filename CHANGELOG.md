@@ -38,6 +38,15 @@
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
   predicate.
 
+### Fixed
+
+- **The Apple Silicon natives run on macOS 11.0 and later.** The osx-aarch64 qod-node and
+  libquackwire took the macOS of the Mac that built them: 0.15.0 to 0.16.1 required macOS 26 (most
+  earlier releases 15 or 26), so on an earlier macOS libquackwire could not load and the manager
+  refused to boot. Both natives now build for macOS 11.0, the minimum of the libduckdb they load
+  (`native/cmake/macos-deployment-target.cmake`), and the release gate refuses a macOS binary that
+  needs a newer one (`scripts/release/macos-floor.sh`).
+
 ## 0.16.1
 
 ### Upgrading
