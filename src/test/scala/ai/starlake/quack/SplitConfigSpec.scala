@@ -51,3 +51,27 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
       maxPartialRows = 1000000000001L
     )
     SplitConfig(maxPartialRows = 1000000000000L).maxPartialRows shouldBe 1000000000000L
+
+  "EngineConfig" should "load its defaults from application.conf" in:
+    val cfg = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]
+    cfg.engine shouldBe EngineConfig()
+    cfg.engine.maxStages shouldBe 32
+    cfg.engine.maxWorkers shouldBe 256
+    cfg.engine.broadcastMaxBytes shouldBe 1073741824L
+    cfg.engine.targetPartitionBytes shouldBe 536870912L
+
+  it should "honor camelCase overlays" in:
+    val cfg = ConfigSource
+      .string("""quack-on-demand { engine { maxStages = 8, broadcastMaxBytes = 1024 } }""")
+      .withFallback(ConfigSource.default)
+      .at("quack-on-demand")
+      .loadOrThrow[ManagerConfig]
+    cfg.engine.maxStages shouldBe 8
+    cfg.engine.broadcastMaxBytes shouldBe 1024L
+
+  it should "refuse values the planner cannot use" in:
+    an[IllegalArgumentException] should be thrownBy EngineConfig(maxStages = 1)
+    an[IllegalArgumentException] should be thrownBy EngineConfig(maxWorkers = 1)
+    an[IllegalArgumentException] should be thrownBy EngineConfig(maxWorkers = 257)
+    an[IllegalArgumentException] should be thrownBy EngineConfig(broadcastMaxBytes = -1)
+    an[IllegalArgumentException] should be thrownBy EngineConfig(targetPartitionBytes = 0)

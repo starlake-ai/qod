@@ -737,6 +737,7 @@ final case class ManagerConfig(
     routing: RoutingConfig = RoutingConfig(),
     autoscale: AutoscaleConfig = AutoscaleConfig(),
     split: SplitConfig = SplitConfig(),
+    engine: EngineConfig = EngineConfig(),
     hibernation: HibernationConfig = HibernationConfig(),
     branching: BranchingConfig = BranchingConfig(),
     fleet: FleetConfig = FleetConfig(),
@@ -1317,6 +1318,36 @@ final case class SplitConfig(
     "split: maxPartialRows must be in 1..1000000000000"
   )
   require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
+
+/** Tuning of the distributed SELECT engine's planner (design: distributed SELECT engine,
+  * "Planner"). Read by the planner only; the engine runs no plan before plan 5 wires it.
+  */
+final case class EngineConfig(
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_MAX_STAGES",
+      description = "Most stages in one distributed plan; a query needing more runs on one node."
+    )
+    maxStages: Int = 32,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_MAX_WORKERS",
+      description = "Most nodes one distributed plan runs on, at most 256."
+    )
+    maxWorkers: Int = 256,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_BROADCAST_MAX_BYTES",
+      description = "Largest estimated input the planner sends whole to every task of a stage."
+    )
+    broadcastMaxBytes: Long = 1073741824L,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_TARGET_PARTITION_BYTES",
+      description = "Bytes a hash exchange aims to put in each partition."
+    )
+    targetPartitionBytes: Long = 536870912L
+):
+  require(maxStages >= 2, "engine: maxStages must be >= 2")
+  require(maxWorkers >= 2 && maxWorkers <= 256, "engine: maxWorkers must be in 2..256")
+  require(broadcastMaxBytes >= 0, "engine: broadcastMaxBytes must be >= 0")
+  require(targetPartitionBytes >= 1, "engine: targetPartitionBytes must be >= 1")
 
 /** Idle-pool hibernation: the leader suspends a running pool once it has served no statements for
   * its idle window; the FlightSQL edge wakes it on the next statement. Participation is per-pool
