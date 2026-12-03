@@ -339,6 +339,33 @@ int main() {
 	con.Query("RESET default_collation");
 	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "described again once it is reset");
 
+	// A collation a get pushes into its scan filters is judged too: the optimizer decides where the comparison stays.
+	ExpectRefusal(con, "SELECT k FROM nc WHERE m COLLATE NOCASE = 'M1'", "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE m COLLATE NOCASE IN ('M1', 'M2')", "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE k IN (SELECT k FROM nc WHERE m COLLATE NOCASE = 'M1')",
+	              "collated_column");
+	Expect(RefusalOf(FactsOf(con, "SELECT k FROM nc WHERE m = 'm1' AND k IN (SELECT k FROM nc WHERE m IN ('m1', 'm2'))"))
+	           .empty(),
+	       "a pushed filter with no collation is described");
+
+	// A string nested in a column that is itself no collated string, under a default collation.
+	con.Query("CREATE TABLE nest (k INTEGER, a VARCHAR[], s STRUCT(x VARCHAR))");
+	con.Query("INSERT INTO nest VALUES (1, ['a'], {'x': 'b'})");
+	Expect(RefusalOf(FactsOf(con, "SELECT k FROM nest")).empty(), "a table with nested strings is described, not read");
+	con.Query("SET default_collation = 'nocase'");
+	ExpectRefusal(con, "SELECT a FROM nest", "collated_column");
+	ExpectRefusal(con, "SELECT s FROM nest", "collated_column");
+	con.Query("RESET default_collation");
+
+	// The GLOBAL default collation, and a session value that overrides it.
+	con.Query("SET GLOBAL default_collation = 'nocase'");
+	ExpectRefusal(con, "SELECT DISTINCT m FROM nc", "collated_column");
+	con.Query("SET default_collation = ''");
+	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "a session's empty collation overrides GLOBAL");
+	con.Query("RESET default_collation");
+	con.Query("SET GLOBAL default_collation = ''");
+	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "described again once GLOBAL is reset");
+
 	// ---- masked columns: listed, and never reported as a filter
 	std::vector<qod::ColumnPolicy> mask {{"cp", "memory", "main", "t", "v", "mask", "0"}};
 	auto masked = FactsOf(con, "SELECT count(*) AS c FROM t WHERE v > 3 AND k < 50", mask);

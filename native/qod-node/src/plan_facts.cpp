@@ -333,7 +333,9 @@ private:
 	}
 
 	//! A string compared under a collation (its type's, or the session's default_collation) is refused wherever the
-	//! plan reads one (`collated_column`): an operator's output, an expression, a column a get reads for its filters.
+	//! plan reads one (`collated_column`): an operator's output types, every expression of an operator at any depth,
+	//! the columns a get reads, and the expressions of the filters a get pushed into its scan (the optimizer decides
+	//! whether a comparison stays in a LogicalFilter or moves there, and the outcome must not depend on it).
 	//! DuckDB applies a collation to a DISTINCT, a DISTINCT ON and a set operation's DISTINCT only when it plans them
 	//! physically, and the facts' type names no collation, so a split plan would hash and compare such a column as
 	//! plain VARCHAR, and an exchange would carry it without its collation.
@@ -351,6 +353,11 @@ private:
 			JudgeCollation(expr.GetReturnType());
 			ExpressionIterator::EnumerateChildren(expr, judge);
 		};
+		if (op.type == LogicalOperatorType::LOGICAL_GET) {
+			for (auto &entry : op.Cast<LogicalGet>().table_filters) {
+				judge(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr);
+			}
+		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *child) { judge(**child); });
 	}
 
