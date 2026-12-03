@@ -188,7 +188,11 @@ is never routed to either. Nor is a node of an earlier node protocol, on any bac
 `v` is 10 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 12), and such a node
 refuses every handle of another version, the probe's included (and a protocol 12 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, `"plan"` for the
-planning call of a distributed query, which qod-node answers with its analysis instead of running it.
+planning call of a distributed query, which qod-node answers with its analysis instead of running it,
+and `"facts"` for the facts call of the distributed engine, which qod-node answers with the statement's
+plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
+DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
+statement, one row under the column `plan_facts`.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
