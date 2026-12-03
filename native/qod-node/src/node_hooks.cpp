@@ -123,7 +123,8 @@ public:
 		                      handle.read_only,
 		                      handle.row_policies,
 		                      handle.column_policies,
-		                      handle.task};
+		                      handle.task,
+		                      handle.stage};
 		installed_ = true;
 		authz_ = &authz;
 	}
@@ -262,7 +263,8 @@ public:
 		                     current_.read_only,
 		                     current_.row_policies,
 		                     current_.column_policies,
-		                     current_.task};
+		                     current_.task,
+		                     current_.stage};
 	}
 
 	//! True when the current statement already runs under a verdict for the plan `fingerprint`
@@ -937,7 +939,7 @@ Admitted Decide(Gate &gate, const Installed &installed, const Described &describ
 	Admitted admitted {
 	    described.fingerprint, installed.principal.id, installed.policy_version, installed.ctx,
 	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies,
-	    installed.task};
+	    installed.task,        installed.stage};
 	if (installed.principal.superuser || installed.principal.system) {
 		return admitted;
 	}

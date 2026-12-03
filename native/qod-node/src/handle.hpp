@@ -38,6 +38,63 @@ struct Principal {
 //!  "pool":..,"policyVersion":..,"ctx":..,"creds":..,"path":..,"readOnly":[..],"rowPolicies":[..],"columnPolicies":[..],"nonce":..,"exp":..},
 //! every member required ("ctx", "creds" and "path" since node protocol 3, "readOnly" since 5). The MAC
 //! covers the payload bytes as sent, so no canonical form has to agree between the two sides.
+//! One exchange a stage task feeds: its id in the run's stage graph and its partition count.
+struct StageSend {
+	int64_t exchange = 0;
+	int64_t partitions = 0;
+	bool operator==(const StageSend &other) const {
+		return exchange == other.exchange && partitions == other.partitions;
+	}
+};
+
+//! One partition a stage task reads, and the rows every producer of the exchange said it sent there.
+struct StageReceive {
+	int64_t exchange = 0;
+	int64_t partition = 0;
+	int64_t rows = 0;
+	bool operator==(const StageReceive &other) const {
+		return exchange == other.exchange && partition == other.partition && rows == other.rows;
+	}
+};
+
+//! The clock every statement of a stage task runs under: the facts call's (plan facts v2 `clock`), so that
+//! every task reads now() and its kin at one instant and casts and hashes under one TimeZone and Calendar.
+//! `start` is microseconds since the epoch; an empty zone or calendar leaves the session's own.
+struct StageClock {
+	int64_t start = 0;
+	std::string time_zone;
+	std::string calendar;
+	bool operator==(const StageClock &other) const {
+		return start == other.start && time_zone == other.time_zone && calendar == other.calendar;
+	}
+};
+
+//! What a stage task's handle admits (the distributed SELECT engine, plan 3): qod_exchange_send into each
+//! exchange of `sends`, qod_input of each partition of `receives`, both of run `run` only, every statement
+//! under `clock`. The handle's `stage` member: {"clock": {"calendar": "<name>", "start": <micros>,
+//! "timeZone": "<name>"}, "run": "<32 lowercase hex>", "sends": [{"exchange": e, "partitions": p}...],
+//! "reads": [{"exchange": e, "partition": p, "rows": n}...]}.
+struct StageDirective {
+	std::string run;
+	StageClock clock;
+	std::vector<StageSend> sends;
+	std::vector<StageReceive> receives;
+	bool operator==(const StageDirective &other) const {
+		return run == other.run && clock == other.clock && sends == other.sends && receives == other.receives;
+	}
+	bool operator!=(const StageDirective &other) const {
+		return !(*this == other);
+	}
+};
+
+//! Most exchanges a directive names on each side, and the highest exchange id it takes.
+constexpr int64_t kMaxStageDirectiveEntries = 256;
+constexpr int64_t kMaxStageExchangeId = 4095;
+//! Most partitions of one exchange: qod-node's kMaxSplitFragments, a stage's most tasks.
+constexpr int64_t kMaxStagePartitions = 256;
+//! The longest TimeZone or Calendar name a stage clock carries.
+constexpr size_t kMaxStageClockName = 64;
+
 struct Handle {
 	std::string node;
 	//! The manager replica that minted it, which decides this statement's verdicts.
@@ -60,8 +117,11 @@ struct Handle {
 	//! What the manager sends this handle for (node protocol 12): "" for an ordinary statement, "plan"
 	//! for the planning call of a distributed query, which the node answers with its analysis instead
 	//! of running it (split_plan.hpp), "facts" for its facts call, answered with the statement's plan
-	//! facts v2 (plan_facts.hpp). Required; any other value refuses the handle.
+	//! facts v2 (plan_facts.hpp), "stage" for one task of a distributed run, which `stage` directs.
+	//! Required; any other value refuses the handle.
 	std::string task;
+	//! A stage task's directive, exactly when `task` is "stage" (the member is absent or null otherwise).
+	StageDirective stage;
 	//! The pool's read-only federated catalogs (decision 24): lowercased aliases of 1 to 128 characters
 	//! of [a-z0-9_], sorted ascending, none repeated, empty for none. Every principal's write, DDL,
 	//! ATTACH and DETACH into one is refused, the system's included. Required since node protocol 5.

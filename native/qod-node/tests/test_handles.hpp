@@ -35,8 +35,10 @@ struct MintSpec {
 	//! The session default path the manager expects (CONTRACT Addendum 4 item 22); empty: none.
 	std::string path;
 	//! The handle's task (node protocol 12): "" an ordinary statement, "plan" the planning call,
-	//! "facts" the facts call.
+	//! "facts" the facts call, "stage" a stage task.
 	std::string task;
+	//! A stage task's directive as raw JSON (StageDirectiveJson); empty: no `stage` member.
+	std::string stage;
 	//! The pool's read-only catalogs (decision 24), sorted as the manager writes them; empty: none.
 	std::vector<std::string> read_only;
 	std::vector<qod::RowPolicy> row_policies;
@@ -51,6 +53,38 @@ inline std::string ReadOnlyJson(const std::vector<std::string> &aliases) {
 		out += (i == 0 ? "\"" : ",\"") + aliases[i] + "\"";
 	}
 	return out + "]";
+}
+
+//! The clock stage directives carry unless a test gives one: 2025-10-23T06:13:20Z, UTC, gregorian.
+inline qod::StageClock DefaultStageClock() {
+	qod::StageClock clock;
+	clock.start = 1761200000000000;
+	clock.time_zone = "UTC";
+	clock.calendar = "gregorian";
+	return clock;
+}
+
+//! A stage directive's JSON: `sends` as {exchange, partitions} pairs, `reads` as {exchange, partition, rows}.
+inline std::string StageDirectiveJson(const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
+                                      const std::vector<std::vector<int64_t>> &reads,
+                                      const qod::StageClock &clock = DefaultStageClock()) {
+	std::vector<qod::JsonValue> send_json;
+	for (auto &send : sends) {
+		send_json.push_back(qod::JsonObject(
+		    {{"exchange", qod::JsonInt(send.first)}, {"partitions", qod::JsonInt(send.second)}}));
+	}
+	std::vector<qod::JsonValue> read_json;
+	for (auto &read : reads) {
+		read_json.push_back(qod::JsonObject({{"exchange", qod::JsonInt(read[0])},
+		                                     {"partition", qod::JsonInt(read[1])},
+		                                     {"rows", qod::JsonInt(read[2])}}));
+	}
+	return qod::CanonicalJson(qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
+	                                                                       {"start", qod::JsonInt(clock.start)},
+	                                                                       {"timeZone", qod::JsonString(clock.time_zone)}})},
+	                                           {"run", qod::JsonString(run)},
+	                                           {"sends", qod::JsonArray(send_json)},
+	                                           {"reads", qod::JsonArray(read_json)}}));
 }
 
 //! A handle as `spec` says, with a fresh nonce.
@@ -75,8 +109,9 @@ inline std::string MintWith(const MintSpec &spec) {
 				   ",\"superuser\":" + (spec.superuser ? "true" : "false") +
 				   ",\"system\":" + (spec.system ? "true" : "false") + "}," +
 				   "\"pool\":\"acme/acme_db/bi\",\"policyVersion\":" + std::to_string(spec.policy_version) +
-				   ",\"ctx\":\"" + spec.ctx + "\",\"creds\":\"" + spec.creds + "\",\"path\":\"" + spec.path + "\",\"task\":\"" + spec.task +
-				   "\",\"readOnly\":" + ReadOnlyJson(spec.read_only) +
+				   ",\"ctx\":\"" + spec.ctx + "\",\"creds\":\"" + spec.creds + "\",\"path\":\"" + spec.path + "\",\"task\":\"" + spec.task + "\"" +
+				   (spec.stage.empty() ? std::string() : ",\"stage\":" + spec.stage) +
+				   ",\"readOnly\":" + ReadOnlyJson(spec.read_only) +
 				   ",\"rowPolicies\":" + qod::CanonicalJson(qod::JsonArray(policies)) + ",\"columnPolicies\":" + qod::CanonicalJson(qod::JsonArray(columns)) + ",\"policyBundle\":\"" +
 				   spec.policy_bundle + "\",\"nonce\":\"" + nonce + "\",\"exp\":" + std::to_string(spec.exp) + "}";
 	return qod::ToBase64Url(payload) + "." + qod::Hex(qod::HmacSha256(kKey, payload));

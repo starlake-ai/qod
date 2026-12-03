@@ -4,7 +4,9 @@
 #include "json.hpp"
 #include "wire_text.hpp"
 
+#include <cctype>
 #include <iterator>
+#include <set>
 #include <stdexcept>
 
 namespace qod {
@@ -24,7 +26,67 @@ bool IsCatalogAlias(const std::string &alias) {
 	return true;
 }
 
+//! The `stage` member of a stage task's handle, checked: a run id of 32 lowercase hex digits, at least one
+//! exchange to feed or partition to read, each exchange fed once and each partition read once.
+StageDirective ReadStageDirective(const JsonValue &stage) {
+	auto bad = [](const std::string &why) {
+		return std::invalid_argument("bad stage directive: " + why);
+	};
+	StageDirective out;
+	out.run = stage.Get("run", JsonValue::Kind::STRING).string;
+	if (out.run.size() != 32 || !IsLowerHex(out.run)) {
+		throw bad("run");
+	}
+	auto &clock = stage.Get("clock", JsonValue::Kind::OBJECT);
+	out.clock.start = clock.Get("start", JsonValue::Kind::INTEGER).integer;
+	out.clock.time_zone = clock.Get("timeZone", JsonValue::Kind::STRING).string;
+	out.clock.calendar = clock.Get("calendar", JsonValue::Kind::STRING).string;
+	for (auto *name : {&out.clock.time_zone, &out.clock.calendar}) {
+		auto plain = name->size() <= kMaxStageClockName;
+		for (auto c : *name) {
+			plain = plain && (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '+' || c == '-' ||
+			                  c == '/' || c == '.');
+		}
+		if (!plain) {
+			throw bad("clock");
+		}
+	}
+	auto &sends = stage.Get("sends", JsonValue::Kind::ARRAY).array;
+	auto &reads = stage.Get("reads", JsonValue::Kind::ARRAY).array;
+	if (sends.empty() && reads.empty()) {
+		throw bad("nothing to send or read");
+	}
+	if (static_cast<int64_t>(sends.size()) > kMaxStageDirectiveEntries ||
+	    static_cast<int64_t>(reads.size()) > kMaxStageDirectiveEntries) {
+		throw bad("too many exchanges");
+	}
+	std::set<int64_t> fed;
+	for (auto &send : sends) {
+		StageSend entry {send.Get("exchange", JsonValue::Kind::INTEGER).integer,
+		                 send.Get("partitions", JsonValue::Kind::INTEGER).integer};
+		if (entry.exchange < 0 || entry.exchange > kMaxStageExchangeId || entry.partitions < 1 ||
+		    entry.partitions > kMaxStagePartitions || !fed.insert(entry.exchange).second) {
+			throw bad("sends");
+		}
+		out.sends.push_back(entry);
+	}
+	std::set<std::pair<int64_t, int64_t>> read;
+	for (auto &receive : reads) {
+		StageReceive entry {receive.Get("exchange", JsonValue::Kind::INTEGER).integer,
+		                    receive.Get("partition", JsonValue::Kind::INTEGER).integer,
+		                    receive.Get("rows", JsonValue::Kind::INTEGER).integer};
+		if (entry.exchange < 0 || entry.exchange > kMaxStageExchangeId || entry.partition < 0 ||
+		    entry.partition >= kMaxStagePartitions || entry.rows < 0 ||
+		    !read.insert({entry.exchange, entry.partition}).second) {
+			throw bad("reads");
+		}
+		out.receives.push_back(entry);
+	}
+	return out;
+}
+
 } // namespace
+
 
 Handle VerifyHandle(const std::string &text, const std::string &node_key, const std::string &node_id, int64_t now_ms) {
 	if (text.size() > kMaxEncodedHandleBytes) {
@@ -68,8 +130,15 @@ Handle VerifyHandle(const std::string &text, const std::string &node_key, const 
 		handle.creds = json.Get("creds", JsonValue::Kind::STRING).string;
 		handle.path = json.Get("path", JsonValue::Kind::STRING).string;
 		handle.task = json.Get("task", JsonValue::Kind::STRING).string;
-		if (handle.task != "" && handle.task != "plan" && handle.task != "facts") {
+		if (handle.task != "" && handle.task != "plan" && handle.task != "facts" && handle.task != "stage") {
 			throw std::invalid_argument("bad task");
+		}
+		auto stage = json.GetOptional("stage", JsonValue::Kind::OBJECT);
+		if ((handle.task == "stage") != (stage != nullptr)) {
+			throw std::invalid_argument("bad stage directive: a stage task carries one, any other task none");
+		}
+		if (stage) {
+			handle.stage = ReadStageDirective(*stage);
 		}
 		for (auto &alias : json.Get("readOnly", JsonValue::Kind::ARRAY).array) {
 			if (alias.kind != JsonValue::Kind::STRING) {
