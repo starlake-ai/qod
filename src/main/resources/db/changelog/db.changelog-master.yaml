@@ -128,6 +128,8 @@ databaseChangeLog:
   - include:
       file: db/changelog/0061-platform-roles.yaml
   - include:
-      file: db/changelog/0062-pool-split.yaml
+      file: db/changelog/0062-row-policy-name-command.yaml
   - include:
-      file: db/changelog/0063-stmt-history-split.yaml
+      file: db/changelog/0063-pool-split.yaml
+  - include:
+      file: db/changelog/0064-stmt-history-split.yaml
