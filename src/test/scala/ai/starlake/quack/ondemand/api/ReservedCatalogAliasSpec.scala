@@ -4,9 +4,11 @@ import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.{DuckDbCatalogs, Tenant}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.initsql.{InitSqlChecker, InitSqlRefusal, InitSqlVerdict}
 import ai.starlake.quack.ondemand.manifest.{ConfigManifest, ManifestImporter}
 import ai.starlake.quack.ondemand.runtime.testkit.{LogCapture, StubQuackBackend}
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import ch.qos.logback.classic.Level
 import io.circe.yaml.v12.parser
@@ -82,8 +84,35 @@ class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValu
     createFile(h, fileMeta + ("catalogAlias" -> "sales")).isRight shouldBe true
   }
 
-  // A tenant admin meets the same check (it sits in the supervisor, for every writer): pinned on
-  // update, as a memory database, the one a tenant admin creates here, carries no metastore.
+  it should "refuse a tenant admin's reserved alias before initSql's check starts a process" in {
+    val asked                   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val checker: InitSqlChecker = _ =>
+      asked.incrementAndGet()
+      IO.pure(InitSqlVerdict.Checked(1, List(InitSqlRefusal(1, "refused"))))
+    val (store, sup, _) = fixture()
+    val h = new TenantDbHandlers(sup, requireEncryption = false, initSqlChecker = checker)
+    def create(alias: String) =
+      h.createTenantDb(
+        TenantDbRequest(
+          tenant = "acme",
+          name = "mem",
+          kind = "memory",
+          metastore = Map("catalogAlias" -> alias),
+          initSql = "SET threads = 2;"
+        ),
+        None
+      )(tenantAdmin)
+        .unsafeRunSync()
+    assertReserved(create("__qod_mine"))
+    asked.get shouldBe 0
+    stored(store, "acme_mem") shouldBe None
+    // The premise: the same create with another alias reaches the check.
+    create("mine").left.toOption.value._2.error shouldBe "init_sql_refused"
+    asked.get shouldBe 1
+  }
+
+  // A tenant admin meets the same check (it sits in the supervisor, for every writer): on create
+  // above, ahead of initSql's check, and on update here.
   "database/update" should "refuse moving the catalog alias to a reserved one, leaving the row" in {
     val (store, _, h) = fixture()
     createFile(h, fileMeta).isRight shouldBe true

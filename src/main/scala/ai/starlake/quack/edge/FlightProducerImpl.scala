@@ -738,9 +738,10 @@ final class FlightProducerImpl(
       context: FlightProducer.CallContext,
       listener: FlightProducer.ServerStreamListener
   ): Unit =
+    // raw: the LIKE pattern's backslashes are SQL's, not Scala escapes.
     runStatement(
-      """SELECT DISTINCT catalog_name FROM information_schema.schemata
-        |WHERE catalog_name NOT IN ('information_schema', 'pg_catalog', 'system', 'temp', 'memory', '__qod_split')
+      raw"""SELECT DISTINCT catalog_name FROM information_schema.schemata
+        |WHERE catalog_name NOT IN ('information_schema', 'pg_catalog', 'system', 'temp', 'memory', '$Internal')
         |  AND catalog_name NOT LIKE '\_\_ducklake\_metadata\_%' ESCAPE '\'
         |ORDER BY 1""".stripMargin,
       context,

@@ -207,6 +207,13 @@ final class TenantDbHandlers(
     else
       displayRefusal(req, writerTrusted)
         .orElse(metastoreKeyRefusal(TenantDb.metastoreKeyError(req.metastore)))
+        // The supervisor refuses it too (decision 15), for whoever calls it directly: here it comes
+        // before initSql's check, which starts a process.
+        .orElse(
+          TenantDb
+            .reservedAliasError(req.metastore)
+            .flatMap(msg => SupervisorErrorHttp.special(SupervisorError.ReservedName(msg)))
+        )
         .orElse(InitSqlTrust.markerRefusal(req.initSql).map(initSqlRefused))
         .orElse(InitSqlTrust.sizeRefusal(req.initSql, writerTrusted).map(initSqlRefused))
         .orElse(

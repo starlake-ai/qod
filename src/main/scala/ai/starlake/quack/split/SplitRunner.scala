@@ -205,23 +205,27 @@ final class SplitRunner(
     private def record(extra: List[StatementTask] = Nil): SplitRecord =
       SplitRecord(n, (0 until n).toList.flatMap(i => Option(tasks.get(i))) ++ extra)
 
-    /** Every partial table dropped, once, each drop bounded; a failure is counted
-      * ([[SplitInstruments.DropFailures]]) and leaves the table to the node's restart (the internal
-      * catalog is in memory).
+    /** Every partial table dropped, once, the drops sent together so that one bound
+      * ([[systemWithin]]) covers them all: whatever waits for them (a kill's or a rerun's answer, a
+      * cancel's finalizer) waits that long at most, however many fragments ran. A failure is
+      * counted ([[SplitInstruments.DropFailures]]) and leaves the table to the node's restart (the
+      * internal catalog is in memory); it stops no other drop, as a drop never fails.
       */
     private val dropped = new AtomicBoolean(false)
     private val dropAll: IO[Unit] =
       // The flag is taken inside the mask: a cancel landing between taking it and the drops would
       // leave every table behind, the cancel's own finalizer finding the flag already taken. A
-      // cancel mid-traversal does not stop the rest either.
+      // cancel while they run does not stop them either.
       IO.uncancelable(_ =>
         IO.defer(
-          if dropped.compareAndSet(false, true) then w.drop.toList.traverse_(drop)
+          if dropped.compareAndSet(false, true) then w.drop.toList.parTraverse_(drop)
           else IO.unit
         )
       )
 
-    /** One partial table dropped: an answer of the node is a drop done, anything else a failure. */
+    /** One partial table dropped: an answer of the node is a drop done, anything else a failure.
+      * Never fails.
+      */
     private def drop(sql: String): IO[Unit] =
       nodes.system(coordinator, None, sql, systemWithin).attempt.flatMap {
         case Right(SystemAnswer.Answered(_)) => IO.unit
@@ -363,7 +367,8 @@ final class SplitRunner(
 
     /** The combine, sent and answered as one step a kill does not cut (decision 11: it waits for
       * the combine's answer): an answer is in `answered` and its task in `combineTask` before a
-      * kill can be seen, so the kill's arm closes the one and records the other.
+      * kill can be seen, so the kill's arm closes the one and records the other. A kill seen before
+      * the send (the one cancelable point, right before it) sends nothing and records no task.
       */
     private def combined[A](
         releaseCaller: () => Unit,
@@ -371,9 +376,11 @@ final class SplitRunner(
         combineTask: AtomicReference[Option[StatementTask]],
         combine: (RunningNode, String) => IO[NodeOutcome[A]]
     ): IO[Either[(String, SplitRecord), SplitRunResult.Answered[A]]] =
-      IO.uncancelable { _ =>
+      IO.uncancelable { poll =>
         IO(clock()).flatMap { c0 =>
-          combine(coordinator, w.combine).attempt.flatMap {
+          // A kill that landed after the fragments' race (with no cap's check, nothing else stands
+          // between them and the send) ends the run here, before the send.
+          poll(IO.unit) *> combine(coordinator, w.combine).attempt.flatMap {
             case Right(NodeOutcome.Ok(value, latency, close)) =>
               val task =
                 StatementTask(coordinator.nodeId, StatementTask.Combine, latency, StatementTask.Ok)

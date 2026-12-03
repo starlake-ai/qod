@@ -116,11 +116,12 @@ class QuackSplitNodesSpec extends AnyFlatSpec with Matchers:
     // sleep would leave the worker's connection silent past its lease.
     val nodes = new LeasedNodes(1.second, 3500.millis, IO.sleep(400.millis))
     val moved = nodesOver(nodes, 1).transfer(Move).unsafeRunSync()
-    // No connection went silent past its lease, the worker's beats not waiting on the loader's.
+    // No connection went silent past its lease less the slack, the worker's beats not waiting on
+    // the loader's.
     nodes.expired.get shouldBe false
     nodes.beats.get(Worker.port).size should be >= 6
-    nodes.gaps(Worker.port).max should be < 1000L
-    nodes.gaps(Loader.port).max should be < 1000L
+    nodes.gaps(Worker.port).max should be < 950L
+    nodes.gaps(Loader.port).max should be < 950L
     // The move ended on the fragment's own answer, not on a lapsed lease.
     moved shouldBe TransferResult.Refused
     // A move that did not load ends each link with a CANCEL, then the DISCONNECT.
@@ -131,7 +132,23 @@ class QuackSplitNodesSpec extends AnyFlatSpec with Matchers:
       )
   }
 
-  it should "end the move as failed at the first heartbeat a node does not answer in time" in {
+  "QuackSplitNodes.beatBound" should "leave the next beat a slack inside the lease, with the interval strictly below it" in {
+    QuackSplitNodes.beatEvery(1.second).toMillis shouldBe 333L
+    QuackSplitNodes.beatBound(1.second).toMillis shouldBe 616L
+    QuackSplitNodes.beatEvery(30.seconds) shouldBe 10.seconds
+    QuackSplitNodes.beatBound(30.seconds) shouldBe 19950.millis
+    for sec <- 1 to 600 do
+      val lease = sec.seconds
+      val every = QuackSplitNodes.beatEvery(lease)
+      val bound = QuackSplitNodes.beatBound(lease)
+      withClue(lease) {
+        every should be < lease
+        bound should be >= QuackSplitNodes.MinBeatBound
+        (every + bound) shouldBe (lease - QuackSplitNodes.BeatSlack)
+      }
+  }
+
+  "QuackSplitNodes.transfer" should "end the move as failed at the first heartbeat a node does not answer in time" in {
     val nodes   = new LeasedNodes(1.second, 10.seconds, IO.never)
     val started = System.nanoTime()
     nodesOver(nodes, 1).transfer(Move).unsafeRunSync() shouldBe TransferResult.Failed

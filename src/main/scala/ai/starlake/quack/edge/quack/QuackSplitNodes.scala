@@ -21,12 +21,12 @@ import scala.concurrent.duration.*
   * and a slice of the FETCH answer, byte for byte (decisions 3, 28): the manager reads headers and
   * batch counters only, and each relay step holds a step of `budget` from its FETCH to the
   * coordinator's answer. Each link heartbeats on its own every third of `nodeLeaseSec` while the
-  * move runs (decision 19); a heartbeat not answered within the lease less that interval, or
-  * refused, fails the move (decision 10). On every end but a clean one, a cancel included, each
-  * link sends a CANCEL_REQUEST, then closes with a DISCONNECT, each bounded by
-  * [[QuackSplitNodes.EndWithin]]; the open is bounded by the lease. Nothing of a node's error
-  * leaves this class but its class: refused (a `QoD: ` refusal of the caller's statement) or
-  * failed.
+  * move runs (decision 19); a heartbeat not answered within the lease less that interval and a
+  * slack ([[QuackSplitNodes.beatBound]]), or refused, fails the move (decision 10). On every end
+  * but a clean one, a cancel included, each link sends a CANCEL_REQUEST, then closes with a
+  * DISCONNECT, each bounded by [[QuackSplitNodes.EndWithin]]; the open is bounded by the lease.
+  * Nothing of a node's error leaves this class but its class: refused (a `QoD: ` refusal of the
+  * caller's statement) or failed.
   */
 final class QuackSplitNodes(
     tracker: NodeLoadTracker,
@@ -111,15 +111,15 @@ final class QuackSplitNodes(
     )
 
   /** The links' liveness while the move runs (decisions 10, 19): each link beats on its own loop,
-    * `every` (a third of the lease, at least [[QuackSplitNodes.MinBeatEvery]]) after its previous
-    * beat answered, and each beat is bounded by the lease less `every`, so two beats of a link
-    * never arrive more than a lease apart and a slow beat on one link holds back no other. The
-    * first beat not answered within its bound, or refused, ends the move as failed. It never ends
-    * otherwise: the move's end cancels it.
+    * [[QuackSplitNodes.beatEvery]] after its previous beat answered, and each beat is bounded by
+    * [[QuackSplitNodes.beatBound]], the lease less that interval and a slack, so two beats of a
+    * link never leave the node more than the lease less the slack apart and a slow beat on one link
+    * holds back no other. The first beat not answered within its bound, or refused, ends the move
+    * as failed. It never ends otherwise: the move's end cancels it.
     */
   private def heartbeats(worker: QuackNodeLink, loader: QuackNodeLink): IO[TransferResult] =
-    val every                                       = (lease / 3).max(QuackSplitNodes.MinBeatEvery)
-    val bound                                       = lease - every
+    val every                                       = QuackSplitNodes.beatEvery(lease)
+    val bound                                       = QuackSplitNodes.beatBound(lease)
     def beats(l: QuackNodeLink): IO[TransferResult] =
       (IO.sleep(every) *>
         l.heartbeat()
@@ -207,6 +207,26 @@ object QuackSplitNodes:
     * one), so a beat always has time to answer within it.
     */
   val MinBeatEvery: FiniteDuration = 250.millis
+
+  /** What a heartbeat's bound leaves of the lease after the interval: the next beat's way to the
+    * node.
+    */
+  val BeatSlack: FiniteDuration = 50.millis
+
+  /** The least bound of a heartbeat. */
+  val MinBeatBound: FiniteDuration = 100.millis
+
+  /** The interval between a link's heartbeats at `lease`: a third of it, at least [[MinBeatEvery]],
+    * so strictly below any lease.
+    */
+  def beatEvery(lease: FiniteDuration): FiniteDuration = (lease / 3).max(MinBeatEvery)
+
+  /** One heartbeat's bound at `lease`: the lease less [[beatEvery]] and [[BeatSlack]], at least
+    * [[MinBeatBound]] (about 617 ms at a 1 s lease). A beat answered at its bound is followed by
+    * the next one `beatEvery` later, still [[BeatSlack]] inside the lease.
+    */
+  def beatBound(lease: FiniteDuration): FiniteDuration =
+    (lease - beatEvery(lease) - BeatSlack).max(MinBeatBound)
 
   /** The most batches one fragment may send, as [[QuackNodeLink]] bounds a drain. */
   val MaxBatches: Long = 1_000_000L

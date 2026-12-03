@@ -88,8 +88,12 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
     List(
       "SELECT * FROM information_schema.tables",
       "SELECT * FROM information_schema.schemata",
+      "SELECT * FROM information_schema.columns",
+      "SELECT * FROM information_schema.views",
       "SELECT * FROM duckdb_tables()",
       "SELECT * FROM duckdb_schemas()",
+      "SELECT * FROM duckdb_columns()",
+      "SELECT * FROM duckdb_views()",
       "SHOW TABLES"
     ).foreach { sql =>
       go(sql, e) match

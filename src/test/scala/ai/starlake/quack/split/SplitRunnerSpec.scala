@@ -64,6 +64,20 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
     s"""{"v":${WriterSpec.Version},"fragments":["F0","F1"],"combine":"COMBINE","create":["C0","C1"],""" +
       """"load":["L0","L1"],"drop":["D0","D1"],"over":"OVER"}"""
 
+  /** The writer's answer for `n` fragments, with the cap's check when `over`. */
+  private def writtenFor(n: Int, over: Boolean = true): String =
+    def names(p: String) = (0 until n).map(i => "\"" + p + i + "\"").mkString("[", ",", "]")
+    s"""{"v":${WriterSpec.Version},"fragments":${names("F")},"combine":"COMBINE",""" +
+      s""""create":${names("C")},"load":${names("L")},"drop":${names("D")}""" +
+      (if over then ""","over":"OVER"}""" else "}")
+
+  /** [[Plan]] cut in `n` fragments, combined by `combine`. */
+  private def planFor(n: Int, combine: String = WriterSpec.Reaggregate): ScanPlan =
+    Plan.copy(
+      spec = Plan.spec.copy(fragments = n, combine = combine),
+      fragmentBytes = Vector.fill(n)(3L << 30)
+    )
+
   private final class Nodes(
       val tracker: NodeLoadTracker,
       writer: IO[SystemAnswer],
@@ -180,6 +194,8 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       registry
         .counter(SplitInstruments.Fallbacks, "tenant", "acme", "pool", "bi", "reason", reason)
         .count()
+    def dropFailures: Double =
+      registry.counter(SplitInstruments.DropFailures, "tenant", "acme", "pool", "bi").count()
 
   "SplitRunner" should "run each fragment on its own idle node, the coordinator first, and answer the combine" in {
     val h = new Harness()
@@ -497,7 +513,11 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
     }
   }
 
-  private def request(h: Harness, killed: IO[Unit] = IO.never): SplitRunRequest =
+  private def request(
+      h: Harness,
+      killed: IO[Unit] = IO.never,
+      plan: ScanPlan = Plan
+  ): SplitRunRequest =
     SplitRunRequest(
       Key,
       h.snapshot,
@@ -508,7 +528,7 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       None,
       Some("shape"),
       Decision,
-      Plan,
+      plan,
       _ => None,
       killed
     )
@@ -672,6 +692,99 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
     val clean = new Harness(transfers = Map(1 -> IO.pure(TransferResult.Failed)))
     clean.run()
     clean.registry.find(SplitInstruments.DropFailures).counter() shouldBe null
+  }
+
+  it should "send every drop at once, one bound covering them all, when a kill or a cancel meets a coordinator that does not answer" in {
+    // Each drop meets a coordinator that takes it and does not answer: it ends at its bound, here
+    // `stall`. Sent one after another, four would hold the answer for four bounds.
+    val fragments                            = 4
+    val stall                                = 600.millis
+    val drops                                = (0 until fragments).map(i => s"D$i").toList
+    def harness(entered: Deferred[IO, Unit]) = new Harness(
+      writer = IO.pure(SystemAnswer.Answered(Some(writtenFor(fragments)))),
+      transfers = (0 until fragments)
+        .map(i => i -> (IO.whenA(i == 0)(entered.complete(()).void) *> IO.never[TransferResult]))
+        .toMap,
+      nodeCount = fragments + 1,
+      dropAnswers = drops.map(_ -> IO.sleep(stall).as(SystemAnswer.TimedOut)).toMap
+    )
+    // A kill during the fragments: the run answers Killed once every drop has ended.
+    val killed  = harness(Deferred.unsafe[IO, Unit])
+    val started = System.nanoTime()
+    val result  = killed.runner
+      .run[String](
+        request(killed, killed = IO.sleep(50.millis), plan = planFor(fragments)),
+        (_, _) => IO.never
+      )
+      .unsafeRunSync()
+    val took = (System.nanoTime() - started).nanos
+    result shouldBe a[SplitRunResult.Killed]
+    took should be < stall * 2
+    killed.nodes.drops.sorted shouldBe drops
+    killed.dropFailures shouldBe fragments.toDouble
+    killed.allReleased shouldBe true
+    killed.callers.busy("acme", "alice") shouldBe false
+    killed.pins.runIds shouldBe empty
+    // The caller's cancel during the fragments: its finalizer waits for one bound too.
+    val entered   = Deferred.unsafe[IO, Unit]
+    val cancelled = harness(entered)
+    val waited    = (for
+      fiber <- cancelled.runner
+        .run[String](request(cancelled, plan = planFor(fragments)), (_, _) => IO.never)
+        .start
+      _  <- entered.get
+      t0 <- IO.monotonic
+      _  <- fiber.cancel
+      t1 <- IO.monotonic
+    yield t1 - t0).unsafeRunSync()
+    waited should be < stall * 2
+    cancelled.nodes.drops.sorted shouldBe drops
+    cancelled.dropFailures shouldBe fragments.toDouble
+    cancelled.allReleased shouldBe true
+    cancelled.callers.busy("acme", "alice") shouldBe false
+  }
+
+  it should "send no combine when a kill lands after the fragments and before the combine's send" in {
+    // A concatenating run has no cap's check: the combine follows the fragments at once. The
+    // clock's sixth read is the combine's start (before it: the run's start, then each fragment's
+    // start and end): the kill lands there, and the clock gives the run's race time to see it.
+    val kill  = new java.util.concurrent.CompletableFuture[Unit]()
+    val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h     = new Harness(
+      writer = IO.pure(SystemAnswer.Answered(Some(writtenFor(2, over = false)))),
+      clock = () =>
+        if reads.incrementAndGet() == 6 then
+          kill.complete(())
+          scala.concurrent.blocking(Thread.sleep(300))
+        System.currentTimeMillis()
+    )
+    // Cancelable (`Some`): every earlier race of the run cancels it.
+    val killed = IO.async[Unit] { cb =>
+      IO {
+        kill.whenComplete((_, _) => cb(Right(())))
+        Some(IO.unit)
+      }
+    }
+    val result = h.runner
+      .run[String](
+        request(h, killed = killed, plan = planFor(2, WriterSpec.Concatenate)),
+        (n, sql) => IO(h.combineSent.add(n.nodeId -> sql)).as(NodeOutcome.Ok("rows", 1L, () => ()))
+      )
+      .unsafeRunSync()
+    result match
+      case SplitRunResult.Killed(record) =>
+        // Both fragments moved, so the kill landed past them; no combine task.
+        record.tasks.map(t => (t.node, t.mode, t.status)) shouldBe List(
+          ("n0", StatementTask.Fragment, "ok"),
+          ("n1", StatementTask.Fragment, "ok")
+        )
+      case other => fail(s"not killed: $other")
+    h.combineSent.isEmpty shouldBe true
+    h.nodes.drops.sorted shouldBe List("D0", "D1")
+    h.runs("completed") shouldBe 0.0
+    h.callers.busy("acme", "alice") shouldBe false
+    h.allReleased shouldBe true
+    h.pins.runIds shouldBe empty
   }
 
   private def eventually(check: => Unit): Unit =
