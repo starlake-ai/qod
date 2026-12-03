@@ -371,6 +371,37 @@ int main() {
 		       sql + ": a struct field's filter is left out: " +
 		           (struct_gets.size() == 1 ? Text(struct_gets[0]->object.at("filters")) : std::string("no get")));
 	}
+	// A struct field read through the scan is part of its column: marked partial, with no source, never a key.
+	con.Query("CREATE TABLE es AS SELECT range::INTEGER AS k, {'a': (range % 10)::INTEGER, 'b': range::INTEGER} AS s "
+	          "FROM range(100)");
+	for (auto &sql : {std::string("SELECT count(*) AS c FROM es JOIN u ON es.s.a = u.k"),
+	                  std::string("SELECT es.s.a AS a, count(*) AS c FROM es GROUP BY es.s.a")}) {
+		auto part_facts = FactsOf(con, sql);
+		const qod::JsonValue *es_get = nullptr;
+		for (auto *get : Ops(part_facts, "get")) {
+			if (get->object.at("table").string == "es") {
+				es_get = get;
+			}
+		}
+		Expect(es_get != nullptr, sql + ": a get of es");
+		if (!es_get) {
+			continue;
+		}
+		bool partial = false;
+		for (auto &id : es_get->object.at("output").array) {
+			auto &column = Column(part_facts, id.integer);
+			auto name = column.object.find("name");
+			if (name != column.object.end() && name->second.string == "s") {
+				auto marked = column.object.find("partial");
+				partial = marked != column.object.end() && marked->second.boolean &&
+				          column.object.find("source") == column.object.end() &&
+				          column.object.at("type").string == "INTEGER";
+			}
+		}
+		Expect(partial, sql + ": s.a is s marked partial, typed as the field, with no source: " + Text(part_facts));
+		Expect(Text(es_get->object.at("keys")).find("\"s\"") == std::string::npos,
+		       sql + ": s is no key: " + Text(es_get->object.at("keys")));
+	}
 	auto intersect_facts = FactsOf(con, "SELECT k FROM t INTERSECT SELECT k FROM u");
 	auto intersected = Ops(intersect_facts, "set_operation");
 	Expect(intersected.size() == 1 && intersected[0]->object.at("setOp").string == "intersect", "INTERSECT");

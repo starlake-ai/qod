@@ -7,6 +7,8 @@
 #include "duckdb.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/setting_info.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -107,6 +109,53 @@ std::string PlanText(duckdb::LogicalOperator &op) {
 	return out + ")";
 }
 
+//! An OnSet hook that does nothing: what a setting the clock pin refuses carries.
+struct NoOpHook : public duckdb::ExtensionOptionInfo {
+	void OnSet(duckdb::ClientContext &, duckdb::SetScope, duckdb::Value &, bool) const override {
+	}
+};
+
+//! A pin refuses a Calendar or TimeZone carrying an OnSet hook, which SET would run and the pin cannot: on a
+//! database opened without its built-in extensions, so that ICU has not declared them, both are declared here
+//! with one.
+void CheckHookedSettingRefused() {
+	duckdb::DBConfig open_config;
+	open_config.options.load_extensions = false;
+	duckdb::DuckDB db(nullptr, &open_config);
+	duckdb::Connection con(db);
+	auto &config = duckdb::DBConfig::GetConfig(*db.instance);
+	for (auto name : {"TimeZone", "Calendar"}) {
+		duckdb::ExtensionOption declared;
+		if (config.TryGetExtensionOption(duckdb::Identifier(name), declared)) {
+			Expect(false, std::string("a database without its built-in extensions declares no ") + name);
+			return;
+		}
+		duckdb::ExtensionOption option("hooked " + std::string(name), duckdb::LogicalType::VARCHAR, nullptr,
+		                               duckdb::Value(""), duckdb::SetScope::AUTOMATIC, false, false);
+		option.info = duckdb::make_shared_ptr<NoOpHook>();
+		config.AddExtensionOption(duckdb::Identifier(name), std::move(option));
+	}
+	for (auto clock : {qod::FactsClock {0, "Asia/Tokyo", ""}, qod::FactsClock {0, "", "persian"}}) {
+		auto name = clock.time_zone.empty() ? "Calendar" : "TimeZone";
+		try {
+			con.context->RunFunctionInTransaction([&] {
+				auto before = duckdb::MetaTransaction::Get(*con.context).start_timestamp;
+				try {
+					qod::ClockPin pin(*con.context, clock);
+					Expect(false, std::string(name) + " with an OnSet hook: the pin is refused");
+				} catch (duckdb::InvalidInputException &error) {
+					Expect(std::string(error.what()).find(name) != std::string::npos,
+					       std::string(name) + ": the refusal names the setting: " + error.what());
+				}
+				Expect(duckdb::MetaTransaction::Get(*con.context).start_timestamp == before,
+				       std::string(name) + ": a refused pin leaves the start as it was");
+			});
+		} catch (std::exception &error) {
+			Expect(false, std::string(name) + " with an OnSet hook: threw " + error.what());
+		}
+	}
+}
+
 //! Every member of OptimizerType is classified, and the allowlist is exactly the one the design fixed.
 void CheckOptimizerClassification() {
 	std::set<std::string> included;
@@ -136,6 +185,7 @@ void CheckOptimizerClassification() {
 
 int main() {
 	CheckOptimizerClassification();
+	CheckHookedSettingRefused();
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);
@@ -419,6 +469,45 @@ int main() {
 	auto reset_chunk = reset->HasError() ? nullptr : reset->Fetch();
 	auto reset_value = reset_chunk && reset_chunk->size() > 0 ? reset_chunk->GetValue(0, 0).ToString() : "no row";
 	Expect(reset_value == "gregorian", "an unset Calendar is unset again: " + reset_value);
+	// Unset, not set to its default: the session follows a GLOBAL change, which a session value would hide.
+	auto global = con.Query("SET GLOBAL Calendar = 'japanese'");
+	Expect(!global->HasError(), "SET GLOBAL Calendar: " + global->GetError());
+	auto follows = con.Query("SELECT current_setting('Calendar') AS s");
+	auto follows_chunk = follows->HasError() ? nullptr : follows->Fetch();
+	auto follows_value =
+	    follows_chunk && follows_chunk->size() > 0 ? follows_chunk->GetValue(0, 0).ToString() : "no row";
+	Expect(follows_value == "japanese", "the session's Calendar follows the GLOBAL one: " + follows_value);
+	con.Query("RESET GLOBAL Calendar");
+
+	// A pin whose transaction ends while it lives does not touch it again, nor a later transaction.
+	for (auto begin_again : {false, true}) {
+		auto label = std::string(begin_again ? "committed, then a new transaction" : "committed");
+		con.Query("SET TimeZone = 'UTC'");
+		con.Query("BEGIN");
+		auto begun = duckdb::MetaTransaction::Get(*con.context).start_timestamp.value;
+		int64_t later = 0;
+		{
+			qod::ClockPin pin(*con.context, qod::FactsClock {begun - 1000000, "Asia/Tokyo", "persian"});
+			Expect(duckdb::MetaTransaction::Get(*con.context).start_timestamp.value == begun - 1000000,
+			       label + ": the pin holds the start");
+			auto committed = con.Query("COMMIT");
+			Expect(!committed->HasError(), label + ": COMMIT under the pin: " + committed->GetError());
+			if (begin_again) {
+				con.Query("BEGIN");
+				later = duckdb::MetaTransaction::Get(*con.context).start_timestamp.value;
+			}
+		}
+		if (begin_again) {
+			Expect(duckdb::MetaTransaction::Get(*con.context).start_timestamp.value == later,
+			       label + ": the later transaction keeps its own start");
+			con.Query("COMMIT");
+		}
+		auto after = con.Query("SELECT current_setting('TimeZone') || ' ' || current_setting('Calendar') AS s");
+		auto after_chunk = after->HasError() ? nullptr : after->Fetch();
+		auto after_value = after_chunk && after_chunk->size() > 0 ? after_chunk->GetValue(0, 0).ToString() : "no row";
+		Expect(after_value == "UTC gregorian", label + ": the session's settings are back: " + after_value);
+	}
+	con.Query("RESET TimeZone");
 
 	WithFacts(con, "SELECT 42 AS answer", [&](qod::FactsPlan &facts) {
 		Expect(facts.names.size() == 1 && facts.names[0].GetIdentifierName() == "answer", "the result's name");

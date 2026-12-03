@@ -47,8 +47,14 @@ FactsClock ClockOf(duckdb::ClientContext &context);
 //! `clock.time_zone` and `clock.calendar`: a statement bound under it folds every clock read to what a facts
 //! call answering `clock` folded. A zone or a calendar goes through the setting's own check, as SET does (an
 //! unknown one throws, and the pin then leaves nothing changed); an empty one, or a setting no loaded extension
-//! declares, is left as it is. All three are put back when the pin ends, a throw from the bind included. Needs
-//! an active transaction, the same for the pin's whole life.
+//! declares, is left as it is. A setting that carries an ExtensionOptionInfo (an OnSet hook SET would run) is
+//! refused with an InvalidInputException naming it, as the pin cannot do what SET does. All three are put back
+//! when the pin ends, a throw from the bind included.
+//!
+//! Precondition: an active transaction when the pin is made, meant to last the pin's whole life. If that
+//! transaction ends while the pin lives, the pin does not touch it again: its start is put back only while the
+//! context's active transaction is the same MetaTransaction (same address) and still starts at the pinned
+//! instant; the settings, which belong to the session, are put back whatever became of it.
 class ClockPin {
 public:
 	ClockPin(duckdb::ClientContext &context, const FactsClock &clock);
@@ -68,8 +74,10 @@ private:
 	void Restore();
 
 	duckdb::ClientContext &context_;
-	duckdb::MetaTransaction &transaction_;
+	//! The transaction the pin was made in, compared by address only: it may have ended.
+	duckdb::MetaTransaction *transaction_;
 	duckdb::timestamp_t start_;
+	duckdb::timestamp_t pinned_;
 	std::vector<Saved> saved_;
 };
 

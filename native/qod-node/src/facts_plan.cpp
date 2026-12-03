@@ -397,7 +397,8 @@ FactsClock ClockOf(ClientContext &context) {
 }
 
 ClockPin::ClockPin(ClientContext &context, const FactsClock &clock)
-    : context_(context), transaction_(MetaTransaction::Get(context)), start_(transaction_.start_timestamp) {
+    : context_(context), transaction_(&MetaTransaction::Get(context)), start_(transaction_->start_timestamp),
+      pinned_(clock.start) {
 	try {
 		Set("TimeZone", clock.time_zone);
 		Set("Calendar", clock.calendar);
@@ -405,7 +406,7 @@ ClockPin::ClockPin(ClientContext &context, const FactsClock &clock)
 		Restore();
 		throw;
 	}
-	transaction_.start_timestamp = timestamp_t(clock.start);
+	transaction_->start_timestamp = pinned_;
 }
 
 ClockPin::~ClockPin() {
@@ -418,6 +419,12 @@ void ClockPin::Set(const char *name, const std::string &text) {
 	if (text.empty() || !global.TryGetExtensionOption(Identifier(name), option) ||
 	    !option.setting_index.IsValid()) {
 		return;
+	}
+	if (option.info) {
+		// SET runs the hook after the check (PhysicalSet::SetExtensionVariable), and the pin cannot run it the
+		// same way: refused rather than diverge. ICU declares none in DuckDB 2.0.1; a DuckDB bump must check this
+		// again.
+		throw InvalidInputException("QoD: the clock pin cannot set %s: the setting carries an OnSet hook", name);
 	}
 	Value value(text);
 	if (option.set_function) {
@@ -444,7 +451,13 @@ void ClockPin::Restore() {
 		}
 	}
 	saved_.clear();
-	transaction_.start_timestamp = start_;
+	// The transaction the pin was made in, if it is still the context's and still holds the pinned start; else it
+	// ended (a commit or a rollback while the pin lived) and is not touched again.
+	auto &transactions = context_.transaction;
+	if (transactions.HasActiveTransaction() && &transactions.ActiveTransaction() == transaction_ &&
+	    transaction_->start_timestamp == pinned_) {
+		transaction_->start_timestamp = start_;
+	}
 }
 
 FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {

@@ -595,6 +595,13 @@ private:
 				columns[static_cast<size_t>(column)]["virtual"] = JsonBool(true);
 				continue;
 			}
+			if (ids[slot].HasChildren()) {
+				// Part of its column (a struct field the scan extracts): named after the column, typed as the part,
+				// with no lineage, so never a key. Partitioning on the whole column would split rows the part
+				// matches.
+				columns[static_cast<size_t>(column)]["partial"] = JsonBool(true);
+				continue;
+			}
 			SetLineage(column, Lineage {id, column_name});
 		}
 		std::vector<JsonValue> filters;
