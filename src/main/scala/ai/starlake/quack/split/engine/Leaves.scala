@@ -237,14 +237,22 @@ object Leaves:
           }
         case _ => Nil
     }
-    val parent                  = scala.collection.mutable.Map[Member, Member]()
+    val parent = scala.collection.mutable.Map[Member, Member]()
+    // The root of `m`'s set, every member on the way then pointing at it. Loops, not recursion: a
+    // chain of pairs through a CTE definition's columns is as long as the facts allow, whatever
+    // the plan's depth.
     def find(m: Member): Member =
-      val p = parent.getOrElse(m, m)
-      if p == m then m
-      else
-        val root = find(p)
-        parent(m) = root
-        root
+      var root = m
+      var up   = parent.getOrElse(root, root)
+      while up != root do
+        root = up
+        up = parent.getOrElse(root, root)
+      var at = m
+      while at != root do
+        val next = parent(at)
+        parent(at) = root
+        at = next
+      root
     pairs.foreach { (a, b) =>
       val (ra, rb) = (find(a), find(b))
       if ra != rb then parent(ra) = rb

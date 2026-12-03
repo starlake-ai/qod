@@ -170,12 +170,17 @@ final class FactsBuilder:
       OpBody.Distinct(distinctType, on.map(FactKey.Col(_, None)), Nil)
     )
 
-  /** A reference to CTE `cteId` defined by `definition`: new columns of the definition's types. */
-  def cteRef(cteId: Int, definition: Node): Node =
+  /** A reference to CTE `cteId` defined by `definition`: new columns of the definition's types,
+    * each naming its definition column's source when `sourced` (qod-node writes none there, and
+    * [[PlanFacts.check]] admits one).
+    */
+  def cteRef(cteId: Int, definition: Node, sourced: Boolean = false): Node =
     add(
       Nil,
       ops(definition.op).estimate,
-      definition.cols.map(c => column(typeOf(c))),
+      definition.cols.map(c =>
+        column(typeOf(c), source = if sourced then cols(c).source else None)
+      ),
       OpBody.CteRef(cteId)
     )
 

@@ -763,14 +763,11 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
   /** `f` on a thread of `bytes` of stack: its value, or what it threw. */
   def onStack[A](bytes: Long)(f: => A): Either[Throwable, A] =
     @volatile var out: Either[Throwable, A] = Left(new IllegalStateException("not run"))
-    val thread                              = new Thread(
-      null,
-      () =>
-        out =
-          try Right(f)
-          catch case e: Throwable => Left(e), "engine-depth",
-      bytes
-    )
+    def attempt(): Unit                     =
+      out =
+        try Right(f)
+        catch case e: Throwable => Left(e)
+    val thread = new Thread(null, () => attempt(), "engine-depth", bytes)
     thread.start()
     thread.join()
     out
@@ -840,6 +837,22 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       b.unchecked(b.materializedCte(0, definition, body))
     PlanFacts.check(withCte(8)) shouldBe None
     plan(withCte(9)).outcome shouldBe Left(PlanFacts.TooDeep)
+
+  it should "plan join pairs chained through a CTE definition's columns on a 256 KiB stack" in:
+    // A self-join of a CTE on a.c(i) = b.c(i + 1): both references' columns name the definition's
+    // get, so the pairs chain c0 - c1 - ... - c5000, one co-cut family as long as the facts, in a
+    // plan six operators deep.
+    val n      = 5000
+    val b      = new FactsBuilder
+    val wide   = b.get("big", (0 to n).toList.map(i => s"c$i" -> "BIGINT"), BigRows)
+    val left   = b.cteRef(0, wide, sourced = true)
+    val right  = b.cteRef(0, wide, sourced = true)
+    val on     = (0 until n).toList.map(i => left.cols(i) -> right.cols(i + 1))
+    val joined = b.join("inner", left, right, on, BigRows)
+    val facts  = b.build(summed(b, b.materializedCte(0, wide, joined), left.cols(0)))
+    onStack(256 * 1024L)(plan(facts).outcome) match
+      case Right(_)     => succeed
+      case Left(thrown) => fail(s"a chain of $n pairs threw $thrown")
 
   // ---- the graph runs the facts whole ----
 
