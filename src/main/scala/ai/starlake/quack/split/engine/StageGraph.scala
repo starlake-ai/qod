@@ -228,6 +228,29 @@ object StageGraph:
         },
       () =>
         g.stages.collectFirst {
+          case s if s.reads.exists(r => !s.ops.exists(_.op == r.op)) =>
+            s"stage ${s.id} reads get ${s.reads.find(r => !s.ops.exists(_.op == r.op)).get.op} outside its operators"
+          case s if s.inputs.exists(i => !s.ops.exists(_.op == i.op)) =>
+            s"stage ${s.id} feeds an input to operator ${s.inputs.find(i => !s.ops.exists(_.op == i.op)).get.op} outside its operators"
+        },
+      () =>
+        val byOp = g.stages.flatMap(s => s.ops.map(o => (o.op, o.mode, s.id))).groupBy(_._1)
+        def valid(uses: List[(Int, OpMode, Int)]) = uses match
+          case List((_, OpMode.Whole, _)) => true
+          case List(a, b)                 =>
+            val ms = List(a, b)
+            (for
+              p <- ms.find(_._2 == OpMode.Partial)
+              f <- ms.find(_._2 == OpMode.Final)
+            yield f._3 > p._3).getOrElse(false)
+          case _ => false
+        byOp.keys.toList.sorted.collectFirst {
+          case op if !valid(byOp(op)) =>
+            s"operator $op runs neither once whole nor as a partial and a later final"
+        }
+      ,
+      () =>
+        g.stages.collectFirst {
           case s if s.id != n - 1 && s.outputs.isEmpty => s"stage ${s.id} feeds no exchange"
         },
       () =>
@@ -265,6 +288,8 @@ object StageGraph:
             s"hash exchange ${e.id} has a reader whose task count is not its partitions"
           case e if e.kind == ExchangeKind.Gather && e.readers.exists(g.stages(_).tasks != 1) =>
             s"gather exchange ${e.id} has a reader of more than one task"
+          case e if e.kind == ExchangeKind.Broadcast && e.readers.forall(g.stages(_).tasks == 1) =>
+            s"broadcast exchange ${e.id} has only one-task readers, which a gather serves"
         }
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }

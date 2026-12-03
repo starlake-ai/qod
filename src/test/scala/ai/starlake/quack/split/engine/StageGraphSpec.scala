@@ -56,7 +56,9 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
   it should "refuse a cut whose ranges are not the stage's tasks" in:
     val read = StageRead(0, Some(CutSpec("k", "BIGINT", ranges.take(1))))
     val bad = graph.copy(stages = graph.stages.updated(0, graph.stages(0).copy(reads = List(read))))
-    StageGraph.check(bad).get should include("contiguous ranges")
+    StageGraph.check(bad) shouldBe Some(
+      "stage 0 cuts get 0 into ranges that are not 2 contiguous ranges"
+    )
 
   it should "refuse a hash exchange whose reader does not run one task per partition" in:
     val bad = graph.copy(stages = graph.stages.updated(1, graph.stages(1).copy(tasks = 3)))
@@ -72,3 +74,81 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
   it should "refuse a stage that feeds nothing before the final one" in:
     val bad = graph.copy(stages = graph.stages.updated(1, graph.stages(1).copy(outputs = Nil)))
     StageGraph.check(bad) shouldBe Some("stage 1 feeds no exchange")
+
+  private def withRanges(rs: Vector[RangeSpec]): StageGraph =
+    val read = StageRead(0, Some(CutSpec("k", "BIGINT", rs)))
+    graph.copy(stages = graph.stages.updated(0, graph.stages(0).copy(reads = List(read))))
+
+  private val badRanges = Some("stage 0 cuts get 0 into ranges that are not 2 contiguous ranges")
+
+  it should "refuse a first range with a lower bound" in:
+    val bad = withRanges(Vector(RangeSpec(Some("0"), Some("100"), true), ranges(1)))
+    StageGraph.check(bad) shouldBe badRanges
+
+  it should "refuse a first range without the NULLs" in:
+    val bad = withRanges(Vector(RangeSpec(None, Some("100"), false), ranges(1)))
+    StageGraph.check(bad) shouldBe badRanges
+
+  it should "refuse a last range with an upper bound" in:
+    val bad = withRanges(Vector(ranges(0), RangeSpec(Some("100"), Some("200"), false)))
+    StageGraph.check(bad) shouldBe badRanges
+
+  it should "refuse a later range holding the NULLs" in:
+    val bad = withRanges(Vector(ranges(0), RangeSpec(Some("100"), None, true)))
+    StageGraph.check(bad) shouldBe badRanges
+
+  it should "refuse ranges that do not meet" in:
+    val bad = withRanges(Vector(ranges(0), RangeSpec(Some("101"), None, false)))
+    StageGraph.check(bad) shouldBe badRanges
+
+  it should "refuse a read of a get outside the stage's operators" in:
+    val read = StageRead(5, None)
+    val bad = graph.copy(stages = graph.stages.updated(0, graph.stages(0).copy(reads = List(read))))
+    StageGraph.check(bad) shouldBe Some("stage 0 reads get 5 outside its operators")
+
+  it should "refuse an input to an operator outside the stage's operators" in:
+    val bad = graph.copy(stages =
+      graph.stages.updated(1, graph.stages(1).copy(inputs = List(StageInput(0, 7, 0))))
+    )
+    StageGraph.check(bad) shouldBe Some(
+      "stage 1 feeds an input to operator 7 outside its operators"
+    )
+
+  private val neither = (op: Int) =>
+    Some(s"operator $op runs neither once whole nor as a partial and a later final")
+
+  it should "refuse an operator run whole in two stages" in:
+    val s0  = graph.stages(0).copy(ops = graph.stages(0).ops :+ StageOp(2, OpMode.Whole))
+    val bad = graph.copy(stages = graph.stages.updated(0, s0))
+    StageGraph.check(bad) shouldBe neither(2)
+
+  it should "refuse a partial with no final" in:
+    val s1 = graph
+      .stages(1)
+      .copy(root = 3, ops = List(StageOp(3, OpMode.Whole)), inputs = List(StageInput(0, 3, 0)))
+    val bad = graph.copy(stages = graph.stages.updated(1, s1))
+    StageGraph.check(bad) shouldBe neither(1)
+
+  it should "refuse a final in a stage before its partial" in:
+    val s0  = graph.stages(0).copy(ops = List(StageOp(0, OpMode.Whole), StageOp(1, OpMode.Final)))
+    val s1  = graph.stages(1).copy(ops = List(StageOp(1, OpMode.Partial)))
+    val bad = graph.copy(stages = graph.stages.updated(0, s0).updated(1, s1))
+    StageGraph.check(bad) shouldBe neither(1)
+
+  it should "refuse a whole and a final of one operator" in:
+    val s0  = graph.stages(0).copy(ops = List(StageOp(0, OpMode.Whole), StageOp(1, OpMode.Whole)))
+    val bad = graph.copy(stages = graph.stages.updated(0, s0))
+    StageGraph.check(bad) shouldBe neither(1)
+
+  it should "refuse a broadcast whose readers all run one task" in:
+    val bad = graph.copy(exchanges =
+      graph.exchanges.updated(1, graph.exchanges(1).copy(kind = ExchangeKind.Broadcast))
+    )
+    StageGraph.check(bad) shouldBe Some(
+      "broadcast exchange 1 has only one-task readers, which a gather serves"
+    )
+
+  "StageGraph.json" should "pin every key and value of the format" in:
+    StageGraph.json(
+      graph
+    ) shouldBe """{"exchanges":[{"from":0,"id":0,"keys":[{"col":3,"type":"BIGINT"}],"kind":"hash","partitions":2,"readers":[1]},{"from":1,"id":1,"keys":[],"kind":"gather","partitions":1,"readers":[2]}],"final":2,"stages":[{"id":0,"inputs":[],"ops":[{"mode":"whole","op":0},{"mode":"partial","op":1}],"outputs":[0],"reads":[{"cut":{"column":"k","ranges":[{"hi":"100","lo":null,"nulls":true},{"hi":null,"lo":"100","nulls":false}],"type":"BIGINT"},"op":0}],"root":1,"tasks":2},{"id":1,"inputs":[{"exchange":0,"op":1,"slot":0}],"ops":[{"mode":"final","op":1}],"outputs":[1],"reads":[],"root":1,"tasks":2},{"id":2,"inputs":[{"exchange":1,"op":2,"slot":0}],"ops":[{"mode":"whole","op":2}],"outputs":[],"reads":[],"root":2,"tasks":1}],"v":1}"""
