@@ -143,6 +143,42 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
       )
     ) shouldBe Left("operator 3 has 3 children")
 
+  it should "refuse a column that comes from itself or from a column after it" in:
+    val scan = List(op(0, "dummy_scan", Nil, List(0, 1, 2)))
+    PlanFacts.read(
+      doc(scan, List(col(0, "INTEGER"), col(1, "INTEGER", "from" -> i(1)), col(2, "INTEGER")))
+    ) shouldBe Left("column 1 comes from a column not before it")
+    // Two columns, each from the other: a loop the lineage walk would never leave.
+    PlanFacts.read(
+      doc(
+        scan,
+        List(
+          col(0, "INTEGER"),
+          col(1, "INTEGER", "from" -> i(2)),
+          col(2, "INTEGER", "from" -> i(1))
+        )
+      )
+    ) shouldBe Left("column 1 comes from a column not before it")
+    described(
+      doc(scan, List(col(0, "INTEGER"), col(1, "INTEGER", "from" -> i(0)), col(2, "INTEGER")))
+    ).column(1).from shouldBe Some(0)
+
+  it should "refuse a CTE reference numbered before its CTE's definition" in:
+    def cte(defined: Int, ref: Int): Json =
+      doc(
+        List(
+          if ref == 0 then op(0, "cte_ref", Nil, List(0), "cteId" -> i(0))
+          else op(0, "dummy_scan", Nil, List(1)),
+          if ref == 1 then op(1, "cte_ref", Nil, List(0), "cteId" -> i(0))
+          else op(1, "dummy_scan", Nil, List(1)),
+          op(2, "materialized_cte", List(defined, ref), List(0), "cteId" -> i(0))
+        ),
+        List(col(0, "INTEGER"), col(1, "INTEGER"))
+      )
+    PlanFacts.read(cte(defined = 1, ref = 0)) shouldBe
+      Left("cte_ref 0 comes before the definition of CTE 0")
+    described(cte(defined = 0, ref = 1)).op(1).body shouldBe OpBody.CteRef(0)
+
   it should "read a get, a window, a distinct and two limits" in:
     val facts = described(
       doc(

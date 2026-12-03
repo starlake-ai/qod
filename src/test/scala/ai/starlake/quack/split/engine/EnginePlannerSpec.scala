@@ -225,6 +225,416 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       .plan(Left("bad json"), Catalog, "memory", 1L, 8, EngineSettings.Default, Cost)
       .outcome shouldBe Left("facts_unreadable")
 
+  // ---- where an outer join leaves its rows ----
+
+  /** big `joinType` JOIN big3, both hashed on the key, then grouped on `onLeft` (big's key) or
+    * big3's: the graph, the join and the aggregate.
+    */
+  def outerGroup(joinType: String, onLeft: Boolean): (StageGraph, Node, Node) =
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val joined = b.join(joinType, big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val key    = if onLeft then big.cols(1) else big3.cols(1)
+    val sum = b.aggregate(joined, List(key), List(("sum", Some(big.cols(2)), false)), BigRows / 10)
+    (graph(b.build(b.projection(sum, sum.cols))), joined, sum)
+
+  /** Whether the aggregate runs whole in the join's stage (the join's rows kept where they are). */
+  def groupedInPlace(g: StageGraph, joined: Node, sum: Node): Boolean =
+    holding(g, joined.op).ops.contains(StageOp(sum.op, OpMode.Whole))
+
+  it should "group a left join's rows in place on its left key, never on its right key" in:
+    val (left, leftJoin, leftSum) = outerGroup("left", onLeft = true)
+    groupedInPlace(left, leftJoin, leftSum) shouldBe true
+    // big3's key is NULL in each unmatched row of big, in every task.
+    val (right, rightJoin, rightSum) = outerGroup("left", onLeft = false)
+    groupedInPlace(right, rightJoin, rightSum) shouldBe false
+
+  it should "group a single join's rows in place on its left key, never on its right key" in:
+    val (left, leftJoin, leftSum) = outerGroup("single", onLeft = true)
+    groupedInPlace(left, leftJoin, leftSum) shouldBe true
+    val (right, rightJoin, rightSum) = outerGroup("single", onLeft = false)
+    groupedInPlace(right, rightJoin, rightSum) shouldBe false
+
+  it should "group a right join's rows in place on its right key, never on its left key" in:
+    val (right, rightJoin, rightSum) = outerGroup("right", onLeft = false)
+    groupedInPlace(right, rightJoin, rightSum) shouldBe true
+    val (left, leftJoin, leftSum) = outerGroup("right", onLeft = true)
+    groupedInPlace(left, leftJoin, leftSum) shouldBe false
+
+  it should "group a full join's rows in place on neither key" in:
+    List(true, false).foreach { onLeft =>
+      val (g, joined, sum) = outerGroup("full", onLeft)
+      withClue(s"on the left: $onLeft")(groupedInPlace(g, joined, sum) shouldBe false)
+    }
+
+  // ---- which side may sit whole in every task ----
+
+  /** `small` `joinType` JOIN big (or big JOIN small, `smallLeft` false) on small.id = big.g, summed
+    * over small's key: the graph, the join and small.
+    */
+  def smallSide(joinType: String, smallLeft: Boolean, op: String = "="): (StageGraph, Node, Node) =
+    val b               = new FactsBuilder
+    val (small, joined) =
+      if smallLeft then
+        val small = b.get("small", SmallCols, SmallRows)
+        val big   = b.get("big", BigCols, BigRows)
+        small -> b.join(joinType, small, big, List(small.cols(0) -> big.cols(1)), SmallRows, op)
+      else
+        val big   = b.get("big", BigCols, BigRows)
+        val some  = if op == "=" then big else b.filter(big, 1000000L)
+        val small = b.get("small", SmallCols, SmallRows)
+        small -> b.join(joinType, some, small, List(big.cols(1) -> small.cols(0)), SmallRows, op)
+    (graph(b.build(summed(b, joined, small.cols(0)))), joined, small)
+
+  it should "never put in every task the side a semi, anti, mark, single or full join returns" in:
+    List("semi", "anti", "mark", "single", "full").foreach { joinType =>
+      val (g, joined, small) = smallSide(joinType, smallLeft = true)
+      val stage              = holding(g, joined.op)
+      withClue(joinType) {
+        stage.tasks should be > 1
+        wholeInEveryTask(g, stage, small.op) shouldBe false
+      }
+    }
+
+  it should "never put in every task the side a right semi or right anti join returns" in:
+    List("right_semi", "right_anti").foreach { joinType =>
+      val (g, joined, small) = smallSide(joinType, smallLeft = false)
+      val stage              = holding(g, joined.op)
+      withClue(joinType) {
+        stage.tasks should be > 1
+        wholeInEveryTask(g, stage, small.op) shouldBe false
+      }
+    }
+
+  it should "never broadcast the small side of a full join with no equality" in:
+    val (g, joined, small) = smallSide("full", smallLeft = false, op = "<")
+    val stage              = holding(g, joined.op)
+    stage.tasks shouldBe 1
+    wholeInEveryTask(g, stage, small.op) shouldBe false
+
+  // ---- what every task computes on its own ----
+
+  /** big JOIN `over`(small), `over` run on the rows of small every task holds: the graph, the join
+    * and `over`'s operator.
+    */
+  def onceOverSmall(over: (FactsBuilder, Node) => Node): (StageGraph, Node, Node) =
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val small  = b.get("small", SmallCols, SmallRows)
+    val run    = over(b, small)
+    val joined = b.join("inner", big, run, List(big.cols(1) -> small.cols(0)), BigRows)
+    (graph(b.build(summed(b, joined, big.cols(2)))), joined, run)
+
+  it should "run once a top-n over rows every task holds" in:
+    val (g, joined, top) = onceOverSmall((b, small) => b.topN(small, List(small.cols(0)), 10))
+    holding(g, top.op).tasks shouldBe 1
+    holding(g, joined.op).tasks shouldBe 8
+
+  it should "run once a window over rows every task holds" in:
+    val (g, joined, win) = onceOverSmall((b, small) => b.window(small, List(Nil)))
+    holding(g, win.op).tasks shouldBe 1
+    holding(g, joined.op).tasks shouldBe 8
+
+  it should "run once a DISTINCT ON over rows every task holds" in:
+    val (g, joined, first) =
+      onceOverSmall((b, small) => b.distinct(small, "distinct_on", List(small.cols(0)), SmallRows))
+    holding(g, first.op).tasks shouldBe 1
+    holding(g, joined.op).tasks shouldBe 8
+
+  /** big JOIN (nums grouped on its key, `call` over column `col`): the graph, the join and the
+    * aggregate.
+    */
+  def aggregatedNums(call: String, col: Int): (StageGraph, Node, Node) =
+    val b    = new FactsBuilder
+    val big  = b.get("big", BigCols, BigRows)
+    val nums = b.get("nums", NumCols, SmallRows)
+    val agg = b.aggregate(nums, List(nums.cols(0)), List((call, Some(nums.cols(col)), false)), 1000)
+    val joined = b.join("inner", big, agg, List(big.cols(1) -> agg.cols(0)), BigRows)
+    (graph(b.build(summed(b, joined, big.cols(2)))), joined, agg)
+
+  it should "run once a sum of DOUBLE values over rows every task holds" in:
+    val (g, joined, agg) = aggregatedNums("sum", 1)
+    holding(g, agg.op).tasks shouldBe 1
+    holding(g, joined.op).tasks shouldBe 8
+
+  it should "run in every task a sum of DECIMAL values over rows every task holds" in:
+    val (g, joined, agg) = aggregatedNums("sum", 2)
+    holding(g, agg.op) shouldBe holding(g, joined.op)
+    holding(g, joined.op).tasks shouldBe 8
+
+  // ---- operators that need their rows in one task, or keyed ----
+
+  it should "gather a window whose calls partition on different keys, hash one that shares them" in:
+    def windowed(partitions: List[Int] => List[List[Int]]): (StageGraph, Node, Node) =
+      val b    = new FactsBuilder
+      val big  = b.get("big", BigCols, BigRows)
+      val some = b.filter(big, 20000000L)
+      val win  = b.window(some, partitions(big.cols))
+      (graph(b.build(summed(b, win, big.cols(2)))), win, big)
+    val (two, twoWin, _) = windowed(cols => List(List(cols(1)), List(cols(3))))
+    holding(two, twoWin.op).tasks shouldBe 1
+    val (one, oneWin, big) = windowed(cols => List(List(cols(1)), List(cols(1))))
+    val stage              = holding(one, oneWin.op)
+    stage.tasks should be > 1
+    keyed(one, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+
+  /** big JOIN big3 on two pairs (big.g = big3.k, big.x = big3.j), both hashed on both. */
+  def joinedOnTwo(b: FactsBuilder): (Node, Node) =
+    val big  = b.get("big", BigCols, BigRows)
+    val big3 = b.get("big3", Big3Cols, BigRows)
+    big -> b.join(
+      "inner",
+      big,
+      big3,
+      List(big.cols(1) -> big3.cols(1), big.cols(3) -> big3.cols(0)),
+      BigRows
+    )
+
+  it should "rehash an input hashed on two keys for an aggregate grouped on one of them" in:
+    val b             = new FactsBuilder
+    val (big, joined) = joinedOnTwo(b)
+    val median        =
+      b.aggregate(joined, List(big.cols(1)), List(("median", Some(big.cols(2)), false)), 1000)
+    val g = graph(b.build(b.projection(median, median.cols)))
+    keyed(g, holding(g, joined.op)).map(_._2.size) shouldBe List(2, 2)
+    val stage = holding(g, median.op)
+    stage should not be holding(g, joined.op)
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+
+  it should "rehash an input hashed on two keys for a window partitioned on one of them" in:
+    val b             = new FactsBuilder
+    val (big, joined) = joinedOnTwo(b)
+    val win           = b.window(joined, List(List(big.cols(1))))
+    val g             = graph(b.build(summed(b, win, big.cols(2))))
+    val stage         = holding(g, win.op)
+    stage should not be holding(g, joined.op)
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+
+  it should "hash a DISTINCT ON on its keys and a DISTINCT on all its columns" in:
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val first = b.distinct(big, "distinct_on", List(big.cols(1)), BigRows / 10)
+    val g     = graph(b.build(summed(b, first, big.cols(2))))
+    val stage = holding(g, first.op)
+    stage.tasks should be > 1
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+    val c      = new FactsBuilder
+    val big1   = c.get("big", BigCols, BigRows)
+    val pair   = c.projection(big1, List(big1.cols(1), big1.cols(3)))
+    val unique = c.distinct(pair, "distinct", pair.cols, BigRows / 10)
+    val h      = graph(c.build(summed(c, unique, pair.cols(0))))
+    val pairs  = holding(h, unique.op)
+    pairs.tasks should be > 1
+    keyed(h, pairs) shouldBe List(ExchangeKind.Hash -> pair.cols)
+
+  it should "order in the final stage, in one task" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val some   = b.filter(big, 1000000L)
+    val sorted = b.order(some, List(big.cols(1)))
+    val g      = graph(b.build(b.projection(sorted, List(big.cols(1), big.cols(2)))))
+    holding(g, sorted.op).id shouldBe g.finalStage
+    // A limit over the order runs there too, never split over tasks that each ordered a part.
+    val c       = new FactsBuilder
+    val big1    = c.get("big", BigCols, BigRows)
+    val some1   = c.filter(big1, 1000000L)
+    val sorted1 = c.order(some1, List(big1.cols(1)))
+    val first   = c.limit(sorted1, 10)
+    val h       = graph(c.build(c.projection(first, List(big1.cols(1)))))
+    holding(h, sorted1.op).id shouldBe h.finalStage
+    runs(h, first.op) shouldBe List((h.finalStage, OpMode.Whole, 1))
+
+  it should "split a limit and a top-n over a cut input around one gather" in:
+    List[(FactsBuilder, Node) => Node](
+      (b, big) => b.limit(big, 10),
+      (b, big) => b.topN(big, List(big.cols(1)), 10, 5)
+    ).foreach { over =>
+      val b   = new FactsBuilder
+      val big = b.get("big", BigCols, BigRows)
+      val top = over(b, big)
+      val g   = graph(b.build(b.projection(top, top.cols)))
+      runs(g, top.op) shouldBe List((0, OpMode.Partial, 8), (1, OpMode.Final, 1))
+      g.exchanges.map(e => (e.kind, e.from, e.readers)) shouldBe
+        List((ExchangeKind.Gather, 0, List(1)))
+    }
+
+  it should "keep the rows a limit or a top-n would keep past the largest count" in:
+    List[(FactsBuilder, Node) => Node](
+      (b, big) => b.limit(big, Long.MaxValue, Some(10L)),
+      (b, big) => b.topN(big, List(big.cols(1)), Long.MaxValue, 10L)
+    ).foreach { over =>
+      val b   = new FactsBuilder
+      val big = b.get("big", BigCols, BigRows)
+      val top = over(b, big)
+      // Every row is kept: gathering them all is slower than one node.
+      plan(b.build(b.projection(top, top.cols))).outcome shouldBe Left("one_node_cheaper")
+    }
+
+  it should "hash every input of an EXCEPT ALL or an INTERSECT ALL, never concatenate them" in:
+    List("except", "intersect").foreach { setOp =>
+      val b      = new FactsBuilder
+      val inputs = twoKeys(b)
+      val set    = b.setOperation(setOp, all = true, inputs, BigRows)
+      val g      = graph(b.build(summed(b, set, set.cols(0))))
+      withClue(setOp)(keyed(g, holding(g, set.op)) shouldBe inputs.map(ExchangeKind.Hash -> _.cols))
+    }
+
+  // ---- keys ----
+
+  /** big4.i = big.g, the INTEGER side cast to BIGINT, `intLeft` putting big4 on the left. */
+  def castPair(int: Int, bigint: Int, intLeft: Boolean): Condition =
+    val cast  = Some(FactKey.Col(int, Some("BIGINT")))
+    val plain = Some(FactKey.Col(bigint, None))
+    if intLeft then Condition("=", cast, plain, Some("BIGINT"), Nil)
+    else Condition("=", plain, cast, Some("BIGINT"), Nil)
+
+  it should "hash both sides of a cast pair as the pair's type" in:
+    List(true, false).foreach { intLeft =>
+      val b      = new FactsBuilder
+      val big4   = b.get("big4", Big4Cols, BigRows)
+      val big    = b.get("big", BigCols, BigRows)
+      val cond   = castPair(big4.cols(0), big.cols(1), intLeft)
+      val joined =
+        if intLeft then b.joinOn("inner", big4, big, List(cond), BigRows)
+        else b.joinOn("inner", big, big4, List(cond), BigRows)
+      val g     = graph(b.build(summed(b, joined, big.cols(2))))
+      val keys  = read(g, holding(g, joined.op)).map(e => e.kind -> e.keys)
+      val int   = ExchangeKind.Hash -> List(ExchangeKey(big4.cols(0), "BIGINT"))
+      val other = ExchangeKind.Hash -> List(ExchangeKey(big.cols(1), "BIGINT"))
+      withClue(s"INTEGER on the left: $intLeft") {
+        keys shouldBe (if intLeft then List(int, other) else List(other, int))
+      }
+    }
+
+  it should "hash the cast side of a pair as the pair's type to match a side hashed already" in:
+    List(true, false).foreach { aggLeft =>
+      val b   = new FactsBuilder
+      val big = b.get("big", BigCols, BigRows)
+      // As many groups as rows: too large to broadcast.
+      val median =
+        b.aggregate(big, List(big.cols(1)), List(("median", Some(big.cols(2)), false)), BigRows)
+      val big4   = b.get("big4", Big4Cols, BigRows)
+      val cond   = castPair(big4.cols(0), median.cols(0), intLeft = !aggLeft)
+      val joined =
+        if aggLeft then b.joinOn("inner", median, big4, List(cond), BigRows)
+        else b.joinOn("inner", big4, median, List(cond), BigRows)
+      val g     = graph(b.build(summed(b, joined, median.cols(1))))
+      val stage = holding(g, joined.op)
+      withClue(s"aggregate on the left: $aggLeft") {
+        holding(g, median.op) shouldBe stage
+        read(g, stage).map(e => e.kind -> e.keys) should contain(
+          ExchangeKind.Hash -> List(ExchangeKey(big4.cols(0), "BIGINT"))
+        )
+      }
+    }
+
+  it should "never hash on a collated column" in:
+    // Inputs of 640 MB (20M rows of 32 bytes): hashed, were the key hashable; gathered, as it is not.
+    val Rows                                       = 20000000L
+    def collated(g: StageGraph): List[ExchangeKey] =
+      g.exchanges.filter(_.kind == ExchangeKind.Hash).flatMap(_.keys).filter { k =>
+        k.typeName.toUpperCase(java.util.Locale.ROOT).contains("COLLATE")
+      }
+    // A full join: neither side may sit whole in every task.
+    val b      = new FactsBuilder
+    val words  = b.get("words", WordCols, BigRows)
+    val some   = b.filter(words, Rows)
+    val words2 = b.get("words2", WordCols, BigRows)
+    val some2  = b.filter(words2, Rows)
+    val joined = b.join("full", some, some2, List(words.cols(0) -> words2.cols(0)), Rows)
+    val g      = graph(b.build(summed(b, joined, words.cols(1))))
+    collated(g) shouldBe Nil
+    holding(g, joined.op).tasks shouldBe 1
+    // An aggregate grouped on it, whole (median) or split (sum), its groups summed again.
+    List("median", "sum").foreach { call =>
+      val c      = new FactsBuilder
+      val words1 = c.get("words", WordCols, BigRows)
+      val some1  = c.filter(words1, Rows)
+      val agg    =
+        c.aggregate(some1, List(words1.cols(0)), List((call, Some(words1.cols(1)), false)), Rows)
+      withClue(call)(collated(graph(c.build(summed(c, agg, agg.cols(1))))) shouldBe Nil)
+    }
+
+  // ---- CTEs ----
+
+  it should "read a CTE hashed on a non-first column from one stage, keyed on its own column" in:
+    val b          = new FactsBuilder
+    val big        = b.get("big", BigCols, BigRows)
+    val definition = b.projection(big, List(big.cols(0), big.cols(1)))
+    val ref1       = b.cteRef(0, definition)
+    val ref2       = b.cteRef(0, definition)
+    val joined     = b.join("inner", ref1, ref2, List(ref1.cols(1) -> ref2.cols(1)), BigRows)
+    val cte        = b.materializedCte(0, definition, joined)
+    val g          = graph(b.build(summed(b, cte, ref1.cols(0))))
+    val defined    = g.stages.filter(_.ops.exists(_.op == definition.op))
+    defined.map(_.root) shouldBe List(definition.op)
+    defined.head.tasks shouldBe 8
+    val fed = g.exchanges.filter(_.from == defined.head.id)
+    fed.map(e => e.kind -> e.keys.map(_.col)) shouldBe
+      List(ExchangeKind.Hash -> List(definition.cols(1)))
+    val stage = holding(g, joined.op)
+    stage.inputs.map(i => (i.exchange, i.op, i.slot)) shouldBe
+      List((fed.head.id, ref1.op, 0), (fed.head.id, ref2.op, 0))
+
+  it should "plan a CTE reference whose join key is not one of its columns without throwing" in:
+    val b          = new FactsBuilder
+    val big        = b.get("big", BigCols, BigRows)
+    val definition = b.projection(big, List(big.cols(0), big.cols(1)))
+    val ref        = b.cteRef(0, definition)
+    val big3       = b.get("big3", Big3Cols, BigRows)
+    // The key names the definition's column, not the reference's: no hash of the reference on it.
+    val joined  = b.join("inner", ref, big3, List(definition.cols(1) -> big3.cols(1)), BigRows)
+    val cte     = b.materializedCte(0, definition, joined)
+    val planned = plan(b.build(summed(b, cte, big3.cols(0))))
+    planned.outcome match
+      case Right(p) =>
+        StageGraph.check(p.graph) shouldBe None
+        val defined = p.graph.stages.filter(_.ops.exists(_.op == definition.op)).map(_.id)
+        p.graph.exchanges.filter(e => defined.contains(e.from)).map(_.kind) should not contain
+          ExchangeKind.Hash
+      case Left(reason) => reason shouldBe "one_node_cheaper"
+
+  it should "refuse facts whose lineage loops, however they were built" in:
+    val b          = new FactsBuilder
+    val big        = b.get("big", BigCols, BigRows)
+    val definition = b.projection(big, List(big.cols(0), big.cols(1)))
+    val ref        = b.cteRef(0, definition)
+    val median     =
+      b.aggregate(ref, List(ref.cols(1)), List(("median", Some(ref.cols(0)), false)), BigRows)
+    val cte   = b.materializedCte(0, definition, median)
+    val facts = b.build(b.projection(cte, cte.cols))
+    plan(facts).outcome should not be Left("facts_unreadable")
+    // The group key coming from itself: following its lineage would never end.
+    val key    = ref.cols(1)
+    val looped = facts.copy(columns = facts.columns.map { c =>
+      if c.id == key then c.copy(from = Some(key)) else c
+    })
+    plan(looped) shouldBe EnginePlanning(None, Left("facts_unreadable"))
+
+  // ---- partitions of a hash exchange ----
+
+  /** The tasks of an aggregate hashed on its group key over big (6.4e9 bytes: 200M rows of 32). */
+  def hashedTasks(nodes: Int, targetPartitionBytes: Long): Int =
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val median =
+      b.aggregate(big, List(big.cols(1)), List(("median", Some(big.cols(2)), false)), BigRows / 10)
+    val g = graph(
+      b.build(b.projection(median, median.cols)),
+      nodes = nodes,
+      settings = EngineSettings.Default.copy(targetPartitionBytes = targetPartitionBytes)
+    )
+    val stage = holding(g, median.op)
+    keyed(g, stage) shouldBe List(ExchangeKind.Hash -> List(big.cols(1)))
+    stage.tasks
+
+  it should "hash into ceil(bytes / target) partitions, at least N, at most 4N and 256" in:
+    hashedTasks(8, 8L * 1024 * 1024 * 1024) shouldBe 8 // ceil(0.75) = 1, raised to N
+    hashedTasks(8, 300000000L) shouldBe 22             // ceil(21.3)
+    hashedTasks(8, 1024L * 1024) shouldBe 32           // 6104, lowered to 4N
+    hashedTasks(100, 1024L * 1024) shouldBe 256        // 4N = 400, lowered to 256
+
 object EnginePlannerSpec:
   import org.scalatest.Assertions.fail
 
@@ -237,9 +647,14 @@ object EnginePlannerSpec:
   val Big2Cols  = List("k" -> "BIGINT", "w" -> "DECIMAL(15,2)")
   val Big3Cols  = List("j" -> "BIGINT", "k" -> "BIGINT")
   val SmallCols = List("id" -> "BIGINT", "s" -> "VARCHAR")
+  val NumCols   = List("id" -> "BIGINT", "d" -> "DOUBLE", "m" -> "DECIMAL(15,2)")
+  val Big4Cols  = List("i" -> "INTEGER", "w" -> "DECIMAL(15,2)")
+  val WordCols  = List("t" -> "VARCHAR COLLATE NOCASE", "n" -> "BIGINT")
 
   /** Three tables of 8 GiB in 32 files, each written in order of its first column, and a table of
-    * 10 MiB in one file.
+    * 10 MiB in one file; then a small table of numbers (a DOUBLE and a DECIMAL), a table of 8 GiB
+    * with an INTEGER key written in order of another column, and two tables of 8 GiB with a
+    * collated text column, written in order of their number.
     */
   val Catalog: FakeCatalog = new FakeCatalog(
     List(
@@ -278,6 +693,42 @@ object EnginePlannerSpec:
         List("id" -> "int64", "s" -> "varchar"),
         Some("id"),
         SmallRows
+      ),
+      FakeCatalog.Table(
+        "nums",
+        SmallRows,
+        1,
+        10 * Mib,
+        List("id" -> "int64", "d" -> "float64", "m" -> "decimal(15,2)"),
+        Some("id"),
+        SmallRows
+      ),
+      FakeCatalog.Table(
+        "big4",
+        BigRows,
+        32,
+        256 * Mib,
+        List("i" -> "int32", "w" -> "decimal(15,2)"),
+        Some("w"),
+        BigRows
+      ),
+      FakeCatalog.Table(
+        "words",
+        BigRows,
+        32,
+        256 * Mib,
+        List("t" -> "varchar", "n" -> "int64"),
+        Some("n"),
+        BigRows
+      ),
+      FakeCatalog.Table(
+        "words2",
+        BigRows,
+        32,
+        256 * Mib,
+        List("t" -> "varchar", "n" -> "int64"),
+        Some("n"),
+        BigRows
       )
     )
   )
@@ -313,8 +764,12 @@ object EnginePlannerSpec:
     }
 
   /** The plan's stage graph, which must keep the format's rules. */
-  def graph(facts: PlanFacts): StageGraph =
-    plan(facts).outcome match
+  def graph(
+      facts: PlanFacts,
+      nodes: Int = 8,
+      settings: EngineSettings = EngineSettings.Default
+  ): StageGraph =
+    plan(facts, nodes = nodes, settings = settings).outcome match
       case Right(p) =>
         StageGraph.check(p.graph).foreach(problem => fail(problem))
         p.graph
@@ -325,3 +780,30 @@ object EnginePlannerSpec:
     g.stages
       .find(_.ops.contains(StageOp(op, OpMode.Whole)))
       .getOrElse(fail(s"no stage runs $op whole"))
+
+  /** The exchanges `stage` reads, in the order of its inputs. */
+  def read(g: StageGraph, stage: Stage): List[Exchange] =
+    stage.inputs.map(i => g.exchange(i.exchange))
+
+  /** The kind and key columns of each exchange `stage` reads. */
+  def keyed(g: StageGraph, stage: Stage): List[(ExchangeKind, List[Int])] =
+    read(g, stage).map(e => e.kind -> e.keys.map(_.col))
+
+  /** Whether every task of `stage`, run in more than one task, holds all of get `get`'s rows: it
+    * reads the get whole, or reads a broadcast exchange fed by a stage running the get.
+    */
+  def wholeInEveryTask(g: StageGraph, stage: Stage, get: Int): Boolean =
+    stage.tasks > 1 && (stage.reads.contains(StageRead(get, None)) || read(g, stage).exists { e =>
+      e.kind == ExchangeKind.Broadcast && g.stage(e.from).ops.exists(_.op == get)
+    })
+
+  /** Each stage running `op`, as (stage, mode, tasks), in graph order. */
+  def runs(g: StageGraph, op: Int): List[(Int, OpMode, Int)] =
+    g.stages.flatMap(s => s.ops.filter(_.op == op).map(o => (s.id, o.mode, s.tasks)))
+
+  /** The first column of big and of big2, each projected alone: inputs of a set operation. */
+  def twoKeys(b: FactsBuilder): List[Node] =
+    List("big" -> BigCols, "big2" -> Big2Cols).map { (table, cols) =>
+      val get = b.get(table, cols, BigRows)
+      b.projection(get, List(get.cols(0)))
+    }

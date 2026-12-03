@@ -150,7 +150,7 @@ final class Search(
 
   /** `c`'s rows in one task. */
   private def single(c: FactOp): Option[Alt] =
-    if isCteRef(c) then Some(cteRead(c, ExchangeKind.Gather, Nil, 1))
+    if isCteRef(c) then cteRead(c, ExchangeKind.Gather, Nil, 1)
     else
       cheapest(table(c.id).map { a =>
         a.dist match
@@ -163,13 +163,13 @@ final class Search(
   private def replicated(c: FactOp): Option[Alt] =
     table(c.id).filter(_.dist == Dist.Replicated).sortBy(total).headOption.orElse {
       if bytes(c) > settings.broadcastMaxBytes then None
-      else if isCteRef(c) then Some(cteRead(c, ExchangeKind.Broadcast, Nil, 1))
+      else if isCteRef(c) then cteRead(c, ExchangeKind.Broadcast, Nil, 1)
       else cheapest(table(c.id).map(a => move(a, bytes(c), ExchangeKind.Broadcast, Nil, 1)))
     }
 
   /** `c`'s rows hashed on `keys` into `p` partitions: already, or through a hash exchange. */
   private def hashed(c: FactOp, keys: List[ExchangeKey], p: Int): Option[Alt] =
-    if isCteRef(c) then Some(cteRead(c, ExchangeKind.Hash, keys, p))
+    if isCteRef(c) then cteRead(c, ExchangeKind.Hash, keys, p)
     else
       cheapest(table(c.id).map { a =>
         a.dist match
@@ -193,28 +193,37 @@ final class Search(
     )
 
   /** A CTE reference reading its definition through an exchange: `keys` name the reference's
-    * columns, the exchange the definition's at the same positions.
+    * columns, the exchange the definition's at the same positions. None when a key is not one of
+    * the reference's columns (facts naming another column there): no such exchange exists.
     */
-  private def cteRead(ref: FactOp, kind: ExchangeKind, keys: List[ExchangeKey], p: Int): Alt =
+  private def cteRead(
+      ref: FactOp,
+      kind: ExchangeKind,
+      keys: List[ExchangeKey],
+      p: Int
+  ): Option[Alt] =
     val cteId = ref.body.asInstanceOf[OpBody.CteRef].cteId
     cteDef(cteId)
     val definition = facts.op(facts.cteOf(cteId).get.children.head)
     val position   = ref.output.zipWithIndex.toMap
-    val defKeys    = keys.map(k => k.copy(col = definition.output(position(k.col))))
-    val plan       =
-      PNode.CteRead(ref.id, cteId, kind, defKeys, if kind == ExchangeKind.Hash then p else 1)
-    val b = bytes(ref)
-    kind match
-      case ExchangeKind.Gather    => Alt(Dist.Single, transferSec(b), b, 0, plan)
-      case ExchangeKind.Broadcast => Alt(Dist.Replicated, transferSec(b), 0, b, plan)
-      case ExchangeKind.Hash      =>
-        Alt(
-          Dist.Spread(p, hashPlacement(keys)),
-          transferSec(b / nodes),
-          b / p * math.ceil(p.toDouble / nodes),
-          0,
-          plan
-        )
+    val defKeys    =
+      keys.flatMap(k => position.get(k.col).map(i => k.copy(col = definition.output(i))))
+    Option.when(defKeys.size == keys.size) {
+      val plan =
+        PNode.CteRead(ref.id, cteId, kind, defKeys, if kind == ExchangeKind.Hash then p else 1)
+      val b = bytes(ref)
+      kind match
+        case ExchangeKind.Gather    => Alt(Dist.Single, transferSec(b), b, 0, plan)
+        case ExchangeKind.Broadcast => Alt(Dist.Replicated, transferSec(b), 0, b, plan)
+        case ExchangeKind.Hash      =>
+          Alt(
+            Dist.Spread(p, hashPlacement(keys)),
+            transferSec(b / nodes),
+            b / p * math.ceil(p.toDouble / nodes),
+            0,
+            plan
+          )
+    }
 
   /** Columns some operator partitions on (an equality join's, a group's, a window partition's, a
     * distinct's), and every column one of them comes from.
@@ -250,9 +259,9 @@ final class Search(
       case _: OpBody.DelimJoin | _: OpBody.DelimGet => Left("delim_join")
       case OpBody.Window(windows)                   => Right(window(op, windows))
       case OpBody.Order(_)                          => Right(order(op))
-      case OpBody.TopN(_, limit, offset)            => Right(splitInTwo(op, Some(limit + offset)))
-      case OpBody.Limit(limit, offset)              =>
-        Right(splitInTwo(op, limit.map(_ + offset.getOrElse(0L))))
+      case OpBody.TopN(_, limit, offset) => Right(splitInTwo(op, Some(plus(limit, offset))))
+      case OpBody.Limit(limit, offset)   =>
+        Right(splitInTwo(op, limit.map(plus(_, offset.getOrElse(0L)))))
       case OpBody.Distinct(_, on, _)             => Right(distinct(op, on))
       case OpBody.SetOperation(setOp, all)       => Right(setOperation(op, setOp == "union" && all))
       case OpBody.MaterializedCte(cteId)         => Right(materialized(op, cteId))
@@ -447,7 +456,9 @@ final class Search(
     */
   private def aggregate(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
     val c          = facts.op(op.children.head)
-    val plainInput = groups.collect { case GroupKey(_, FactKey.Col(col, None)) => col }.toSet
+    val plainInput = groups.collect {
+      case GroupKey(_, FactKey.Col(col, None)) if Placement.hashable(typeOf(col)) => col
+    }.toSet
     val edges      = groups.collect { case GroupKey(out, FactKey.Col(col, None)) => col -> out }
     val inputKeys  = keysOf(groups.map(_.key))
     val outputKeys = groups.map(g => ExchangeKey(g.column, typeOf(g.column)))
@@ -505,12 +516,14 @@ final class Search(
     Option.when(keys.nonEmpty && out.size == keys.size)(out)
 
   /** Whether a placement keeps every row sharing the values of `cols` in one task: each hashed key,
-    * or the range, holds one of them.
+    * or the range, holds one of them. A column of a collated type keeps nothing together: rows
+    * equal under its collation may differ in value.
     */
   private def covers(p: Placement, cols: Set[Int]): Boolean =
+    val keyed = cols.filter(c => Placement.hashable(typeOf(c)))
     p match
-      case Placement.Hash(keys)     => keys.forall(_.cols.exists(cols))
-      case Placement.Range(_, rang) => rang.exists(cols)
+      case Placement.Hash(keys)     => keys.forall(_.cols.exists(keyed))
+      case Placement.Range(_, rang) => rang.exists(keyed)
       case Placement.Opaque         => false
 
   /** An operator that needs every row sharing the values of `keys` in one task (a window's
@@ -518,8 +531,10 @@ final class Search(
     * them, else gathered.
     */
   private def partitioned(op: FactOp, keys: List[FactKey]): List[Alt] =
-    val c         = facts.op(op.children.head)
-    val plain     = keys.collect { case FactKey.Col(col, None) => col }.toSet
+    val c     = facts.op(op.children.head)
+    val plain = keys.collect {
+      case FactKey.Col(col, None) if Placement.hashable(typeOf(col)) => col
+    }.toSet
     val edges     = fromEdges(op)
     val fromInput = table(c.id).flatMap { a =>
       a.dist match
@@ -628,14 +643,13 @@ final class Search(
   private def cteRef(op: FactOp): List[Alt] =
     val gathered  = cteRead(op, ExchangeKind.Gather, Nil, 1)
     val broadcast =
-      Option.when(bytes(op) <= settings.broadcastMaxBytes)(
-        cteRead(op, ExchangeKind.Broadcast, Nil, 1)
-      )
-    val p = partitions(bytes(op))
-    val hashes = op.output.filter(c => keyColumnsFrom(c) && Placement.hashable(typeOf(c))).map { c =>
-      cteRead(op, ExchangeKind.Hash, List(ExchangeKey(c, typeOf(c))), p)
+      if bytes(op) <= settings.broadcastMaxBytes then cteRead(op, ExchangeKind.Broadcast, Nil, 1)
+      else None
+    val p      = partitions(bytes(op))
+    val hashes = op.output.filter(c => keyColumnsFrom(c) && Placement.hashable(typeOf(c))).flatMap {
+      c => cteRead(op, ExchangeKind.Hash, List(ExchangeKey(c, typeOf(c))), p)
     }
-    gathered :: broadcast.toList ++ hashes
+    gathered.toList ++ broadcast.toList ++ hashes
 
   /** Whether `col`, or a column that comes from it, is a key some operator partitions on. */
   private def keyColumnsFrom(col: Int): Boolean =
@@ -677,6 +691,12 @@ object Search:
   /** Aggregates that split into a partial per task and a final over the partials. */
   val Decomposable: Set[String] =
     Set("sum", "count", "count_star", "min", "max", "avg", "any_value", "bool_and", "bool_or")
+
+  /** `a + b` for a row count and an offset, at most Long.MaxValue (qod-node writes each in
+    * 0..Long.MaxValue, so their sum can pass it).
+    */
+  private def plus(a: Long, b: Long): Long =
+    if b > 0 && a > Long.MaxValue - b then Long.MaxValue else a + b
 
   /** Which input of a join may sit whole in every task while the other is spread: one whose
     * unmatched rows the join never emits, and never the side a semi, anti, mark or single join

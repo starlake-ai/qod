@@ -63,6 +63,19 @@ final class FactsBuilder:
     val conditions = on.map { (l, r) =>
       Condition(op, Some(FactKey.Col(l, None)), Some(FactKey.Col(r, None)), Some(typeOf(l)), Nil)
     }
+    joinOn(joinType, left, right, conditions, estimate, nullAware)
+
+  /** A comparison join on `conditions` as written (a key may be cast; `hashType` is the type of the
+    * left key, as qod-node writes it).
+    */
+  def joinOn(
+      joinType: String,
+      left: Node,
+      right: Node,
+      conditions: List[Condition],
+      estimate: Long,
+      nullAware: Boolean = false
+  ): Node =
     val (output, mark) = joinType match
       case "semi" | "anti"             => (left.cols, None)
       case "right_semi" | "right_anti" => (right.cols, None)
@@ -101,8 +114,76 @@ final class FactsBuilder:
       OpBody.Aggregate(keys, aggs)
     )
 
-  def limit(child: Node, n: Long): Node =
-    add(List(child), math.min(n, ops(child.op).estimate), child.cols, OpBody.Limit(Some(n), None))
+  def limit(child: Node, n: Long, offset: Option[Long] = None): Node =
+    add(List(child), math.min(n, ops(child.op).estimate), child.cols, OpBody.Limit(Some(n), offset))
+
+  /** A filter keeping `estimate` rows of its input; it keeps its input's column ids. */
+  def filter(child: Node, estimate: Long): Node =
+    add(List(child), estimate, child.cols, OpBody.Filter)
+
+  private def ascending(cols: List[Int]): List[FactOrder] =
+    cols.map(c => FactOrder(FactKey.Col(c, None), "ASCENDING", "NULLS_LAST"))
+
+  /** An order by `by`, ascending. */
+  def order(child: Node, by: List[Int]): Node =
+    add(List(child), ops(child.op).estimate, child.cols, OpBody.Order(ascending(by)))
+
+  /** A top-n: the first `n` rows past `offset` in the order of `by`, ascending. */
+  def topN(child: Node, by: List[Int], n: Long, offset: Long = 0L): Node =
+    add(
+      List(child),
+      math.min(n, ops(child.op).estimate),
+      child.cols,
+      OpBody.TopN(ascending(by), n, offset)
+    )
+
+  /** A window computing, for each of `partitions`, `row_number()` partitioned by those columns: its
+    * input's columns, then one BIGINT column per call.
+    */
+  def window(child: Node, partitions: List[List[Int]]): Node =
+    val calls = partitions.map { keys =>
+      WindowCall(
+        column("BIGINT"),
+        "WINDOW_ROW_NUMBER",
+        keys.map(FactKey.Col(_, None)),
+        Nil,
+        false,
+        false
+      )
+    }
+    add(
+      List(child),
+      ops(child.op).estimate,
+      child.cols ++ calls.map(_.column),
+      OpBody.Window(calls)
+    )
+
+  /** A `distinct` on `on` (every column of the input, for a plain DISTINCT) or a `distinct_on`. */
+  def distinct(child: Node, distinctType: String, on: List[Int], estimate: Long): Node =
+    add(
+      List(child),
+      estimate,
+      child.cols,
+      OpBody.Distinct(distinctType, on.map(FactKey.Col(_, None)), Nil)
+    )
+
+  /** A reference to CTE `cteId` defined by `definition`: new columns of the definition's types. */
+  def cteRef(cteId: Int, definition: Node): Node =
+    add(
+      Nil,
+      ops(definition.op).estimate,
+      definition.cols.map(c => column(typeOf(c))),
+      OpBody.CteRef(cteId)
+    )
+
+  /** The materialized CTE `cteId`: `definition` (built before every reference to it) and `body`. */
+  def materializedCte(cteId: Int, definition: Node, body: Node): Node =
+    add(
+      List(definition, body),
+      ops(body.op).estimate,
+      body.cols,
+      OpBody.MaterializedCte(cteId)
+    )
 
   /** A projection copying `columns` of its input. */
   def projection(child: Node, columns: List[Int]): Node =

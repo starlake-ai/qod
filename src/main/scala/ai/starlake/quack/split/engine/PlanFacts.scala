@@ -370,8 +370,9 @@ object PlanFacts:
 
   /** The format's invariants, as the first one broken: ids equal positions, children before their
     * parent and each op but the root the child of exactly one, the root last, every column named
-    * exists, a get column's source a get, the schema as long as the result, every CTE reference
-    * naming a materialized CTE whose definition has as many output columns.
+    * exists, a column coming from a column before it (so lineage never loops), a get column's
+    * source a get, the schema as long as the result, every CTE reference naming a materialized CTE
+    * whose definition has as many output columns and comes before the reference.
     */
   def check(f: PlanFacts): Option[String] =
     val ops            = f.operators
@@ -411,6 +412,7 @@ object PlanFacts:
       () =>
         f.columns.collectFirst {
           case c if c.from.exists(!colOk(_)) => s"column ${c.id} comes from an unknown column"
+          case c if c.from.exists(_ >= c.id) => s"column ${c.id} comes from a column not before it"
           case c if c.source.exists(s => s.op < 0 || s.op >= ops.size || !isGet(ops(s.op))) =>
             s"column ${c.id} has a source that is not a get"
         },
@@ -423,6 +425,12 @@ object PlanFacts:
           case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId))
               if cteDefinitionWidth(f, cteId) != Some(o.output.size) =>
             s"cte_ref ${o.id} does not match a materialized CTE $cteId"
+        },
+      () =>
+        ops.collectFirst {
+          case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId))
+              if f.cteOf(cteId).exists(cte => o.id <= cte.children.head) =>
+            s"cte_ref ${o.id} comes before the definition of CTE $cteId"
         }
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }

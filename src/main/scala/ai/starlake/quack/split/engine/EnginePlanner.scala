@@ -7,7 +7,8 @@ final case class EnginePlan(graph: StageGraph, predictedSec: Double)
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
   * not be measured) and the plan, or why there is none: a refusal code of the facts,
-  * `facts_unreadable`, `nodes_busy`, `unknown_size`, `multi_catalog`, `delim_join`, `no_plan`,
+  * `facts_unreadable` (an answer that could not be read, or facts that break the format's
+  * invariants), `nodes_busy`, `unknown_size`, `multi_catalog`, `delim_join`, `no_plan`,
   * `too_many_stages`, `invalid_graph` or `one_node_cheaper`.
   */
 final case class EnginePlanning(oneNodeSec: Option[Double], outcome: Either[String, EnginePlan])
@@ -16,7 +17,9 @@ final case class EnginePlanning(oneNodeSec: Option[Double], outcome: Either[Stri
 object EnginePlanner:
 
   /** Plans `answer` (the facts call's answer, read by [[PlanFacts.read]]) on `nodes` idle nodes of
-    * the pool, the gets measured in `catalog` at `snapshot`.
+    * the pool, the gets measured in `catalog` at `snapshot`. Facts that break [[PlanFacts.check]]
+    * are `facts_unreadable`, however they were built. A failure of the catalog is not an answer: it
+    * throws out of [[Leaves.measure]], for the caller to map.
     */
   def plan(
       answer: Either[String, FactsAnswer],
@@ -28,8 +31,10 @@ object EnginePlanner:
       cost: CostModel
   ): EnginePlanning =
     answer match
-      case Left(_)                             => EnginePlanning(None, Left("facts_unreadable"))
-      case Right(FactsAnswer.Refused(code))    => EnginePlanning(None, Left(code))
+      case Left(_)                          => EnginePlanning(None, Left("facts_unreadable"))
+      case Right(FactsAnswer.Refused(code)) => EnginePlanning(None, Left(code))
+      case Right(FactsAnswer.Described(facts)) if PlanFacts.check(facts).isDefined =>
+        EnginePlanning(None, Left("facts_unreadable"))
       case Right(FactsAnswer.Described(facts)) =>
         val n = math.min(nodes, settings.maxWorkers)
         if n < 2 then EnginePlanning(None, Left("nodes_busy"))
