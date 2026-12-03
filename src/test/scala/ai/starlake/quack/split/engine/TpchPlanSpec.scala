@@ -82,12 +82,18 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
       val tables     = scan.reads.map(r =>
         facts.op(r.op).body.asInstanceOf[OpBody.Get].table -> r.cut.map(_.column)
       )
+      // Co-location rests on one set of bounds: every cut read of orders and lineitem has the
+      // same ranges.
+      val coCut = scan.reads.filter { r =>
+        Set("orders", "lineitem")(facts.op(r.op).body.asInstanceOf[OpBody.Get].table)
+      }
       withClue(name) {
         tables.toSet should contain allOf (
           "orders"   -> Some("o_orderkey"),
           "lineitem" -> Some("l_orderkey")
         )
         scan.inputs shouldBe Nil
+        coCut.flatMap(_.cut.map(_.ranges)).distinct.size shouldBe 1
       }
     }
 

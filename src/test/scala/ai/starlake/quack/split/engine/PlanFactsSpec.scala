@@ -41,6 +41,81 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
     val id    = ref.body.asInstanceOf[OpBody.CteRef].cteId
     facts.cteOf(id).map(_.body) shouldBe Some(OpBody.MaterializedCte(id))
 
+  it should "read Q16's null-aware mark join and its count of distinct values" in:
+    val facts = TpchFacts.load("q16")
+    facts.op(6).body shouldBe OpBody.Join(
+      "mark",
+      List(
+        Condition("=", Some(FactKey.Col(1, None)), Some(FactKey.Col(7, None)), Some("BIGINT"), Nil)
+      ),
+      Some(8),
+      true
+    )
+    facts.op(8).body shouldBe OpBody.Aggregate(
+      List(
+        GroupKey(9, FactKey.Col(3, None)),
+        GroupKey(10, FactKey.Col(4, None)),
+        GroupKey(11, FactKey.Col(5, None))
+      ),
+      List(AggregateCall(12, "count", true, false, false, List(FactKey.Col(1, None))))
+    )
+
+  it should "read Q17's key cast to DOUBLE" in:
+    TpchFacts.load("q17").op(13).body shouldBe OpBody.Join(
+      "inner",
+      List(
+        Condition(
+          "<",
+          Some(FactKey.Col(10, Some("DOUBLE"))),
+          Some(FactKey.Col(22, None)),
+          Some("DOUBLE"),
+          Nil
+        ),
+        Condition(
+          "not_distinct",
+          Some(FactKey.Col(12, None)),
+          Some(FactKey.Col(23, None)),
+          Some("BIGINT"),
+          Nil
+        )
+      ),
+      None,
+      false
+    )
+
+  it should "read all 22 TPC-H goldens from their text, inside the nesting bound" in:
+    TpchFacts.Names.foreach { name =>
+      withClue(name) {
+        PlanFacts.read(TpchFacts.document(name, 1).noSpaces) match
+          case Right(FactsAnswer.Described(_)) => succeed
+          case other                           => fail(s"not described: $other")
+      }
+    }
+
+  /** What `f` gave or threw (a StackOverflowError included). */
+  private def caught[A](f: => A): Either[Throwable, A] =
+    try Right(f)
+    catch case e: Throwable => Left(e)
+
+  it should "refuse text nested past the bound before parsing it, and never print a value it refuses" in:
+    val deep = 50000
+    caught(PlanFacts.read("""{"v":2,"refusal":""" + "[" * deep + "]" * deep + "}")) shouldBe
+      Right(Left(s"the facts nest deeper than ${PlanFacts.MaxNesting} levels"))
+    // The same value as a document: refused by its path and the type expected there, never by
+    // the value, whose printing would recurse once per level.
+    val nested = (1 to deep).foldLeft(Json.arr())((inner, _) => Json.arr(inner))
+    caught(PlanFacts.read(Json.obj("v" -> Json.fromInt(2), "refusal" -> nested))) shouldBe
+      Right(Left("DecodingFailure at .refusal: expected string"))
+
+  it should "count only the brackets a JSON parser would" in:
+    val max = PlanFacts.MaxNesting
+    PlanFacts.nestsTooDeep("[" * max + "]" * max) shouldBe false
+    PlanFacts.nestsTooDeep("[" * (max + 1) + "]" * (max + 1)) shouldBe true
+    // Brackets inside a string, after an escaped quote, open nothing.
+    PlanFacts.nestsTooDeep("[\"\\\"" + "[" * (max + 1) + "\"]") shouldBe false
+    // A closer with nothing open banks nothing.
+    PlanFacts.nestsTooDeep("]" * 10 + "[" * (max + 1)) shouldBe true
+
   it should "read a refusal as its code" in:
     PlanFacts.read("""{"v":2,"refusal":"writes","hash":""}""") shouldBe
       Right(FactsAnswer.Refused("writes"))
@@ -320,3 +395,93 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
     facts.op(4).body shouldBe OpBody.AnyJoin("left", List(0))
     facts.op(6).body shouldBe OpBody.CrossProduct
     facts.clock shouldBe Some(Clock(1796000000000000L, "UTC", "gregorian"))
+
+  it should "read a plan past the depth bound as the refusal plan_too_deep" in:
+    def chain(depth: Int): Json =
+      doc(
+        op(0, "dummy_scan", Nil, List(0)) ::
+          (1 until depth).toList.map(id => op(id, "filter", List(id - 1), List(0))),
+        Ints
+      )
+    described(chain(PlanFacts.MaxDepth)).operators.size shouldBe PlanFacts.MaxDepth
+    PlanFacts.read(chain(PlanFacts.MaxDepth + 1)) shouldBe
+      Right(FactsAnswer.Refused(PlanFacts.TooDeep))
+
+  /** Two scans of one column each (`left`, `right` their types) joined on `condition`. */
+  private def joinOf(condition: Json, left: String = "INTEGER", right: String = "INTEGER"): Json =
+    doc(
+      List(
+        op(0, "dummy_scan", Nil, List(0)),
+        op(1, "dummy_scan", Nil, List(1)),
+        op(
+          2,
+          "comparison_join",
+          List(0, 1),
+          List(0, 1),
+          "joinType"   -> s("inner"),
+          "conditions" -> Json.arr(condition)
+        )
+      ),
+      List(col(0, left), col(1, right), col(2, "INTEGER"))
+    )
+
+  private val Untyped = Left("operator 2 has a key whose type is not its condition's hash type")
+  private val Outside = Left(
+    "operator 2 has a condition reading a column outside its children's output"
+  )
+
+  it should "refuse a key whose type is not its condition's hash type" in:
+    described(joinOf(eq(0, 1))).op(2).body shouldBe a[OpBody.Join]
+    // A cast to another type than the comparison's.
+    val cast = Json.obj(
+      "op"       -> s("="),
+      "left"     -> Json.obj("col" -> i(0), "cast" -> s("BIGINT")),
+      "right"    -> key(1),
+      "hashType" -> s("INTEGER")
+    )
+    PlanFacts.read(joinOf(cast)) shouldBe Untyped
+    // An uncast column of another type than the comparison's, on either side.
+    PlanFacts.read(joinOf(eq(0, 1), right = "BIGINT")) shouldBe Untyped
+    PlanFacts.read(joinOf(eq(0, 1), left = "BIGINT")) shouldBe Untyped
+
+  it should "refuse a condition reading a column outside its children's output" in:
+    // The left key reading the right child's column, the right key the left child's.
+    PlanFacts.read(joinOf(eq(1, 1))) shouldBe Outside
+    PlanFacts.read(joinOf(eq(0, 0))) shouldBe Outside
+    // An expression reading a column neither child outputs.
+    PlanFacts.read(joinOf(Json.obj("op" -> s("expr"), "cols" -> Json.arr(i(0), i(2))))) shouldBe
+      Outside
+    described(joinOf(Json.obj("op" -> s("expr"), "cols" -> Json.arr(i(0), i(1)))))
+      .op(2)
+      .body shouldBe OpBody.Join(
+      "inner",
+      List(Condition("expr", None, None, None, List(0, 1))),
+      None,
+      false
+    )
+
+  it should "refuse a set operation with an input of another width" in:
+    PlanFacts.read(
+      doc(
+        List(
+          op(0, "dummy_scan", Nil, List(0)),
+          op(1, "dummy_scan", Nil, List(0, 1)),
+          op(2, "set_operation", List(0, 1), List(0), "setOp" -> s("union"), "all" -> b(true))
+        ),
+        List(col(0, "INTEGER"), col(1, "INTEGER"))
+      )
+    ) shouldBe Left("set operation 2 has an input whose width is not its own")
+
+  it should "refuse a CTE id materialized twice" in:
+    PlanFacts.read(
+      doc(
+        List(
+          op(0, "dummy_scan", Nil, List(0)),
+          op(1, "dummy_scan", Nil, List(0)),
+          op(2, "materialized_cte", List(0, 1), List(0), "cteId" -> i(0)),
+          op(3, "dummy_scan", Nil, List(0)),
+          op(4, "materialized_cte", List(3, 2), List(0), "cteId" -> i(0))
+        ),
+        Ints
+      )
+    ) shouldBe Left("CTE 0 is materialized twice")

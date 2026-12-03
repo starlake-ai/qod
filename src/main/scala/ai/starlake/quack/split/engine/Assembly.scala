@@ -38,7 +38,14 @@ object Assembly:
         node match
           case PNode.Op(op, mode, children) =>
             ops += StageOp(op, mode)
-            children.zipWithIndex.foreach((c, slot) => walk(c, Some(op -> slot)))
+            // A loop, not a foreach: one frame per plan level, so that a plan as deep as
+            // PlanFacts.MaxDepth plans on a 256 KiB stack.
+            var rest = children
+            var slot = 0
+            while rest.nonEmpty do
+              walk(rest.head, Some(op -> slot))
+              rest = rest.tail
+              slot += 1
           case PNode.Read(get, cut) =>
             ops += StageOp(get, OpMode.Whole)
             reads += StageRead(get, cut.map(_.spec))

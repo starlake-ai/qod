@@ -59,6 +59,17 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     joined(Range(0, Set(1)), List(KeyPair(1, None, 7, Some("BIGINT"), "BIGINT"))) shouldBe
       Range(0, Set(1))
 
+  it should "widen a hashed key only through a pair compared as the type it is hashed as" in:
+    // d = d2 as DOUBLE holds -0.0 beside 0.0: rows hashed on CAST(d AS VARCHAR) are not hashed on
+    // CAST(d2 AS VARCHAR).
+    val doubles = List(KeyPair(1, None, 7, None, "DOUBLE"))
+    joined(Hash(List(HashKey(Set(1), "VARCHAR"))), doubles) shouldBe
+      Hash(List(HashKey(Set(1), "VARCHAR")))
+    joined(Hash(List(HashKey(Set(1), "DOUBLE"))), doubles) shouldBe
+      Hash(List(HashKey(Set(1, 7), "DOUBLE")))
+    // A range holds raw values, which a plain pair shares whatever its type.
+    joined(Range(0, Set(1)), doubles) shouldBe Range(0, Set(1, 7))
+
   "KeyPair.plain" should "hold only when neither side is cast" in:
     KeyPair(1, None, 7, None, "BIGINT").plain shouldBe true
     KeyPair(1, Some("BIGINT"), 7, None, "BIGINT").plain shouldBe false

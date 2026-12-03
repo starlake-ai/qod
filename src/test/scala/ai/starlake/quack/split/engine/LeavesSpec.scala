@@ -136,8 +136,33 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     leaf.bytes shouldBe 2L * 256 * 1024 * 1024
 
   it should "form no family between join columns of different types" in:
-    // facts types differ, the catalog's agree
-    val facts = orderKeyJoin(ordersColumn = "o_orderkey" -> "INTEGER")
+    // facts types differ, the catalog's agree. qod-node casts the INTEGER side to the comparison's
+    // type; an uncast key of another type than the comparison's is no facts at all.
+    val b                        = new FactsBuilder
+    val l                        = b.get("lineitem", List("l_orderkey" -> "BIGINT"), 600000000L)
+    val o                        = b.get("orders", List("o_orderkey" -> "INTEGER"), 150000000L)
+    def on(cast: Option[String]) = Condition(
+      "=",
+      Some(FactKey.Col(l.cols.head, None)),
+      Some(FactKey.Col(o.cols.head, cast)),
+      Some("BIGINT"),
+      Nil
+    )
+    val uncast = b.joinOn("inner", l, o, List(on(None)), 600000000L)
+    PlanFacts.check(b.unchecked(b.projection(uncast, uncast.cols))) shouldBe
+      Some("operator 2 has a key whose type is not its condition's hash type")
+    val c    = new FactsBuilder
+    val l1   = c.get("lineitem", List("l_orderkey" -> "BIGINT"), 600000000L)
+    val o1   = c.get("orders", List("o_orderkey" -> "INTEGER"), 150000000L)
+    val cast = Condition(
+      "=",
+      Some(FactKey.Col(l1.cols.head, None)),
+      Some(FactKey.Col(o1.cols.head, Some("BIGINT"))),
+      Some("BIGINT"),
+      Nil
+    )
+    val joined = c.joinOn("inner", l1, o1, List(cast), 600000000L)
+    val facts  = c.build(c.projection(joined, joined.cols))
     cutsByFamily(facts, measure(facts).toOption.get).values.foreach(_.size shouldBe 1)
     // facts types agree, the catalog's differ: both columns are sorted, one int64, one int32
     val mib                           = 1024L * 1024

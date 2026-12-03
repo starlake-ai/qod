@@ -624,6 +624,69 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       withClue(call)(collated(graph(c.build(summed(c, agg, agg.cols(1))))) shouldBe Nil)
     }
 
+  /** orders JOIN lineitem ON CAST(orders.d AS VARCHAR) = lineitem.s, both too large to broadcast:
+    * the builder, orders, lineitem and the join, whose inputs are hashed on the VARCHAR key.
+    */
+  def castJoin(): (FactsBuilder, Node, Node, Node) =
+    val b        = new FactsBuilder
+    val orders   = b.get("orders", OrderCols, BigRows)
+    val lineitem = b.get("lineitem", LineCols, BigRows)
+    val on       = Condition(
+      "=",
+      Some(FactKey.Col(orders.cols(1), Some("VARCHAR"))),
+      Some(FactKey.Col(lineitem.cols(0), None)),
+      Some("VARCHAR"),
+      Nil
+    )
+    (b, orders, lineitem, b.joinOn("inner", orders, lineitem, List(on), BigRows))
+
+  /** The keys of each hash exchange a stage running `op` (whole or final) reads. */
+  def hashedFor(g: StageGraph, op: Int): List[List[ExchangeKey]] =
+    g.stages
+      .filter(_.ops.exists(o => o.op == op && o.mode != OpMode.Partial))
+      .flatMap(read(g, _))
+      .filter(_.kind == ExchangeKind.Hash)
+      .map(_.keys)
+
+  // DuckDB groups -0.0 with 0.0 and NaN with -NaN, whose VARCHAR casts differ: rows hashed on
+  // CAST(d AS VARCHAR) are not grouped on d.
+  it should "never group on a DOUBLE in place where rows were hashed on its VARCHAR cast" in:
+    val (b, orders, lineitem, joined) = castJoin()
+    val d                             = orders.cols(1)
+    val sum                           =
+      b.aggregate(joined, List(d), List(("sum", Some(lineitem.cols(1)), false)), BigRows / 10)
+    val g = graph(b.build(b.projection(sum, sum.cols)))
+    keyed(g, holding(g, joined.op)).map(_._1) shouldBe List(ExchangeKind.Hash, ExchangeKind.Hash)
+    read(g, holding(g, joined.op)).map(_.keys.map(_.typeName)) shouldBe
+      List(List("VARCHAR"), List("VARCHAR"))
+    runs(g, sum.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
+    runs(g, sum.op).head._1 shouldBe holding(g, joined.op).id
+    hashedFor(g, sum.op) shouldBe List(List(ExchangeKey(sum.cols(0), "DOUBLE")))
+
+  it should "never partition a window on a DOUBLE in place where rows were hashed on its VARCHAR cast" in:
+    val (b, orders, lineitem, joined) = castJoin()
+    val d                             = orders.cols(1)
+    val some                          = b.filter(joined, 20000000L)
+    val win                           = b.window(some, List(List(d)))
+    val g                             = graph(b.build(summed(b, win, lineitem.cols(1))))
+    holding(g, win.op) should not be holding(g, joined.op)
+    hashedFor(g, win.op) shouldBe List(List(ExchangeKey(d, "DOUBLE")))
+
+  it should "never keep a DISTINCT on a DOUBLE in place where rows were hashed on its VARCHAR cast" in:
+    val (b, orders, _, joined) = castJoin()
+    val only                   = b.projection(joined, List(orders.cols(1)))
+    val unique                 = b.distinct(only, "distinct", only.cols, BigRows / 10)
+    val g                      = graph(b.build(summed(b, unique, only.cols(0))))
+    holding(g, unique.op) should not be holding(g, joined.op)
+    hashedFor(g, unique.op) shouldBe List(List(ExchangeKey(only.cols(0), "DOUBLE")))
+
+  it should "size a DECIMAL whose precision passes an Int as the widest, without throwing" in:
+    Widths.of("DECIMAL(99999999999,2)") shouldBe 16
+    Widths.of("DECIMAL(9, 2)") shouldBe 4
+    val b    = new FactsBuilder
+    val wide = b.get("big", BigCols.updated(2, "v" -> "DECIMAL(99999999999,2)"), BigRows)
+    plan(b.build(summed(b, wide, wide.cols(2)))).outcome.isRight shouldBe true
+
   // ---- CTEs ----
 
   it should "read a CTE hashed on a non-first column from one stage, keyed on its own column" in:
@@ -651,14 +714,29 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val definition = b.projection(big, List(big.cols(0), big.cols(1)))
     val ref        = b.cteRef(0, definition)
     val big3       = b.get("big3", Big3Cols, BigRows)
-    // The key names the definition's column, not the reference's: no hash of the reference on it.
-    val joined  = b.join("inner", ref, big3, List(definition.cols(1) -> big3.cols(1)), BigRows)
-    val cte     = b.materializedCte(0, definition, joined)
-    val planned = plan(b.build(summed(b, cte, big3.cols(0))))
+    // The key names the definition's column, not the reference's: a join condition reading a
+    // column outside its child's output is no facts at all.
+    val joined = b.join("inner", ref, big3, List(definition.cols(1) -> big3.cols(1)), BigRows)
+    val cte    = b.materializedCte(0, definition, joined)
+    plan(b.unchecked(summed(b, cte, big3.cols(0)))).outcome shouldBe Left("facts_unreadable")
+    // The same key as an aggregate's group key, which the facts' checks do not judge: no hash of
+    // the reference on it.
+    val c           = new FactsBuilder
+    val big1        = c.get("big", BigCols, BigRows)
+    val definition1 = c.projection(big1, List(big1.cols(0), big1.cols(1)))
+    val ref1        = c.cteRef(0, definition1)
+    val median      = c.aggregate(
+      ref1,
+      List(definition1.cols(1)),
+      List(("median", Some(ref1.cols(0)), false)),
+      BigRows
+    )
+    val cte1    = c.materializedCte(0, definition1, median)
+    val planned = plan(c.build(summed(c, cte1, median.cols(1))))
     planned.outcome match
       case Right(p) =>
         StageGraph.check(p.graph) shouldBe None
-        val defined = p.graph.stages.filter(_.ops.exists(_.op == definition.op)).map(_.id)
+        val defined = p.graph.stages.filter(_.ops.exists(_.op == definition1.op)).map(_.id)
         p.graph.exchanges.filter(e => defined.contains(e.from)).map(_.kind) should not contain
           ExchangeKind.Hash
       case Left(reason) => reason shouldBe "one_node_cheaper"
@@ -679,6 +757,143 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       if c.id == key then c.copy(from = Some(key)) else c
     })
     plan(looped) shouldBe EnginePlanning(None, Left("facts_unreadable"))
+
+  // ---- depth ----
+
+  /** `f` on a thread of `bytes` of stack: its value, or what it threw. */
+  def onStack[A](bytes: Long)(f: => A): Either[Throwable, A] =
+    @volatile var out: Either[Throwable, A] = Left(new IllegalStateException("not run"))
+    val thread                              = new Thread(
+      null,
+      () =>
+        out =
+          try Right(f)
+          catch case e: Throwable => Left(e), "engine-depth",
+      bytes
+    )
+    thread.start()
+    thread.join()
+    out
+
+  /** A plan `depth` operators deep: big, then filters, summed (an aggregate and a projection). */
+  def chainedFilters(depth: Int): PlanFacts =
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val top = (1 to depth - 3).foldLeft(big)((node, _) => b.filter(node, BigRows))
+    b.unchecked(summed(b, top, big.cols(2)))
+
+  /** A plan `depth` operators deep whose columns come from one another as deep, but for three: big,
+    * then projections each copying the last one's columns, summed.
+    */
+  def chainedProjections(depth: Int): PlanFacts =
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val top = (1 to depth - 3).foldLeft(big)((node, _) => b.projection(node, node.cols))
+    b.unchecked(summed(b, top, top.cols(2)))
+
+  it should "plan a plan as deep as the bound on a 256 KiB stack, and refuse one deeper" in:
+    val Max = PlanFacts.MaxDepth
+    List("filters" -> chainedFilters, "projections" -> chainedProjections).foreach { (shape, mk) =>
+      withClue(shape) {
+        PlanFacts.check(mk(Max)) shouldBe None
+        onStack(256 * 1024L)(plan(mk(Max)).outcome) match
+          case Right(outcome) => outcome should not be Left(PlanFacts.TooDeep)
+          case Left(thrown)   => fail(s"$shape at $Max threw $thrown")
+        plan(mk(Max + 1)).outcome shouldBe Left(PlanFacts.TooDeep)
+      }
+    }
+
+  it should "plan columns whose lineage is as deep as the bound on a 256 KiB stack, and refuse deeper, however shallow the plan" in:
+    // One projection of depth - 3 columns, each but the first coming from the one before it (the
+    // first from big's key), grouped on the last: the group's column and the projection above it
+    // add two levels.
+    def lineage(depth: Int): PlanFacts =
+      val b    = new FactsBuilder
+      val big  = b.get("big", BigCols, BigRows)
+      val wide = b.projection(big, List.fill(depth - 3)(big.cols(0)))
+      val sum  = b.aggregate(
+        wide,
+        List(wide.cols.last),
+        List(("sum", Some(wide.cols(0)), false)),
+        BigRows / 10
+      )
+      val facts = b.build(b.projection(sum, sum.cols))
+      facts.copy(columns = facts.columns.map { c =>
+        if wide.cols.tail.contains(c.id) then c.copy(from = Some(c.id - 1)) else c
+      })
+    PlanFacts.check(lineage(PlanFacts.MaxDepth)) shouldBe None
+    onStack(256 * 1024L)(plan(lineage(PlanFacts.MaxDepth)).outcome) match
+      case Right(outcome) => outcome should not be Left(PlanFacts.TooDeep)
+      case Left(thrown)   => fail(s"lineage at ${PlanFacts.MaxDepth} threw $thrown")
+    plan(lineage(PlanFacts.MaxDepth + 1)).outcome shouldBe Left(PlanFacts.TooDeep)
+
+  it should "count a CTE reference's definition below it in the plan's depth" in:
+    // A definition Max - 10 operators deep, read by a reference under `filters` filters: through
+    // the reference, Max - 8 + filters deep, though the tree itself is Max - 9 deep.
+    def withCte(filters: Int): PlanFacts =
+      val b          = new FactsBuilder
+      val big        = b.get("big", BigCols, BigRows)
+      val definition =
+        (1 to PlanFacts.MaxDepth - 11).foldLeft(big)((node, _) => b.filter(node, BigRows))
+      val ref  = b.cteRef(0, definition)
+      val body = (1 to filters).foldLeft(ref)((node, _) => b.filter(node, BigRows))
+      b.unchecked(b.materializedCte(0, definition, body))
+    PlanFacts.check(withCte(8)) shouldBe None
+    plan(withCte(9)).outcome shouldBe Left(PlanFacts.TooDeep)
+
+  // ---- the graph runs the facts whole ----
+
+  it should "refuse a graph that drops an operator, runs one the statement does not reach, or reads a CTE from another stage" in:
+    val facts = TpchFacts.load("q17", 10000L)
+    val g     = EnginePlanner
+      .plan(
+        Right(FactsAnswer.Described(facts)),
+        FakeCatalog.TpchSf100,
+        "memory",
+        1L,
+        8,
+        EngineSettings.Default,
+        CostModel(2.5)
+      )
+      .outcome
+      .fold(r => fail(r), _.graph)
+    EnginePlanner.runsWhole(facts, g) shouldBe None
+    // An operator that is not a stage's root, dropped: the graph keeps its own rules.
+    val (stage, dropped) = g.stages.flatMap { s =>
+      s.ops
+        .filter(o =>
+          o.op != s.root && o.mode == OpMode.Whole && !s.reads.exists(_.op == o.op) &&
+            !s.inputs.exists(_.op == o.op)
+        )
+        .map(s -> _)
+    }.head
+    val lost = g.copy(stages =
+      g.stages.updated(stage.id, stage.copy(ops = stage.ops.filterNot(_ == dropped)))
+    )
+    StageGraph.check(lost) shouldBe None
+    EnginePlanner.runsWhole(facts, lost) shouldBe Some(
+      s"operator ${dropped.op} runs neither once whole nor as a partial and a later final"
+    )
+    // The materialized CTE, run in the final stage.
+    val cte  = facts.operators.find(_.body.isInstanceOf[OpBody.MaterializedCte]).get.id
+    val last = g.stages.last
+    val more = g.copy(stages =
+      g.stages.updated(
+        last.id,
+        last.copy(ops = (StageOp(cte, OpMode.Whole) :: last.ops).sortBy(_.op))
+      )
+    )
+    StageGraph.check(more) shouldBe None
+    EnginePlanner.runsWhole(facts, more) shouldBe Some(
+      s"operator $cte runs although the statement does not reach it"
+    )
+    // The CTE's stage rooted elsewhere: its references read no stage running the definition.
+    val definition = facts.op(cte).children.head
+    val defined    = g.stages.find(_.root == definition).get
+    val other      = defined.ops.map(_.op).find(_ != definition).get
+    val moved      = g.copy(stages = g.stages.updated(defined.id, defined.copy(root = other)))
+    StageGraph.check(moved) shouldBe None
+    EnginePlanner.runsWhole(facts, moved).get should startWith("cte_ref ")
 
   // ---- partitions of a hash exchange ----
 
@@ -718,11 +933,14 @@ object EnginePlannerSpec:
   val NumCols   = List("id" -> "BIGINT", "d" -> "DOUBLE", "m" -> "DECIMAL(15,2)")
   val Big4Cols  = List("i" -> "INTEGER", "w" -> "DECIMAL(15,2)")
   val WordCols  = List("t" -> "VARCHAR COLLATE NOCASE", "n" -> "BIGINT")
+  val OrderCols = List("o" -> "BIGINT", "d" -> "DOUBLE")
+  val LineCols  = List("s" -> "VARCHAR", "q" -> "DECIMAL(15,2)")
 
   /** Three tables of 8 GiB in 32 files, each written in order of its first column, and a table of
     * 10 MiB in one file; then a small table of numbers (a DOUBLE and a DECIMAL), a table of 8 GiB
-    * with an INTEGER key written in order of another column, and two tables of 8 GiB with a
-    * collated text column, written in order of their number.
+    * with an INTEGER key written in order of another column, two tables of 8 GiB with a collated
+    * text column, written in order of their number, and two of 8 GiB with a DOUBLE and a VARCHAR
+    * column (orders written in order of its key, lineitem in no order).
     */
   val Catalog: FakeCatalog = new FakeCatalog(
     List(
@@ -796,6 +1014,24 @@ object EnginePlannerSpec:
         256 * Mib,
         List("t" -> "varchar", "n" -> "int64"),
         Some("n"),
+        BigRows
+      ),
+      FakeCatalog.Table(
+        "orders",
+        BigRows,
+        32,
+        256 * Mib,
+        List("o" -> "int64", "d" -> "float64"),
+        Some("o"),
+        BigRows
+      ),
+      FakeCatalog.Table(
+        "lineitem",
+        BigRows,
+        32,
+        256 * Mib,
+        List("s" -> "varchar", "q" -> "decimal(15,2)"),
+        None,
         BigRows
       )
     )

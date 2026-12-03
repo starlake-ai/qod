@@ -206,7 +206,15 @@ final class FactsBuilder:
 
   /** The facts, `root` (the last operator built) their root. */
   def build(root: Node): PlanFacts =
-    val facts = PlanFacts(
+    val facts = unchecked(root)
+    PlanFacts.check(facts).foreach(problem => throw new IllegalStateException(problem))
+    facts
+
+  /** The facts as built, whether or not they keep [[PlanFacts.check]]: for the planner's own
+    * refusal of facts that do not.
+    */
+  def unchecked(root: Node): PlanFacts =
+    PlanFacts(
       root.op,
       ops.toVector,
       cols.toVector,
@@ -215,5 +223,3 @@ final class FactsBuilder:
       None,
       ""
     )
-    PlanFacts.check(facts).foreach(problem => throw new IllegalStateException(problem))
-    facts

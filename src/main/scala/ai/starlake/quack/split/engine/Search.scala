@@ -518,13 +518,16 @@ final class Search(
 
   /** Whether a placement keeps every row sharing the values of `cols` in one task: each hashed key,
     * or the range, holds one of them. A column of a collated type keeps nothing together: rows
-    * equal under its collation may differ in value.
+    * equal under its collation may differ in value. A hashed key holds a column only when hashed as
+    * the column's own type: values equal as the column's type may differ once cast (DuckDB groups
+    * -0.0 with 0.0, and '1 month' with '30 days', whose VARCHAR casts differ).
     */
   private def covers(p: Placement, cols: Set[Int]): Boolean =
     // One guard with the filters in aggregate and partitioned (no collated column): keep all three.
     val keyed = cols.filter(c => Placement.hashable(typeOf(c)))
     p match
-      case Placement.Hash(keys)     => keys.forall(_.cols.exists(keyed))
+      case Placement.Hash(keys) =>
+        keys.forall(k => k.cols.exists(c => keyed(c) && typeOf(c) == k.typeName))
       case Placement.Range(_, rang) => rang.exists(keyed)
       case Placement.Opaque         => false
 
@@ -719,7 +722,8 @@ object Widths:
   def of(typeName: String): Int =
     typeName.trim.toUpperCase(java.util.Locale.ROOT) match
       case Decimal(p) =>
-        val precision = p.toInt
+        // The precision is the node's text: past an Int it is wider than any DECIMAL.
+        val precision = p.toIntOption.getOrElse(Int.MaxValue)
         if precision <= 4 then 2
         else if precision <= 9 then 4
         else if precision <= 18 then 8

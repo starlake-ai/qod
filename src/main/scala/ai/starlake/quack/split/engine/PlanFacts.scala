@@ -142,13 +142,36 @@ object PlanFacts:
   /** The plan facts version this manager reads (qod-node's kPlanFactsVersion). */
   val Version = 2
 
-  /** The answer in `text` (the facts call's one VARCHAR value), or why it cannot be read. */
+  /** How deep the facts' JSON may nest. The deepest member of the format (a window's order key that
+    * is an expression: document, operators, operator, windows, window, orders, order, key, cols) is
+    * 9 levels down, the deepest of the 22 TPC-H goldens 8. Past this the text is not read: circe's
+    * printer and its `Json` equality recurse per level, so a document nested thousands deep would
+    * overflow the stack of whatever printed or compared it.
+    */
+  val MaxNesting = 64
+
+  /** How deep a plan may be: its operators (a CTE reference counting its definition below it, as
+    * the planner walks it) and the lineage of its columns (each `from` one level). The deepest of
+    * the 22 TPC-H plans is 21 operators deep (Q22) and 4 columns (Q2, Q7, Q9, Q13, Q20, Q22). The
+    * planner's walks recurse per level, and a plan this deep plans on a 256 KiB stack.
+    */
+  val MaxDepth = 128
+
+  /** The refusal of a plan past [[MaxDepth]]: [[check]]'s answer for it, and the code the planner
+    * answers. The statement stays on one node.
+    */
+  val TooDeep = "plan_too_deep"
+
+  /** The answer in `text` (the facts call's one VARCHAR value), or why it cannot be read: text that
+    * nests past [[MaxNesting]] is not parsed.
+    */
   def read(text: String): Either[String, FactsAnswer] =
-    io.circe.parser.parse(text).left.map(_.getMessage).flatMap(read)
+    if nestsTooDeep(text) then Left(s"the facts nest deeper than $MaxNesting levels")
+    else io.circe.parser.parse(text).left.map(_.getMessage).flatMap(read)
 
   /** The answer in `json`, or why it cannot be read: a version other than 2, a member missing or of
     * the wrong type, an operator type outside the closed list, or facts that break the format's
-    * invariants ([[check]]).
+    * invariants ([[check]]). Facts past [[MaxDepth]] read as the refusal [[TooDeep]].
     */
   def read(json: Json): Either[String, FactsAnswer] =
     val c      = json.hcursor
@@ -164,10 +187,46 @@ object PlanFacts:
         if refusal.nonEmpty then Right(FactsAnswer.Refused(refusal))
         else facts(c).map(FactsAnswer.Described(_))
     yield out
-    answer.left.map(_.getMessage).flatMap {
-      case d @ FactsAnswer.Described(f) => check(f).toLeft(d)
-      case refused                      => Right(refused)
+    answer.left.map(failure).flatMap {
+      case d @ FactsAnswer.Described(f) =>
+        check(f) match
+          case Some(TooDeep) => Right(FactsAnswer.Refused(TooDeep))
+          case Some(problem) => Left(problem)
+          case None          => Right(d)
+      case refused => Right(refused)
     }
+
+  /** A decoding failure as its path and what was expected there, never the value found: circe's own
+    * message prints that value, recursively, and the value is the node's.
+    */
+  private def failure(f: DecodingFailure): String =
+    val what = f.reason match
+      case DecodingFailure.Reason.WrongTypeExpectation(expected, _) => s"expected $expected"
+      case DecodingFailure.Reason.MissingField                      => "missing required field"
+      case DecodingFailure.Reason.CustomReason(message)             => message
+    s"DecodingFailure at ${f.pathToRootString.getOrElse("")}: $what"
+
+  /** Whether `text` opens more than [[MaxNesting]] arrays or objects at once, read as
+    * `BoundedBody`'s scanner reads a body (its own is private and bound to its limit): strings as a
+    * JSON parser reads them, so on any text a parser accepts the two agree, and a closer with
+    * nothing open banks nothing. One pass, no recursion.
+    */
+  private[engine] def nestsTooDeep(text: String): Boolean =
+    var i        = 0
+    var depth    = 0
+    var inString = false
+    var deep     = false
+    while !deep && i < text.length do
+      text.charAt(i) match
+        case '\\' if inString => i += 1
+        case '"'              => inString = !inString
+        case _ if inString    => ()
+        case '[' | '{'        =>
+          if depth == MaxNesting then deep = true else depth += 1
+        case ']' | '}' => depth = math.max(depth - 1, 0)
+        case _         => ()
+      i += 1
+    deep
 
   private def facts(c: HCursor): Decoder.Result[PlanFacts] =
     for
@@ -372,7 +431,11 @@ object PlanFacts:
     * parent and each op but the root the child of exactly one, the root last, every column named
     * exists, a column coming from a column before it (so lineage never loops), a get column's
     * source a get, the schema as long as the result, every CTE reference naming a materialized CTE
-    * whose definition has as many output columns and comes before the reference.
+    * whose definition has as many output columns and comes before the reference, each CTE id
+    * materialized once, a join condition's left key reading its left child's output and its right
+    * key its right child's (an expression condition either), a key's type the condition's hash type
+    * (a cast's target, else its column's), and every input of a set operation as wide as its
+    * output. Then the plan's depth: past [[MaxDepth]], [[TooDeep]].
     */
   def check(f: PlanFacts): Option[String] =
     val ops            = f.operators
@@ -431,9 +494,82 @@ object PlanFacts:
           case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId))
               if f.cteOf(cteId).exists(cte => o.id <= cte.children.head) =>
             s"cte_ref ${o.id} comes before the definition of CTE $cteId"
-        }
+        },
+      () =>
+        ops
+          .collect { case FactOp(_, _, _, _, OpBody.MaterializedCte(cteId)) => cteId }
+          .groupBy(identity)
+          .collectFirst {
+            case (cteId, ids) if ids.size > 1 => s"CTE $cteId is materialized twice"
+          },
+      () =>
+        ops.collectFirst {
+          case o if conditionsOf(o.body).exists(c => !conditionReadsChildren(f, o, c)) =>
+            s"operator ${o.id} has a condition reading a column outside its children's output"
+          case o if conditionsOf(o.body).exists(c => !keysTyped(f, c)) =>
+            s"operator ${o.id} has a key whose type is not its condition's hash type"
+        },
+      () =>
+        ops.collectFirst {
+          case o @ FactOp(_, children, _, output, _: OpBody.SetOperation)
+              if children.exists(c => ops(c).output.size != output.size) =>
+            s"set operation ${o.id} has an input whose width is not its own"
+        },
+      () => Option.when(tooDeep(f))(TooDeep)
     )
     checks.iterator.map(_()).collectFirst { case Some(p) => p }
+
+  private def conditionsOf(body: OpBody): List[Condition] =
+    body match
+      case OpBody.Join(_, conditions, _, _)         => conditions
+      case OpBody.DelimJoin(_, conditions, _, _, _) => conditions
+      case _                                        => Nil
+
+  private def keyColumns(k: FactKey): List[Int] =
+    k match
+      case FactKey.Col(col, _)   => List(col)
+      case FactKey.Expr(cols, _) => cols
+
+  /** A comparison's left key reads the left child's output, its right key the right child's; an
+    * expression condition reads either.
+    */
+  private def conditionReadsChildren(f: PlanFacts, o: FactOp, c: Condition): Boolean =
+    val left  = f.op(o.children(0)).output.toSet
+    val right = f.op(o.children(1)).output.toSet
+    if c.op == "expr" then c.cols.forall(col => left(col) || right(col))
+    else
+      c.left.toList.flatMap(keyColumns).forall(left) &&
+      c.right.toList.flatMap(keyColumns).forall(right)
+
+  /** Each column key of a comparison has the condition's hash type: its cast's target, or its
+    * column's type when not cast ([[KeyPair.plain]] and every hash on a key rely on it).
+    */
+  private def keysTyped(f: PlanFacts, c: Condition): Boolean =
+    c.hashType.forall { hashType =>
+      (c.left.toList ++ c.right.toList).forall {
+        case FactKey.Col(col, cast) => cast.getOrElse(f.column(col).typeName) == hashType
+        case _: FactKey.Expr        => true
+      }
+    }
+
+  /** Whether the plan is deeper than [[MaxDepth]]: one pass over the operators (children come
+    * before their parent, a CTE's definition before its references) and one over the columns (each
+    * comes from a column before it), so no recursion follows the plan's depth.
+    */
+  private def tooDeep(f: PlanFacts): Boolean =
+    val definitionOf = f.operators.collect {
+      case FactOp(_, children, _, _, OpBody.MaterializedCte(cteId)) => cteId -> children.head
+    }.toMap
+    val opDepth = new Array[Int](f.operators.size)
+    f.operators.foreach { o =>
+      val below = o.body match
+        case OpBody.CteRef(cteId) => definitionOf.get(cteId).map(opDepth(_)).getOrElse(0)
+        case _                    => o.children.map(opDepth(_)).maxOption.getOrElse(0)
+      opDepth(o.id) = below + 1
+    }
+    val lineage = new Array[Int](f.columns.size)
+    f.columns.foreach(c => lineage(c.id) = c.from.map(lineage(_)).getOrElse(0) + 1)
+    opDepth.exists(_ > MaxDepth) || lineage.exists(_ > MaxDepth)
 
   private def isGet(o: FactOp): Boolean = o.body.isInstanceOf[OpBody.Get]
 

@@ -62,18 +62,20 @@ object Placement:
         if carried.isEmpty then Opaque else Range(family, carried)
       case Opaque => Opaque
 
-  /** `p` with every plain pair's other side added (an inner join's pairs hold equal values).
-    * Applies only to an inner join's output: an outer join's NULL-extended side does not hold equal
-    * values.
+  /** `p` with every plain pair's other side added (an inner join's pairs hold equal values). A
+    * hashed key widens only through pairs compared as the type it is hashed as: values equal as
+    * another type may differ once cast to the key's (-0.0 = 0.0 as DOUBLE, not as VARCHAR). Applies
+    * only to an inner join's output: an outer join's NULL-extended side does not hold equal values.
     */
   def joined(p: Placement, pairs: List[KeyPair]): Placement =
-    def widen(cols: Set[Int]): Set[Int] =
-      pairs.filter(_.plain).foldLeft(cols) { (acc, pair) =>
+    def widen(cols: Set[Int], through: KeyPair => Boolean): Set[Int] =
+      pairs.filter(pair => pair.plain && through(pair)).foldLeft(cols) { (acc, pair) =>
         if acc(pair.left) || acc(pair.right) then acc + pair.left + pair.right else acc
       }
     p match
-      case Hash(keys)          => Hash(keys.map(k => k.copy(cols = widen(k.cols))))
-      case Range(family, cols) => Range(family, widen(cols))
+      case Hash(keys) =>
+        Hash(keys.map(k => k.copy(cols = widen(k.cols, _.hashType == k.typeName))))
+      case Range(family, cols) => Range(family, widen(cols, _ => true))
       case Opaque              => Opaque
 
   /** Whether rows of `left` and `right` meet in the same task for a join on `pairs`: two hash

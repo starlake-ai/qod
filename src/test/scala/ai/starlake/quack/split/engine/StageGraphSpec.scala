@@ -154,15 +154,17 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
       "broadcast exchange 1 has only one-task readers, which a gather serves"
     )
 
-  /** A one-task scan broadcast to the readers, which gather into the final stage. */
-  private def broadcastGraph(readers: List[Int], middleTasks: Int): StageGraph =
+  /** A one-task scan (stage 0) broadcast to `readers`: stage 1, of two tasks, which gathers into
+    * the final stage, and the final stage itself when `readers` lists it.
+    */
+  private def broadcastGraph(readers: List[Int]): StageGraph =
     StageGraph(
       List(
         Stage(0, 0, 1, List(StageOp(0, OpMode.Whole)), Nil, Nil, List(0)),
         Stage(
           1,
           1,
-          middleTasks,
+          2,
           List(StageOp(1, OpMode.Whole)),
           Nil,
           List(StageInput(0, 1, 0)),
@@ -187,10 +189,10 @@ class StageGraphSpec extends AnyFlatSpec with Matchers:
     )
 
   it should "accept a broadcast read by a stage of two tasks" in:
-    StageGraph.check(broadcastGraph(List(1), 2)) shouldBe None
+    StageGraph.check(broadcastGraph(List(1))) shouldBe None
 
   it should "accept a broadcast read by a two-task and a one-task stage" in:
-    StageGraph.check(broadcastGraph(List(1, 2), 2)) shouldBe None
+    StageGraph.check(broadcastGraph(List(1, 2))) shouldBe None
 
   it should "refuse interior range bounds that are missing" in:
     val bad = withRanges(Vector(RangeSpec(None, None, true), RangeSpec(None, None, false)))
