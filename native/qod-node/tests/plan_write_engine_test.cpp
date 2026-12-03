@@ -168,7 +168,7 @@ int main() {
 
 	// Only the system principal writes.
 	Install(user, HandleFor("u-1"), "a tenant user");
-	ExpectRefused(user, WriteCall(spec), "QoD: function qod_plan_write is internal",
+	ExpectRefused(user, WriteCall(spec), qod::kPlanWriteRefused,
 	              "a tenant user's writer call");
 	Install(superuser, HandleFor("root", true), "a superuser");
 	ExpectRefused(superuser, WriteCall(spec), qod::kPlanWriteRefused, "a superuser's writer call");
@@ -225,7 +225,7 @@ int main() {
 		ExpectOk(setup, "DROP TABLE d", "d dropped");
 		auto dropped = Run(system, WriteCall(d_spec));
 		Expect(dropped.error.find("QoD: plan_drift") != std::string::npos, "a dropped table is plan_drift: " + dropped.error);
-		Expect(dropped.error.find("count(*)") == std::string::npos,
+		Expect(dropped.error.find("count(*)") == std::string::npos && dropped.error.find("Error: Table") == std::string::npos,
 		       "the drift error of a dropped table quotes no statement: " + dropped.error);
 	}
 
@@ -252,17 +252,26 @@ int main() {
 		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(no_hash) + ")",
 		              "QoD: bad spec: hash", "a missing member");
 		auto stray = base;
-		stray.replace(stray.size() - 1, 1, ",\"extra\":1}");
+		stray.replace(stray.size() - 1, 1, ",\"zextra\":1}");
 		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(stray) + ")",
-		              "QoD: bad spec: extra", "an unknown member");
+		              "QoD: bad spec: unknown member", "an unknown member");
 		auto bad_zone = spec;
 		bad_zone.clock = "{\"calendar\":\"gregorian\",\"start\":0,\"timeZone\":\"Nowhere/Land\"}";
 		Drifts(system, bad_zone, "QoD: bad spec: clock", "an unknown time zone");
+		// Out of order: refused before anything else (its own excerpt quotes the head, which is why it is refused).
+		auto sql_first = std::string("{\"sql\":") + JsonText(spec.sql) + "," + base.substr(1, base.find(",\"sql\":") - 1) +
+		                 base.substr(base.rfind(",\"v\":"));
+		auto v_first = std::string("{\"v\":1,") + base.substr(1, base.size() - 8) + "}";
+		for (auto &out_of_order : {sql_first, v_first}) {
+			auto refused = Run(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(out_of_order) + ")");
+			Expect(refused.error.find("QoD: bad spec: member order") != std::string::npos,
+			       "a spec out of order: " + refused.error);
+		}
 		auto no_graph = base;
 		at = no_graph.find("\"graph\":");
 		no_graph.replace(at, 8, "\"grahp\":");
 		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(no_graph) + ")",
-		              "QoD: bad spec: grahp", "a misspelled graph member");
+		              "QoD: bad spec: unknown member", "a misspelled graph member");
 	}
 
 	// No installed handle: refused as internal.

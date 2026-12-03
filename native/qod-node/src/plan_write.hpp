@@ -5,6 +5,8 @@
 //   {"v": 1, "sql": "<the caller's statement>", "snapshot": <DuckLake snapshot id>|null,
 //    "clock": {"start": <micros>, "timeZone": "<name>", "calendar": "<name>"}, "hash": "<the facts' hash>",
 //    "columnPolicies": [{"catalog", "schema", "table", "column"}...], "graph": <stage graph v1>, "run": "<32 hex>"}
+// The spec's top-level members come in ascending byte order of their names (what circe's sorted printer writes):
+// every refusal of the call is quoted with the head of its text, and the statement is written late, so it never is.
 // It plans the statement again under the facts' clock (ClockPin) and the caller's masked columns, refuses
 // `plan_drift` when the facts it gets hash otherwise than `hash`, renders every task (stage_sql.hpp) and answers
 // one row per task: (stage BIGINT, task BIGINT, sql VARCHAR), stage by stage in graph order. Every other

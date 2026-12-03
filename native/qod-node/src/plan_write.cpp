@@ -10,6 +10,8 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/function/table_function.hpp"
 
+#include <algorithm>
+#include <iostream>
 #include <optional>
 #include <set>
 
@@ -40,11 +42,41 @@ struct PlanWriteData : public TableFunctionData {
 	}
 };
 
+//! The names of the top-level members of the object `text` (already parsed as one), in the order they are written.
+//! Walks the text: depth, strings and their escapes; a key is the string that follows `{` or `,` at depth 1.
+std::vector<std::string> TopLevelKeys(const std::string &text) {
+	std::vector<std::string> keys;
+	int depth = 0;
+	bool expect_key = false;
+	for (size_t i = 0; i < text.size(); i++) {
+		auto c = text[i];
+		if (c == '"') {
+			size_t end = i + 1;
+			while (end < text.size() && text[end] != '"') {
+				end += text[end] == '\\' ? 2 : 1;
+			}
+			if (depth == 1 && expect_key) {
+				keys.push_back(text.substr(i + 1, end - i - 1));
+			}
+			expect_key = false;
+			i = end;
+		} else if (c == '{' || c == '[') {
+			depth++;
+			expect_key = depth == 1 && c == '{';
+		} else if (c == '}' || c == ']') {
+			depth--;
+		} else if (c == ',') {
+			expect_key = depth == 1;
+		}
+	}
+	return keys;
+}
+
 //! `object` holds exactly `members`, else bad spec naming the first stray or missing one.
 void ExpectMembers(const JsonValue &object, const std::set<std::string> &members, const std::string &where) {
 	for (auto &entry : object.object) {
 		if (!members.count(entry.first)) {
-			throw std::invalid_argument(where.empty() ? entry.first : where + "." + entry.first);
+			throw std::invalid_argument("unknown member");
 		}
 	}
 	for (auto &member : members) {
@@ -75,10 +107,16 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 	JsonValue spec;
 	try {
 		spec = ParseJson(text);
-		ExpectMembers(spec, {"v", "sql", "snapshot", "clock", "hash", "columnPolicies", "graph", "run"}, "");
+		// Refusals quote the head of this call's text (DuckDB's LINE excerpt), so the members come in ascending
+		// order: the statement, written late, is never in it.
+		auto keys = TopLevelKeys(text);
+		if (!std::is_sorted(keys.begin(), keys.end())) {
+			Refuse("bad spec", "member order");
+		}
 		if (spec.Get("v", JsonValue::Kind::INTEGER).integer != kPlanWriteSpecVersion) {
 			Refuse("bad spec", "v");
 		}
+		ExpectMembers(spec, {"v", "sql", "snapshot", "clock", "hash", "columnPolicies", "graph", "run"}, "");
 	} catch (std::invalid_argument &error) {
 		Refuse("bad spec", error.what());
 	}
@@ -146,6 +184,9 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 		if (!IsPlanFailure(error)) {
 			throw;
 		}
+		// Not every failure is drift (a catalog connection can fail too): the type only, never the text.
+		std::cerr << "[qod-node] qod_plan_write: the re-plan failed (" << Exception::ExceptionTypeToString(ErrorData(error).Type())
+		          << "), refused as plan_drift" << std::endl;
 		Refuse("plan_drift");
 	}
 	auto refusal = described.Get("refusal", JsonValue::Kind::STRING).string;
