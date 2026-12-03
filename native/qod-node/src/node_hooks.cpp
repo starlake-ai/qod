@@ -93,56 +93,6 @@ unique_ptr<const BaseSecret> UserSecret(const UserCredential &credential) {
 	return std::move(secret);
 }
 
-//! A stage task's statement compares strings under no default collation, whatever the session's or the node's
-//! (a superuser's SET GLOBAL default_collation): the facts call refused every statement that reads a string under a
-//! collation in the caller's session (`collated_column`), so a worker that collated a DISTINCT or a set operation
-//! would answer what the caller's plan does not. Set for the session, given back when the statement ends, like the
-//! clock (ClockPin).
-class CollationPin {
-public:
-	explicit CollationPin(ClientContext &context) : context_(context) {
-		optional_ptr<const ConfigurationOption> option;
-		auto index = DBConfig::GetConfig(context).TryGetSettingIndex(Identifier("default_collation"), option);
-		if (!index.IsValid()) {
-			throw InternalException("QoD: no default_collation setting to pin");
-		}
-		index_ = index.GetIndex();
-		auto &local = ClientConfig::GetConfig(context).user_settings;
-		was_set_ = local.IsSet(index_);
-		if (was_set_) {
-			local.TryGetSetting(DBConfig::GetConfig(context).user_settings, index_, saved_);
-		}
-		local.SetUserSetting(index_, Value(""));
-	}
-
-	~CollationPin() {
-		if (released_) {
-			return;
-		}
-		auto &local = ClientConfig::GetConfig(context_).user_settings;
-		if (was_set_) {
-			local.SetUserSetting(index_, saved_);
-		} else {
-			local.ClearSetting(index_);
-		}
-	}
-
-	CollationPin(const CollationPin &) = delete;
-	CollationPin &operator=(const CollationPin &) = delete;
-
-	//! From here on the pin's end leaves the session alone (ClockPin::Release).
-	void Release() {
-		released_ = true;
-	}
-
-private:
-	ClientContext &context_;
-	idx_t index_ = 0;
-	bool was_set_ = false;
-	Value saved_;
-	bool released_ = false;
-};
-
 //! The principal installed on one connection by its qod_session calls. It stays for the
 //! connection's life: a later handle may only refresh it (RefreshRefusal).
 class SessionState : public ClientContextState {
@@ -154,8 +104,8 @@ public:
 	//! its query first (Destroy, then QueryEnd, which drops the pins), but on an exception unwind ~ClientContext skips
 	//! Destroy, and a pin still held would restore into members already destroyed.
 	~SessionState() override {
-		if (collation_pin_) {
-			collation_pin_->Release();
+		if (settings_pin_) {
+			settings_pin_->Release();
 		}
 		if (clock_pin_) {
 			clock_pin_->Release();
@@ -361,8 +311,9 @@ public:
 
 	//! A stage task's statement runs under its directive's clock (StageClock), from its start to its end: every
 	//! task of a run reads now() and its kin at the facts call's instant, and binds casts and hashes under its
-	//! TimeZone and Calendar, so that two workers put one key in one partition; it compares strings under no
-	//! default collation (CollationPin). The session's own settings are back once the statement ends. A pin that
+	//! TimeZone and Calendar, so that two workers put one key in one partition; it reads every setting of
+	//! StageSettings() at DuckDB's default, the default collation's none included (SettingsPin), whatever the
+	//! session's or the node's GLOBAL value. The session's own settings are back once the statement ends. A pin that
 	//! cannot be made leaves the connection unready: the statement is refused like one with no principal, until a
 	//! prelude succeeds again.
 	void QueryBegin(ClientContext &context) override {
@@ -370,13 +321,14 @@ public:
 		query_active_ = true;
 		pending_.reset();
 		answer_ = nullptr;
-		collation_pin_.reset();
+		settings_pin_.reset();
 		clock_pin_.reset();
 		if (installed_ && ready_ && authz_ && current_.task == "stage" && current_.exp > authz_->Now()) {
 			try {
 				clock_pin_ = std::make_unique<ClockPin>(context, StageFactsClock(current_.stage.clock));
-				collation_pin_ = std::make_unique<CollationPin>(context);
+				settings_pin_ = std::make_unique<SettingsPin>(context);
 			} catch (std::exception &) {
+				settings_pin_.reset();
 				clock_pin_.reset();
 				ready_ = false;
 			}
@@ -388,7 +340,7 @@ public:
 		query_active_ = false;
 		pending_.reset();
 		answer_ = nullptr;
-		collation_pin_.reset();
+		settings_pin_.reset();
 		clock_pin_.reset();
 	}
 
@@ -491,8 +443,8 @@ private:
 	std::optional<Admitted> pending_;
 	//! The clock of the stage task statement running now (QueryBegin), none otherwise.
 	std::unique_ptr<ClockPin> clock_pin_;
-	//! The empty default collation of the stage task statement running now (QueryBegin), none otherwise.
-	std::unique_ptr<CollationPin> collation_pin_;
+	//! The default settings of the stage task statement running now (QueryBegin), none otherwise.
+	std::unique_ptr<SettingsPin> settings_pin_;
 	std::map<const PreparedStatementData *, Stored> prepared_;
 	//! The digest the user credential secrets were last made from, their prints (UserSecretPrints)
 	//! and their scopes.
@@ -579,10 +531,17 @@ unique_ptr<FunctionData> SessionBind(ClientContext &context, TableFunctionBindIn
 		} catch (std::exception &) {
 			throw PermissionException(kHandleRefused + std::string("its stage clock cannot be set"));
 		}
+		// The settings every statement of the task reads at their defaults (StageSettings), refused here likewise:
+		// one the node cannot set, or one the parser reads that the session or the node holds at another value.
 		try {
-			CollationPin check(context);
+			SettingsPin check(context);
+		} catch (StageSettingError &error) {
+			throw PermissionException(kHandleRefused +
+			                          std::string(error.setting == "default_collation"
+			                                          ? "its stage collation cannot be set"
+			                                          : "its stage settings cannot be set"));
 		} catch (std::exception &) {
-			throw PermissionException(kHandleRefused + std::string("its stage collation cannot be set"));
+			throw PermissionException(kHandleRefused + std::string("its stage settings cannot be set"));
 		}
 	}
 	session->Install(authz, handle, text);

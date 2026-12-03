@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <set>
 #include <string>
 #include <thread>
@@ -377,6 +378,73 @@ int main() {
 	con.Query("RESET default_collation");
 	con.Query("SET GLOBAL default_collation = ''");
 	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "described again once GLOBAL is reset");
+
+	// ---- the settings a stage task reads at their defaults (StageSettings): a statement planned under another
+	// value, the session's own or the node's GLOBAL one, is refused before anything is described, and described as
+	// before once the value is back. default_collation is judged by what the plan reads (collated_column, above).
+	const std::map<std::string, std::string> other_values {
+	    {"ieee_floating_point_ops", "false"},
+	    {"error_on_division_by_zero", "false"},
+	    {"dialect_compatibility_mode", "'spark'"},
+	    {"scalar_subquery_error_on_multiple_rows", "false"},
+	    {"legacy_disable_null_type", "true"},
+	    {"old_implicit_casting", "true"},
+	    {"json_geometry_format", "'geojson'"},
+	    {"preserve_identifier_case", "'lowercase'"},
+	};
+	auto shown = [&](const std::string &name) {
+		auto result = con.Query("SELECT current_setting('" + name + "')");
+		auto chunk = result->HasError() ? nullptr : result->Fetch();
+		return chunk && chunk->size() == 1 ? chunk->GetValue(0, 0).ToString() : std::string("<undeclared>");
+	};
+	auto set = [&](const std::string &sql) {
+		auto result = con.Query(sql);
+		Expect(!result->HasError(), sql + ": " + (result->HasError() ? result->GetError() : ""));
+	};
+	const std::string settled = "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g";
+	auto at_defaults = FactsOf(con, settled);
+	Expect(RefusalOf(at_defaults).empty(), "at the defaults a statement is described");
+	auto hash_at_defaults = at_defaults.object.at("hash").string;
+	Expect(qod::StageSettings().size() == other_values.size() + 1 &&
+	           std::string(qod::StageSettings()[0].name) == "default_collation",
+	       "the test knows every listed setting");
+	for (auto &setting : qod::StageSettings()) {
+		std::string name = setting.name;
+		auto value = shown(name);
+		if (setting.extension && value == "<undeclared>") {
+			std::cout << "SKIP: no loaded extension declares " << name << std::endl;
+			continue;
+		}
+		Expect(duckdb::StringUtil::CIEquals(value, setting.value),
+		       name + ": DuckDB's default is \"" + value + "\", the list says \"" + setting.value + "\"");
+		auto other = other_values.find(name);
+		if (other == other_values.end()) {
+			Expect(name == "default_collation", name + ": no other value to test");
+			continue;
+		}
+		for (std::string scope : {"SESSION", "GLOBAL"}) {
+			set("SET " + scope + " " + name + " = " + other->second);
+			ExpectRefusal(con, settled, "session_setting");
+			ExpectRefusal(con, "SELECT 42 AS answer", "session_setting");
+			set("RESET " + scope + " " + name);
+			Expect(duckdb::StringUtil::CIEquals(shown(name), setting.value), name + ": " + scope + " is back");
+			auto again = FactsOf(con, settled);
+			Expect(RefusalOf(again).empty() && again.object.at("hash").string == hash_at_defaults,
+			       name + ": described as before once " + scope + " is reset");
+		}
+		// The value the binder would read decides: the session's own default over another GLOBAL value.
+		set("SET GLOBAL " + name + " = " + other->second);
+		set("SET SESSION " + name + " = '" + setting.value + "'");
+		Expect(RefusalOf(FactsOf(con, settled)).empty(), name + ": a session's default overrides GLOBAL");
+		set("RESET SESSION " + name);
+		ExpectRefusal(con, settled, "session_setting");
+		set("RESET GLOBAL " + name);
+		Expect(RefusalOf(FactsOf(con, settled)).empty(), name + ": described once GLOBAL is reset");
+	}
+	// A refusal that needs no setting still comes first where the statement is no lone SELECT.
+	set("SET ieee_floating_point_ops = false");
+	ExpectRefusal(con, "SELECT 1; SELECT 2", "not_a_lone_select");
+	set("RESET ieee_floating_point_ops");
 
 	// ---- masked columns: listed, and never reported as a filter
 	std::vector<qod::ColumnPolicy> mask {{"cp", "memory", "main", "t", "v", "mask", "0"}};

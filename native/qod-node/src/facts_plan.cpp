@@ -4,6 +4,7 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -468,6 +469,145 @@ void ClockPin::Restore() {
 	}
 }
 
+// The audit behind the list (DuckDB 2.0.1 sources). Listed, with what reads each:
+//   default_collation: collation_binding.cpp:29, minmax.cpp:365, list_sort.cpp:69 (a string's comparisons).
+//   ieee_floating_point_ops: arithmetic.cpp:1440 and 1788 (the bind of / and % over floats), numeric.cpp:25 and 36.
+//   error_on_division_by_zero: arithmetic.cpp:1416, 1425, 1441, 1551, 1791 (NULL or an error), and the optimizer's
+//     arithmetic_simplification.cpp:80.
+//   dialect_compatibility_mode: lambda_functions.cpp:49 (a lambda's index starts at 0 under SPARK),
+//     bind_select_node.cpp:193 and 612.
+//   scalar_subquery_error_on_multiple_rows: plan_subquery.cpp:276 and join_hashtable.cpp:91 (an error, or any one
+//     row of the subquery).
+//   legacy_disable_null_type: binder.cpp:413 (a NULL column's type, "NULL" or INTEGER).
+//   old_implicit_casting: types.cpp:1170 and cast_function_set.cpp:261 (which overload binds, what two types unify
+//     to).
+//   json_geometry_format (json): json_create.cpp:113 (a GEOMETRY as WKT or GeoJSON, read when the function runs).
+//   preserve_identifier_case: client_context.cpp:1545, the parser's (peg/matcher.hpp:206 folds a non-quoted
+//     identifier); the exporter writes a struct's field names unquoted (struct_pack(K := ...), STRUCT(K INTEGER)).
+// Left out, each for a reason that must hold again at a DuckDB bump:
+//   default_order, default_null_order: the exporter writes ASC or DESC and NULLS FIRST or LAST from the bound node,
+//     list_sort's and list_grade_up's included (their unbind writes both arguments). Both are settings a tenant's
+//     init SQL may set.
+//   integer_division, regex_match_operator_semantics: the transformer's (transform_expression.cpp:1597 and 930), on
+//     the infix / and ~ only; the exporter writes a bound function as a qualified call ("system".main."/"(...)).
+//   lambda_syntax: bind_function_expression.cpp:213, never read for the `lambda x:` form the exporter writes.
+//   TimeZone, Calendar: ClockPin's.
+//   schema, search_path: the exported names are qualified, and the handle signs the session's path.
+//   order_by_non_integer_literal, disable_timestamptz_casts, table_function_identifier_conversion,
+//     max_expression_depth, ignore_unknown_crs, pivot_limit: an error or none, never other rows.
+//   binary_as_string, enable_geoparquet_conversion, parquet_can_have_nan: the Parquet reader's; a stage reads catalog
+//     tables only, and a DuckLake scan answers the same under them (checked on 2.0.1).
+//   preserve_insertion_order and every threshold, optimizer and debug setting: the plan's shape or the order of
+//     rows no ORDER BY fixes.
+//   allow_parser_override_extension, current_dialect, active_grammar_extensions: another parser or grammar, which
+//     needs an extension that registers one; none a node loads does.
+const std::vector<StageSetting> &StageSettings() {
+	static const std::vector<StageSetting> settings {
+	    {"default_collation", "", false, false, false},
+	    {"ieee_floating_point_ops", "true", true, false, false},
+	    {"error_on_division_by_zero", "true", true, false, false},
+	    {"dialect_compatibility_mode", "NONE", false, false, false},
+	    {"scalar_subquery_error_on_multiple_rows", "true", true, false, false},
+	    {"legacy_disable_null_type", "false", true, false, false},
+	    {"old_implicit_casting", "false", true, false, false},
+	    {"json_geometry_format", "wkt", false, false, true},
+	    {"preserve_identifier_case", "preserve_case", false, true, false},
+	};
+	return settings;
+}
+
+namespace {
+
+const char *const kCollationSetting = "default_collation";
+
+//! Whether `context` reads `setting` at its default: the session's value, then GLOBAL, then the default.
+bool ReadsDefault(ClientContext &context, const StageSetting &setting) {
+	Value value;
+	if (!context.TryGetCurrentSetting(Identifier(setting.name), value)) {
+		// Declared by nothing loaded: nothing reads it.
+		return true;
+	}
+	return !value.IsNull() && StringUtil::CIEquals(value.ToString(), setting.value);
+}
+
+} // namespace
+
+std::string SessionSettingRefusal(ClientContext &context) {
+	for (auto &setting : StageSettings()) {
+		if (std::string(setting.name) != kCollationSetting && !ReadsDefault(context, setting)) {
+			return "session_setting";
+		}
+	}
+	return "";
+}
+
+SettingsPin::SettingsPin(ClientContext &context) : context_(context) {
+	auto &config = DBConfig::GetConfig(context);
+	auto &local = ClientConfig::GetConfig(context).user_settings;
+	try {
+		for (auto &setting : StageSettings()) {
+			Identifier name(setting.name);
+			ExtensionOption declared;
+			auto is_declared = config.user_settings.TryGetExtensionOption(name, declared);
+			if (setting.extension && !is_declared) {
+				continue;
+			}
+			if (is_declared != setting.extension) {
+				throw StageSettingError(setting.name, "an extension declares it");
+			}
+			if (is_declared && declared.info) {
+				// SET would run the hook (ClockPin::Set); json declares none in DuckDB 2.0.1.
+				throw StageSettingError(setting.name, "the setting carries an OnSet hook");
+			}
+			optional_ptr<const ConfigurationOption> option;
+			auto index = config.TryGetSettingIndex(name, option);
+			if (!index.IsValid()) {
+				throw StageSettingError(setting.name, "no such setting");
+			}
+			if (setting.parsed) {
+				if (!ReadsDefault(context, setting)) {
+					throw StageSettingError(setting.name, "the parser already read another value");
+				}
+				continue;
+			}
+			Saved saved {index.GetIndex(), local.IsSet(index.GetIndex()), Value()};
+			if (saved.was_set) {
+				local.TryGetSetting(config.user_settings, saved.index, saved.value);
+			}
+			saved_.push_back(saved);
+			local.SetUserSetting(saved.index, setting.boolean ? Value::BOOLEAN(std::string(setting.value) == "true")
+			                                                  : Value(setting.value));
+		}
+	} catch (...) {
+		Restore();
+		throw;
+	}
+}
+
+SettingsPin::~SettingsPin() {
+	Restore();
+}
+
+void SettingsPin::Release() {
+	released_ = true;
+	saved_.clear();
+}
+
+void SettingsPin::Restore() {
+	if (released_) {
+		return;
+	}
+	auto &local = ClientConfig::GetConfig(context_).user_settings;
+	for (auto saved = saved_.rbegin(); saved != saved_.rend(); ++saved) {
+		if (saved->was_set) {
+			local.SetUserSetting(saved->index, saved->value);
+		} else {
+			local.ClearSetting(saved->index);
+		}
+	}
+	saved_.clear();
+}
+
 FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	FactsPlan facts;
 	facts.clock = ClockOf(context);
@@ -480,6 +620,12 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	auto &statement = *parser.statements[0];
 	if (!statement.named_param_map.empty()) {
 		facts.refusal = "parameters";
+		return facts;
+	}
+	// Before the bind: a stage task's statement reads each of these at its default (SettingsPin), so a plan bound
+	// under another value is one the tasks would not answer.
+	facts.refusal = SessionSettingRefusal(context);
+	if (!facts.refusal.empty()) {
 		return facts;
 	}
 	facts.binder = Binder::CreateBinder(context);

@@ -13,6 +13,7 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -86,9 +87,75 @@ private:
 	bool released_ = false;
 };
 
+//! A setting DuckDB 2.0.1 reads when it parses, binds, plans or runs a statement, whose value changes the rows (or
+//! the columns' types) the statement answers and which a stage task's SQL does not spell out: the task's statement
+//! reads each at `value`, DuckDB's own default, whatever the worker's session or its node's GLOBAL value says
+//! (SettingsPin), and the facts refuse a statement planned while one differs from it (SessionSettingRefusal). The
+//! list is closed, audited against the 2.0.1 sources; a DuckDB bump must audit it again (plan_facts_test pins each
+//! default). What is left out, and why, is in the comment over StageSettings() in facts_plan.cpp.
+struct StageSetting {
+	const char *name;
+	//! DuckDB's default, as current_setting() prints it, compared ignoring case.
+	const char *value;
+	//! The setting holds a BOOLEAN; else a VARCHAR.
+	bool boolean;
+	//! The parser reads it, before a statement begins (ClientContext::GetParserOptions), so no pin made at a
+	//! statement's start reaches it: a stage task runs only while it is at `value`.
+	bool parsed;
+	//! Declared by an extension: where none declares it, nothing reads it and it is left alone.
+	bool extension;
+};
+
+//! The closed list, `default_collation` first.
+const std::vector<StageSetting> &StageSettings();
+
+//! "session_setting" when `context` reads a listed setting at another value than its default, the session's own or
+//! the node's GLOBAL one (ClientContext::TryGetCurrentSetting: the session, then GLOBAL, then the default), else "".
+//! `default_collation` is not judged here: a statement that reads a string under one is `collated_column`.
+std::string SessionSettingRefusal(duckdb::ClientContext &context);
+
+//! A listed setting SettingsPin could not hold at its default.
+class StageSettingError : public std::runtime_error {
+public:
+	StageSettingError(const std::string &setting, const std::string &why)
+	    : std::runtime_error("QoD: the stage setting " + setting + " cannot be set: " + why), setting(setting) {
+	}
+	std::string setting;
+};
+
+//! For as long as it lives, `context`'s session reads every listed setting at its default: each one a statement's
+//! bind, plan or run reads is set for the session, and given back when the pin ends (the session's own value, or
+//! none, so that the node's GLOBAL one applies again). A setting the parser reads cannot be set in time: the pin
+//! throws when the session reads it at another value. Throws StageSettingError, leaving nothing changed, for a
+//! setting it cannot hold.
+class SettingsPin {
+public:
+	explicit SettingsPin(duckdb::ClientContext &context);
+	~SettingsPin();
+
+	//! From here on the pin's end leaves the session alone (ClockPin::Release).
+	void Release();
+
+	SettingsPin(const SettingsPin &) = delete;
+	SettingsPin &operator=(const SettingsPin &) = delete;
+
+private:
+	struct Saved {
+		duckdb::idx_t index;
+		bool was_set;
+		duckdb::Value value;
+	};
+
+	void Restore();
+
+	duckdb::ClientContext &context_;
+	std::vector<Saved> saved_;
+	bool released_ = false;
+};
+
 struct FactsPlan {
-	//! Empty, or why the statement has no facts: not_a_lone_select, parameters, statement_text_function,
-	//! volatile_function, session_dependent_function.
+	//! Empty, or why the statement has no facts: not_a_lone_select, parameters, session_setting,
+	//! statement_text_function, volatile_function, session_dependent_function.
 	std::string refusal;
 	//! The clock the statement was bound under, set on every answer.
 	FactsClock clock;

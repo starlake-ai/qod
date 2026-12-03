@@ -5,6 +5,7 @@
 // user, so the node describes and decides them like any statement. Built with -DQOD_NODE_TESTS=ON.
 
 #include "exchange_store.hpp"
+#include "facts_plan.hpp"
 #include "stage_functions.hpp"
 #include "stage_harness.hpp"
 
@@ -293,6 +294,134 @@ void PartitionLimits(duckdb::Connection &user) {
 	       "2048 partitions in all answer, one row each: " + std::to_string(full.rows.size()));
 }
 
+//! "error", or the first column's type and first value of `sql` on `con`.
+std::string Shape(duckdb::Connection &con, const std::string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		return "error";
+	}
+	auto chunk = result->Fetch();
+	if (result->HasError()) {
+		return "error";
+	}
+	auto value = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : std::string();
+	return result->GetTypes()[0].ToString() + "|" + value;
+}
+
+// Every statement of a stage task reads each setting of qod::StageSettings() at DuckDB's default, whatever the
+// node's GLOBAL value or the session's own: the facts call refused the statement under any other
+// (session_setting), so a worker that bound a division, a lambda or a scalar subquery under its own would answer
+// what the caller's plan does not. The session's own value and the node's are back once the statement ends. A
+// setting the parser reads cannot be set after the parse: the task's handle, or its statement, is refused.
+void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
+	struct PinCase {
+		std::string name;
+		std::string other;
+		std::string sql;
+		std::string at_default;
+	};
+	const std::vector<PinCase> cases {
+	    {"ieee_floating_point_ops", "false", "SELECT CAST(1 AS DOUBLE) / CAST(0 AS DOUBLE)", "DOUBLE|inf"},
+	    {"error_on_division_by_zero", "false", "SELECT 1 // 0", "error"},
+	    {"dialect_compatibility_mode", "'spark'", "SELECT list_transform([10, 20], lambda x, i: i)", "BIGINT[]|[1, 2]"},
+	    {"scalar_subquery_error_on_multiple_rows", "false", "SELECT (SELECT x FROM (VALUES (1), (2)) AS v(x))",
+	     "error"},
+	    {"legacy_disable_null_type", "true", "SELECT NULL AS x", "\"NULL\"|NULL"},
+	    {"old_implicit_casting", "true", "SELECT substring(42, 1, 1)", "error"},
+	    {"json_geometry_format", "'geojson'", "SELECT CAST(to_json(CAST('POINT (1 2)' AS GEOMETRY)) AS VARCHAR)",
+	     "VARCHAR|\"POINT (1 2)\""},
+	};
+	auto plain = [&](const std::string &what) { Install(superuser, HandleFor("root", true), what); };
+	auto staged = [&](const std::string &what) {
+		Install(superuser, HandleFor("root", true, false, "stage", Directive(kRun, {{10, 1}}, {})), what);
+	};
+	size_t pinned = 0;
+	size_t parsed = 0;
+	for (auto &setting : qod::StageSettings()) {
+		std::string name = setting.name;
+		if (name == "default_collation") {
+			// Its own cases, in main.
+			continue;
+		}
+		plain("a superuser for " + name);
+		if (setting.extension && Shape(superuser, "SELECT current_setting('" + name + "')") == "error") {
+			std::cout << "SKIP: no loaded extension declares " << name << std::endl;
+			pinned += setting.parsed ? 0 : 1;
+			continue;
+		}
+		if (setting.parsed) {
+			parsed++;
+			Expect(name == "preserve_identifier_case", name + ": a parsed setting this test knows");
+			const std::string folded = "SELECT struct_pack(K := 1)";
+			Expect(Shape(superuser, folded) == "STRUCT(K INTEGER)|{'K': 1}", name + ": a field name as written");
+			for (std::string scope : {"GLOBAL", "SESSION"}) {
+				ExpectOk(superuser, "SET " + scope + " " + name + " = 'lowercase'", name + ": another " + scope);
+				Expect(Shape(superuser, folded) == "STRUCT(k INTEGER)|{'k': 1}",
+				       name + ": outside a stage task the " + scope + " value folds a field name");
+				auto handle = HandleFor("root", true, false, "stage", Directive(kRun, {{10, 1}}, {}));
+				ExpectRefused(superuser, qod_test::Prelude(handle), "its stage settings cannot be set",
+				              name + ": a stage handle under another " + scope);
+				ExpectRefused(superuser, folded, "verified principal", name + ": nothing runs after the refusal");
+				plain("a plain handle after the refused stage handle");
+				ExpectOk(superuser, "RESET " + scope + " " + name, name + ": " + scope + " reset");
+			}
+			// Changed between the handle and the statement, by another session's SET GLOBAL: the statement is
+			// refused, and the next handle too until the value is back.
+			duckdb::Connection node_admin(db);
+			staged("a stage task before " + name + " moves");
+			Expect(Shape(superuser, folded) == "STRUCT(K INTEGER)|{'K': 1}", name + ": a stage statement, as written");
+			Expect(!node_admin.Query("SET GLOBAL " + name + " = 'lowercase'")->HasError(), name + ": moved meanwhile");
+			ExpectRefused(superuser, folded, "verified principal", name + ": a stage statement parsed under another");
+			Expect(!node_admin.Query("RESET GLOBAL " + name)->HasError(), name + ": back");
+			staged("a stage task once " + name + " is back");
+			Expect(Shape(superuser, folded) == "STRUCT(K INTEGER)|{'K': 1}", name + ": a stage statement again");
+			continue;
+		}
+		const PinCase *found = nullptr;
+		for (auto &entry : cases) {
+			if (entry.name == name) {
+				found = &entry;
+			}
+		}
+		Expect(found != nullptr, name + ": a pinned setting this test exercises");
+		if (!found) {
+			continue;
+		}
+		pinned++;
+		auto &sql = found->sql;
+		Expect(Shape(superuser, sql) == found->at_default,
+		       name + ": at the default, expected " + found->at_default + ", got " + Shape(superuser, sql));
+		// The node's GLOBAL value.
+		ExpectOk(superuser, "SET GLOBAL " + name + " = " + found->other, name + ": a node-wide value");
+		auto outside = Shape(superuser, sql);
+		Expect(outside != found->at_default, name + ": outside a stage task the node's value applies, got " + outside);
+		staged("a stage task under the node's " + name);
+		auto first = Shape(superuser, sql);
+		Expect(first == found->at_default, name + ": a stage task answers as at the default, got " + first);
+		auto second = Shape(superuser, sql);
+		Expect(second == found->at_default, name + ": every statement of the task is pinned, got " + second);
+		plain("a plain handle after the stage task under the node's " + name);
+		auto after = Shape(superuser, sql);
+		Expect(after == outside, name + ": the node's value applies again after the task, got " + after);
+		ExpectOk(superuser, "RESET GLOBAL " + name, name + ": the node's value reset");
+		Expect(Shape(superuser, sql) == found->at_default, name + ": the default again once GLOBAL is reset");
+		// The session's own value.
+		ExpectOk(superuser, "SET SESSION " + name + " = " + found->other, name + ": a session's own value");
+		auto own = Shape(superuser, sql);
+		Expect(own != found->at_default, name + ": outside a stage task the session's value applies, got " + own);
+		staged("a stage task over the session's " + name);
+		auto over = Shape(superuser, sql);
+		Expect(over == found->at_default, name + ": the session's own value is pinned too, got " + over);
+		plain("a plain handle after the stage task over the session's " + name);
+		auto back = Shape(superuser, sql);
+		Expect(back == own, name + ": the session's own value comes back after the task, got " + back);
+		ExpectOk(superuser, "RESET SESSION " + name, name + ": the session's own value reset");
+		Expect(Shape(superuser, sql) == found->at_default, name + ": the default again once the session's is reset");
+	}
+	Expect(pinned == cases.size() && parsed == 1 && qod::StageSettings().size() == cases.size() + 2,
+	       "every listed setting is exercised");
+}
+
 } // namespace
 
 int main() {
@@ -456,6 +585,8 @@ int main() {
 	Expect(session_own.rows.size() == 1, "the session's own default collation comes back after the task: 1 row, got " +
 	                                         std::to_string(session_own.rows.size()));
 	ExpectOk(superuser, "RESET SESSION default_collation", "the session's own default collation reset");
+
+	StageSettingsPinned(node.db, superuser);
 
 	// The writer's checks bind task statements with no directive; they never run.
 	Install(system, HandleFor("system", false, true), "the system principal again");
