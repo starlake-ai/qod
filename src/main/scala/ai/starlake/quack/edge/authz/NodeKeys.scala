@@ -76,7 +76,8 @@ final class NodeKeys(
   /** A fresh handle for one statement of `principal` on `node`: the node's tenant's current policy
     * version, the digest of the principal's session context and of its S3 credentials, and the
     * pool's read-only catalogs (none for the system principal: the manager's own statements).
-    * `task` [[NodeTask.Plan]] asks the node for the planning call's analysis instead of the rows.
+    * `task` [[NodeTask.Plan]] asks the node for the planning call's analysis instead of the rows,
+    * [[NodeTask.Facts]] for the statement's plan facts.
     */
   def handle(
       node: RunningNode,

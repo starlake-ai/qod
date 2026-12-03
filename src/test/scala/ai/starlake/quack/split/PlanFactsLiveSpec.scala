@@ -125,10 +125,53 @@ class PlanFactsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     )
   }
 
-  it should "answer the same hash for the same statement" in {
-    val (first, second) = withConnection(conn => (facts(conn, Statement), facts(conn, Statement)))
-    first.hcursor.get[String]("hash") shouldBe second.hcursor.get[String]("hash")
+  it should "answer one VARCHAR column named plan_facts" in {
+    given IORuntime = IORuntime.global
+    withConnection { conn =>
+      rows(conn, keys.prelude(node.node, Alice, NodeTask.Facts)) shouldBe Right(List(List("true")))
+      val reader = conn.execute(Statement).unsafeRunSync()
+      try
+        val fields = reader.getVectorSchemaRoot.getSchema.getFields
+        fields.size shouldBe 1
+        fields.get(0).getName shouldBe "plan_facts"
+        fields.get(0).getType shouldBe org.apache.arrow.vector.types.pojo.ArrowType.Utf8.INSTANCE
+      finally reader.close(false)
+    }
   }
+
+  it should "answer the same hash for the same statement, and another for another" in {
+    val (first, second, other) = withConnection(conn =>
+      (
+        facts(conn, Statement),
+        facts(conn, Statement),
+        facts(conn, "SELECT g, min(v) AS mn FROM t WHERE k < 100 GROUP BY g")
+      )
+    )
+    val h1 = first.hcursor.get[String]("hash")
+    h1.isRight shouldBe true
+    h1 shouldBe second.hcursor.get[String]("hash")
+    h1 should not be other.hcursor.get[String]("hash")
+  }
+
+  it should "be refused when the statement is" in {
+    decide.decide =
+      (_, d) => if d.noSpaces.contains("\"name\":\"t\"") then Left("no grant on t") else Right(())
+    try
+      withConnection(conn =>
+        as(conn, "SELECT max(v) AS mx FROM t", NodeTask.Facts)
+      ).left.toOption.get
+        .should(include("QoD: no grant on t"))
+    finally decide.decide = (_, _) => Right(())
+  }
+
+  it should "answer a refusal for a write, which does not run" in
+    withConnection { conn =>
+      val answer = facts(conn, "INSERT INTO t VALUES (9999, 1, 1.0)")
+      answer.hcursor.get[Int]("v") shouldBe Right(2)
+      answer.hcursor.get[String]("refusal") shouldBe Right("not_a_lone_select")
+      answer.asObject.map(_.size) shouldBe Some(2)
+      as(conn, "SELECT count(*) AS c FROM t", NodeTask.Statement) shouldBe Right(List(List("3000")))
+    }
 
   "an ordinary statement after a facts call" should "run" in
     withConnection { conn =>

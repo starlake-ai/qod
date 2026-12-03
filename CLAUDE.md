@@ -192,7 +192,8 @@ planning call of a distributed query, which qod-node answers with its analysis i
 and `"facts"` for the facts call of the distributed engine, which qod-node answers with the statement's
 plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
 DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
-statement, one row under the column `plan_facts`.
+statement, one row under the column `plan_facts`; a facts call does not run the statement. No manager
+path sends `"facts"` yet, and a protocol 12 node built before facts refuses it.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
