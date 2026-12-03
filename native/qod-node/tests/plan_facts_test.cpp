@@ -283,6 +283,8 @@ int main() {
 	ExpectRefusal(con, "SELECT * FROM (VALUES (1), (2)) AS v(x)", "unknown_operator");
 	ExpectRefusal(con, "SELECT unnest([1, 2, 3]) AS x", "unknown_operator");
 	ExpectRefusal(con, "SELECT random() AS r", "volatile_function");
+	// A setting's value can be a secret: refused, so the answer holds no value (only v and refusal).
+	ExpectRefusal(con, "SELECT current_setting('threads') AS s", "session_dependent_function");
 	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");
 
 	// ---- masked columns: listed, and never reported as a filter
