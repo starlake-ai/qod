@@ -61,13 +61,25 @@ object EnginePlanner:
           val outcome = search.run().flatMap { (best, ctes) =>
             val graph     = Assembly.graph(best.plan, ctes)
             val predicted = search.total(best)
-            if graph.stages.size > settings.maxStages then Left("too_many_stages")
-            else if StageGraph.check(graph).isDefined || runsWhole(facts, graph).isDefined then
-              Left("invalid_graph")
-            else if predicted >= oneNode then Left("one_node_cheaper")
-            else Right(EnginePlan(graph, predicted))
+            judge(facts, graph, predicted, oneNode, settings)
           }
           EnginePlanning(Some(oneNode), outcome)
+
+  /** What follows assembly, in this order: too many stages, a graph that does not run the facts
+    * whole or breaks the graph's own rules, a plan no cheaper than one node.
+    */
+  private[engine] def judge(
+      facts: PlanFacts,
+      graph: StageGraph,
+      predictedSec: Double,
+      oneNodeSec: Double,
+      settings: EngineSettings
+  ): Either[String, EnginePlan] =
+    if graph.stages.size > settings.maxStages then Left("too_many_stages")
+    else if StageGraph.check(graph).isDefined || runsWhole(facts, graph).isDefined then
+      Left("invalid_graph")
+    else if predictedSec >= oneNodeSec then Left("one_node_cheaper")
+    else Right(EnginePlan(graph, predictedSec))
 
   /** Whether `graph` runs the facts whole, as the first gap: every operator the statement reaches
     * runs in exactly one stage whole, or partial in one stage and final in a later one; nothing

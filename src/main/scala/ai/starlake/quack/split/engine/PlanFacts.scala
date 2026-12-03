@@ -153,7 +153,9 @@ object PlanFacts:
   /** How deep a plan may be: its operators (a CTE reference counting its definition below it, as
     * the planner walks it) and the lineage of its columns (each `from` one level). The deepest of
     * the 22 TPC-H plans is 21 operators deep (Q22) and 4 columns (Q2, Q7, Q9, Q13, Q20, Q22). The
-    * planner's walks recurse per level, and a plan this deep plans on a 256 KiB stack.
+    * planner's walks recurse per level: filter and projection chains at the bound plan on a 256 KiB
+    * stack, a chain with an exchange at every level (join, then aggregate on a new key) needs about
+    * 384 KiB, and the default 1 MiB thread stack leaves a margin of about 2.5x even then.
     */
   val MaxDepth = 128
 

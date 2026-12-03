@@ -800,6 +800,29 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       }
     }
 
+  /** `levels` times a join with the small table, then an aggregate on a new key, over big, summed:
+    * an exchange at every level.
+    */
+  def joinAggregateChain(levels: Int): PlanFacts =
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val top = (1 to levels).foldLeft(big) { (node, _) =>
+      val small  = b.get("small", SmallCols, SmallRows)
+      val joined = b.join("inner", node, small, List(node.cols(0) -> small.cols(0)), BigRows)
+      b.aggregate(joined, List(joined.cols(1)), List(("count", None, false)), 1000000L)
+    }
+    b.unchecked(summed(b, top, top.cols(1)))
+
+  it should "plan a chain with an exchange at every level, as deep as the bound allows, on a 512 KiB stack" in:
+    // Filters and projections at the bound plan on 256 KiB; a join and an aggregate on a new key at
+    // each level build two plan nodes per operator and need about 384 KiB.
+    val deepest =
+      (1 to PlanFacts.MaxDepth).takeWhile(l => PlanFacts.check(joinAggregateChain(l)).isEmpty).last
+    withClue(PlanFacts.check(joinAggregateChain(2)))(deepest should be > 50)
+    onStack(512 * 1024L)(plan(joinAggregateChain(deepest)).outcome) match
+      case Right(outcome) => outcome should not be Left(PlanFacts.TooDeep)
+      case Left(thrown)   => fail(s"a join and aggregate chain $deepest deep threw $thrown")
+
   it should "plan columns whose lineage is as deep as the bound on a 256 KiB stack, and refuse deeper, however shallow the plan" in:
     // One projection of depth - 3 columns, each but the first coming from the one before it (the
     // first from big's key), grouped on the last: the group's column and the projection above it
@@ -855,6 +878,42 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       case Left(thrown) => fail(s"a chain of $n pairs threw $thrown")
 
   // ---- the graph runs the facts whole ----
+
+  it should "judge a valid graph fit and a graph that drops an operator invalid_graph" in:
+    val facts = TpchFacts.load("q17", 10000L)
+    val g     = EnginePlanner
+      .plan(
+        Right(FactsAnswer.Described(facts)),
+        FakeCatalog.TpchSf100,
+        "memory",
+        1L,
+        8,
+        EngineSettings.Default,
+        CostModel(2.5)
+      )
+      .outcome
+      .fold(r => fail(r), _.graph)
+    EnginePlanner.judge(facts, g, 1.0, 100.0, EngineSettings.Default) shouldBe Right(
+      EnginePlan(g, 1.0)
+    )
+    EnginePlanner.judge(facts, g, 100.0, 1.0, EngineSettings.Default) shouldBe Left(
+      "one_node_cheaper"
+    )
+    val (stage, dropped) = g.stages.flatMap { s =>
+      s.ops
+        .filter(o =>
+          o.op != s.root && o.mode == OpMode.Whole && !s.reads.exists(_.op == o.op) &&
+            !s.inputs.exists(_.op == o.op)
+        )
+        .map(s -> _)
+    }.head
+    val lost = g.copy(stages =
+      g.stages.updated(stage.id, stage.copy(ops = stage.ops.filterNot(_ == dropped)))
+    )
+    StageGraph.check(lost) shouldBe None
+    EnginePlanner.judge(facts, lost, 1.0, 100.0, EngineSettings.Default) shouldBe Left(
+      "invalid_graph"
+    )
 
   it should "refuse a graph that drops an operator, runs one the statement does not reach, or reads a CTE from another stage" in:
     val facts = TpchFacts.load("q17", 10000L)

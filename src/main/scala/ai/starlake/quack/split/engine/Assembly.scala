@@ -38,8 +38,8 @@ object Assembly:
         node match
           case PNode.Op(op, mode, children) =>
             ops += StageOp(op, mode)
-            // A loop, not a foreach: one frame per plan level, so that a plan as deep as
-            // PlanFacts.MaxDepth plans on a 256 KiB stack.
+            // A loop, not a foreach: one frame per plan level (see PlanFacts.MaxDepth for the
+            // stack a plan as deep as the bound needs).
             var rest = children
             var slot = 0
             while rest.nonEmpty do
