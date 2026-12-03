@@ -47,7 +47,8 @@ object Leaves:
     * names, else `unknown_size`; gets in several catalogs are `multi_catalog`) and finds its cuts
     * for `nodes` nodes: the co-cut families first (one set of bounds for every get whose column an
     * equality join pairs with another's, cut from the family's largest get), then each get's own
-    * best cut, as plan B chooses it.
+    * best cut, as plan B chooses it. A failure of the catalog is not one of those answers: it
+    * throws, for the caller to map.
     */
   def measure(
       facts: PlanFacts,

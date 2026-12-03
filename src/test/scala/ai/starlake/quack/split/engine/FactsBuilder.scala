@@ -37,11 +37,18 @@ final class FactsBuilder:
       columns: List[(String, String)],
       estimate: Long,
       catalog: String = "memory",
-      kind: String = "ducklake"
+      kind: String = "ducklake",
+      masked: List[String] = Nil,
+      filters: List[GetFilter] = Nil
   ): Node =
     val id  = ops.size
     val out = columns.map((n, t) => column(t, Some(n), source = Some(ColumnSource(id, n))))
-    add(Nil, estimate, out, OpBody.Get(catalog, "main", table, kind, Nil, Nil, columns.map(_._1)))
+    add(
+      Nil,
+      estimate,
+      out,
+      OpBody.Get(catalog, "main", table, kind, masked, filters, columns.map(_._1))
+    )
 
   /** A comparison join on `on` (left column, right column) pairs, each compared with `op`. */
   def join(
@@ -73,7 +80,9 @@ final class FactsBuilder:
       calls: List[(String, Option[Int], Boolean)],
       estimate: Long
   ): Node =
-    val keys = groups.map(g => GroupKey(column(typeOf(g), from = Some(g)), FactKey.Col(g, None)))
+    val keys = groups.map(g =>
+      GroupKey(column(typeOf(g), from = Some(g), source = cols(g).source), FactKey.Col(g, None))
+    )
     val aggs = calls.map { (function, arg, distinct) =>
       val t = if function.startsWith("count") then "BIGINT" else arg.map(typeOf).getOrElse("BIGINT")
       AggregateCall(
@@ -97,7 +106,7 @@ final class FactsBuilder:
 
   /** A projection copying `columns` of its input. */
   def projection(child: Node, columns: List[Int]): Node =
-    val out = columns.map(c => column(typeOf(c), from = Some(c)))
+    val out = columns.map(c => column(typeOf(c), from = Some(c), source = cols(c).source))
     add(List(child), ops(child.op).estimate, out, OpBody.Projection)
 
   /** A set operation (`union`, `except`, `intersect`) over `children`, whose outputs have the same

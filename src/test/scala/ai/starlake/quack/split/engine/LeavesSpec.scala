@@ -8,8 +8,11 @@ import org.scalatest.matchers.should.Matchers
   */
 class LeavesSpec extends AnyFlatSpec with Matchers:
 
-  private def measure(facts: PlanFacts): Either[String, Leaves] =
-    Leaves.measure(facts, FakeCatalog.TpchSf100, "memory", 1L, 8, EngineSettings.Default)
+  private def measure(
+      facts: PlanFacts,
+      catalog: FakeCatalog = FakeCatalog.TpchSf100
+  ): Either[String, Leaves] =
+    Leaves.measure(facts, catalog, "memory", 1L, 8, EngineSettings.Default)
 
   "Leaves.measure" should "cut Q4's orders and lineitem on the order key with one set of bounds" in:
     val facts          = TpchFacts.load("q04", 10000L)
@@ -39,3 +42,156 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     val b = new FactsBuilder
     val t = b.get("lineitem", List("l_orderkey" -> "BIGINT"), 10, kind = "duckdb")
     measure(b.build(b.projection(t, t.cols))) shouldBe Left("unknown_size")
+
+  private def cutsByFamily(facts: PlanFacts, leaves: Leaves): Map[Int, List[(Int, LeafCut)]] =
+    leaves.cuts.toList.flatMap((op, cuts) => cuts.map(c => (op, c))).groupBy(_._2.family)
+
+  private def orderKeyJoin(
+      lineitemType: String = "BIGINT",
+      ordersColumn: (String, String) = "o_orderkey" -> "BIGINT"
+  ): PlanFacts =
+    val b = new FactsBuilder
+    val l = b.get("lineitem", List("l_orderkey" -> lineitemType), 600000000L)
+    val o = b.get("orders", List(ordersColumn), 150000000L)
+    val j = b.join("inner", l, o, List(l.cols.head -> o.cols.head), 600000000L)
+    b.build(b.projection(j, j.cols))
+
+  it should "never cut a masked column, nor pair it with another get's" in:
+    val golden = TpchFacts.load("q04", 10000L)
+    val get    = golden.op(0).body.asInstanceOf[OpBody.Get]
+    get.table shouldBe "lineitem"
+    val facts =
+      golden.copy(operators =
+        golden.operators.updated(0, golden.op(0).copy(body = get.copy(masked = List("L_ORDERKEY"))))
+      )
+    val leaves = measure(facts).toOption.get
+    leaves.cuts.getOrElse(0, Nil).map(_.column.name) should not contain "l_orderkey"
+    cutsByFamily(facts, leaves).values.foreach(_.map(_._1).distinct.size shouldBe 1)
+
+  it should "give a lone get whose only cuttable column is masked no cut" in:
+    def lone(masked: List[String]): Leaves =
+      val b = new FactsBuilder
+      val t = b.get("lineitem", List("l_orderkey" -> "BIGINT"), 600000000L, masked = masked)
+      measure(b.build(b.projection(t, t.cols))).toOption.get
+    lone(Nil).cuts.contains(0) shouldBe true
+    lone(List("l_orderkey")).cuts.contains(0) shouldBe false
+
+  it should "name, for each shared cut, the output column holding the cut value" in:
+    val facts  = TpchFacts.load("q04", 10000L)
+    val leaves = measure(facts).toOption.get
+    val shared = cutsByFamily(facts, leaves).values.filter(_.size > 1).flatten.toList
+    shared.map(_._1).toSet shouldBe Set(0, 3)
+    shared.foreach { (op, cut) =>
+      val out = cut.outputColumn.get
+      facts.op(op).output should contain(out)
+      facts.column(out).name.map(_.toLowerCase) shouldBe Some(cut.column.name.toLowerCase)
+    }
+
+  it should "name no output column for a cut on a column the get does not output" in:
+    val facts = TpchFacts.load("q06", 10000L)
+    facts.op(0).output.flatMap(c => facts.column(c).name) shouldBe List(
+      "l_discount",
+      "l_extendedprice"
+    )
+    val cut = measure(facts).toOption.get.cuts(0).head
+    cut.column.name shouldBe "l_orderkey"
+    cut.outputColumn shouldBe None
+
+  it should "not take a virtual or partial column for the output holding the cut value" in:
+    val golden                                                   = TpchFacts.load("q04", 10000L)
+    def withFirst(virtual: Boolean, partial: Boolean): PlanFacts =
+      val id    = golden.columns.size
+      val extra = FactColumn(id, "BIGINT", Some("l_orderkey"), virtual, partial, None, None)
+      golden.copy(
+        columns = golden.columns :+ extra,
+        operators =
+          golden.operators.updated(0, golden.op(0).copy(output = id :: golden.op(0).output))
+      )
+    List(withFirst(virtual = true, partial = false), withFirst(virtual = false, partial = true))
+      .foreach { facts =>
+        val cut = measure(facts).toOption.get.cuts(0).find(_.column.name == "l_orderkey").get
+        cut.outputColumn shouldBe Some(0)
+      }
+
+  it should "refuse a get of another catalog than the pool's, and gets of two" in:
+    val one = new FactsBuilder
+    val a   = one.get("lineitem", List("l_orderkey" -> "BIGINT"), 10, catalog = "other")
+    measure(one.build(one.projection(a, a.cols))) shouldBe Left("unknown_size")
+    val two = new FactsBuilder
+    val l   = two.get("lineitem", List("l_orderkey" -> "BIGINT"), 10)
+    val o   = two.get("orders", List("o_orderkey" -> "BIGINT"), 10, catalog = "other")
+    val j   = two.join("inner", l, o, List(l.cols.head -> o.cols.head), 10)
+    measure(two.build(two.projection(j, j.cols))) shouldBe Left("multi_catalog")
+
+  it should "read only the bytes of the files a filter on a sorted key leaves" in:
+    val b = new FactsBuilder
+    val t = b.get(
+      "lineitem",
+      List("l_orderkey" -> "BIGINT"),
+      600000000L,
+      filters = List(GetFilter("l_orderkey", "<=", "BIGINT", List("3125000")))
+    )
+    val leaf = measure(b.build(b.projection(t, t.cols))).toOption.get.byOp(0)
+    leaf.kept.size shouldBe 2
+    leaf.bytes shouldBe 2L * 256 * 1024 * 1024
+
+  it should "form no family between join columns of different types" in:
+    // facts types differ, the catalog's agree
+    val facts = orderKeyJoin(ordersColumn = "o_orderkey" -> "INTEGER")
+    cutsByFamily(facts, measure(facts).toOption.get).values.foreach(_.size shouldBe 1)
+    // facts types agree, the catalog's differ: both columns are sorted, one int64, one int32
+    val mib                           = 1024L * 1024
+    def twoTables(ordersType: String) = new FakeCatalog(
+      List(
+        FakeCatalog.Table(
+          "lineitem",
+          600000000L,
+          96,
+          256 * mib,
+          List("l_orderkey" -> "int64"),
+          Some("l_orderkey"),
+          150000000L
+        ),
+        FakeCatalog.Table(
+          "orders",
+          150000000L,
+          24,
+          256 * mib,
+          List("o_small" -> ordersType),
+          Some("o_small"),
+          150000000L
+        )
+      )
+    )
+    val other = orderKeyJoin(ordersColumn = "o_small" -> "BIGINT")
+    cutsByFamily(other, measure(other, twoTables("int32")).toOption.get).values
+      .foreach(_.size shouldBe 1)
+    // the same two tables with both columns int64 do pair
+    cutsByFamily(other, measure(other, twoTables("int64")).toOption.get).values
+      .exists(_.size == 2) shouldBe true
+    // the same join with agreeing types does pair them
+    val same = orderKeyJoin()
+    cutsByFamily(same, measure(same).toOption.get).values.exists(_.size == 2) shouldBe true
+
+  it should "merge families across joins into one set of bounds" in:
+    val b       = new FactsBuilder
+    val l1      = b.get("lineitem", List("l_orderkey" -> "BIGINT"), 600000000L)
+    val o       = b.get("orders", List("o_orderkey" -> "BIGINT"), 150000000L)
+    val l2      = b.get("lineitem", List("l_orderkey" -> "BIGINT"), 600000000L)
+    val j1      = b.join("inner", l1, o, List(l1.cols.head -> o.cols.head), 600000000L)
+    val j2      = b.join("inner", j1, l2, List(o.cols.head -> l2.cols.head), 600000000L)
+    val facts   = b.build(b.projection(j2, j2.cols))
+    val leaves  = measure(facts).toOption.get
+    val chained = cutsByFamily(facts, leaves).values.filter(_.size > 1).toList
+    chained.size shouldBe 1
+    chained.head.map(_._1).toSet shouldBe Set(0, 1, 2)
+    chained.head.map(_._2.bounds).distinct.size shouldBe 1
+
+  "FactsBuilder" should "give a projection's and a group key's column copy the source of the original" in:
+    val b = new FactsBuilder
+    val t = b.get("lineitem", List("l_orderkey" -> "BIGINT", "l_quantity" -> "DECIMAL(15,2)"), 10)
+    val p = b.projection(t, t.cols)
+    val a = b.aggregate(p, List(p.cols.head), Nil, 10)
+    val facts = b.build(a)
+    facts.column(p.cols.head).source shouldBe facts.column(t.cols.head).source
+    facts.column(a.cols.head).source shouldBe Some(ColumnSource(0, "l_orderkey"))
