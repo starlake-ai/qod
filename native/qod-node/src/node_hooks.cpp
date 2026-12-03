@@ -1278,6 +1278,10 @@ void PostOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &p
 
 } // namespace
 
+bool InQuackSession(ClientContext &context) {
+	return IsQuackSession(context);
+}
+
 bool SessionSnapshot(ClientContext &context, int64_t now_ms, Installed &out) {
 	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
 	return session && session->Snapshot(now_ms, out);

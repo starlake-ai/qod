@@ -7,7 +7,11 @@
 #include "plan_facts.hpp"
 #include "stage_sql.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/function/table_function.hpp"
+
+#include <optional>
+#include <set>
 
 namespace qod {
 
@@ -23,7 +27,41 @@ struct PlanWriteInfo : public TableFunctionInfo {
 
 struct PlanWriteData : public TableFunctionData {
 	std::vector<StageTask> tasks;
+	std::string spec;
+
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<PlanWriteData>();
+		copy->tasks = tasks;
+		copy->spec = spec;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return spec == other.Cast<PlanWriteData>().spec;
+	}
 };
+
+//! `object` holds exactly `members`, else bad spec naming the first stray or missing one.
+void ExpectMembers(const JsonValue &object, const std::set<std::string> &members, const std::string &where) {
+	for (auto &entry : object.object) {
+		if (!members.count(entry.first)) {
+			throw std::invalid_argument(where.empty() ? entry.first : where + "." + entry.first);
+		}
+	}
+	for (auto &member : members) {
+		if (!object.object.count(member)) {
+			throw std::invalid_argument(where.empty() ? member : where + "." + member);
+		}
+	}
+}
+
+//! An exception a failed re-plan is the statement's for; an interrupt, a fatal error, running out of memory and an
+//! internal error are not (the rule of stage_sql.cpp's BindSql, except that this one lets an internal error through).
+bool IsPlanFailure(std::exception &error) {
+	ErrorData data(error);
+	auto type = data.Type();
+	return dynamic_cast<Exception *>(&error) && type != ExceptionType::INTERRUPT && type != ExceptionType::FATAL &&
+	       type != ExceptionType::OUT_OF_MEMORY && type != ExceptionType::INTERNAL;
+}
 
 struct PlanWriteState : public GlobalTableFunctionState {
 	size_t next = 0;
@@ -37,8 +75,9 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 	JsonValue spec;
 	try {
 		spec = ParseJson(text);
+		ExpectMembers(spec, {"v", "sql", "snapshot", "clock", "hash", "columnPolicies", "graph", "run"}, "");
 		if (spec.Get("v", JsonValue::Kind::INTEGER).integer != kPlanWriteSpecVersion) {
-			Refuse("bad spec", "version");
+			Refuse("bad spec", "v");
 		}
 	} catch (std::invalid_argument &error) {
 		Refuse("bad spec", error.what());
@@ -58,10 +97,12 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 			snapshot = pin->integer;
 		}
 		auto &time = spec.Get("clock", JsonValue::Kind::OBJECT);
+		ExpectMembers(time, {"start", "timeZone", "calendar"}, "clock");
 		clock.start = time.Get("start", JsonValue::Kind::INTEGER).integer;
 		clock.time_zone = time.Get("timeZone", JsonValue::Kind::STRING).string;
 		clock.calendar = time.Get("calendar", JsonValue::Kind::STRING).string;
 		for (auto &policy : spec.Get("columnPolicies", JsonValue::Kind::ARRAY).array) {
+			ExpectMembers(policy, {"catalog", "schema", "table", "column"}, "columnPolicies");
 			ColumnPolicy out;
 			out.catalog = policy.Get("catalog", JsonValue::Kind::STRING).string;
 			out.schema = policy.Get("schema", JsonValue::Kind::STRING).string;
@@ -69,6 +110,8 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 			out.column = policy.Get("column", JsonValue::Kind::STRING).string;
 			policies.push_back(std::move(out));
 		}
+		// Read here so that a missing or non-object graph is a bad spec; the graph's own rules follow.
+		spec.Get("graph", JsonValue::Kind::OBJECT);
 	} catch (std::invalid_argument &error) {
 		Refuse("bad spec", error.what());
 	}
@@ -80,11 +123,31 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 	} catch (std::invalid_argument &error) {
 		throw InvalidInputException(std::string("QoD: ") + error.what());
 	}
-	// The statement planned again as the facts call planned it: under its clock, for the caller's masks.
-	ClockPin pin(context, clock);
-	auto facts = PlanForFacts(context, sql);
+	// The statement planned again as the facts call planned it: under its clock, for the caller's masks. A zone or a
+	// calendar the node cannot set is refused as the stage handle's clock is (ClockPin).
+	std::unique_ptr<ClockPin> pin;
+	try {
+		pin = std::make_unique<ClockPin>(context, clock);
+	} catch (std::exception &error) {
+		if (!IsPlanFailure(error)) {
+			throw;
+		}
+		Refuse("bad spec", "clock");
+	}
+	// A failed re-plan (a table dropped or altered since the facts call) is drift. DuckDB's own error would carry a
+	// position that ProcessError applies to this call's text, quoting the spec, so it is never passed on.
+	std::optional<FactsPlan> facts;
 	FactsIds ids;
-	auto described = DescribePlanFacts(context, facts, policies, &ids);
+	JsonValue described;
+	try {
+		facts.emplace(PlanForFacts(context, sql));
+		described = DescribePlanFacts(context, *facts, policies, &ids);
+	} catch (std::exception &error) {
+		if (!IsPlanFailure(error)) {
+			throw;
+		}
+		Refuse("plan_drift");
+	}
 	auto refusal = described.Get("refusal", JsonValue::Kind::STRING).string;
 	if (!refusal.empty()) {
 		Refuse(refusal);
@@ -93,7 +156,7 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 		Refuse("plan_drift");
 	}
 	try {
-		return RenderStages(context, facts, ids, graph, run, snapshot);
+		return RenderStages(context, *facts, ids, graph, run, snapshot);
 	} catch (StageRefusal &refusal_error) {
 		throw InvalidInputException(refusal_error.what());
 	}
@@ -103,14 +166,15 @@ unique_ptr<FunctionData> PlanWriteBind(ClientContext &context, TableFunctionBind
                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &authz = *input.info->Cast<PlanWriteInfo>().authz;
 	Installed installed;
-	if (!SessionSnapshot(context, authz.Now(), installed) || !installed.principal.system) {
+	if (!InQuackSession(context) || !SessionSnapshot(context, authz.Now(), installed) || !installed.principal.system) {
 		throw PermissionException(kPlanWriteRefused);
 	}
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		Refuse("bad spec", "none");
 	}
 	auto data = make_uniq<PlanWriteData>();
-	data->tasks = Write(context, StringValue::Get(input.inputs[0]));
+	data->spec = StringValue::Get(input.inputs[0]);
+	data->tasks = Write(context, data->spec);
 	return_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR};
 	names = {Identifier("stage"), Identifier("task"), Identifier("sql")};
 	return std::move(data);

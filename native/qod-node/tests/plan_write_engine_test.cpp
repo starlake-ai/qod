@@ -13,7 +13,10 @@
 #include "plan_write.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
+#include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -52,7 +55,7 @@ Facts FactsCall(duckdb::Connection &user, const std::string &sql, const std::str
 	return Read(answer.rows[0][0]);
 }
 
-//! A chain of operators split at its aggregate (partial over three tasks cut on `column`, gathered, final).
+//! A chain of operators split at its aggregate (partial over two tasks cut on `column`, gathered, final).
 std::string SplitGraph(const Facts &facts, const std::string &column, const std::string &bound) {
 	auto get = facts.of.at("get")[0];
 	auto aggregate = facts.of.at("aggregate")[0];
@@ -126,7 +129,6 @@ Answer Compose(duckdb::Connection &system, duckdb::Connection &user, const Spec 
 		tasks.push_back({std::stoll(row[0]), std::stoll(row[1]), row[2]});
 	}
 	auto graph = qod::ReadStageGraph(qod::ParseJson(spec.graph));
-	auto clock = qod::JsonValue();
 	auto parsed = qod::ParseJson(spec.clock);
 	qod::StageClock stage_clock;
 	stage_clock.start = parsed.Get("start", qod::JsonValue::Kind::INTEGER).integer;
@@ -166,7 +168,8 @@ int main() {
 
 	// Only the system principal writes.
 	Install(user, HandleFor("u-1"), "a tenant user");
-	ExpectRefused(user, WriteCall(spec), "qod_plan_write", "a tenant user's writer call");
+	ExpectRefused(user, WriteCall(spec), "QoD: function qod_plan_write is internal",
+	              "a tenant user's writer call");
 	Install(superuser, HandleFor("root", true), "a superuser");
 	ExpectRefused(superuser, WriteCall(spec), qod::kPlanWriteRefused, "a superuser's writer call");
 
@@ -205,6 +208,68 @@ int main() {
 		masked_spec.run = NextRun();
 		auto masked_answer = Compose(system, user, masked_spec, "masked facts written with the masks");
 		Expect(SameRows(masked_answer.rows, expected.rows, true), "masked facts written with the masks compose");
+	}
+
+	// A failed re-plan is drift, and its error quotes neither a position nor the statement.
+	{
+		ExpectOk(setup, "CREATE TABLE d AS SELECT i::BIGINT AS k, (i % 3)::BIGINT AS g FROM range(100) r(i)", "table d");
+		auto d_sql = std::string("SELECT g, count(*) AS c FROM d GROUP BY g ORDER BY g");
+		auto d_facts = FactsCall(user, d_sql, "a statement over d");
+		auto d_spec = SpecFor(d_sql, d_facts, SplitGraph(d_facts, "k", "50"));
+		ExpectOk(setup, "ALTER TABLE d RENAME COLUMN g TO h", "d altered");
+		Install(system, HandleFor("system", false, true), "the writer's handle");
+		auto altered = Run(system, WriteCall(d_spec));
+		Expect(altered.error.find("QoD: plan_drift") != std::string::npos, "an altered table is plan_drift: " + altered.error);
+		Expect(altered.error.find("count(*)") == std::string::npos && altered.error.find("Error: Table") == std::string::npos,
+		       "the drift error quotes no statement: " + altered.error);
+		ExpectOk(setup, "DROP TABLE d", "d dropped");
+		auto dropped = Run(system, WriteCall(d_spec));
+		Expect(dropped.error.find("QoD: plan_drift") != std::string::npos, "a dropped table is plan_drift: " + dropped.error);
+		Expect(dropped.error.find("count(*)") == std::string::npos,
+		       "the drift error of a dropped table quotes no statement: " + dropped.error);
+	}
+
+	// A facts refusal passes through as it is (the re-plan runs in the writer's own session).
+	{
+		Install(system, HandleFor("system", false, true), "the writer's handle");
+		ExpectOk(system, "SET ieee_floating_point_ops = false", "a session setting");
+		ExpectRefused(system, WriteCall(spec), "QoD: session_setting", "a facts refusal passed through");
+		ExpectOk(system, "RESET ieee_floating_point_ops", "the setting reset");
+	}
+
+	// A wrong version, a NULL spec, a missing member, a stray member, an unknown clock, no graph.
+	{
+		Install(system, HandleFor("system", false, true), "the writer's handle");
+		auto base = spec.Json();
+		auto wrong_v = base;
+		wrong_v.replace(wrong_v.rfind("\"v\":1"), 5, "\"v\":2");
+		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(wrong_v) + ")", "QoD: bad spec: v",
+		              "a wrong version");
+		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(NULL)", "QoD: bad spec: none", "a NULL spec");
+		auto no_hash = base;
+		auto at = no_hash.find("\"hash\":");
+		no_hash.replace(at, no_hash.find(",", at) - at + 1, "");
+		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(no_hash) + ")",
+		              "QoD: bad spec: hash", "a missing member");
+		auto stray = base;
+		stray.replace(stray.size() - 1, 1, ",\"extra\":1}");
+		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(stray) + ")",
+		              "QoD: bad spec: extra", "an unknown member");
+		auto bad_zone = spec;
+		bad_zone.clock = "{\"calendar\":\"gregorian\",\"start\":0,\"timeZone\":\"Nowhere/Land\"}";
+		Drifts(system, bad_zone, "QoD: bad spec: clock", "an unknown time zone");
+		auto no_graph = base;
+		at = no_graph.find("\"graph\":");
+		no_graph.replace(at, 8, "\"grahp\":");
+		ExpectRefused(system, "SELECT * FROM system.main.qod_plan_write(" + Quoted(no_graph) + ")",
+		              "QoD: bad spec: grahp", "a misspelled graph member");
+	}
+
+	// No installed handle: refused as internal.
+	{
+		duckdb::Connection bare(node.db);
+		TagAsQuackSession(bare);
+		ExpectRefused(bare, WriteCall(spec), qod::kPlanWriteRefused, "a call with no handle");
 	}
 
 	// A bad spec, a bad graph, a stage the renderer refuses.
