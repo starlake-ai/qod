@@ -14,8 +14,9 @@ enum OpMode(val wire: String):
 object OpMode:
   def of(wire: String): Option[OpMode] = values.find(_.wire == wire)
 
-/** How an exchange routes rows: by a hash of keys into partitions, to every reader task, or to the
-  * one task of the final stage's kind.
+/** How an exchange moves rows: a hash exchange sends each row to one partition by a hash of its
+  * keys; a broadcast sends every row to every task of each reader; a gather sends every row to the
+  * one task of each reader.
   */
 enum ExchangeKind(val wire: String):
   case Hash      extends ExchangeKind("hash")
@@ -227,18 +228,20 @@ object StageGraph:
             s"stage ${s.id} lists its operators out of order"
         },
       () =>
-        g.stages.collectFirst {
-          case s if s.reads.exists(r => !s.ops.exists(_.op == r.op)) =>
-            s"stage ${s.id} reads get ${s.reads.find(r => !s.ops.exists(_.op == r.op)).get.op} outside its operators"
-          case s if s.inputs.exists(i => !s.ops.exists(_.op == i.op)) =>
-            s"stage ${s.id} feeds an input to operator ${s.inputs.find(i => !s.ops.exists(_.op == i.op)).get.op} outside its operators"
+        g.stages.flatMap(s => s.reads.map(s -> _)).collectFirst {
+          case (s, r) if !s.ops.exists(_.op == r.op) =>
+            s"stage ${s.id} reads get ${r.op} outside its operators"
         },
       () =>
+        g.stages.flatMap(s => s.inputs.map(s -> _)).collectFirst {
+          case (s, i) if !s.ops.exists(_.op == i.op) =>
+            s"stage ${s.id} feeds an input to operator ${i.op} outside its operators"
+        },
+      () => {
         val byOp = g.stages.flatMap(s => s.ops.map(o => (o.op, o.mode, s.id))).groupBy(_._1)
         def valid(uses: List[(Int, OpMode, Int)]) = uses match
           case List((_, OpMode.Whole, _)) => true
-          case List(a, b)                 =>
-            val ms = List(a, b)
+          case ms @ List(_, _)            =>
             (for
               p <- ms.find(_._2 == OpMode.Partial)
               f <- ms.find(_._2 == OpMode.Final)
@@ -248,7 +251,7 @@ object StageGraph:
           case op if !valid(byOp(op)) =>
             s"operator $op runs neither once whole nor as a partial and a later final"
         }
-      ,
+      },
       () =>
         g.stages.collectFirst {
           case s if s.id != n - 1 && s.outputs.isEmpty => s"stage ${s.id} feeds no exchange"
