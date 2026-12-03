@@ -153,8 +153,12 @@ object PlanFacts:
   def read(json: Json): Either[String, FactsAnswer] =
     val c      = json.hcursor
     val answer = for
-      v       <- c.get[Int]("v")
-      _       <- Either.cond(v == Version, (), DecodingFailure(s"plan facts version $v", c.history))
+      v <- c.get[Int]("v")
+      _ <- Either.cond(
+        v == Version,
+        (),
+        DecodingFailure(s"plan facts version $v, expected $Version", c.history)
+      )
       refusal <- c.get[String]("refusal")
       out     <-
         if refusal.nonEmpty then Right(FactsAnswer.Refused(refusal))
@@ -322,7 +326,9 @@ object PlanFacts:
       case "dummy_scan"       => Right(OpBody.DummyScan)
       case other              => Left(DecodingFailure(s"unknown operator type $other", c.history))
 
-  /** How many children an operator of each body has. */
+  /** How many children an operator of each body has: exactly this many, but for a set operation,
+    * which has at least two (DuckDB binds `a UNION ALL b UNION ALL c` as one with three).
+    */
   private def arity(body: OpBody): Int =
     body match
       case _: OpBody.Get | _: OpBody.DelimGet | _: OpBody.CteRef | OpBody.EmptyResult |
@@ -332,6 +338,11 @@ object PlanFacts:
           _: OpBody.SetOperation | _: OpBody.MaterializedCte =>
         2
       case _ => 1
+
+  private def arityOk(o: FactOp): Boolean =
+    o.body match
+      case _: OpBody.SetOperation => o.children.size >= 2
+      case body                   => o.children.size == arity(body)
 
   /** Every column id a body's members name. */
   private def columnsNamed(body: OpBody): List[Int] =
@@ -389,7 +400,7 @@ object PlanFacts:
       () => Option.when(parents.contains(f.root))("the root is a child"),
       () =>
         ops.collectFirst {
-          case o if o.children.size != arity(o.body) =>
+          case o if !arityOk(o) =>
             s"operator ${o.id} has ${o.children.size} children"
         },
       () =>

@@ -108,7 +108,7 @@ std::string EstimateDifference(const std::string &want, const std::string &got) 
 			return "the operators differ";
 		}
 		auto delta = est_a > est_b ? est_a - est_b : est_b - est_a;
-		if (delta > 1 && delta * 100 > std::max(est_a, est_b)) {
+		if (delta > 1 && delta > std::max(est_a, est_b) / 100) {
 			return "operator " + std::to_string(id_a) + ": expected " + std::to_string(est_a) + ", got " +
 			       std::to_string(est_b);
 		}
