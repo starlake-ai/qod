@@ -13,10 +13,13 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <set>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -87,6 +90,21 @@ std::set<std::string> FunctionNames(duckdb::LogicalOperator &op) {
 		}
 	}
 	return out;
+}
+
+//! Every operator's type and parameters (its expressions, a get's pushed filters), estimates left out, in
+//! pre-order: what two plans of one statement differ by when they fold different constants.
+std::string PlanText(duckdb::LogicalOperator &op) {
+	std::string out = duckdb::EnumUtil::ToString(op.type) + "(";
+	for (auto &param : op.ParamsToString()) {
+		if (param.first != "Estimated Cardinality") {
+			out += param.first + "=" + param.second + ";";
+		}
+	}
+	for (auto &child : op.children) {
+		out += PlanText(*child);
+	}
+	return out + ")";
 }
 
 //! Every member of OptimizerType is classified, and the allowlist is exactly the one the design fixed.
@@ -223,53 +241,42 @@ int main() {
 		Expect(facts.plan && !FunctionNames(*facts.plan).count("current_date"),
 		       "the facts plan holds the folded value, not the call");
 	});
-	// ---- every clock or session read is a time value or a refusal (owner decision 2026-12-03)
+	// ---- clock reads fold from the facts' clock; the session reads it does not fix are refused (owner decision
+	// 2026-12-03, revised)
 	auto create_e = con.Query("CREATE TABLE e AS SELECT TIMESTAMP '2020-01-01' + to_hours(range) AS ts, "
-	                          "TIMESTAMPTZ '2020-01-01 00:00:00+00' + to_hours(range) AS tz, range::INTEGER AS k "
-	                          "FROM range(10)");
+	                          "TIMESTAMPTZ '2020-01-01 00:00:00+00' + to_hours(range) AS tz, "
+	                          "DATE '2020-01-01' + range::INTEGER AS d, range::INTEGER AS k FROM range(10)");
 	Expect(!create_e->HasError(), "setup: CREATE TABLE e: " + create_e->GetError());
-	con.Query("CREATE VIEW local_view AS SELECT ts FROM e WHERE ts > localtimestamp - INTERVAL 1 HOUR");
+	auto local_view =
+	    con.Query("CREATE VIEW local_view AS SELECT ts FROM e WHERE ts > localtimestamp - INTERVAL 1 HOUR");
+	Expect(!local_view->HasError(), "setup: local_view: " + local_view->GetError());
 	con.Query("CREATE VIEW now_view AS SELECT tz FROM e WHERE tz > now() - INTERVAL 1 HOUR");
 	con.Query("SET VARIABLE v = 5");
-	// Folded while binding into a call the walk does not report: the shifted bind sees another value.
-	ExpectRefusal(con, "SELECT ts FROM e WHERE ts > localtimestamp - INTERVAL 1 HOUR", "session_dependent_function");
-	ExpectRefusal(con, "SELECT localtimestamp - INTERVAL 1 HOUR AS x, ts FROM e", "session_dependent_function");
-	ExpectRefusal(con, "SELECT * FROM local_view", "session_dependent_function");
-	ExpectRefusal(con, "SELECT ts FROM e WHERE ts > now()::TIMESTAMP - INTERVAL 1 HOUR", "session_dependent_function");
-	ExpectRefusal(con, "SELECT k FROM e WHERE ts::DATE > current_date - 7", "session_dependent_function");
-	ExpectRefusal(con, "SELECT k FROM e WHERE ts > TIMESTAMPTZ '2020-01-01 10:00:00+00'::TIMESTAMP - INTERVAL 1 HOUR",
-	              "session_dependent_function");
-	// A time zone read over a constant: the local date of an instant differs under one shifted zone at least.
-	ExpectRefusal(con, "SELECT k FROM e WHERE k < day(TIMESTAMPTZ '2020-01-01 10:00:00+00') + 1",
-	              "session_dependent_function");
-	// Counted: a clock read folded into a value no shift moves, and a second current_schema() folded away.
-	ExpectRefusal(con, "SELECT k FROM e WHERE ts > TIMESTAMP '2020-01-01' + (localtimestamp - localtimestamp)",
-	              "session_dependent_function");
-	ExpectRefusal(con, "SELECT current_schema() AS x, k FROM e WHERE current_schema() || '' = 'main'",
-	              "session_dependent_function");
-	// Refused by name wherever the statement reaches them.
-	ExpectRefusal(con, "SELECT getvariable('v') AS x", "session_dependent_function");
-	ExpectRefusal(con, "SELECT k FROM e WHERE k < getvariable('v')", "session_dependent_function");
-	ExpectRefusal(con, "SELECT age(ts) AS a FROM e", "session_dependent_function");
-	ExpectRefusal(con, "SELECT current_setting('threads') AS x", "session_dependent_function");
-	ExpectRefusal(con, "SELECT k FROM e WHERE current_schema() || '' = 'main'", "session_dependent_function");
-	// A macro that is not DuckDB's own: its body is not read, so whatever it reads is refused.
-	con.Query("CREATE MACRO my_setting() AS current_setting('threads')");
-	con.Query("CREATE MACRO my_variable() AS getvariable('v')");
-	ExpectRefusal(con, "SELECT my_setting() AS x", "session_dependent_function");
-	ExpectRefusal(con, "SELECT k FROM e WHERE k < my_variable()", "session_dependent_function");
-	// A built-in macro's body is read: current_catalog and pg_catalog.current_database() read current_database(),
-	// reported, once.
-	for (auto sql : {"SELECT current_catalog AS c", "SELECT pg_catalog.current_database() AS c"}) {
+	con.Query("SET TimeZone = 'America/New_York'");
+	con.Query("SET Calendar = 'gregorian'");
+	// Planned, each with the clock its transaction and session hold.
+	for (auto sql : {"SELECT k FROM e WHERE ts::DATE > current_date - 7",
+	                 "SELECT k FROM e WHERE year(d) = year(current_date)",
+	                 "SELECT ts FROM e WHERE ts > localtimestamp - INTERVAL 1 HOUR",
+	                 "SELECT localtimestamp - INTERVAL 1 HOUR AS x, ts FROM e",
+	                 "SELECT ts FROM e WHERE ts > now()::TIMESTAMP - INTERVAL 1 HOUR",
+	                 "SELECT tz FROM e WHERE tz > now() - INTERVAL 1 HOUR", "SELECT * FROM local_view",
+	                 "SELECT * FROM now_view", "SELECT k FROM e WHERE ts::DATE >= current_date",
+	                 "SELECT now()::TIMESTAMP AS n", "SELECT age(ts, ts) AS a FROM e",
+	                 "SELECT k FROM e WHERE ts > TIMESTAMPTZ '2020-01-01 10:00:00+00'::TIMESTAMP - INTERVAL 1 HOUR",
+	                 "SELECT k FROM e WHERE k < day(TIMESTAMPTZ '2020-01-01 10:00:00+00') + 1",
+	                 "SELECT k FROM e WHERE ts > TIMESTAMP '2020-01-01' + (localtimestamp - localtimestamp)"}) {
 		WithFacts(con, sql, [&](qod::FactsPlan &facts) {
-			Expect(facts.refusal.empty() && facts.time_values.size() == 1 &&
-			           facts.time_values[0].function == "current_database",
-			       std::string(sql) + " reports current_database(): \"" + facts.refusal + "\"");
+			Expect(facts.refusal.empty() && facts.plan,
+			       std::string(sql) + ": planned, refusal \"" + facts.refusal + "\"");
+			auto start = duckdb::MetaTransaction::Get(*con.context).start_timestamp.value;
+			Expect(facts.clock.start == start && facts.clock.time_zone == "America/New_York" &&
+			           facts.clock.calendar == "gregorian",
+			       std::string(sql) + ": the clock is the session's: " + std::to_string(facts.clock.start) + " " +
+			           facts.clock.time_zone + " " + facts.clock.calendar);
 		});
 	}
-	// Reported: a call the walk sees, with the value of every read folded into its arguments.
 	WithFacts(con, "SELECT tz FROM e WHERE tz > now() - INTERVAL 1 HOUR", [&](qod::FactsPlan &facts) {
-		Expect(facts.refusal.empty(), "now() - INTERVAL 1 HOUR in a filter has facts: \"" + facts.refusal + "\"");
 		Expect(facts.time_values.size() == 1, "one time value for now() - INTERVAL 1 HOUR");
 		if (facts.time_values.size() == 1) {
 			auto &value = facts.time_values[0];
@@ -278,45 +285,140 @@ int main() {
 			Expect(value.args.size() == 2 && value.args[1] == "01:00:00", "its arguments: now()'s value, the interval");
 		}
 	});
-	WithFacts(con, "SELECT * FROM now_view", [&](qod::FactsPlan &facts) {
-		Expect(facts.refusal.empty(), "a view whose body uses now() has facts: \"" + facts.refusal + "\"");
-		Expect(facts.time_values.size() == 1 && facts.time_values[0].function == "-",
-		       "the view's now() - INTERVAL 1 HOUR is the time value");
-	});
-	WithFacts(con, "SELECT k FROM e WHERE ts::DATE >= current_date", [&](qod::FactsPlan &facts) {
-		Expect(facts.refusal.empty(), "current_date in a comparison has facts: \"" + facts.refusal + "\"");
-		Expect(facts.time_values.size() == 1 && facts.time_values[0].function == "current_date",
-		       "current_date is the time value");
-	});
 	WithFacts(con, "SELECT now()::TIMESTAMP AS n", [&](qod::FactsPlan &facts) {
-		Expect(facts.refusal.empty(), "now()::TIMESTAMP alone has facts: \"" + facts.refusal + "\"");
 		Expect(facts.time_values.size() == 1 && facts.time_values[0].function == "__cast" &&
 		           facts.time_values[0].type == "TIMESTAMP" && facts.time_values[0].args.size() == 1,
 		       "the cast of now() is the time value, now()'s value its argument");
 	});
-	WithFacts(con, "SELECT age(ts, ts) AS a FROM e", [&](qod::FactsPlan &facts) {
-		Expect(facts.refusal.empty(), "age() of two arguments reads no clock: \"" + facts.refusal + "\"");
-	});
-	WithFacts(con, "SELECT k FROM e WHERE current_schema() = 'main'", [&](qod::FactsPlan &facts) {
-		Expect(facts.refusal.empty() && facts.time_values.size() == 1 &&
-		           facts.time_values[0].function == "current_schema",
-		       "current_schema() the walk sees is a time value: \"" + facts.refusal + "\"");
-	});
-	// The shifted bind puts the session back as it found it.
+
+	// Refused wherever the statement reaches them, alone and inside a view: the clock does not fix these.
+	std::vector<std::string> refused_reads {"current_setting('threads')", "getvariable('v')", "current_schemas(true)",
+	                                        "in_search_path('memory', 'main')", "age(ts)", "current_schema()",
+	                                        "current_schema", "current_database()", "current_catalog",
+	                                        "txid_current()", "pg_catalog.current_database()",
+	                                        "pg_catalog.current_schema()", "pg_catalog.current_schemas(true)"};
+	for (size_t i = 0; i < refused_reads.size(); i++) {
+		auto read = refused_reads[i];
+		ExpectRefusal(con, "SELECT " + read + " AS x, k FROM e", "session_dependent_function");
+		ExpectRefusal(con, "SELECT k FROM e WHERE (" + read + ")::VARCHAR IS NOT NULL", "session_dependent_function");
+		auto view = "read_view_" + std::to_string(i);
+		auto created = con.Query("CREATE VIEW " + view + " AS SELECT " + read + " AS x, k FROM e");
+		Expect(!created->HasError(), "setup: a view over " + read + ": " + created->GetError());
+		ExpectRefusal(con, "SELECT k FROM " + view, "session_dependent_function");
+	}
+	// A macro that is not DuckDB's own: its body is not read, so whatever it reads is refused.
+	con.Query("CREATE MACRO my_setting() AS current_setting('threads')");
+	con.Query("CREATE MACRO my_variable() AS getvariable('v')");
+	ExpectRefusal(con, "SELECT my_setting() AS x", "session_dependent_function");
+	ExpectRefusal(con, "SELECT k FROM e WHERE k < my_variable()", "session_dependent_function");
+
+	// The hash claim, on the plan: planned again in a later transaction under the first answer's clock, the
+	// statement folds to the same constants; under another start, to others.
+	for (auto sql :
+	     {"SELECT k FROM e WHERE ts::DATE > current_date - 7", "SELECT tz FROM e WHERE tz > now() - INTERVAL 1 HOUR"}) {
+		qod::FactsClock clock;
+		std::string first;
+		WithFacts(con, sql, [&](qod::FactsPlan &facts) {
+			clock = facts.clock;
+			first = facts.plan ? PlanText(*facts.plan) : "";
+		});
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		std::string pinned;
+		std::string unpinned;
+		std::string moved;
+		auto moved_clock = clock;
+		moved_clock.start -= 400LL * 24 * 3600 * 1000000;
+		try {
+			con.context->RunFunctionInTransaction([&] {
+				Expect(duckdb::MetaTransaction::Get(*con.context).start_timestamp.value != clock.start,
+				       std::string(sql) + ": the later transaction starts later");
+				unpinned = PlanText(*qod::PlanForFacts(*con.context, sql).plan);
+				{
+					qod::ClockPin pin(*con.context, clock);
+					pinned = PlanText(*qod::PlanForFacts(*con.context, sql).plan);
+				}
+				qod::ClockPin pin(*con.context, moved_clock);
+				moved = PlanText(*qod::PlanForFacts(*con.context, sql).plan);
+			});
+		} catch (std::exception &error) {
+			Expect(false, std::string(sql) + ": planning again threw: " + error.what());
+		}
+		Expect(!first.empty() && pinned == first,
+		       std::string(sql) + ": under the pin, the same plan:\n" + first + "\n" + pinned);
+		Expect(moved != first, std::string(sql) + ": under another start, another plan");
+		if (std::string(sql).find("now()") != std::string::npos) {
+			Expect(unpinned != first, std::string(sql) + ": without the pin, the later transaction's own clock");
+		}
+	}
+
+	// TimeZone is pinned: a TIMESTAMPTZ's date folds per the pinned zone.
 	con.Query("SET TimeZone = 'UTC'");
+	for (auto zone : {"UTC", "Asia/Tokyo"}) {
+		try {
+			con.context->RunFunctionInTransaction([&] {
+				auto clock = qod::ClockOf(*con.context);
+				clock.time_zone = zone;
+				qod::ClockPin pin(*con.context, clock);
+				auto facts =
+				    qod::PlanForFacts(*con.context, "SELECT CAST(TIMESTAMPTZ '2020-01-01 23:30:00+00' AS DATE) AS d");
+				Expect(facts.clock.time_zone == zone, std::string(zone) + ": the facts read the pinned zone");
+				auto expected = std::string(zone) == "UTC" ? "2020-01-01" : "2020-01-02";
+				Expect(facts.time_values.size() == 1 && facts.time_values[0].value == expected,
+				       std::string(zone) + ": the date folds per the pinned zone");
+			});
+		} catch (std::exception &error) {
+			Expect(false, std::string(zone) + ": the pinned cast threw: " + error.what());
+		}
+	}
+
+	// The pin puts start, TimeZone and Calendar back, also when the bind throws or the pin refuses a value.
+	auto check_restore = [&](const std::string &label) {
+		try {
+			con.context->RunFunctionInTransaction([&] {
+				auto before = qod::ClockOf(*con.context);
+				try {
+					qod::FactsClock other {before.start - 86400000000LL, "Asia/Tokyo", "persian"};
+					qod::ClockPin pin(*con.context, other);
+					auto pinned = qod::ClockOf(*con.context);
+					Expect(pinned.start == before.start - 86400000000LL && pinned.time_zone == "Asia/Tokyo" &&
+					           pinned.calendar == "persian",
+					       label + ": the pin holds the clock");
+					qod::PlanForFacts(*con.context, "SELECT no_such_column FROM e");
+					Expect(false, label + ": the bind throws");
+				} catch (std::exception &error) {
+					Expect(std::string(error.what()).find("no_such_column") != std::string::npos,
+					       label + ": the bind's own error: " + error.what());
+				}
+				for (auto bad : {qod::FactsClock {before.start + 1, "No/Such_Zone", "persian"},
+				                 qod::FactsClock {before.start + 1, "Asia/Tokyo", "no_such_calendar"}}) {
+					try {
+						qod::ClockPin pin(*con.context, bad);
+						Expect(false, label + ": an unknown " + bad.time_zone + " " + bad.calendar + " throws");
+					} catch (std::exception &) {
+					}
+				}
+				auto after = qod::ClockOf(*con.context);
+				Expect(after.start == before.start && after.time_zone == before.time_zone &&
+				           after.calendar == before.calendar,
+				       label + ": the clock is back: " + after.time_zone + " " + after.calendar);
+			});
+		} catch (std::exception &error) {
+			Expect(false, label + ": threw: " + error.what());
+		}
+	};
 	con.Query("SET Calendar = 'japanese'");
-	con.context->RunFunctionInTransaction([&] {
-		auto before = duckdb::MetaTransaction::Get(*con.context).start_timestamp;
-		auto facts = qod::PlanForFacts(*con.context, "SELECT k FROM e WHERE ts::DATE > current_date - 7");
-		Expect(facts.refusal == "session_dependent_function", "a folded current_date is refused");
-		Expect(duckdb::MetaTransaction::Get(*con.context).start_timestamp == before, "the transaction's start is back");
-	});
+	check_restore("session settings");
 	auto settings = con.Query("SELECT current_setting('TimeZone') || ' ' || current_setting('Calendar') AS s");
 	auto chunk = settings->HasError() ? nullptr : settings->Fetch();
 	auto restored = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : "no row";
 	Expect(restored == "UTC japanese", "TimeZone and Calendar are back: " + restored);
 	con.Query("RESET TimeZone");
 	con.Query("RESET Calendar");
+	check_restore("default settings");
+	auto reset = con.Query("SELECT current_setting('Calendar') AS s");
+	auto reset_chunk = reset->HasError() ? nullptr : reset->Fetch();
+	auto reset_value = reset_chunk && reset_chunk->size() > 0 ? reset_chunk->GetValue(0, 0).ToString() : "no row";
+	Expect(reset_value == "gregorian", "an unset Calendar is unset again: " + reset_value);
 
 	WithFacts(con, "SELECT 42 AS answer", [&](qod::FactsPlan &facts) {
 		Expect(facts.names.size() == 1 && facts.names[0].GetIdentifierName() == "answer", "the result's name");

@@ -11,6 +11,7 @@
 #include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #include <string>
 #include <vector>
@@ -26,10 +27,58 @@ struct TimeValue {
 	std::string value;
 };
 
+//! What every clock read of a statement folds from: the transaction's start, which now(), current_date,
+//! localtimestamp and their kin read, and the session's TimeZone and Calendar, which ICU's time zone and calendar
+//! functions and casts read. The facts carry it as `clock`; plan 3's writer binds the statement again under it
+//! (ClockPin), so every clock read, in the caller's text or in a view, macro or default, folds to the constants
+//! the facts call folded and the hash holds.
+struct FactsClock {
+	//! MetaTransaction::start_timestamp, microseconds since the epoch.
+	int64_t start = 0;
+	//! The session's TimeZone and Calendar, "" when no loaded extension declares the setting (no ICU).
+	std::string time_zone;
+	std::string calendar;
+};
+
+//! The clock of `context`'s current transaction and session. Needs an active transaction.
+FactsClock ClockOf(duckdb::ClientContext &context);
+
+//! For as long as it lives, `context`'s current transaction starts at `clock.start` and its session reads
+//! `clock.time_zone` and `clock.calendar`: a statement bound under it folds every clock read to what a facts
+//! call answering `clock` folded. A zone or a calendar goes through the setting's own check, as SET does (an
+//! unknown one throws, and the pin then leaves nothing changed); an empty one, or a setting no loaded extension
+//! declares, is left as it is. All three are put back when the pin ends, a throw from the bind included. Needs
+//! an active transaction, the same for the pin's whole life.
+class ClockPin {
+public:
+	ClockPin(duckdb::ClientContext &context, const FactsClock &clock);
+	~ClockPin();
+
+	ClockPin(const ClockPin &) = delete;
+	ClockPin &operator=(const ClockPin &) = delete;
+
+private:
+	struct Saved {
+		duckdb::idx_t index;
+		bool was_set;
+		duckdb::Value value;
+	};
+
+	void Set(const char *name, const std::string &text);
+	void Restore();
+
+	duckdb::ClientContext &context_;
+	duckdb::MetaTransaction &transaction_;
+	duckdb::timestamp_t start_;
+	std::vector<Saved> saved_;
+};
+
 struct FactsPlan {
 	//! Empty, or why the statement has no facts: not_a_lone_select, parameters, statement_text_function,
 	//! volatile_function, session_dependent_function.
 	std::string refusal;
+	//! The clock the statement was bound under, set on every answer.
+	FactsClock clock;
 	//! The binder that bound `plan`: kept as long as the plan.
 	duckdb::shared_ptr<duckdb::Binder> binder;
 	//! Non-null exactly when `refusal` is empty; its operator types are resolved.

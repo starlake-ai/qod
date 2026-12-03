@@ -773,6 +773,7 @@ JsonValue WithoutUnhashed(const JsonValue &facts) {
 	if (out.kind == JsonValue::Kind::OBJECT) {
 		out.object.erase("estimate");
 		out.object.erase("timeValues");
+		out.object.erase("clock");
 		out.object.erase("hash");
 		for (auto &member : out.object) {
 			member.second = WithoutUnhashed(member.second);
@@ -824,8 +825,12 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 		                                  {"type", JsonString(value.type)},
 		                                  {"value", JsonString(value.value)}}));
 	}
+	auto clock = JsonObject({{"start", JsonInt(facts.clock.start)},
+	                         {"timeZone", JsonString(facts.clock.time_zone)},
+	                         {"calendar", JsonString(facts.clock.calendar)}});
 	std::map<std::string, JsonValue> answer {{"v", JsonInt(kPlanFactsVersion)},
 	                                         {"refusal", JsonString("")},
+	                                         {"clock", std::move(clock)},
 	                                         {"root", JsonInt(root)},
 	                                         {"operators", JsonArray(std::move(operators))},
 	                                         {"columns", JsonArray(std::move(columns))},

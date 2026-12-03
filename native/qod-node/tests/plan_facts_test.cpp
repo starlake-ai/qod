@@ -9,12 +9,15 @@
 #include "duckdb.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -43,6 +46,24 @@ qod::JsonValue FactsOf(duckdb::Connection &con, const std::string &sql,
 		});
 	} catch (std::exception &error) {
 		std::cerr << "FAIL: " << sql << " threw: " << error.what() << std::endl;
+		failures++;
+	}
+	return facts;
+}
+
+//! FactsOf under a ClockPin set to `clock` (a facts answer's "clock" member), in a transaction of its own.
+qod::JsonValue PinnedFactsOf(duckdb::Connection &con, const std::string &sql, const qod::JsonValue &clock) {
+	qod::JsonValue facts;
+	try {
+		con.context->RunFunctionInTransaction([&] {
+			qod::ClockPin pin(*con.context, qod::FactsClock {clock.object.at("start").integer,
+			                                                 clock.object.at("timeZone").string,
+			                                                 clock.object.at("calendar").string});
+			auto plan = qod::PlanForFacts(*con.context, sql);
+			facts = qod::DescribePlanFacts(*con.context, plan, {});
+		});
+	} catch (std::exception &error) {
+		std::cerr << "FAIL: " << sql << " (pinned) threw: " << error.what() << std::endl;
 		failures++;
 	}
 	return facts;
@@ -371,6 +392,90 @@ int main() {
 		Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(timed_changed)))) == timed_hash,
 		       "time values are left out of the hash");
 	}
+
+	// ---- the clock: on every answer that is not a refusal, out of the hash; the writer re-plans under it
+	auto icu = con.Query("LOAD icu");
+	Expect(!icu->HasError(), "LOAD icu: " + icu->GetError());
+	con.Query("SET TimeZone = 'America/New_York'");
+	con.Query("SET Calendar = 'gregorian'");
+	con.Query("CREATE TABLE hc AS SELECT range::INTEGER AS k, DATE '2026-11-01' + range::INTEGER AS d, "
+	          "TIMESTAMP '2026-11-01' + to_hours(range) AS ts, "
+	          "TIMESTAMPTZ '2026-11-01 00:00:00+00' + to_hours(range) AS tz FROM range(100)");
+	{
+		qod::JsonValue clocked;
+		int64_t start = 0;
+		try {
+			con.context->RunFunctionInTransaction([&] {
+				start = duckdb::MetaTransaction::Get(*con.context).start_timestamp.value;
+				auto plan = qod::PlanForFacts(*con.context, "SELECT k FROM hc WHERE ts::DATE > current_date - 7");
+				clocked = qod::DescribePlanFacts(*con.context, plan, {});
+			});
+		} catch (std::exception &error) {
+			Expect(false, std::string("the clocked statement threw: ") + error.what());
+		}
+		auto clock = clocked.object.find("clock");
+		Expect(clock != clocked.object.end() && clock->second.object.at("start").integer == start &&
+		           clock->second.object.at("timeZone").string == "America/New_York" &&
+		           clock->second.object.at("calendar").string == "gregorian",
+		       "the clock is the facts call's: " +
+		           (clock == clocked.object.end() ? std::string("absent") : Text(clock->second)));
+		if (clock != clocked.object.end()) {
+			auto moved = clocked;
+			moved.object.at("clock").object["start"] = qod::JsonInt(start + 1);
+			moved.object.at("clock").object["timeZone"] = qod::JsonString("UTC");
+			moved.object.erase("hash");
+			Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(moved)))) ==
+			           clocked.object.at("hash").string,
+			       "the clock is left out of the hash");
+		}
+	}
+	// The hash claim: planned again in a later transaction under the first answer's clock, the same hash and the
+	// same filter constants; under another start, or (for now()) under the later transaction's own clock, others.
+	for (auto sql : {"SELECT k FROM hc WHERE ts::DATE > current_date - 7",
+	                 "SELECT k FROM hc WHERE d > current_date - 7",
+	                 "SELECT k FROM hc WHERE tz > now() - INTERVAL 1 HOUR"}) {
+		auto first = FactsOf(con, sql);
+		if (RefusalOf(first) != "") {
+			Expect(false, std::string(sql) + ": refused " + RefusalOf(first));
+			continue;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		auto clock = first.object.at("clock");
+		auto pinned = PinnedFactsOf(con, sql, clock);
+		auto unpinned = FactsOf(con, sql);
+		Expect(pinned.object.at("clock").object.at("start").integer == clock.object.at("start").integer,
+		       std::string(sql) + ": the pinned answer reads the pinned start");
+		Expect(unpinned.object.at("clock").object.at("start").integer != clock.object.at("start").integer,
+		       std::string(sql) + ": the later transaction starts later");
+		Expect(pinned.object.at("hash").string == first.object.at("hash").string,
+		       std::string(sql) + ": under the pin, the same hash");
+		auto first_gets = Ops(first, "get");
+		auto pinned_gets = Ops(pinned, "get");
+		Expect(first_gets.size() == 1 && pinned_gets.size() == 1 &&
+		           Text(first_gets[0]->object.at("filters")) == Text(pinned_gets[0]->object.at("filters")),
+		       std::string(sql) + ": under the pin, the same filters");
+		Expect(Text(first.object.at("timeValues")) == Text(pinned.object.at("timeValues")),
+		       std::string(sql) + ": under the pin, the same time values");
+		auto moved_clock = clock;
+		moved_clock.object["start"] = qod::JsonInt(clock.object.at("start").integer - 400LL * 24 * 3600 * 1000000);
+		auto moved = PinnedFactsOf(con, sql, moved_clock);
+		if (std::string(sql).find("ts::DATE") == std::string::npos) {
+			// A get's pushed filter holds the folded value: the clock moves the hash.
+			Expect(moved.object.at("hash").string != first.object.at("hash").string,
+			       std::string(sql) + ": under another start, another hash");
+		} else {
+			// A filter operator carries no predicate: the hash cannot see the folded value (facts_plan_test
+			// compares the plans).
+			Expect(moved.object.at("hash").string == first.object.at("hash").string,
+			       std::string(sql) + ": a filter operator's predicate is not in the facts");
+		}
+		if (std::string(sql).find("now()") != std::string::npos) {
+			Expect(unpinned.object.at("hash").string != first.object.at("hash").string,
+			       std::string(sql) + ": without the pin, the later transaction's clock, another hash");
+		}
+	}
+	con.Query("RESET TimeZone");
+	con.Query("RESET Calendar");
 
 	// ---- the hash
 	auto first = FactsOf(con, "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g");

@@ -751,6 +751,10 @@ public:
 			all = ReachedNames(context_, statement);
 		}
 		for (auto &reached : all) {
+			if (reached.kind == ReachedName::Kind::VALUE_CALL && !calls_) {
+				// The facts call's alone: the node's own walk judges no column name.
+				continue;
+			}
 			Reached(reached, session);
 			if (!reached.scoped) {
 				continue;
@@ -802,10 +806,8 @@ private:
 			Resolution(reached.name, reached.arguments, CatalogType::TABLE_FUNCTION_ENTRY, retriever);
 			break;
 		case ReachedName::Kind::VALUE_CALL:
-			// A column name the binder may bind as a call: counted for the facts call only.
-			if (calls_) {
-				Resolution(reached.name, 0, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
-			}
+			// A column name the binder may bind as a call: Statement passes one only when collecting.
+			Resolution(reached.name, 0, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
 			break;
 		default:
 			Resolution(reached.name, reached.arguments, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
@@ -870,8 +872,8 @@ private:
 		if (!IsClassifiedFunction(lower) && !calls_) {
 			return;
 		}
+		Note(lower, arguments);
 		auto entry = Resolved(name, type, retriever);
-		Note(lower, arguments, entry);
 		if (entry && !BuiltIn(*entry)) {
 			NotOwn(lower, *entry);
 		}
@@ -895,8 +897,8 @@ private:
 	          Rules rules) {
 		auto lower = StringUtil::Lower(Text(name.Name()));
 		RefuseUnfilteredChangeFeed(lower);
+		Note(lower, arguments);
 		auto entry = Resolved(name, type, retriever);
-		Note(lower, arguments, entry);
 		if (rules.secure && lower == "current_setting") {
 			// The plan rule (Walker::AddFunction), for a call DuckDB folded away (reviews m-R7, m-R9).
 			Unsupported(lower + "() inside a secure view");
@@ -1410,7 +1412,7 @@ private:
 			break;
 		}
 		case ExpressionClass::COLUMN_REF: {
-			// A column name the binder may bind as a call (SqlValueFunction): counted for the facts call only.
+			// A column name the binder may bind as a call (SqlValueFunction): for the facts call only.
 			auto &column = expr.Cast<ColumnRefExpression>();
 			auto function = column.IsQualified() ? "" : SqlValueFunction(column.GetColumnName().GetIdentifierName());
 			if (calls_ && !function.empty()) {
@@ -1431,12 +1433,9 @@ private:
 		    expr, [&](const ParsedExpression &child) { Expr(child, retriever, rules); });
 	}
 
-	//! A call for Collect, unless it resolves to a macro or a table macro: the walk reads a built-in one's body,
-	//! whose calls it notes instead (pg_catalog.current_database() is one read of current_database()), and refuses
-	//! any other (Resolution, Call).
-	void Note(const std::string &lower, idx_t arguments, optional_ptr<CatalogEntry> entry) {
-		if (calls_ && !(entry && (entry->type == CatalogType::MACRO_ENTRY ||
-		                          entry->type == CatalogType::TABLE_MACRO_ENTRY))) {
+	//! A call for Collect. A built-in macro is noted itself, and its body's calls as the walk reads them.
+	void Note(const std::string &lower, idx_t arguments) {
+		if (calls_) {
 			calls_->push_back(ReachedCall {lower, arguments});
 		}
 	}

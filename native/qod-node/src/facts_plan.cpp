@@ -26,20 +26,17 @@
 #include "duckdb/optimizer/topn_optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "duckdb/planner/subquery/recursive_dependent_join_planner.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include <functional>
-#include <map>
 #include <set>
 #include <stdexcept>
 
@@ -199,8 +196,7 @@ bool IsStatementText(const std::string &name) {
 }
 
 //! What the bound plan calls: statement-text, VOLATILE and session-dependent functions, and the value of every
-//! CONSISTENT_WITHIN_QUERY call over constants, evaluated once, here. It also lists every constant it reads
-//! outside such a call and inside one, for the session read checks (SessionReadRefusal).
+//! CONSISTENT_WITHIN_QUERY call over constants, evaluated once, here.
 class FunctionFacts {
 public:
 	explicit FunctionFacts(ClientContext &context) : context_(context) {
@@ -211,23 +207,6 @@ public:
 			auto &get = op.Cast<LogicalGet>();
 			if (IsStatementText(get.function.GetQualifiedName().Name().GetIdentifierName())) {
 				statement_text = true;
-			}
-			// A table function's arguments are folded while binding, as a call's are.
-			for (auto &parameter : get.parameters) {
-				Constant(parameter);
-			}
-			for (auto &named : get.named_parameters) {
-				Constant(named.second);
-			}
-		}
-		if (op.type == LogicalOperatorType::LOGICAL_LIMIT) {
-			auto &limit = op.Cast<LogicalLimit>();
-			for (auto *node : {&limit.limit_val, &limit.offset_val}) {
-				if (node->Type() == LimitNodeType::CONSTANT_VALUE) {
-					constants.push_back(std::to_string(node->GetConstantValue()));
-				} else if (node->Type() == LimitNodeType::CONSTANT_PERCENTAGE) {
-					constants.push_back(std::to_string(node->GetConstantPercentage()) + "%");
-				}
 			}
 		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { Visit(**expr); });
@@ -258,37 +237,10 @@ public:
 	}
 
 	std::vector<TimeValue> values;
-	//! Every constant the walk read outside a call Evaluate reports, typed, in walk order.
-	std::vector<std::string> constants;
-	//! Inside the calls Evaluate reports: every constant, typed, in walk order, and how many calls name each
-	//! function (the reported call itself included).
-	std::vector<std::string> reported_constants;
-	std::map<std::string, idx_t> reported_calls;
 
 private:
-	static std::string Typed(const Value &value) {
-		return value.type().ToString() + " " + value.ToString();
-	}
-
-	void Constant(const Value &value) {
-		constants.push_back(Typed(value));
-	}
-
-	//! What a reported call holds, which its time value carries whole.
-	void Reported(const Expression &expr) {
-		if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-			reported_constants.push_back(Typed(expr.Cast<BoundConstantExpression>().GetValue()));
-		} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-			reported_calls[expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName()]++;
-		}
-		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { Reported(child); });
-	}
-
 	void Visit(Expression &expr) {
 		switch (expr.GetExpressionClass()) {
-		case ExpressionClass::BOUND_CONSTANT:
-			Constant(expr.Cast<BoundConstantExpression>().GetValue());
-			break;
 		case ExpressionClass::BOUND_FUNCTION: {
 			auto &call = expr.Cast<BoundFunctionExpression>();
 			auto name = call.Function().GetName().GetIdentifierName();
@@ -302,7 +254,6 @@ private:
 				// Constant folding does not reach a lambda's body, so a call there cannot become a time value.
 				if (call.IsFoldable() && lambda_depth_ == 0) {
 					candidates_.push_back(&call);
-					Reported(call);
 					return;
 				}
 				session_dependent = true;
@@ -384,162 +335,30 @@ private:
 	bool session_dependent = false;
 };
 
-//! How a SessionShift moves what clock, time zone and calendar reads fold from. A zone or a calendar is the first
-//! of its pair, or the second when the session already reads the first; none leaves the setting alone.
-struct ShiftSpec {
-	//! Added to the transaction's start, which every clock function reads (now(), current_date, localtimestamp).
-	int64_t micros;
-	const char *zone[2];
-	const char *calendar[2];
-};
-
-constexpr int64_t kShiftTime = 11231013017LL; // 3:07:11.013017
-//! The clock alone, 405906 days and 3:07:11.013017 ahead: every calendar field from the millennium down to the
-//! microsecond moves, the quarter and the weekday included.
-constexpr ShiftSpec kClockShift {405906LL * Interval::MICROS_PER_DAY + kShiftTime,
-                                 {nullptr, nullptr},
-                                 {nullptr, nullptr}};
-//! The clock as far back, and then elsewhere ahead, under two zones more than a day apart (Chatham's +12:45 or
-//! +13:45, and -12:00), so that the local date and hour of any instant differ between them, and so from the
-//! caller's under one of them at least, and Chatham's moves the minute; and under calendars whose year, month and
-//! day are not the Gregorian ones (of twelve months: DuckDB refuses an INTERVAL under a calendar of thirteen).
-constexpr ShiftSpec kBackShift {-(405906LL * Interval::MICROS_PER_DAY + kShiftTime),
-                                {"Pacific/Chatham", "Etc/GMT+12"},
-                                {"persian", "gregorian"}};
-constexpr ShiftSpec kAheadShift {222223LL * Interval::MICROS_PER_DAY + 27683411009LL, // 7:41:23.411009
-                                 {"Etc/GMT+12", "Pacific/Chatham"},
-                                 {"indian", "gregorian"}};
-
-//! For one bind, what clock, time zone and calendar reads fold from, moved as `spec` says (zones and calendars
-//! only when ICU is loaded). All put back as they were when it ends.
-class SessionShift {
-public:
-	SessionShift(ClientContext &context, const ShiftSpec &spec)
-	    : context_(context), transaction_(MetaTransaction::Get(context)), start_(transaction_.start_timestamp) {
-		transaction_.start_timestamp = timestamp_t(start_.value + spec.micros);
-		Set("TimeZone", spec.zone);
-		Set("Calendar", spec.calendar);
-	}
-
-	~SessionShift() {
-		auto &local = ClientConfig::GetConfig(context_).user_settings;
-		for (auto &saved : saved_) {
-			if (saved.was_set) {
-				local.SetUserSetting(saved.index, saved.value);
-			} else {
-				local.ClearSetting(saved.index);
-			}
-		}
-		transaction_.start_timestamp = start_;
-	}
-
-	SessionShift(const SessionShift &) = delete;
-	SessionShift &operator=(const SessionShift &) = delete;
-
-private:
-	struct Saved {
-		idx_t index;
-		bool was_set;
-		Value value;
-	};
-
-	//! The session's `name` set to `values[0]`, or to `values[1]` when it already reads `values[0]`; nothing
-	//! when `values` is empty or no loaded extension declares `name`.
-	void Set(const char *name, const char *const (&values)[2]) {
-		auto &global = DBConfig::GetConfig(context_).user_settings;
-		ExtensionOption option;
-		if (!values[0] || !global.TryGetExtensionOption(Identifier(name), option) ||
-		    !option.setting_index.IsValid()) {
-			return;
-		}
-		Value current;
-		context_.TryGetCurrentSetting(Identifier(name), current);
-		auto index = option.setting_index.GetIndex();
-		auto &local = ClientConfig::GetConfig(context_).user_settings;
-		Saved saved {index, local.IsSet(index), Value()};
-		if (saved.was_set) {
-			local.TryGetSetting(global, index, saved.value);
-		}
-		saved_.push_back(saved);
-		auto now = current.IsNull() ? std::string() : current.ToString();
-		local.SetUserSetting(index, Value(StringUtil::CIEquals(now, values[0]) ? values[1] : values[0]));
-	}
-
-	ClientContext &context_;
-	MetaTransaction &transaction_;
-	timestamp_t start_;
-	std::vector<Saved> saved_;
-};
-
 //! Whether an error is one the facts call answers with a refusal: anything but an interrupt or a fault.
 bool Refusable(std::exception &error) {
 	auto type = ErrorData(error).Type();
 	return type != ExceptionType::INTERRUPT && type != ExceptionType::FATAL && type != ExceptionType::INTERNAL;
 }
 
-//! `sql` bound again under a SessionShift of `spec`, walked as PlanForFacts walks it; false when that bind fails
-//! (an overflow the shift causes is a read too). Only what the walk listed is read afterwards: the plan is gone.
-bool BindShifted(ClientContext &context, const std::string &sql, const ShiftSpec &spec, FunctionFacts &shifted) {
-	Parser parser(context);
-	parser.ParseQuery(sql);
-	try {
-		SessionShift shift(context, spec);
-		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*parser.statements[0]);
-		shifted.Walk(*bound.plan);
-	} catch (std::exception &error) {
-		if (!Refusable(error)) {
-			throw;
-		}
-		return false;
-	}
-	return true;
-}
-
-//! DuckDB 2.0.1's reads of the transaction's start, under every name the parser or the catalog gives them: the
-//! zero-argument CONSISTENT_WITHIN_QUERY clock functions.
-const std::set<std::string> kClockReads = {"current_date",
-                                           "today",
-                                           "now",
-                                           "current_timestamp",
-                                           "get_current_timestamp",
-                                           "transaction_timestamp",
-                                           "current_time",
-                                           "get_current_time",
-                                           "localtime",
-                                           "current_localtime",
-                                           "localtimestamp",
-                                           "current_localtimestamp"};
-
-//! The zero-argument CONSISTENT_WITHIN_QUERY reads of the session's state, which no shift moves.
-const std::set<std::string> kSessionReads = {"current_schema", "current_database", "txid_current"};
-
-//! A call the statement reaches that the facts refuse whatever the plan shows. current_setting(): its value can be
-//! a secret, and time values are rendered into SQL. getvariable(): folded to the variable's value while binding,
-//! even alone. current_schemas() and in_search_path(): one value per argument, which a name does not tell apart.
-//! age(x): DuckDB classes it CONSISTENT, and it reads the current date.
+//! The reads the facts' clock does not fix, refused wherever the statement reaches them. current_setting(): its
+//! value can be a secret, and time values are rendered into SQL. getvariable(): folded to the variable's value
+//! while binding. current_schemas() and in_search_path(): the search path. age(x): DuckDB classes it CONSISTENT,
+//! and it reads the current date at run time, on each task's clock. current_schema(), current_database(),
+//! current_catalog (a macro over current_database()) and txid_current(): session state the writer's session
+//! answers differently. The built-in macros over them (pg_catalog.current_database() and its kin) are refused by
+//! their own names and by their bodies' calls.
 bool RefusedRead(const ReachedCall &call) {
-	auto &name = call.name;
-	return name == "current_setting" || name == "getvariable" || name == "current_schemas" ||
-	       name == "in_search_path" || (name == "age" && call.arguments == 1);
+	static const std::set<std::string> kRefused = {"current_setting", "getvariable",      "current_schemas",
+	                                               "in_search_path",  "current_schema",   "current_database",
+	                                               "current_catalog", "txid_current"};
+	return kRefused.count(call.name) != 0 || (call.name == "age" && call.arguments == 1);
 }
 
-idx_t Count(const std::map<std::string, idx_t> &calls, const std::string &name) {
-	auto found = calls.find(name);
-	return found == calls.end() ? 0 : found->second;
-}
-
-//! "session_dependent_function" when `sql` makes a clock or session read that no reported call carries, else "".
-//! DuckDB folds a foldable argument of a scalar function to a constant while binding, so a read inside a call
-//! that is not itself reported (`ts > localtimestamp - INTERVAL 1 HOUR`) leaves only its value in the plan. The
-//! node's name walk (ReachedCalls) counts the reads the statement reaches, in its own text and in every view,
-//! built-in macro and stored expression; a walk that cannot name every call is a refusal, as is a read refused by
-//! name (RefusedRead). Each session read needs a reported call of its name. The clock reads need as many reported
-//! clock calls and reported constants the clock moves (bound again under kClockShift) as the walk counts. And no
-//! constant outside a reported call may move when the clock, the time zone or the calendar does (bound again
-//! under each shift), which catches a time zone read over a constant (ICU's TIMESTAMPTZ casts and date parts).
-std::string SessionReadRefusal(ClientContext &context, const std::string &sql, const FunctionFacts &functions) {
-	const std::string refused = "session_dependent_function";
+//! "session_dependent_function" when `sql` reaches a read RefusedRead names, in its own text or in any view, macro
+//! or stored expression (the node's item 32 B name walk, ReachedCalls), or when the walk cannot list every call
+//! it reaches; else "".
+std::string SessionReadRefusal(ClientContext &context, const std::string &sql) {
 	std::vector<ReachedCall> calls;
 	try {
 		calls = ReachedCalls(context, sql);
@@ -547,56 +366,90 @@ std::string SessionReadRefusal(ClientContext &context, const std::string &sql, c
 		if (!Refusable(error)) {
 			throw;
 		}
-		return refused;
+		return "session_dependent_function";
 	}
-	idx_t clock_reads = 0;
-	std::map<std::string, idx_t> session_reads;
 	for (auto &call : calls) {
 		if (RefusedRead(call)) {
-			return refused;
-		}
-		if (kClockReads.count(call.name) != 0) {
-			clock_reads++;
-		}
-		if (kSessionReads.count(call.name) != 0) {
-			session_reads[call.name]++;
-		}
-	}
-	for (auto &read : session_reads) {
-		if (Count(functions.reported_calls, read.first) < read.second) {
-			return refused;
-		}
-	}
-	FunctionFacts clock(context);
-	if (!BindShifted(context, sql, kClockShift, clock) || clock.constants != functions.constants ||
-	    clock.reported_constants.size() != functions.reported_constants.size()) {
-		return refused;
-	}
-	idx_t carried = 0;
-	for (auto &name : kClockReads) {
-		carried += Count(functions.reported_calls, name);
-	}
-	for (idx_t i = 0; i < clock.reported_constants.size(); i++) {
-		if (clock.reported_constants[i] != functions.reported_constants[i]) {
-			carried++;
-		}
-	}
-	if (carried < clock_reads) {
-		return refused;
-	}
-	for (auto *spec : {&kBackShift, &kAheadShift}) {
-		FunctionFacts shifted(context);
-		if (!BindShifted(context, sql, *spec, shifted) || shifted.constants != functions.constants) {
-			return refused;
+			return "session_dependent_function";
 		}
 	}
 	return "";
 }
 
+//! The session's value of `name`, or "" when no loaded extension declares it.
+std::string SettingText(ClientContext &context, const char *name) {
+	ExtensionOption option;
+	if (!DBConfig::GetConfig(context).user_settings.TryGetExtensionOption(Identifier(name), option)) {
+		return "";
+	}
+	Value value;
+	if (!context.TryGetCurrentSetting(Identifier(name), value) || value.IsNull()) {
+		return "";
+	}
+	return value.ToString();
+}
+
 } // namespace
+
+FactsClock ClockOf(ClientContext &context) {
+	return FactsClock {MetaTransaction::Get(context).start_timestamp.value, SettingText(context, "TimeZone"),
+	                   SettingText(context, "Calendar")};
+}
+
+ClockPin::ClockPin(ClientContext &context, const FactsClock &clock)
+    : context_(context), transaction_(MetaTransaction::Get(context)), start_(transaction_.start_timestamp) {
+	try {
+		Set("TimeZone", clock.time_zone);
+		Set("Calendar", clock.calendar);
+	} catch (...) {
+		Restore();
+		throw;
+	}
+	transaction_.start_timestamp = timestamp_t(clock.start);
+}
+
+ClockPin::~ClockPin() {
+	Restore();
+}
+
+void ClockPin::Set(const char *name, const std::string &text) {
+	auto &global = DBConfig::GetConfig(context_).user_settings;
+	ExtensionOption option;
+	if (text.empty() || !global.TryGetExtensionOption(Identifier(name), option) ||
+	    !option.setting_index.IsValid()) {
+		return;
+	}
+	Value value(text);
+	if (option.set_function) {
+		// The setting's own check, as SET runs it: an unknown zone or calendar throws.
+		option.set_function(context_, SetScope::SESSION, value);
+	}
+	auto index = option.setting_index.GetIndex();
+	auto &local = ClientConfig::GetConfig(context_).user_settings;
+	Saved saved {index, local.IsSet(index), Value()};
+	if (saved.was_set) {
+		local.TryGetSetting(global, index, saved.value);
+	}
+	saved_.push_back(saved);
+	local.SetUserSetting(index, value);
+}
+
+void ClockPin::Restore() {
+	auto &local = ClientConfig::GetConfig(context_).user_settings;
+	for (auto saved = saved_.rbegin(); saved != saved_.rend(); ++saved) {
+		if (saved->was_set) {
+			local.SetUserSetting(saved->index, saved->value);
+		} else {
+			local.ClearSetting(saved->index);
+		}
+	}
+	saved_.clear();
+	transaction_.start_timestamp = start_;
+}
 
 FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	FactsPlan facts;
+	facts.clock = ClockOf(context);
 	Parser parser(context);
 	parser.ParseQuery(sql);
 	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
@@ -615,10 +468,10 @@ FactsPlan PlanForFacts(ClientContext &context, const std::string &sql) {
 	FunctionFacts functions(context);
 	functions.Walk(*bound.plan);
 	facts.refusal = functions.Refusal();
-	// Every clock or session read the statement reaches is reported as a time value or refused: what the
-	// walk cannot see (a value folded while binding, a read DuckDB does not class) is judged here.
+	// The clock reads fold from facts.clock, under which the writer binds again (ClockPin); the reads it does not
+	// fix are refused by name.
 	if (facts.refusal.empty()) {
-		facts.refusal = SessionReadRefusal(context, sql, functions);
+		facts.refusal = SessionReadRefusal(context, sql);
 	}
 	if (facts.refusal.empty()) {
 		functions.Evaluate();

@@ -28,7 +28,8 @@ std::string PlanFactsOperatorName(duckdb::LogicalOperatorType type, std::string 
 JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
                             const std::vector<ColumnPolicy> &column_policies);
 
-//! `facts` without what the hash leaves out: its "hash", its "timeValues" and every "estimate" member.
+//! `facts` without what the hash leaves out: its "hash", its "timeValues", its "clock" and every "estimate"
+//! member. The TPC-H goldens are written through it too, so they carry no clock.
 JsonValue WithoutUnhashed(const JsonValue &facts);
 
 //! A facts call's answer: `sql` planned again (PlanForFacts) and described, as canonical JSON. Call inside the
