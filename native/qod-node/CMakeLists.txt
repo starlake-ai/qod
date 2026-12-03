@@ -211,6 +211,7 @@ set(QOD_NODE_CORE_SOURCES
   src/spill_dir.cpp
   src/sql_script.cpp
   src/stage_functions.cpp
+  src/stage_sql.cpp
   src/utf8_args.cpp
   src/verdict.cpp
   src/wire_text.cpp)
@@ -318,6 +319,8 @@ if(QOD_NODE_TESTS)
   add_test(NAME split_write_engine COMMAND split_write_engine_test)
   qod_node_test(stage_functions_engine_test)
   add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
+  qod_node_test(stage_sql_engine_test)
+  add_test(NAME stage_sql_engine COMMAND stage_sql_engine_test)
   qod_node_test(facts_plan_test)
   add_test(NAME facts_plan COMMAND facts_plan_test)
   qod_node_test(plan_facts_test)

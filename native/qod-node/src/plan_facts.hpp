@@ -10,6 +10,8 @@
 #include "json.hpp"
 
 #include <cstdint>
+#include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -24,9 +26,17 @@ constexpr const char *kPlanFactsColumn = "plan_facts";
 //! recursive_cte, positional_join, asof_join, secure_view, unknown_operator).
 std::string PlanFactsOperatorName(duckdb::LogicalOperatorType type, std::string &refusal);
 
-//! The facts of `facts` as plan facts v2; `column_policies` are the caller's (masked columns).
+//! What the ids of a facts answer name in its plan (a stage graph names operators and columns by them):
+//! operator id i is `operators[i]`, and a column binding's id is `columns[{table index, column index}]`.
+struct FactsIds {
+	std::vector<duckdb::LogicalOperator *> operators;
+	std::map<std::pair<duckdb::idx_t, duckdb::idx_t>, int64_t> columns;
+};
+
+//! The facts of `facts` as plan facts v2; `column_policies` are the caller's (masked columns). When `ids` is
+//! given and the facts are not refused, it receives what their ids name in `facts.plan`.
 JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
-                            const std::vector<ColumnPolicy> &column_policies);
+                            const std::vector<ColumnPolicy> &column_policies, FactsIds *ids = nullptr);
 
 //! `facts` without what the hash leaves out: its "hash", its "timeValues", its "clock" and every "estimate"
 //! member. The TPC-H goldens are written through it too, so they carry no clock.

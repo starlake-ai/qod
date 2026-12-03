@@ -1,0 +1,139 @@
+#pragma once
+
+// Stage SQL (the distributed SELECT engine, plan 3): the statement of every task of a stage graph, rendered
+// over the plan the facts call described (plan_facts.hpp), so that its operator and column ids name what the
+// graph names. DuckDB's own plan SQL exporter (LogicalPlanSQLExporter::ExportWithSources) writes each stage;
+// qod-node supplies the relations at the stage's edges:
+//   - a get the stage reads (`reads`): the get exported alone, its table read AT (VERSION => <pin>) and, for a
+//     cut, only its task's range of the cut column;
+//   - an exchange input at child `slot` of operator `op`: system.main.qod_input('<run>', <exchange>,
+//     <partition>, CAST(NULL AS STRUCT(<the producer's columns>))), the partition the task's number for a hash
+//     exchange, 0 for a broadcast or a gather; a cte_ref is replaced by the input it reads;
+//   - an aggregate's final half: the partial results regrouped (count summed, sum summed, min of the minima,
+//     ..., avg as the sum of the sums over the sum of the counts);
+//   - a materialized_cte, which is in no stage: its body.
+// A stage root run as a partial: an aggregate's partial results per group, or a top-n or limit that keeps
+// limit + offset rows. A producer task is SELECT exchange, partition, rows, bytes over
+// system.main.qod_exchange_send((<stage> plus one partition column per exchange), '<run>', [<exchanges>]); a
+// hash exchange's partition is hash(CAST(<key> AS <type>), ...) % <partitions>. Every column a stage passes on
+// is named c<column id>. The final stage answers the planning call's names and types.
+//
+// The writer binds every task (StageCheck), and refuses `stage_schema` when a stage's columns differ from the
+// plan's, or the final stage's names and types from the planning call's.
+
+#include "plan_facts.hpp"
+
+#include "duckdb.hpp"
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace qod {
+
+//! The stage graph format this writer reads (plan 2's StageGraph.Version).
+constexpr int64_t kStageGraphVersion = 1;
+//! The most stages a graph may hold: with at most kMaxSplitFragments tasks each, a writer call renders at most
+//! 65536 statements.
+constexpr int64_t kMaxStageGraphStages = 256;
+
+enum class StageOpMode { WHOLE, PARTIAL, FINAL };
+enum class ExchangeKind { HASH, BROADCAST, GATHER };
+
+//! One task's range of a cut: lo <= column < hi, an absent bound open, plus the NULLs when `nulls`.
+struct CutRange {
+	std::optional<std::string> lo;
+	std::optional<std::string> hi;
+	bool nulls = false;
+};
+
+struct StageCut {
+	std::string column;
+	std::string type;
+	std::vector<CutRange> ranges;
+};
+
+struct StageRead {
+	int64_t op = 0;
+	std::optional<StageCut> cut;
+};
+
+struct StageInput {
+	int64_t exchange = 0;
+	int64_t op = 0;
+	int64_t slot = 0;
+};
+
+struct GraphStage {
+	int64_t id = 0;
+	int64_t root = 0;
+	int64_t tasks = 0;
+	std::map<int64_t, StageOpMode> ops;
+	std::vector<StageRead> reads;
+	std::vector<StageInput> inputs;
+	std::vector<int64_t> outputs;
+};
+
+struct ExchangeKey {
+	int64_t col = 0;
+	std::string type;
+};
+
+struct GraphExchange {
+	int64_t id = 0;
+	ExchangeKind kind = ExchangeKind::GATHER;
+	int64_t from = 0;
+	std::vector<ExchangeKey> keys;
+	int64_t partitions = 1;
+	std::vector<int64_t> readers;
+};
+
+struct StageGraph {
+	std::vector<GraphStage> stages;
+	std::vector<GraphExchange> exchanges;
+	int64_t final_stage = 0;
+};
+
+//! Reads a stage graph (format version 1) strictly, as the manager's own output: every object holds exactly its
+//! members, of their kinds (an absent optional one may be null), ids and counts in their ranges, nothing listed
+//! twice. Then checks what rendering relies on: ids in order, stages in graph order with the final one last (one
+//! task, no outputs), each input on an exchange the stage reads, a hash exchange's readers running one task per
+//! partition, keys only on a hash exchange, one range per task in a cut, and each operator split in two whole: its
+//! partial half the root of the stage that sends it, its final half reading exactly that exchange at the
+//! operator's input, nothing else reading it. Throws std::invalid_argument("bad stage graph: <rule>").
+StageGraph ReadStageGraph(const JsonValue &graph);
+
+//! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph or caller_time_travel; the detail names an operator
+//! type, an expression class, an exporter issue or a member, never the statement's text.
+class StageRefusal : public std::runtime_error {
+public:
+	StageRefusal(const std::string &code, const std::string &detail)
+	    : std::runtime_error("QoD: " + code + (detail.empty() ? "" : ": " + detail)), code_(code) {
+	}
+	const std::string &Code() const {
+		return code_;
+	}
+
+private:
+	std::string code_;
+};
+
+struct StageTask {
+	int64_t stage = 0;
+	int64_t task = 0;
+	std::string sql;
+};
+
+//! Every task's statement, stage by stage in graph order, each bound and checked. `facts` is the plan
+//! DescribePlanFacts described into `ids`; `snapshot` pins every table read (none: read as the session reads).
+//! Refuses `bad stage graph` first for an exchange key's or a cut's type that is not a DuckDB type as DuckDB
+//! writes it, since both are written into the task statements. Needs an active transaction on `context`. Throws
+//! StageRefusal.
+std::vector<StageTask> RenderStages(duckdb::ClientContext &context, FactsPlan &facts, const FactsIds &ids,
+                                    const StageGraph &graph, const std::string &run,
+                                    std::optional<int64_t> snapshot);
+
+} // namespace qod

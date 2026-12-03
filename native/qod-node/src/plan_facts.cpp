@@ -265,6 +265,13 @@ public:
 	std::string refusal;
 	std::vector<std::map<std::string, JsonValue>> operators;
 	std::vector<std::map<std::string, JsonValue>> columns;
+	//! The operator each id names, in id order.
+	std::vector<LogicalOperator *> visited;
+
+	//! The id of each column binding described.
+	const std::map<std::pair<idx_t, idx_t>, int64_t> &ColumnIds() const {
+		return ids_;
+	}
 
 	//! Describes `op` after its children; answers its id. Its own type is judged before its children, so that an
 	//! outer refusal (a recursive CTE) is not hidden by what it holds (its recursive reference); its members after.
@@ -312,6 +319,7 @@ public:
 			Members(op, id, cte, delim, out);
 		}
 		operators.push_back(std::move(out));
+		visited.push_back(&op);
 		return id;
 	}
 
@@ -868,7 +876,7 @@ JsonValue WithoutUnhashed(const JsonValue &facts) {
 }
 
 JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
-                            const std::vector<ColumnPolicy> &column_policies) {
+                            const std::vector<ColumnPolicy> &column_policies, FactsIds *ids) {
 	if (!facts.refusal.empty()) {
 		return Refused(facts.refusal);
 	}
@@ -878,6 +886,10 @@ JsonValue DescribePlanFacts(ClientContext &context, FactsPlan &facts,
 		return Refused(walker.refusal);
 	}
 	walker.FillGetKeys();
+	if (ids) {
+		ids->operators = walker.visited;
+		ids->columns = walker.ColumnIds();
+	}
 	auto result = walker.operators[static_cast<size_t>(root)]["output"];
 	if (result.array.size() != facts.names.size()) {
 		return Refused("unknown_operator");
