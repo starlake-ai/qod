@@ -3119,6 +3119,11 @@ final class PoolSupervisor(
                         .validateSafety(td)
                         .map(invalid)
                         .orElse(
+                          TenantDb
+                            .reservedAliasError(td.metastore)
+                            .map(SupervisorError.ReservedName(_))
+                        )
+                        .orElse(
                           Option
                             .when(kind == TenantDbKind.DuckLake)(
                               TenantDb.ownLoginError(effectiveMeta, defaultMetastore)
@@ -3417,10 +3422,20 @@ final class PoolSupervisor(
           defaultDatabaseRefusal(merged)
             .filter(_ => patch.defaultDatabase.isDefined || defaultDatabaseRefusal(td).isEmpty)
             .map(SupervisorError.DefaultDatabaseMismatch(_))
+        // A catalog alias the update moves to QoD's reserved prefix (decision 15); a stored one the
+        // update leaves as it is, in any case, keeps taking updates.
+        val reservedAlias =
+          TenantDb
+            .reservedAliasError(merged.metastore)
+            .filter(_ =>
+              ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(merged.metastore)) !=
+                ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(td.metastore))
+            )
+            .map(SupervisorError.ReservedName(_))
         (
           choice,
           TenantDb.validateSafety(merged),
-          refused.orElse(defaultDatabaseMismatch).orElse(blockedByUpdate)
+          refused.orElse(reservedAlias).orElse(defaultDatabaseMismatch).orElse(blockedByUpdate)
         ) match
           case (Some(err), _, _) => IO.pure(Left(err))
           case (_, Some(msg), _) =>

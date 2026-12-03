@@ -191,7 +191,7 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       Json.obj("lo" -> Json.fromString("2000"), "hi" -> Json.Null, "nulls" -> Json.False)
     )
     val spec = Json.obj(
-      "v"         -> Json.fromInt(1),
+      "v"         -> Json.fromInt(WriterSpec.Version),
       "sql"       -> Json.fromString(Statement),
       "snapshot"  -> Json.Null,
       "fragments" -> Json.fromInt(3),
@@ -294,4 +294,22 @@ class SplitPlanningLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         counts shouldBe List("301", "400", "300")
       }
     }
+  }
+
+  "a live node" should "hold the internal catalog, closed to every principal but the system one" in {
+    val Internal = "QoD: catalog __qod_split is internal"
+    withConnection(conn =>
+      as(conn, NodePrincipal.System, "CREATE TABLE __qod_split.main.live_probe (v INTEGER)")
+    ).isRight shouldBe true
+    withConnection(conn =>
+      as(conn, Alice, "SELECT * FROM __qod_split.main.live_probe")
+    ).left.toOption.get should
+      include(Internal)
+    withConnection(conn =>
+      as(conn, LiveQodNode.Superuser, "SELECT * FROM __qod_split.main.live_probe")
+    ).left.toOption.get should include(Internal)
+    withConnection(conn =>
+      as(conn, NodePrincipal.System, "DROP TABLE __qod_split.main.live_probe")
+    ).isRight shouldBe
+      true
   }

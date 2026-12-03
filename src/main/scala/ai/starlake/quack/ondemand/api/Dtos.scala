@@ -1110,6 +1110,9 @@ final case class TrendBucketEntry(
 )
 final case class TrendsResponse(buckets: List[TrendBucketEntry])
 
+/** One task of a distributed run on a history row: node, mode, duration, status; never its SQL. */
+final case class StatementTaskEntry(node: String, mode: String, durationMs: Long, status: String)
+
 final case class StatementHistoryRowEntry(
     id: String,
     ts: String,
@@ -1127,7 +1130,9 @@ final case class StatementHistoryRowEntry(
     runMode: String = "one_node",
     fragments: Option[Int] = None,
     bytesRead: Option[Long] = None,
-    splitReason: Option[String] = None
+    splitReason: Option[String] = None,
+    tasks: List[StatementTaskEntry] = Nil,
+    computeMs: Option[Long] = None
 )
 final case class StatementSearchResponse(
     statements: List[StatementHistoryRowEntry],
@@ -1137,7 +1142,14 @@ final case class StatementSearchResponse(
 
 // ----- Usage and accounting ------------------------------------------------
 
-final case class UsageDayEntry(day: String, statements: Long, errors: Long, engineMs: Long)
+final case class UsageDayEntry(
+    day: String,
+    statements: Long,
+    errors: Long,
+    engineMs: Long,
+    /** Compute time (plan E): the admin usage's alone, absent from the JSON when None. */
+    computeMs: Option[Long] = None
+)
 final case class UsageGroupEntry(
     tenant: String,
     pool: Option[String],
@@ -1146,7 +1158,9 @@ final case class UsageGroupEntry(
     errors: Long,
     denied: Long,
     engineMs: Long,
-    days: List[UsageDayEntry]
+    days: List[UsageDayEntry],
+    /** Compute time (plan E): the admin usage's alone, absent from the JSON when None. */
+    computeMs: Option[Long] = None
 )
 final case class UsageResponse(
     from: String,
@@ -2165,13 +2179,23 @@ object Dtos:
   // History: trends and statement search
   given Codec[TrendBucketEntry]         = deriveCodec
   given Codec[TrendsResponse]           = deriveCodec
+  given Codec[StatementTaskEntry]       = deriveCodec
   given Codec[StatementHistoryRowEntry] = deriveCodec
   given Codec[StatementSearchResponse]  = deriveCodec
 
   // Usage and accounting
-  given Codec[UsageDayEntry]   = deriveCodec
-  given Codec[UsageGroupEntry] = deriveCodec
-  given Codec[UsageResponse]   = deriveCodec
+  // computeMs is the admin usage's (decision 25): absent, never null, where it is not filled.
+  given Codec[UsageDayEntry] = Codec.from(
+    deriveDecoder[UsageDayEntry],
+    deriveEncoder[UsageDayEntry]
+      .mapJsonObject(o => if o("computeMs").exists(_.isNull) then o.remove("computeMs") else o)
+  )
+  given Codec[UsageGroupEntry] = Codec.from(
+    deriveDecoder[UsageGroupEntry],
+    deriveEncoder[UsageGroupEntry]
+      .mapJsonObject(o => if o("computeMs").exists(_.isNull) then o.remove("computeMs") else o)
+  )
+  given Codec[UsageResponse] = deriveCodec
 
   // Audit log
   given Codec[AuditEventEntry]      = deriveCodec

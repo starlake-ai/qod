@@ -211,6 +211,9 @@ final class SplitDecider(
       IO.pure(oneNode(NotALoneSelect))
     else if idleNodes(r.snapshot) < 2 then IO.pure(oneNode(NodesBusy))
     else if callers.busy(key.tenant, r.user) then IO.pure(oneNode(CallerBusy))
+    // A shape the rule judged not worth splitting a moment ago skips its planning call (plan E).
+    else if r.shape.exists(stats.quieted(key, _)) then
+      IO.pure(oneNode(NotWorthIt, Some(Remembered)))
     else
       r.alias.filter(_ => r.kindWire == DuckLakeKind) match
         case None        => IO.pure(oneNode(UnknownSize))
@@ -322,6 +325,7 @@ final class SplitDecider(
       p.outcome match
         case Left(reason) => oneNode(reason, bytesRead = bytes, pipelineBreaker = breaker)
         case Right(_) if seconds(p.bytesRead, rate) < cfg.minSeconds =>
+          r.shape.foreach(stats.quiet(r.poolKey, _))
           oneNode(NotWorthIt, basis, bytes, breaker)
         case Right(scan) =>
           SplitDecision(
@@ -369,7 +373,14 @@ object SplitDecider:
     * quote the statement's tables or filter values) and never the exception itself, which slf4j
     * would print whole. Never throws.
     */
-  final class FailureLog(log: org.slf4j.Logger, clock: () => Long, everyMs: Long):
+  final class FailureLog(
+      log: org.slf4j.Logger,
+      clock: () => Long,
+      everyMs: Long,
+      // What failed, and what follows a failure: the decision's by default (plan C's line).
+      subject: String = "split decision",
+      consequence: String = "the statement runs on one node"
+  ):
     private val last = new ConcurrentHashMap[(String, String), java.lang.Long]()
 
     def apply(step: String, e: Throwable): Unit =
@@ -388,7 +399,7 @@ object SplitDecider:
         )
         if logged then
           log.error(
-            s"split decision: $step failed with ${key._2}; the statement runs on one node " +
+            s"$subject: $step failed with ${key._2}; $consequence " +
               s"(cause not shown: it can quote the statement)\n${FailureLog.frames(e)}"
           )
       catch case NonFatal(_) => ()
@@ -404,6 +415,20 @@ object SplitDecider:
         org.slf4j.LoggerFactory.getLogger(classOf[SplitDecider]),
         () => System.currentTimeMillis(),
         EveryMs
+      )
+
+    /** The run's (plan E). A failure the run cannot go past (a claim, the pin, the writer, a
+      * fragment, the combine) ends it: the nodes, the caller, the pin and the partial tables are
+      * given back, and before the answer's first byte the statement runs on one node. One it goes
+      * past (a drop, the unpin, a renewal, a metric or the feedback) is only logged.
+      */
+    lazy val run: FailureLog =
+      new FailureLog(
+        org.slf4j.LoggerFactory.getLogger(classOf[SplitRunner]),
+        () => System.currentTimeMillis(),
+        EveryMs,
+        "split run",
+        "a run that cannot go on gives back what it holds and, before its first byte, the statement runs on one node"
       )
 
     /** The frames of `e` and of its causes (each `Caused by: <class>`), no message. */
@@ -454,7 +479,10 @@ object SplitDecider:
   val PlannerBusy    = "planner_busy"
   val Timeout        = "timeout"
   val Gate           = "gate"
-  val DuckLakeKind   = "ducklake"
+
+  /** The basis of a `not_worth_it` the decider remembered from the rule ([[ShapeStats.quiet]]). */
+  val Remembered   = "remembered"
+  val DuckLakeKind = "ducklake"
 
   /** Nodes of the snapshot that may run a SELECT, routable and running nothing. */
   def idleNodes(snapshot: PoolSnapshot): Int =

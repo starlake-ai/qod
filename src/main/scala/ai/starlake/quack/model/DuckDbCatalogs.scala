@@ -11,3 +11,17 @@ package ai.starlake.quack.model
   */
 object DuckDbCatalogs:
   val Builtins: Set[String] = Set("memory", "system", "temp")
+
+  /** The in-memory catalog every node attaches for QoD's own use (plan E: a split run's partial
+    * tables). Only the system principal reaches it, and no listing shows it to anyone else.
+    */
+  val Internal: String = "__qod_split"
+
+  /** The prefix of QoD's own catalog names (decision 15): no new catalog alias of a database and no
+    * new federated source alias may start with it. A stored one keeps working.
+    */
+  val ReservedPrefix: String = "__qod_"
+
+  /** Whether `alias` starts with [[ReservedPrefix]], ASCII case folded as DuckDB folds names. */
+  def isReserved(alias: String): Boolean =
+    alias != null && ai.starlake.sql.IdentifierFold.fold(alias).startsWith(ReservedPrefix)

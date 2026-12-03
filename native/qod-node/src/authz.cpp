@@ -164,4 +164,11 @@ std::string ReadOnlyRefusal(const std::set<std::string> &written, const std::vec
 	return "";
 }
 
+std::string InternalCatalogRefusal(const std::set<std::string> &catalogs, bool system) {
+	if (system || catalogs.count(kSplitCatalog) == 0) {
+		return "";
+	}
+	return std::string("QoD: catalog ") + kSplitCatalog + " is internal";
+}
+
 } // namespace qod

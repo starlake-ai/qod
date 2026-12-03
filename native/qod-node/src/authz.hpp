@@ -119,6 +119,16 @@ bool RebindRequired(const Admitted *stored, const Installed &current, int64_t no
 //! included, before any verdict is reused or asked for.
 std::string ReadOnlyRefusal(const std::set<std::string> &written, const std::vector<std::string> &read_only);
 
+//! Plan E: the catalog the manager loads a distributed query's partials into, attached in memory on
+//! every node at start (main.cpp).
+constexpr const char *kSplitCatalog = "__qod_split";
+
+//! Plan E: empty to admit a statement whose plan names `catalogs` (Described::catalogs), else "QoD:
+//! catalog __qod_split is internal" when they hold kSplitCatalog and the principal is not the system
+//! one. For every other principal, superusers included, before any verdict is reused or asked for: the
+//! partials are the manager's, loaded as the system principal and read only by the combine it sends.
+std::string InternalCatalogRefusal(const std::set<std::string> &catalogs, bool system);
+
 //! Why `next` may not install on a connection that holds `current` (null: none yet); empty when it
 //! may. The first handle installs its principal; a later one only refreshes it: the same principal,
 //! and a policy version no older.

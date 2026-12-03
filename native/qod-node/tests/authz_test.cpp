@@ -219,6 +219,14 @@ int main(int argc, char **argv) {
 	Expect(qod::ReadOnlyRefusal({"crm", "erp"}, {"crm", "erp"}) == "QoD: catalog crm is read-only",
 	       "the first read-only catalog is named");
 
+	// ---- plan E: the internal catalog of distributed queries refuses every principal but the system one
+	Expect(qod::InternalCatalogRefusal({}, false).empty(), "a statement that names no catalog");
+	Expect(qod::InternalCatalogRefusal({"memory", "lake"}, false).empty(), "other catalogs");
+	Expect(qod::InternalCatalogRefusal({"__qod_split2"}, false).empty(), "a catalog whose name only starts the same");
+	Expect(qod::InternalCatalogRefusal({"lake", "__qod_split"}, false) == "QoD: catalog __qod_split is internal",
+	       "a statement that names it");
+	Expect(qod::InternalCatalogRefusal({"__qod_split"}, true).empty(), "the system principal names it");
+
 	if (failures == 0) {
 		std::cout << "authz_test: all passed" << std::endl;
 	}

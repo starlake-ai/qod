@@ -1623,6 +1623,12 @@ object Main extends IOApp with LazyLogging:
         else ai.starlake.quack.spi.ManagerEventSink.fanout((sweepsFed :+ moduleEventBus.sink)*)
       }
 
+      // The snapshots running distributed queries read (plan E), kept from expiry.
+      val splitPins =
+        new ai.starlake.quack.ondemand.state.PostgresSplitPinStore(() =>
+          store.jdbcDataSource.getConnection
+        )
+
       // The distributed-query decision (plan C): this replica's shape statistics, loaded from
       // statement history while the kill switch is on, and the decider every door's statements ask.
       val shapeStats = new ai.starlake.quack.split.ShapeStats()
@@ -1640,15 +1646,52 @@ object Main extends IOApp with LazyLogging:
               s"WARN: split: shape statistics not loaded from statement history " +
                 s"(${e.getClass.getSimpleName}); rates start from QOD_SPLIT_DEFAULT_SEC_PER_GIB"
             )
+      // One caller registry and one set of meters for the decision and the run: a caller's
+      // distributed query is gated once, and its decision and run count under the same labels.
+      val splitCallers     = new ai.starlake.quack.split.SplitCallers
+      val splitInstruments =
+        new ai.starlake.quack.observability.metrics.SplitInstruments(metricsReg.composite)
       val splitDecider = new ai.starlake.quack.split.SplitDecider(
         cfg = mgrCfg.split,
         settingsOf = sup.splitSettings,
         catalogOf = key => Some(catalogReaders.splitCatalog(key.tenant, key.tenantDb)),
         planning = adapter.planningCall,
         stats = shapeStats,
-        callers = new ai.starlake.quack.split.SplitCallers,
-        instruments =
-          new ai.starlake.quack.observability.metrics.SplitInstruments(metricsReg.composite)
+        callers = splitCallers,
+        instruments = splitInstruments
+      )
+      // The distributed run (plan E): fragments moved over the manager's own cancelable Quack links
+      // (HTTP/1.1 only, as the front door's) under one relay budget for the process, the writer,
+      // checks, drops and the combine as the system principal, and the snapshot pinned in the
+      // control plane while the fragments run. Every handle signs the statement's start set
+      // (decision 20), so the run makes no policy check of its own. Building it opens no
+      // connection, starts no fiber or thread and takes no slot: its HttpClient, whose selector is
+      // a thread, is built at the first request of the first run. With split off nothing here
+      // runs.
+      val splitRunner = new ai.starlake.quack.split.SplitRunner(
+        cfg = mgrCfg.split,
+        nodes = new ai.starlake.quack.edge.quack.QuackSplitNodes(
+          tracker = tracker,
+          authorizer = (n, p) => adapter.authorizer(n, p),
+          systemCell = adapter.systemCell,
+          transport = ai.starlake.quack.edge.adapter.QuackTransport.deferred(
+            new ai.starlake.quack.edge.adapter.QuackProtocol.JdkHttpTransport(
+              java.net.http.HttpClient
+                .newBuilder()
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
+                .build()
+            )
+          ),
+          stillServes = n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n))),
+          nodeLeaseSec = mgrCfg.nodeLeaseSec,
+          budget = ai.starlake.quack.edge.quack.RelayBudget.default,
+          failureLog = ai.starlake.quack.split.SplitDecider.FailureLog.run
+        ),
+        callers = splitCallers,
+        pins = splitPins,
+        feedback = new ai.starlake.quack.split.SplitFeedback(shapeStats, mgrCfg.split),
+        instruments = splitInstruments,
+        failureLog = ai.starlake.quack.split.SplitDecider.FailureLog.run
       )
       val fsRouter = new FlightSqlRouter(
         sup,
@@ -1684,7 +1727,8 @@ object Main extends IOApp with LazyLogging:
           new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true),
         protectedWriteGuard = protectedWriteGuard,
         adminExecutor = adminExecutor,
-        splitDecisions = splitDecider
+        splitDecisions = splitDecider,
+        splitRunner = splitRunner
       )
       // The OPA dry run reaches a node through the router (decision 25), so its handler is built
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.
@@ -2671,7 +2715,8 @@ object Main extends IOApp with LazyLogging:
                   isLeader = () => coordinator.forall(_.isLeader),
                   haEnabled = mgrCfg.ha.enabled,
                   audit = auditRecorder,
-                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite)
+                  metrics = new MaintenanceMetrics.Micrometer(metricsReg.composite),
+                  splitPins = splitPins
                 )
                 val maintenanceSchedulerFiber = maintenanceWiring.schedulerFiber
                 val maintenanceDrainFiber     = maintenanceWiring.drainFiber

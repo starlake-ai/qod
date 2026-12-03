@@ -241,3 +241,26 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
       runs.head.poolKey shouldBe PoolKey("acme", "tpch", "bi")
       s.recentMeasuredRuns(perShape = 2, limit = 1).map(_.durationMs) shouldBe List(90L)
   }
+  it should "keep a distributed run's tasks and compute time" in withStore { s =>
+    val tasks = List(
+      StatementTask("n1", StatementTask.Fragment, 120L, "ok"),
+      StatementTask("n2", StatementTask.Fragment, 140L, "ok"),
+      StatementTask("n1", StatementTask.Combine, 15L, "ok")
+    )
+    s.appendStatements(
+      List(
+        ev("SELECT 1").copy(
+          runMode = "split_scan",
+          fragments = Some(2),
+          tasks = tasks,
+          computeMs = Some(275L)
+        ),
+        ev("SELECT 2", ts = t1)
+      )
+    )
+    val rows = s.searchStatements(StatementQuery()).map(r => r.event.sql -> r.event).toMap
+    rows("SELECT 1").tasks shouldBe tasks
+    rows("SELECT 1").computeMs shouldBe Some(275L)
+    rows("SELECT 2").tasks shouldBe Nil
+    rows("SELECT 2").computeMs shouldBe None
+  }

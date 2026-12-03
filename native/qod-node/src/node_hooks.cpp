@@ -1045,6 +1045,12 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 		if (!read_only.empty()) {
 			throw PermissionException(read_only);
 		}
+		// Plan E: the partials of distributed queries, which only the manager's own statements (the
+		// system principal) name, refused to every other principal before any verdict.
+		auto internal = InternalCatalogRefusal(described.catalogs, installed.principal.system);
+		if (!internal.empty()) {
+			throw PermissionException(internal);
+		}
 		if (!privileged) {
 			RefuseForeignCopyFunction(context, plan);
 		}

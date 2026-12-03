@@ -1292,7 +1292,8 @@ final case class SplitConfig(
     maxSmallTables: Int = 6,
     @field @ConfigField(
       envVar = "QOD_SPLIT_MAX_PARTIAL_ROWS",
-      description = "Groups a fragment may return before a re-aggregating combine is abandoned."
+      description =
+        "Rows a fragment may return before its run is abandoned for one node, at most 1000000000000 (not counted when the combine is disjoint on group keys)."
     )
     maxPartialRows: Long = 1000000L,
     @field @ConfigField(
@@ -1311,7 +1312,10 @@ final case class SplitConfig(
   require(maxFragments >= 2 && maxFragments <= 256, "split: maxFragments must be in 2..256")
   require(smallTableBytes >= 1, "split: smallTableBytes must be >= 1")
   require(maxSmallTables >= 0, "split: maxSmallTables must be >= 0")
-  require(maxPartialRows >= 1, "split: maxPartialRows must be >= 1")
+  require(
+    maxPartialRows >= 1 && maxPartialRows <= 1000000000000L,
+    "split: maxPartialRows must be in 1..1000000000000"
+  )
   require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
 
 /** Idle-pool hibernation: the leader suspends a running pool once it has served no statements for

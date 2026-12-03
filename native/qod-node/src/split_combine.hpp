@@ -57,6 +57,11 @@ public:
 	virtual void Fragment(duckdb::SelectNode &top) const = 0;
 	//! The statement that merges the fragments' rows, read from qod_partials.
 	virtual std::string Combine() const = 0;
+
+	//! Whether the partial-row cap applies (spec: "Partials stay small"): every re-aggregate, and a
+	//! concatenate of rows; not a concatenate grouped on a cut column, whose groups are disjoint, so that its
+	//! fragments' rows are the statement's own and no shuffle could make them fewer.
+	virtual bool Capped() const = 0;
 };
 
 //! The combine of `statement` (a lone SELECT) in `mode`, "concatenate" or "reaggregate", `cuts` the cut

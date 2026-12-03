@@ -193,6 +193,7 @@ class RecordingTelemetryStore extends TelemetryStore:
             errorCount = evts.count(e => e.status != "ok" && e.status != "denied").toLong,
             deniedCount = evts.count(_.status == "denied").toLong,
             engineMsSum = evts.map(_.durationMs).sum,
+            computeMsSum = evts.map(e => e.computeMs.getOrElse(e.durationMs)).sum,
             p50Ms = if durations.isEmpty then None else Some(percentileCont(durations, 0.50)),
             p95Ms = if durations.isEmpty then None else Some(percentileCont(durations, 0.95)),
             p99Ms = if durations.isEmpty then None else Some(percentileCont(durations, 0.99))
@@ -220,6 +221,7 @@ class RecordingTelemetryStore extends TelemetryStore:
             errorCount = evts.count(e => e.status != "ok" && e.status != "denied").toLong,
             deniedCount = evts.count(_.status == "denied").toLong,
             engineMsSum = evts.map(_.durationMs).sum,
+            computeMsSum = evts.map(e => e.computeMs.getOrElse(e.durationMs)).sum,
             p50Ms = None,
             p95Ms = None,
             p99Ms = None
@@ -285,7 +287,8 @@ class RecordingTelemetryStore extends TelemetryStore:
           statements = bs.map(_.stmtCount).sum,
           errors = bs.map(_.errorCount).sum,
           denied = bs.map(_.deniedCount).sum,
-          engineMs = bs.map(_.engineMsSum).sum
+          engineMs = bs.map(_.engineMsSum).sum,
+          computeMs = bs.map(_.computeMsSum).sum
         )
       }
 

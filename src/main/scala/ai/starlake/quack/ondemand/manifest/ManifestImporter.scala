@@ -630,6 +630,7 @@ object ManifestImporter extends LazyLogging:
         }
         namesANewCreateWouldRefuse(m).foreach(line => logger.error(line))
         defaultDatabasesDropped(m).foreach(line => logger.error(line))
+        reservedAliases(m).foreach(line => logger.error(line))
         applied
       catch case ApplyRefused(errs) => Left(errs)
     }
@@ -713,6 +714,20 @@ object ManifestImporter extends LazyLogging:
         }
       tenantLine.toList ++ dbLines ++ poolLines ++ readAlike
     }
+
+  /** One line per catalog alias of a database (`catalogAlias`, else `dbName`) and per federated
+    * source alias of `m` starting with QoD's reserved prefix (decision 15), which a new create
+    * refuses: the import keeps them, so a backup always restores, and an operator hears about them.
+    */
+  private[quack] def reservedAliases(m: ConfigManifest): List[String] =
+    val Kept = "imported as it is, but a new create would refuse it: names starting with " +
+      s"${ai.starlake.quack.model.DuckDbCatalogs.ReservedPrefix} are QoD's own catalogs"
+    for
+      t     <- m.tenants
+      db    <- t.tenantDbs
+      alias <- TenantDb.catalogAlias(db.metastore) :: db.federatedSources.map(_.alias)
+      if ai.starlake.quack.model.DuckDbCatalogs.isReserved(alias)
+    yield s"alias '$alias' of database '${db.name}' of tenant '${t.name}': $Kept"
 
   private final case class ApplyRefused(errs: List[String])
       extends RuntimeException(errs.mkString("; "), null, false, false)

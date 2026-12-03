@@ -12073,6 +12073,13 @@ components:
           format: int64
         splitReason:
           type: string
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/StatementTaskEntry'
+        computeMs:
+          type: integer
+          format: int64
     StatementSearchResponse:
       title: StatementSearchResponse
       type: object
@@ -12084,6 +12091,24 @@ components:
         nextBefore:
           type: string
         nextAfter:
+          type: string
+    StatementTaskEntry:
+      title: StatementTaskEntry
+      type: object
+      required:
+      - node
+      - mode
+      - durationMs
+      - status
+      properties:
+        node:
+          type: string
+        mode:
+          type: string
+        durationMs:
+          type: integer
+          format: int64
+        status:
           type: string
     StopPoolRequest:
       title: StopPoolRequest
@@ -12592,6 +12617,9 @@ components:
         engineMs:
           type: integer
           format: int64
+        computeMs:
+          type: integer
+          format: int64
     UsageGroupEntry:
       title: UsageGroupEntry
       type: object
@@ -12624,6 +12652,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UsageDayEntry'
+        computeMs:
+          type: integer
+          format: int64
     UsageResponse:
       title: UsageResponse
       type: object

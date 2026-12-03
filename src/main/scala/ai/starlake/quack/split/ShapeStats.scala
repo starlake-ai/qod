@@ -38,11 +38,13 @@ final class ShapeStats(
   private def statsOf(pool: PoolKey): PoolStats =
     pools.computeIfAbsent(pool, _ => new PoolStats(maxShapesPerPool))
 
-  /** A run of `shape` that read `bytesRead` bytes after pruning in `durationMs`; a run that
-    * measured no bytes teaches nothing.
+  /** A run of `shape` that read `bytesRead` bytes after pruning in `durationMs`. A run that read
+    * less than [[ShapeStats.LearnFloorBytes]] teaches nothing (plan E, decision 26): its time is
+    * mostly fixed costs, and a rate made of them would lift the pool's median for every shape with
+    * none of its own.
     */
   def learn(pool: PoolKey, shape: String, durationMs: Long, bytesRead: Long): Unit =
-    if bytesRead > 0 && durationMs >= 0 then
+    if bytesRead >= LearnFloorBytes && durationMs >= 0 then
       statsOf(pool).learn(shape, (durationMs / 1000.0) / (bytesRead / Gib))
 
   def rate(pool: PoolKey, shape: Option[String], defaultSecPerGib: Double): Rate =
@@ -65,6 +67,15 @@ final class ShapeStats(
   def markedForShuffle(pool: PoolKey, shape: String): Boolean =
     Option(pools.get(pool)).exists(_.markedForShuffle(shape, clock()))
 
+  /** Keep `shape` on one node without its planning call for `forMs` (plan E, decision 26): the rule
+    * judged it `not_worth_it` once it was measured.
+    */
+  def quiet(pool: PoolKey, shape: String, forMs: Long = QuietMs): Unit =
+    statsOf(pool).quiet(shape, clock() + forMs)
+
+  def quieted(pool: PoolKey, shape: String): Boolean =
+    Option(pools.get(pool)).exists(_.quieted(shape, clock()))
+
   /** Statement history's measured runs, oldest first ([[TelemetryStore.recentMeasuredRuns]]). */
   def load(runs: List[MeasuredRun]): Unit =
     runs.foreach(r => learn(r.poolKey, r.shape, r.durationMs, r.bytesRead))
@@ -85,6 +96,12 @@ object ShapeStats:
 
   val Gib: Double = 1073741824.0
 
+  /** The least a run must read after pruning for its time to teach a rate (plan E). */
+  val LearnFloorBytes: Long = 64L << 20
+
+  /** How long a shape the rule judged `not_worth_it` skips its planning call (plan E). */
+  val QuietMs: Long = 5L * 60 * 1000
+
   private[split] def median(values: Seq[Double]): Option[Double] =
     if values.isEmpty then None
     else
@@ -99,6 +116,7 @@ object ShapeStats:
     private var next       = 0
     var coolUntil: Long    = 0L
     var shuffleUntil: Long = 0L
+    var quietUntil: Long   = 0L
 
     def add(rate: Double): Unit =
       rates(next) = rate
@@ -149,4 +167,12 @@ object ShapeStats:
 
     def markedForShuffle(shape: String, now: Long): Boolean = synchronized {
       Option(shapes.get(shape)).exists(_.shuffleUntil > now)
+    }
+
+    def quiet(shape: String, untilMs: Long): Unit = synchronized {
+      entry(shape).quietUntil = untilMs
+    }
+
+    def quieted(shape: String, now: Long): Boolean = synchronized {
+      Option(shapes.get(shape)).exists(_.quietUntil > now)
     }

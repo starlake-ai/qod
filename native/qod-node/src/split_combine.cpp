@@ -540,6 +540,10 @@ public:
 		top.modifiers.clear();
 	}
 
+	bool Capped() const override {
+		return true;
+	}
+
 	std::string Combine() const override {
 		return combine_;
 	}
@@ -734,8 +738,8 @@ public:
 		// one fragment only when a key is a cut column: a constant key, or an expression over the cut
 		// column (date_trunc of it), gathers rows of several.
 		auto keys = GroupKeys(context, top);
-		auto grouped = !keys.empty();
-		if (grouped) {
+		grouped_ = !keys.empty();
+		if (grouped_) {
 			auto on_cut = false;
 			for (auto &key : keys) {
 				on_cut = on_cut || IsCutColumn(*key, cuts);
@@ -757,7 +761,7 @@ public:
 				}
 			}
 		}
-		if (!grouped) {
+		if (!grouped_) {
 			auto aggregate = top.having != nullptr;
 			for (auto &item : top.select_list) {
 				aggregate = aggregate || ContainsAggregate(context, *item);
@@ -801,6 +805,10 @@ public:
 			}
 		}
 		top.modifiers = std::move(kept);
+	}
+
+	bool Capped() const override {
+		return !grouped_;
 	}
 
 	std::string Combine() const override {
@@ -859,6 +867,7 @@ private:
 	ClientContext &context_;
 	std::vector<std::tuple<OrderType, OrderByNullType, idx_t>> orders_;
 	bool has_limit_ = false;
+	bool grouped_ = false;
 	int64_t limit_ = 0;
 	int64_t offset_ = 0;
 };

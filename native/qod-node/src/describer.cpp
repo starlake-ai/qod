@@ -1456,6 +1456,11 @@ public:
 		return written_;
 	}
 
+	//! Every catalog an object of the walk lives in (Described::catalogs).
+	const std::set<std::string> &Catalogs() const {
+		return catalogs_;
+	}
+
 private:
 	bool Trusted() const {
 		return principal_.superuser || principal_.system;
@@ -1531,6 +1536,7 @@ private:
 	Elements settings_;
 	Elements control_;
 	std::set<std::string> written_;
+	std::set<std::string> catalogs_;
 	//! Per column binding (table index, column index), the bound column references to it in the whole
 	//! plan, correlated ones (depth > 0) included. Read only once the walk is over: a correlated
 	//! subquery, a LATERAL or an unnest references a scan from a sibling subtree, walked after the scan.
@@ -1559,6 +1565,7 @@ void Walker::AddObject(const std::string &kind, const std::string &access, const
 		Unsupported("a temporary object inside a secure view");
 	}
 	InView(catalog, via);
+	catalogs_.insert(StringUtil::Lower(catalog));
 	if (access != "read") {
 		written_.insert(StringUtil::Lower(catalog));
 	}
@@ -3485,6 +3492,7 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
                    const std::vector<ColumnPolicy> *column_policies) {
 	std::string canonical;
 	std::set<std::string> written;
+	std::set<std::string> catalogs;
 	try {
 		Walker walker(context, principal, statement_text, plan);
 		walker.Operator(plan, "");
@@ -3498,6 +3506,8 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 		}
 		canonical = walker.Canonical(duckdb::LogicalOperatorToString(plan.type));
 		written = walker.Written();
+		catalogs = walker.Catalogs();
+		catalogs.insert(written.begin(), written.end());
 	} catch (duckdb::PermissionException &) {
 		throw;
 	} catch (std::invalid_argument &) {
@@ -3511,7 +3521,7 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 		// parser, permission... error does): a refusal, plain.
 		throw duckdb::PermissionException("QoD: statement could not be described");
 	}
-	return Described {canonical, Hex(Sha256(canonical)), std::move(written)};
+	return Described {canonical, Hex(Sha256(canonical)), std::move(written), std::move(catalogs)};
 }
 
 void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &statement) {

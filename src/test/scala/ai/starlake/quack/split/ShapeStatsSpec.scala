@@ -22,6 +22,31 @@ class ShapeStatsSpec extends AnyFlatSpec with Matchers:
     stats.rate(Pool, Some("a"), 2.5) shouldBe Rate(2.5, RateBasis.Default)
   }
 
+  it should "learn nothing from a run that read less than its floor" in {
+    val stats = new ShapeStats()
+    stats.learn(Pool, "a", 1000L, ShapeStats.LearnFloorBytes - 1)
+    stats.rate(Pool, Some("a"), 2.5) shouldBe Rate(2.5, RateBasis.Default)
+    stats.learn(Pool, "a", 1000L, ShapeStats.LearnFloorBytes)
+    stats.rate(Pool, Some("a"), 2.5).basis shouldBe RateBasis.Shape
+  }
+
+  it should "keep a shape quiet for its window, each pool on its own" in {
+    var now   = 0L
+    val stats = new ShapeStats(clock = () => now)
+    stats.quieted(Pool, "a") shouldBe false
+    stats.quiet(Pool, "a", forMs = 5000L)
+    stats.quieted(Pool, "a") shouldBe true
+    stats.quieted(PoolKey("acme", "tpch", "other"), "a") shouldBe false
+    stats.quieted(Pool, "b") shouldBe false
+    // quiet teaches no rate
+    stats.rate(Pool, Some("a"), 2.5) shouldBe Rate(2.5, RateBasis.Default)
+    now = 5000L
+    stats.quieted(Pool, "a") shouldBe false
+    stats.quiet(Pool, "a")
+    now = 5000L + ShapeStats.QuietMs - 1
+    stats.quieted(Pool, "a") shouldBe true
+  }
+
   it should "fall back to the pool's median across its shapes' runs, then to the default" in {
     val stats = new ShapeStats()
     stats.learn(Pool, "a", 2000L, Gib)

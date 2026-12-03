@@ -60,6 +60,33 @@ final case class AuditRow(id: Long, event: AuditEvent)
 // Statement history models
 // ---------------------------------------------------------------------------
 
+/** One task of a distributed run (plan E), as statement history keeps it: the node, the mode
+  * (`fragment` or `combine`), the duration and how it ended (`ok`, `failed`, `refused`,
+  * `cancelled`). Never the task's SQL or error.
+  */
+final case class StatementTask(node: String, mode: String, durationMs: Long, status: String)
+
+object StatementTask:
+  val Fragment = "fragment"
+  val Combine  = "combine"
+
+  // How a task ended.
+  val Ok        = "ok"
+  val Failed    = "failed"
+  val Refused   = "refused"
+  val Cancelled = "cancelled"
+
+  given io.circe.Encoder[StatementTask] = io.circe.generic.semiauto.deriveEncoder
+  given io.circe.Decoder[StatementTask] = io.circe.generic.semiauto.deriveDecoder
+
+  /** The JSON `qodstate_stmt_history.tasks` holds; None for no task. */
+  def toJson(tasks: List[StatementTask]): Option[String] =
+    Option.when(tasks.nonEmpty)(io.circe.syntax.EncoderOps(tasks).asJson.noSpaces)
+
+  /** The tasks a row holds; none for NULL or a value that does not read. */
+  def fromJson(text: Option[String]): List[StatementTask] =
+    text.flatMap(t => io.circe.parser.decode[List[StatementTask]](t).toOption).getOrElse(Nil)
+
 /** One executed-statement event captured by the FlightSQL router after execution. The caller is
   * expected to cap `sql` and `error` at 500 characters before constructing.
   */
@@ -99,7 +126,13 @@ final case class StatementEvent(
     /** True when the split decision found an aggregate, an ORDER BY or a window: the only runs
       * whose latency teaches a rate ([[ai.starlake.quack.split.ShapeStats]]).
       */
-    pipelineBreaker: Boolean = false
+    pipelineBreaker: Boolean = false,
+    /** A distributed run's tasks (plan E); empty for a statement that ran on one node. */
+    tasks: List[StatementTask] = Nil,
+    /** A distributed run's compute time, its tasks' durations summed (a rerun's included), which
+      * metering counts in place of `durationMs`; None for a statement that ran on one node.
+      */
+    computeMs: Option[Long] = None
 )
 
 /** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot.
@@ -158,7 +191,11 @@ final case class RollupBucket(
     engineMsSum: Long,
     p50Ms: Option[Double], // hourly only
     p95Ms: Option[Double],
-    p99Ms: Option[Double]
+    p99Ms: Option[Double],
+    /** The bucket's compute time (plan E): a distributed run's tasks, a one-node statement's
+      * duration; `engineMsSum` stays the wall time. Read for the admin usage only.
+      */
+    computeMsSum: Long = 0L
 )
 
 /** Filter for [[TelemetryStore.queryRollups]].
@@ -196,7 +233,13 @@ final case class UsageQuery(
 )
 
 /** Per-day sub-total inside a usage group (feeds the stacked bar chart). */
-final case class UsageDay(day: Instant, statements: Long, errors: Long, engineMs: Long)
+final case class UsageDay(
+    day: Instant,
+    statements: Long,
+    errors: Long,
+    engineMs: Long,
+    computeMs: Long = 0L
+)
 
 /** One usage group: totals over the period plus per-day sub-totals (ascending by day). `pool` is
   * Some only for groupBy=pool, `username` Some only for groupBy=user.
@@ -209,7 +252,11 @@ final case class UsageGroup(
     errors: Long,
     denied: Long,
     engineMs: Long,
-    days: List[UsageDay]
+    days: List[UsageDay],
+    /** Compute time (plan E): a distributed run's tasks, a one-node statement's duration;
+      * `engineMs` stays the wall time. Read for the admin usage only.
+      */
+    computeMs: Long = 0L
 )
 
 /** Result of [[TelemetryStore.queryUsage]]. `groups` are sorted by engineMs descending. `dataStart`
