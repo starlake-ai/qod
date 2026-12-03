@@ -21,6 +21,17 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
       Nil
     ) shouldBe Opaque
 
+  it should "add only the edges that start from a held column" in:
+    carry(
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      Set(5, 6),
+      List(1 -> 5, 2 -> 6)
+    ) shouldBe Hash(List(HashKey(Set(5), "BIGINT")))
+    carry(Range(3, Set(1)), Set(5, 6), List(1 -> 5, 2 -> 6)) shouldBe Range(3, Set(5))
+
+  it should "leave an opaque placement opaque" in:
+    carry(Opaque, Set(1), List(1 -> 2)) shouldBe Opaque
+
   it should "lose a placement whose key leaves the output" in:
     carry(Hash(List(HashKey(Set(1), "BIGINT"))), Set(2), Nil) shouldBe Opaque
     carry(Range(0, Set(1)), Set(2), Nil) shouldBe Opaque
@@ -29,6 +40,30 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     val plain = KeyPair(1, None, 7, None, "BIGINT")
     val cast  = KeyPair(2, Some("BIGINT"), 8, None, "BIGINT")
     joined(Range(0, Set(1, 2)), List(plain, cast)) shouldBe Range(0, Set(1, 2, 7))
+
+  it should "add the other side of a plain pair only when the placement holds one of its columns" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"), KeyPair(3, None, 9, None, "BIGINT"))
+    joined(Range(0, Set(1)), pairs) shouldBe Range(0, Set(1, 7))
+    joined(Range(0, Set(7)), pairs) shouldBe Range(0, Set(1, 7))
+    joined(Hash(List(HashKey(Set(1), "BIGINT"))), pairs) shouldBe
+      Hash(List(HashKey(Set(1, 7), "BIGINT")))
+    joined(Hash(List(HashKey(Set(7), "BIGINT"))), pairs) shouldBe
+      Hash(List(HashKey(Set(1, 7), "BIGINT")))
+    joined(Opaque, pairs) shouldBe Opaque
+    joined(
+      Hash(List(HashKey(Set(1), "BIGINT"), HashKey(Set(9), "BIGINT"))),
+      pairs
+    ) shouldBe Hash(List(HashKey(Set(1, 7), "BIGINT"), HashKey(Set(3, 9), "BIGINT")))
+
+  it should "add nothing across a pair cast on its right side" in:
+    joined(Range(0, Set(1)), List(KeyPair(1, None, 7, Some("BIGINT"), "BIGINT"))) shouldBe
+      Range(0, Set(1))
+
+  "KeyPair.plain" should "hold only when neither side is cast" in:
+    KeyPair(1, None, 7, None, "BIGINT").plain shouldBe true
+    KeyPair(1, Some("BIGINT"), 7, None, "BIGINT").plain shouldBe false
+    KeyPair(1, None, 7, Some("BIGINT"), "BIGINT").plain shouldBe false
+    KeyPair(1, Some("BIGINT"), 7, Some("BIGINT"), "BIGINT").plain shouldBe false
 
   "Placement.colocated" should "match hash keys pair by pair, hashed alike" in:
     val pairs = List(KeyPair(1, None, 7, None, "BIGINT"))
@@ -122,6 +157,11 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     ) shouldBe true
     colocated(
       Range(3, Set(1)),
+      Range(3, Set(7)),
+      List(KeyPair(1, None, 7, Some("HUGEINT"), "HUGEINT"))
+    ) shouldBe false
+    colocated(
+      Range(3, Set(1)),
       Range(4, Set(7)),
       List(KeyPair(1, None, 7, None, "BIGINT"))
     ) shouldBe false
@@ -160,6 +200,19 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
     matchingPairs(Hash(List(HashKey(Set(7), "BIGINT"))), pairs, leftSide = true) shouldBe None
     matchingPairs(Hash(List(HashKey(Set(1), "BIGINT"))), pairs, leftSide = false) shouldBe None
 
+  it should "answer the pairs in the order of the placement's keys" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"), KeyPair(2, None, 8, None, "BIGINT"))
+    matchingPairs(
+      Hash(List(HashKey(Set(2), "BIGINT"), HashKey(Set(1), "BIGINT"))),
+      pairs,
+      leftSide = true
+    ) shouldBe Some(List(pairs(1), pairs(0)))
+
+  it should "find nothing for a range or an opaque placement" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"))
+    matchingPairs(Range(0, Set(1)), pairs, leftSide = true) shouldBe None
+    matchingPairs(Opaque, pairs, leftSide = true) shouldBe None
+
   it should "find nothing for a hash placement with no keys" in:
     matchingPairs(
       Hash(Nil),
@@ -170,3 +223,4 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
   "Placement.hashable" should "refuse a collated type" in:
     hashable("VARCHAR") shouldBe true
     hashable("VARCHAR COLLATE NOCASE") shouldBe false
+    hashable("varchar collate nocase") shouldBe false
