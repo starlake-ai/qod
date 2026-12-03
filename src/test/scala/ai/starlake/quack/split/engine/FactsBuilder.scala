@@ -85,13 +85,16 @@ final class FactsBuilder:
       case _ => (left.cols ++ right.cols, None)
     add(List(left, right), estimate, output, OpBody.Join(joinType, conditions, mark, nullAware))
 
-  /** An aggregate grouping on `groups` and computing `calls` (function, argument column, distinct).
+  /** An aggregate grouping on `groups` and computing `calls` (function, argument column, distinct),
+    * each with an ORDER BY when `orderBy` (qod-node writes only the flag: the order's keys are not
+    * among the arguments).
     */
   def aggregate(
       child: Node,
       groups: List[Int],
       calls: List[(String, Option[Int], Boolean)],
-      estimate: Long
+      estimate: Long,
+      orderBy: Boolean = false
   ): Node =
     val keys = groups.map(g =>
       GroupKey(column(typeOf(g), from = Some(g), source = cols(g).source), FactKey.Col(g, None))
@@ -103,7 +106,7 @@ final class FactsBuilder:
         function,
         distinct,
         false,
-        false,
+        orderBy,
         arg.toList.map(FactKey.Col(_, None))
       )
     }

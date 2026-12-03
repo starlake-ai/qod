@@ -132,6 +132,28 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     stage.tasks should be > 1
     stage.inputs.map(i => g.exchange(i.exchange).keys.map(_.col)) shouldBe List(List(big.cols(1)))
 
+  it should "never split an aggregate with an ORDER BY into partial and final" in:
+    // DuckDB's rewriter turns an ordered any_value into arg_min; avg and a DOUBLE sum keep theirs.
+    def averaged(orderBy: Boolean): (StageGraph, Node) =
+      val b   = new FactsBuilder
+      val big = b.get("big", BigCols, BigRows)
+      val avg = b.aggregate(
+        big,
+        List(big.cols(1)),
+        List(("avg", Some(big.cols(3)), false)),
+        1000,
+        orderBy = orderBy
+      )
+      (graph(b.build(b.projection(avg, avg.cols))), avg)
+    val (g, avg) = averaged(orderBy = true)
+    runs(g, avg.op).map(_._2) shouldBe List(OpMode.Whole)
+    keyed(g, holding(g, avg.op)).map(_._1) should (equal(List(ExchangeKind.Hash)) or equal(
+      List(ExchangeKind.Gather)
+    ))
+    // Control: with no ORDER BY the same aggregate splits.
+    val (plain, plainAvg) = averaged(orderBy = false)
+    runs(plain, plainAvg.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
+
   it should "aggregate whole where its input is cut on its group key" in:
     val b   = new FactsBuilder
     val big = b.get("big", BigCols, BigRows)
@@ -268,6 +290,50 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       withClue(s"on the left: $onLeft")(groupedInPlace(g, joined, sum) shouldBe false)
     }
 
+  /** big `joinType` JOIN big3 on big.g and big.x each compared with `op` to big3.k, big on the left
+    * (on the right when `bigLeft` is false), then big.v summed grouped on big's columns at
+    * `groups`: the graph, the join and the aggregate. Only big's columns (and a mark) leave the
+    * join.
+    */
+  def sharedOtherKey(
+      joinType: String,
+      op: String,
+      bigLeft: Boolean,
+      groups: List[Int]
+  ): (StageGraph, Node, Node) =
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val on     = List(big.cols(1) -> big3.cols(1), big.cols(3) -> big3.cols(1))
+    val joined =
+      if bigLeft then b.join(joinType, big, big3, on, BigRows, op)
+      else b.join(joinType, big3, big, on.map(_.swap), BigRows, op)
+    val sum = b.aggregate(
+      joined,
+      groups.map(big.cols),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 10
+    )
+    (graph(b.build(b.projection(sum, sum.cols))), joined, sum)
+
+  it should "never group an anti, mark or right anti join on a key widened by the other side" in:
+    List(("anti", "=", true), ("mark", "not_distinct", true), ("right_anti", "=", false)).foreach {
+      (joinType, op, bigLeft) =>
+        withClue(joinType) {
+          // A row of big the join keeps unmatched need not hold g = x: x alone does not keep its
+          // group in one task.
+          val (g, joined, sum) = sharedOtherKey(joinType, op, bigLeft, List(3))
+          keyed(g, holding(g, joined.op)).map(_._1) shouldBe List(
+            ExchangeKind.Hash,
+            ExchangeKind.Hash
+          )
+          groupedInPlace(g, joined, sum) shouldBe false
+          // Control: grouped on both of big's keys, the rows stay where the join left them.
+          val (both, bothJoin, bothSum) = sharedOtherKey(joinType, op, bigLeft, List(1, 3))
+          groupedInPlace(both, bothJoin, bothSum) shouldBe true
+        }
+    }
+
   // ---- which side may sit whole in every task ----
 
   /** `small` `joinType` JOIN big (or big JOIN small, `smallLeft` false) on small.id = big.g, summed
@@ -289,7 +355,9 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
 
   it should "never put in every task the side a semi, anti, mark, single or full join returns" in:
     List("semi", "anti", "mark", "single", "full").foreach { joinType =>
-      val (g, joined, small) = smallSide(joinType, smallLeft = true)
+      // A mark join on `=` is null-aware (no pairs): qod-node writes one on IS NOT DISTINCT FROM.
+      val op                 = if joinType == "mark" then "not_distinct" else "="
+      val (g, joined, small) = smallSide(joinType, smallLeft = true, op)
       val stage              = holding(g, joined.op)
       withClue(joinType) {
         stage.tasks should be > 1
@@ -530,7 +598,7 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     }
 
   it should "never hash on a collated column" in:
-    // Inputs of 640 MB (20M rows of 32 bytes): hashed, were the key hashable; gathered, as it is not.
+    // Inputs of 640 MB (20M rows of 32 bytes): hashed were the key hashable, gathered as it is not.
     val Rows                                       = 20000000L
     def collated(g: StageGraph): List[ExchangeKey] =
       g.exchanges.filter(_.kind == ExchangeKind.Hash).flatMap(_.keys).filter { k =>

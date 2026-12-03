@@ -457,6 +457,7 @@ final class Search(
   private def aggregate(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
     val c          = facts.op(op.children.head)
     val plainInput = groups.collect {
+      // One guard with the filters in covers and partitioned (no collated column): keep all three.
       case GroupKey(_, FactKey.Col(col, None)) if Placement.hashable(typeOf(col)) => col
     }.toSet
     val edges      = groups.collect { case GroupKey(out, FactKey.Col(col, None)) => col -> out }
@@ -520,6 +521,7 @@ final class Search(
     * equal under its collation may differ in value.
     */
   private def covers(p: Placement, cols: Set[Int]): Boolean =
+    // One guard with the filters in aggregate and partitioned (no collated column): keep all three.
     val keyed = cols.filter(c => Placement.hashable(typeOf(c)))
     p match
       case Placement.Hash(keys)     => keys.forall(_.cols.exists(keyed))
@@ -533,6 +535,7 @@ final class Search(
   private def partitioned(op: FactOp, keys: List[FactKey]): List[Alt] =
     val c     = facts.op(op.children.head)
     val plain = keys.collect {
+      // One guard with the filters in aggregate and covers (no collated column): keep all three.
       case FactKey.Col(col, None) if Placement.hashable(typeOf(col)) => col
     }.toSet
     val edges     = fromEdges(op)
