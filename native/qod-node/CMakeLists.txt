@@ -178,6 +178,7 @@ set(QOD_NODE_CORE_SOURCES
   src/crypto.cpp
   src/decide_client.cpp
   src/describer.cpp
+  src/exchange_store.cpp
   src/facts_plan.cpp
   src/function_classes.cpp
   src/linked_function_classes.cpp
@@ -209,6 +210,7 @@ set(QOD_NODE_CORE_SOURCES
   src/socket_compat.cpp
   src/spill_dir.cpp
   src/sql_script.cpp
+  src/stage_functions.cpp
   src/utf8_args.cpp
   src/verdict.cpp
   src/wire_text.cpp)
@@ -314,6 +316,8 @@ if(QOD_NODE_TESTS)
   add_test(NAME split_plan_engine COMMAND split_plan_engine_test)
   qod_node_test(split_write_engine_test)
   add_test(NAME split_write_engine COMMAND split_write_engine_test)
+  qod_node_test(stage_functions_engine_test)
+  add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
   qod_node_test(facts_plan_test)
   add_test(NAME facts_plan COMMAND facts_plan_test)
   qod_node_test(plan_facts_test)

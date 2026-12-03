@@ -5,6 +5,7 @@
 #include "credentials.hpp"
 #include "crypto.hpp"
 #include "describer.hpp"
+#include "facts_plan.hpp"
 #include "json.hpp"
 #include "json_writer.hpp"
 #include "locations.hpp"
@@ -13,6 +14,7 @@
 #include "screen_rules.hpp"
 #include "split_plan.hpp"
 #include "split_write.hpp"
+#include "stage_functions.hpp"
 
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -90,6 +92,47 @@ unique_ptr<const BaseSecret> UserSecret(const UserCredential &credential) {
 	keys["requester_pays"] = Value::BOOLEAN(false);
 	return std::move(secret);
 }
+
+//! A stage task's statement compares strings under no default collation, whatever the session's or the node's
+//! (a superuser's SET GLOBAL default_collation): the facts call refused every statement that reads a string under a
+//! collation in the caller's session (`collated_column`), so a worker that collated a DISTINCT or a set operation
+//! would answer what the caller's plan does not. Set for the session, given back when the statement ends, like the
+//! clock (ClockPin).
+class CollationPin {
+public:
+	explicit CollationPin(ClientContext &context) : context_(context) {
+		optional_ptr<const ConfigurationOption> option;
+		auto index = DBConfig::GetConfig(context).TryGetSettingIndex(Identifier("default_collation"), option);
+		if (!index.IsValid()) {
+			throw InternalException("QoD: no default_collation setting to pin");
+		}
+		index_ = index.GetIndex();
+		auto &local = ClientConfig::GetConfig(context).user_settings;
+		was_set_ = local.IsSet(index_);
+		if (was_set_) {
+			local.TryGetSetting(DBConfig::GetConfig(context).user_settings, index_, saved_);
+		}
+		local.SetUserSetting(index_, Value(""));
+	}
+
+	~CollationPin() {
+		auto &local = ClientConfig::GetConfig(context_).user_settings;
+		if (was_set_) {
+			local.SetUserSetting(index_, saved_);
+		} else {
+			local.ClearSetting(index_);
+		}
+	}
+
+	CollationPin(const CollationPin &) = delete;
+	CollationPin &operator=(const CollationPin &) = delete;
+
+private:
+	ClientContext &context_;
+	idx_t index_ = 0;
+	bool was_set_ = false;
+	Value saved_;
+};
 
 //! The principal installed on one connection by its qod_session calls. It stays for the
 //! connection's life: a later handle may only refresh it (RefreshRefusal).
@@ -294,11 +337,28 @@ public:
 		return plan && plan == answer_;
 	}
 
+	//! A stage task's statement runs under its directive's clock (StageClock), from its start to its end: every
+	//! task of a run reads now() and its kin at the facts call's instant, and binds casts and hashes under its
+	//! TimeZone and Calendar, so that two workers put one key in one partition; it compares strings under no
+	//! default collation (CollationPin). The session's own settings are back once the statement ends. A pin that
+	//! cannot be made leaves the connection unready: the statement is refused like one with no principal, until a
+	//! prelude succeeds again.
 	void QueryBegin(ClientContext &context) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = true;
 		pending_.reset();
 		answer_ = nullptr;
+		collation_pin_.reset();
+		clock_pin_.reset();
+		if (installed_ && ready_ && authz_ && current_.task == "stage" && current_.exp > authz_->Now()) {
+			try {
+				clock_pin_ = std::make_unique<ClockPin>(context, StageFactsClock(current_.stage.clock));
+				collation_pin_ = std::make_unique<CollationPin>(context);
+			} catch (std::exception &) {
+				clock_pin_.reset();
+				ready_ = false;
+			}
+		}
 	}
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
@@ -306,6 +366,16 @@ public:
 		query_active_ = false;
 		pending_.reset();
 		answer_ = nullptr;
+		collation_pin_.reset();
+		clock_pin_.reset();
+	}
+
+	static FactsClock StageFactsClock(const StageClock &clock) {
+		FactsClock out;
+		out.start = clock.start;
+		out.time_zone = clock.time_zone;
+		out.calendar = clock.calendar;
+		return out;
 	}
 
 	//! A statement that failed to bind, for a principal that is neither superuser nor system: the
@@ -397,6 +467,10 @@ private:
 	//! The current statement's planning-call or facts-call answer, if it is one (RecordAnswer).
 	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
+	//! The clock of the stage task statement running now (QueryBegin), none otherwise.
+	std::unique_ptr<ClockPin> clock_pin_;
+	//! The empty default collation of the stage task statement running now (QueryBegin), none otherwise.
+	std::unique_ptr<CollationPin> collation_pin_;
 	std::map<const PreparedStatementData *, Stored> prepared_;
 	//! The digest the user credential secrets were last made from, their prints (UserSecretPrints)
 	//! and their scopes.
@@ -474,6 +548,20 @@ unique_ptr<FunctionData> SessionBind(ClientContext &context, TableFunctionBindIn
 	} catch (std::exception &) {
 		throw PermissionException("QoD: policy snapshot unavailable; retry" +
 								  UnavailableMarker(authz.NodeKey(), handle.nonce));
+	}
+	if (handle.task == "stage") {
+		// The clock every statement of the task will run under (SessionState::QueryBegin): refused here when its
+		// zone or calendar cannot be set, so that no statement of the task runs under the session's own.
+		try {
+			ClockPin check(context, SessionState::StageFactsClock(handle.stage.clock));
+		} catch (std::exception &) {
+			throw PermissionException(kHandleRefused + std::string("its stage clock cannot be set"));
+		}
+		try {
+			CollationPin check(context);
+		} catch (std::exception &) {
+			throw PermissionException(kHandleRefused + std::string("its stage collation cannot be set"));
+		}
 	}
 	session->Install(authz, handle, text);
 	// Decision 16: no replacement scan for a user session, whatever the spelling (FROM 'x.parquet',
@@ -1228,6 +1316,9 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 	                          SplitWriteInit);
 	split_write.function_info = make_shared_ptr<AuthzTableInfo>(authz);
 	loader.RegisterFunction(split_write);
+
+	// The distributed engine's task relations, over this database's exchange store.
+	RegisterStageFunctions(loader, authz, std::make_shared<ExchangeStore>(db));
 
 	ScalarFunction screen("qod_screen", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                      ScreenFunction, nullptr, nullptr, nullptr, LogicalType(LogicalTypeId::INVALID),

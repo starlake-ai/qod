@@ -77,6 +77,9 @@ ALLOWED_TABLE = {
     "duckdb_secret_types", "duckdb_variables", "ducklake_set_commit_message", "generate_series",
     "icu_calendar_names", "json_each", "json_tree", "pg_timezone_names", "pragma_collations",
     "pragma_platform", "pragma_user_agent", "pragma_version", "qod_session", "query", "query_table",
+    # a distributed run's task relations: their binds refuse every principal outside the stage task whose
+    # signed directive names the run, exchange and partition (stage_functions.hpp)
+    "qod_exchange_send", "qod_input",
     "range", "repeat", "repeat_row", "scan_data_from_quack_client", "sql_tokenize", "summary",
     "test_all_types", "test_vector_types", "unnest",
     # DuckLake's change feed (ducklake_table_changes, the table macro over these two, is classed from
