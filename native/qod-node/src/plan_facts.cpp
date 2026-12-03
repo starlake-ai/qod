@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -17,6 +18,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -253,6 +255,10 @@ class FactsWalker {
 public:
 	FactsWalker(ClientContext &context, const std::vector<ColumnPolicy> &policies)
 	    : context_(context), policies_(policies) {
+		Value collation;
+		if (context.TryGetCurrentSetting(Identifier("default_collation"), collation) && !collation.IsNull()) {
+			default_collation_ = collation.ToString();
+		}
 	}
 
 	std::string refusal;
@@ -265,6 +271,7 @@ public:
 		std::string why;
 		auto type = PlanFactsOperatorName(op.type, why);
 		Refuse(why);
+		JudgeCollations(op);
 		int64_t cte = -1;
 		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 			cte = next_cte_++;
@@ -322,6 +329,39 @@ private:
 	void Refuse(const std::string &why) {
 		if (refusal.empty() && !why.empty()) {
 			refusal = why;
+		}
+	}
+
+	//! A string compared under a collation (its type's, or the session's default_collation) is refused wherever the
+	//! plan reads one (`collated_column`): an operator's output, an expression, a column a get reads for its filters.
+	//! DuckDB applies a collation to a DISTINCT, a DISTINCT ON and a set operation's DISTINCT only when it plans them
+	//! physically, and the facts' type names no collation, so a split plan would hash and compare such a column as
+	//! plain VARCHAR, and an exchange would carry it without its collation.
+	void JudgeCollations(LogicalOperator &op) {
+		for (auto &type : op.types) {
+			JudgeCollation(type);
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = op.Cast<LogicalGet>();
+			for (auto &column : get.GetColumnIds()) {
+				JudgeCollation(get.GetColumnType(column));
+			}
+		}
+		std::function<void(Expression &)> judge = [&](Expression &expr) {
+			JudgeCollation(expr.GetReturnType());
+			ExpressionIterator::EnumerateChildren(expr, judge);
+		};
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *child) { judge(**child); });
+	}
+
+	//! A string nested in a struct, a list, a map or an array is compared under its collation too.
+	void JudgeCollation(const LogicalType &type) {
+		auto collated = TypeVisitor::Contains(type, [&](const LogicalType &child) {
+			return child.id() == LogicalTypeId::VARCHAR &&
+			       (!default_collation_.empty() || !StringType::GetCollation(child).empty());
+		});
+		if (collated) {
+			Refuse("collated_column");
 		}
 	}
 
@@ -759,6 +799,8 @@ private:
 
 	ClientContext &context_;
 	const std::vector<ColumnPolicy> &policies_;
+	//! The session's default_collation: every string the plan reads compares under it when not empty.
+	std::string default_collation_;
 	std::map<std::pair<idx_t, idx_t>, int64_t> ids_;
 	std::map<int64_t, Lineage> lineage_;
 	std::map<int64_t, std::set<std::string>> key_columns_;

@@ -308,6 +308,37 @@ int main() {
 	ExpectRefusal(con, "SELECT current_setting('threads') AS s", "session_dependent_function");
 	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");
 
+	// ---- collations: DuckDB applies a column's collation to a DISTINCT and to a set operation's DISTINCT only when
+	// it plans them physically, while the facts' type is plain VARCHAR, so a split plan would compare the column
+	// case-sensitively. Every statement whose plan reads a collated string is refused, whatever reads it.
+	con.Query("CREATE TABLE nc (k INTEGER, l VARCHAR COLLATE NOCASE, m VARCHAR)");
+	con.Query("INSERT INTO nc SELECT range, (['abc', 'ABC', 'Abc'])[range % 3 + 1], 'm' || (range % 3) FROM range(30)");
+	auto one_node = con.Query("SELECT count(*) FROM (SELECT DISTINCT l FROM nc)");
+	auto one_chunk = one_node->HasError() ? nullptr : one_node->Fetch();
+	Expect(one_chunk && one_chunk->size() == 1 && one_chunk->GetValue(0, 0).ToString() == "1",
+	       "one node's DISTINCT of a NOCASE column keeps one of 'abc', 'ABC' and 'Abc'");
+	ExpectRefusal(con, "SELECT DISTINCT l FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT l FROM nc INTERSECT SELECT l FROM nc WHERE k < 10", "collated_column");
+	ExpectRefusal(con, "SELECT l FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT k FROM nc WHERE l = 'ABC'", "collated_column");
+	ExpectRefusal(con, "SELECT DISTINCT m COLLATE NOCASE AS m FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT count(DISTINCT m COLLATE NOCASE) AS c FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT DISTINCT [l] AS s FROM nc", "collated_column");
+	for (auto sql : {"SELECT DISTINCT m FROM nc", "SELECT k, m FROM nc WHERE m = 'm1' AND k < 20",
+	                 "SELECT m FROM nc INTERSECT SELECT m FROM nc WHERE k < 10"}) {
+		auto plain = FactsOf(con, sql);
+		Expect(RefusalOf(plain).empty(), std::string(sql) + ": a table's other columns are described, refusal \"" +
+		                                     RefusalOf(plain) + "\"");
+	}
+	// The session's default collation applies to every string the plan reads.
+	con.Query("SET default_collation = 'nocase'");
+	ExpectRefusal(con, "SELECT DISTINCT m FROM nc", "collated_column");
+	ExpectRefusal(con, "SELECT DISTINCT {'a': m} AS s FROM nc WHERE k < 10", "collated_column");
+	Expect(RefusalOf(FactsOf(con, "SELECT count(*) AS c FROM nc WHERE k < 10")).empty(),
+	       "a statement reading no string is described under a default collation");
+	con.Query("RESET default_collation");
+	Expect(RefusalOf(FactsOf(con, "SELECT DISTINCT m FROM nc")).empty(), "described again once it is reset");
+
 	// ---- masked columns: listed, and never reported as a filter
 	std::vector<qod::ColumnPolicy> mask {{"cp", "memory", "main", "t", "v", "mask", "0"}};
 	auto masked = FactsOf(con, "SELECT count(*) AS c FROM t WHERE v > 3 AND k < 50", mask);
