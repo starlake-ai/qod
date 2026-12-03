@@ -1,0 +1,126 @@
+package ai.starlake.quack.split.engine
+
+import scala.collection.mutable
+
+/** An operator a test built: its id and its output columns. */
+final case class Node(op: Int, cols: List[Int])
+
+/** Builds plan facts by hand, in post-order (children first), as qod-node describes a plan:
+  * pass-through operators keep their input's column ids, a projection and an aggregate make new
+  * ones (`from` naming the column a bare reference copies), a get's columns name their table
+  * column.
+  */
+final class FactsBuilder:
+  private val ops  = mutable.ArrayBuffer[FactOp]()
+  private val cols = mutable.ArrayBuffer[FactColumn]()
+
+  def typeOf(col: Int): String = cols(col).typeName
+
+  private def column(
+      typeName: String,
+      name: Option[String] = None,
+      from: Option[Int] = None,
+      source: Option[ColumnSource] = None
+  ): Int =
+    val id = cols.size
+    cols += FactColumn(id, typeName, name, virtual = false, partial = false, from, source)
+    id
+
+  private def add(children: List[Node], estimate: Long, output: List[Int], body: OpBody): Node =
+    val id = ops.size
+    ops += FactOp(id, children.map(_.op), estimate, output, body)
+    Node(id, output)
+
+  /** A get of `table`'s `columns` (name, DuckDB type). */
+  def get(
+      table: String,
+      columns: List[(String, String)],
+      estimate: Long,
+      catalog: String = "memory",
+      kind: String = "ducklake"
+  ): Node =
+    val id  = ops.size
+    val out = columns.map((n, t) => column(t, Some(n), source = Some(ColumnSource(id, n))))
+    add(Nil, estimate, out, OpBody.Get(catalog, "main", table, kind, Nil, Nil, columns.map(_._1)))
+
+  /** A comparison join on `on` (left column, right column) pairs, each compared with `op`. */
+  def join(
+      joinType: String,
+      left: Node,
+      right: Node,
+      on: List[(Int, Int)],
+      estimate: Long,
+      op: String = "=",
+      nullAware: Boolean = false
+  ): Node =
+    val conditions = on.map { (l, r) =>
+      Condition(op, Some(FactKey.Col(l, None)), Some(FactKey.Col(r, None)), Some(typeOf(l)), Nil)
+    }
+    val (output, mark) = joinType match
+      case "semi" | "anti"             => (left.cols, None)
+      case "right_semi" | "right_anti" => (right.cols, None)
+      case "mark"                      =>
+        val m = column("BOOLEAN")
+        (left.cols :+ m, Some(m))
+      case _ => (left.cols ++ right.cols, None)
+    add(List(left, right), estimate, output, OpBody.Join(joinType, conditions, mark, nullAware))
+
+  /** An aggregate grouping on `groups` and computing `calls` (function, argument column, distinct).
+    */
+  def aggregate(
+      child: Node,
+      groups: List[Int],
+      calls: List[(String, Option[Int], Boolean)],
+      estimate: Long
+  ): Node =
+    val keys = groups.map(g => GroupKey(column(typeOf(g), from = Some(g)), FactKey.Col(g, None)))
+    val aggs = calls.map { (function, arg, distinct) =>
+      val t = if function.startsWith("count") then "BIGINT" else arg.map(typeOf).getOrElse("BIGINT")
+      AggregateCall(
+        column(t),
+        function,
+        distinct,
+        false,
+        false,
+        arg.toList.map(FactKey.Col(_, None))
+      )
+    }
+    add(
+      List(child),
+      estimate,
+      keys.map(_.column) ++ aggs.map(_.column),
+      OpBody.Aggregate(keys, aggs)
+    )
+
+  def limit(child: Node, n: Long): Node =
+    add(List(child), math.min(n, ops(child.op).estimate), child.cols, OpBody.Limit(Some(n), None))
+
+  /** A projection copying `columns` of its input. */
+  def projection(child: Node, columns: List[Int]): Node =
+    val out = columns.map(c => column(typeOf(c), from = Some(c)))
+    add(List(child), ops(child.op).estimate, out, OpBody.Projection)
+
+  /** A set operation (`union`, `except`, `intersect`) over `children`, whose outputs have the same
+    * types; it makes new columns.
+    */
+  def setOperation(setOp: String, all: Boolean, children: List[Node], estimate: Long): Node =
+    val out = children.head.cols.map(c => column(typeOf(c)))
+    add(children, estimate, out, OpBody.SetOperation(setOp, all))
+
+  /** A delim get (the reference side of a delim join), which the planner refuses. */
+  def delimGet(types: List[String], estimate: Long): Node =
+    add(Nil, estimate, types.map(column(_)), OpBody.DelimGet(0))
+
+  /** The facts, `root` (the last operator built) their root. */
+  def build(root: Node): PlanFacts =
+    val facts = PlanFacts(
+      root.op,
+      ops.toVector,
+      cols.toVector,
+      root.cols.map(c => SchemaColumn(s"c$c", typeOf(c))),
+      root.cols,
+      None,
+      ""
+    )
+    PlanFacts.check(facts).foreach(problem => throw new IllegalStateException(problem))
+    facts
