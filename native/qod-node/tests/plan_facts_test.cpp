@@ -1,0 +1,334 @@
+// Tests for plan facts v2 (plan_facts.hpp) on a plain DuckDB: every operator of the closed list described with
+// the members the planner reads, every refusal, the columns the caller's column policies cover, the hash, and
+// a DuckLake table (skipped when ducklake does not load, unless QOD_NODE_REQUIRE_DUCKLAKE=1).
+
+#include "crypto.hpp"
+#include "facts_plan.hpp"
+#include "json_writer.hpp"
+#include "plan_facts.hpp"
+#include "duckdb.hpp"
+#include "duckdb/common/enum_util.hpp"
+#include "duckdb/main/client_context.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void Expect(bool condition, const std::string &what) {
+	if (!condition) {
+		std::cerr << "FAIL: " << what << std::endl;
+		failures++;
+	}
+}
+
+std::string Text(const qod::JsonValue &value) {
+	return qod::CanonicalJson(value);
+}
+
+//! The facts of `sql` on `con`, with `policies`; a throw is a failure and answers null.
+qod::JsonValue FactsOf(duckdb::Connection &con, const std::string &sql,
+                       const std::vector<qod::ColumnPolicy> &policies = {}) {
+	qod::JsonValue facts;
+	try {
+		con.context->RunFunctionInTransaction([&] {
+			auto plan = qod::PlanForFacts(*con.context, sql);
+			facts = qod::DescribePlanFacts(*con.context, plan, policies);
+		});
+	} catch (std::exception &error) {
+		std::cerr << "FAIL: " << sql << " threw: " << error.what() << std::endl;
+		failures++;
+	}
+	return facts;
+}
+
+std::string RefusalOf(const qod::JsonValue &facts) {
+	auto found = facts.object.find("refusal");
+	return found == facts.object.end() ? "<absent>" : found->second.string;
+}
+
+void ExpectRefusal(duckdb::Connection &con, const std::string &sql, const std::string &refusal) {
+	auto facts = FactsOf(con, sql);
+	Expect(RefusalOf(facts) == refusal, sql + ": refusal \"" + RefusalOf(facts) + "\", expected \"" + refusal + "\"");
+	Expect(facts.object.size() == 2, sql + ": a refused answer holds only v and refusal");
+}
+
+//! The operators of `type`.
+std::vector<const qod::JsonValue *> Ops(const qod::JsonValue &facts, const std::string &type) {
+	std::vector<const qod::JsonValue *> out;
+	auto found = facts.object.find("operators");
+	if (found == facts.object.end()) {
+		return out;
+	}
+	for (auto &op : found->second.array) {
+		if (op.object.at("type").string == type) {
+			out.push_back(&op);
+		}
+	}
+	return out;
+}
+
+const qod::JsonValue &Column(const qod::JsonValue &facts, int64_t id) {
+	return facts.object.at("columns").array.at(static_cast<size_t>(id));
+}
+
+//! "<table>.<column>" a key reads, through its column's source; "" for an expression key.
+std::string SourceOf(const qod::JsonValue &facts, const qod::JsonValue &key) {
+	auto col = key.object.find("col");
+	if (col == key.object.end()) {
+		return "";
+	}
+	auto &column = Column(facts, col->second.integer);
+	auto source = column.object.find("source");
+	if (source == column.object.end()) {
+		return "";
+	}
+	auto &get = facts.object.at("operators").array.at(static_cast<size_t>(source->second.object.at("op").integer));
+	return get.object.at("table").string + "." + source->second.object.at("column").string;
+}
+
+void CheckOperatorNames() {
+	std::set<std::string> described;
+	for (int i = 0; i < 256; i++) {
+		auto type = static_cast<duckdb::LogicalOperatorType>(i);
+		std::string name;
+		try {
+			name = duckdb::EnumUtil::ToString(type);
+		} catch (std::exception &) {
+			continue;
+		}
+		std::string refusal;
+		auto facts_name = qod::PlanFactsOperatorName(type, refusal);
+		Expect(facts_name.empty() != refusal.empty(), name + ": either described or refused");
+		if (!facts_name.empty()) {
+			described.insert(name);
+		}
+	}
+	std::set<std::string> expected {
+	    "LOGICAL_GET",         "LOGICAL_FILTER",       "LOGICAL_PROJECTION",       "LOGICAL_AGGREGATE_AND_GROUP_BY",
+	    "LOGICAL_COMPARISON_JOIN", "LOGICAL_DELIM_JOIN", "LOGICAL_DELIM_GET",      "LOGICAL_ANY_JOIN",
+	    "LOGICAL_CROSS_PRODUCT", "LOGICAL_WINDOW",     "LOGICAL_ORDER_BY",         "LOGICAL_TOP_N",
+	    "LOGICAL_LIMIT",       "LOGICAL_DISTINCT",     "LOGICAL_UNION",            "LOGICAL_EXCEPT",
+	    "LOGICAL_INTERSECT",   "LOGICAL_MATERIALIZED_CTE", "LOGICAL_CTE_REF",      "LOGICAL_EMPTY_RESULT",
+	    "LOGICAL_DUMMY_SCAN"};
+	Expect(described == expected, "the closed operator list");
+}
+
+} // namespace
+
+int main() {
+	CheckOperatorNames();
+
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	con.Query("CREATE TABLE t AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS g, range * 0.5 AS v FROM range(100)");
+	con.Query("CREATE TABLE u AS SELECT range::INTEGER AS k, (range % 7)::INTEGER AS w FROM range(50)");
+	con.Query("CREATE VIEW pv AS SELECT k, g FROM t");
+	con.Query("CREATE SECURE VIEW sv AS SELECT k FROM t");
+
+	// ---- the envelope
+	auto constant = FactsOf(con, "SELECT 42 AS answer");
+	Expect(constant.object.at("v").integer == qod::kPlanFactsVersion, "version 2");
+	Expect(RefusalOf(constant).empty(), "no refusal");
+	Expect(Text(constant.object.at("schema")) == R"([{"name":"answer","type":"INTEGER"}])", "the schema");
+	Expect(constant.object.at("result").array.size() == 1, "one result column");
+	auto &root = constant.object.at("operators").array.at(static_cast<size_t>(constant.object.at("root").integer));
+	Expect(root.object.at("id").integer == constant.object.at("root").integer, "an operator's index is its id");
+	Expect(Text(root.object.at("output")) == Text(constant.object.at("result")), "the result is the root's output");
+	Expect(Ops(constant, "dummy_scan").size() == 1, "a constant reads a dummy scan");
+	Expect(constant.object.at("hash").string.size() == 64, "a SHA-256 hash");
+
+	// ---- a get: identity, kind, filters, keys, lineage; an aggregate
+	auto grouped = FactsOf(con, "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g");
+	auto gets = Ops(grouped, "get");
+	Expect(gets.size() == 1, "one get");
+	if (gets.size() == 1) {
+		auto &get = *gets[0];
+		Expect(get.object.at("catalog").string == "memory" && get.object.at("schema").string == "main" &&
+		           get.object.at("table").string == "t",
+		       "the get's table");
+		Expect(get.object.at("kind").string == "duckdb", "a DuckDB table's kind: " + get.object.at("kind").string);
+		Expect(Text(get.object.at("filters")) == R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
+		       "the pushed filter: " + Text(get.object.at("filters")));
+		Expect(Text(get.object.at("keys")) == R"(["g"])", "the group key is the get's key");
+		Expect(Text(get.object.at("masked")) == "[]", "nothing masked");
+	}
+	auto aggregates = Ops(grouped, "aggregate");
+	Expect(aggregates.size() == 1, "one aggregate");
+	if (aggregates.size() == 1) {
+		auto &aggregate = *aggregates[0];
+		auto &groups = aggregate.object.at("groups").array;
+		Expect(groups.size() == 1 && SourceOf(grouped, groups[0].object.at("key")) == "t.g", "group by t.g");
+		auto &calls = aggregate.object.at("aggregates").array;
+		Expect(calls.size() == 1 && calls[0].object.at("function").string == "sum" &&
+		           !calls[0].object.at("distinct").boolean,
+		       "sum, not distinct");
+		if (groups.size() == 1) {
+			auto &out = Column(grouped, groups[0].object.at("column").integer);
+			Expect(out.object.count("from") == 1, "a group of a bare column passes it through");
+		}
+	}
+
+	// ---- joins
+	auto joined = FactsOf(con, "SELECT t.k, u.w FROM t JOIN u ON t.k = u.k");
+	auto joins = Ops(joined, "comparison_join");
+	Expect(joins.size() == 1, "one comparison join");
+	if (joins.size() == 1) {
+		auto &join = *joins[0];
+		Expect(join.object.at("joinType").string == "inner", "an inner join");
+		auto &conditions = join.object.at("conditions").array;
+		Expect(conditions.size() == 1, "one condition");
+		if (conditions.size() == 1) {
+			auto &condition = conditions[0];
+			Expect(condition.object.at("op").string == "=", "an equality");
+			Expect(condition.object.at("hashType").string == "INTEGER", "its hash type");
+			std::set<std::string> sides {SourceOf(joined, condition.object.at("left")),
+			                             SourceOf(joined, condition.object.at("right"))};
+			Expect(sides == std::set<std::string> {"t.k", "u.k"}, "it compares t.k with u.k");
+		}
+	}
+	for (auto *get : Ops(joined, "get")) {
+		Expect(Text(get->object.at("keys")) == R"(["k"])", "each side's join key");
+	}
+	auto not_in = FactsOf(con, "SELECT k FROM t WHERE k NOT IN (SELECT k FROM u)");
+	bool null_aware = false;
+	for (auto *join : Ops(not_in, "comparison_join")) {
+		if (join->object.at("joinType").string == "mark") {
+			null_aware = join->object.at("nullAware").boolean && join->object.count("mark") == 1;
+		}
+	}
+	Expect(null_aware, "NOT IN keeps a null-aware mark join");
+	Expect(Ops(FactsOf(con, "SELECT * FROM t, u"), "cross_product").size() == 1, "a cross product");
+
+	// ---- window, order, top-n, limit, distinct, set operations, CTEs, empty result
+	auto windowed = FactsOf(con, "SELECT k, sum(v) OVER (PARTITION BY g ORDER BY k) AS s FROM t");
+	auto windows = Ops(windowed, "window");
+	Expect(windows.size() == 1, "one window");
+	if (windows.size() == 1) {
+		auto &w = windows[0]->object.at("windows").array;
+		Expect(w.size() == 1 && w[0].object.at("function").string == "sum", "a windowed sum");
+		Expect(w.size() == 1 && w[0].object.at("partitions").array.size() == 1 &&
+		           SourceOf(windowed, w[0].object.at("partitions").array[0]) == "t.g",
+		       "partitioned by t.g");
+		Expect(w.size() == 1 && w[0].object.at("orders").array.size() == 1, "ordered by one key");
+	}
+	auto top_facts = FactsOf(con, "SELECT k FROM t ORDER BY v DESC LIMIT 5");
+	auto top = Ops(top_facts, "top_n");
+	Expect(top.size() == 1 && top[0]->object.at("limit").integer == 5 && top[0]->object.at("offset").integer == 0,
+	       "a top-n of 5");
+	Expect(top.size() == 1 && top[0]->object.at("orders").array[0].object.at("order").string == "DESCENDING",
+	       "descending");
+	auto limited_facts = FactsOf(con, "SELECT k FROM t LIMIT 3 OFFSET 2");
+	auto limited = Ops(limited_facts, "limit");
+	Expect(limited.size() == 1 && limited[0]->object.at("limit").integer == 3 &&
+	           limited[0]->object.at("offset").integer == 2,
+	       "LIMIT 3 OFFSET 2");
+	Expect(Ops(FactsOf(con, "SELECT k FROM t ORDER BY k"), "order").size() == 1, "an order");
+	auto distinct_facts = FactsOf(con, "SELECT DISTINCT ON (g) g, k FROM t ORDER BY g, k");
+	auto distinct = Ops(distinct_facts, "distinct");
+	Expect(distinct.size() == 1 && distinct[0]->object.at("distinctType").string == "distinct_on" &&
+	           distinct[0]->object.at("on").array.size() == 1,
+	       "DISTINCT ON one key");
+	auto unioned_facts = FactsOf(con, "SELECT k FROM t UNION ALL SELECT k FROM u");
+	auto unioned = Ops(unioned_facts, "set_operation");
+	Expect(unioned.size() == 1 && unioned[0]->object.at("setOp").string == "union" &&
+	           unioned[0]->object.at("all").boolean,
+	       "UNION ALL");
+	auto except_facts = FactsOf(con, "SELECT k FROM t EXCEPT SELECT k FROM u");
+	auto except = Ops(except_facts, "set_operation");
+	Expect(except.size() == 1 && except[0]->object.at("setOp").string == "except" &&
+	           !except[0]->object.at("all").boolean,
+	       "EXCEPT");
+	auto cte = FactsOf(con, "WITH c AS MATERIALIZED (SELECT g, sum(v) AS s FROM t GROUP BY g) "
+	                        "SELECT a.g, b.s FROM c a JOIN c b ON a.g = b.g");
+	auto materialized = Ops(cte, "materialized_cte");
+	auto refs = Ops(cte, "cte_ref");
+	Expect(materialized.size() == 1 && refs.size() == 2, "one materialized CTE read twice");
+	for (auto *ref : refs) {
+		Expect(!materialized.empty() &&
+		           ref->object.at("cteId").integer == materialized[0]->object.at("cteId").integer,
+		       "each read names the CTE");
+	}
+	Expect(Ops(FactsOf(con, "SELECT k FROM t WHERE false"), "empty_result").size() == 1, "an empty result");
+	auto viewed = FactsOf(con, "SELECT g, count(*) AS c FROM pv GROUP BY g");
+	Expect(RefusalOf(viewed).empty() && Ops(viewed, "get").size() == 1, "a plain view expands to its table");
+
+	// ---- refusals
+	ExpectRefusal(con, "SELECT * FROM sv", "secure_view");
+	ExpectRefusal(con, "SELECT * FROM range(10)", "unsupported_source");
+	ExpectRefusal(con, "SELECT k FROM t USING SAMPLE 10%", "sampling");
+	ExpectRefusal(con, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
+	              "recursive_cte");
+	ExpectRefusal(con, "SELECT * FROM t POSITIONAL JOIN u", "positional_join");
+	ExpectRefusal(con, "SELECT * FROM t ASOF JOIN u ON t.g = u.w AND t.k >= u.k", "asof_join");
+	ExpectRefusal(con, "SELECT g, k, count(*) AS c FROM t GROUP BY ROLLUP (g, k)", "grouping_sets");
+	ExpectRefusal(con, "SELECT k FROM t LIMIT 10%", "limit_expression");
+	ExpectRefusal(con, "SELECT * FROM (VALUES (1), (2)) AS v(x)", "unknown_operator");
+	ExpectRefusal(con, "SELECT unnest([1, 2, 3]) AS x", "unknown_operator");
+	ExpectRefusal(con, "SELECT random() AS r", "volatile_function");
+	ExpectRefusal(con, "WITH d AS (DELETE FROM u WHERE k < 0 RETURNING k) SELECT * FROM d", "unknown_operator");
+
+	// ---- masked columns: listed, and never reported as a filter
+	std::vector<qod::ColumnPolicy> mask {{"cp", "memory", "main", "t", "v", "mask", "0"}};
+	auto masked = FactsOf(con, "SELECT count(*) AS c FROM t WHERE v > 3 AND k < 50", mask);
+	auto masked_gets = Ops(masked, "get");
+	Expect(masked_gets.size() == 1 && Text(masked_gets[0]->object.at("masked")) == R"(["v"])", "v is masked");
+	Expect(masked_gets.size() == 1 &&
+	           Text(masked_gets[0]->object.at("filters")) == R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
+	       "a filter on a masked column is not reported");
+
+	// ---- the hash
+	auto first = FactsOf(con, "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g");
+	auto again = FactsOf(con, "SELECT g, sum(v) AS s FROM t WHERE k < 50 GROUP BY g");
+	auto other = FactsOf(con, "SELECT g, sum(v) AS s FROM t WHERE k < 51 GROUP BY g");
+	Expect(first.object.at("hash").string == again.object.at("hash").string, "the same statement, the same hash");
+	Expect(first.object.at("hash").string != other.object.at("hash").string, "another constant, another hash");
+	auto changed = first;
+	changed.object.at("operators").array[0].object["estimate"] = qod::JsonInt(123456789);
+	changed.object.erase("hash");
+	Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(changed)))) == first.object.at("hash").string,
+	       "estimates are left out of the hash");
+	auto answer = qod::ParseJson([&] {
+		std::string text;
+		con.context->RunFunctionInTransaction([&] { text = qod::AnswerPlanFacts(*con.context, "SELECT 42 AS answer", {}); });
+		return text;
+	}());
+	Expect(answer.object.at("v").integer == 2, "the answer text parses back");
+
+	// ---- DuckLake: the kind, and time travel
+	auto loaded = con.Query("LOAD ducklake");
+	auto required = std::getenv("QOD_NODE_REQUIRE_DUCKLAKE");
+	if (required && std::string(required) == "1") {
+		Expect(!loaded->HasError(), "DuckLake loads (QOD_NODE_REQUIRE_DUCKLAKE=1)");
+	}
+	if (!loaded->HasError()) {
+		auto dir = std::filesystem::temp_directory_path() / "qod-plan-facts-lake";
+		std::filesystem::remove_all(dir);
+		std::filesystem::create_directories(dir);
+		auto path = dir.generic_string();
+		auto attach = con.Query("ATTACH 'ducklake:" + path + "/catalog.duckdb' AS lake (DATA_PATH '" + path + "/data/')");
+		Expect(!attach->HasError(), "DuckLake attach");
+		con.Query("CREATE TABLE lake.main.t AS SELECT * FROM memory.main.t");
+		auto lake = FactsOf(con, "SELECT g, sum(v) AS s FROM lake.main.t WHERE k < 50 GROUP BY g");
+		auto lake_gets = Ops(lake, "get");
+		Expect(lake_gets.size() == 1 && lake_gets[0]->object.at("kind").string == "ducklake", "a DuckLake table's kind");
+		Expect(lake_gets.size() == 1 && lake_gets[0]->object.at("catalog").string == "lake", "its catalog");
+		Expect(lake_gets.size() == 1 && Text(lake_gets[0]->object.at("filters")) ==
+		                                   R"([{"column":"k","op":"<","type":"INTEGER","value":"50"}])",
+		       "a filter pushed into a DuckLake scan");
+		ExpectRefusal(con, "SELECT * FROM lake.main.t AT (VERSION => 1)", "caller_time_travel");
+		con.Query("DETACH lake");
+		std::filesystem::remove_all(dir);
+	} else {
+		std::cout << "DuckLake cases skipped: LOAD ducklake failed: " << loaded->GetError() << "\n";
+	}
+
+	std::cout << "plan_facts_test: " << failures << " failures\n";
+	return failures ? 1 : 0;
+}
