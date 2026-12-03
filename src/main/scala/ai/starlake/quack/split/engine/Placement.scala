@@ -1,8 +1,8 @@
 package ai.starlake.quack.split.engine
 
-/** One hashed key of a hash placement: every row sits in the partition of
-  * `hash(CAST(c AS typeName))`, for any column `c` of `cols` (columns that hold the same value in
-  * every row).
+/** One hashed key of a hash placement: every column `c` of `cols` gives the row's partition, as
+  * `hash(CAST(c AS typeName))` (after a join on a cast pair, the columns may hold values equal only
+  * once cast).
   */
 final case class HashKey(cols: Set[Int], typeName: String)
 
@@ -26,6 +26,9 @@ enum Dist:
   case Spread(tasks: Int, placement: Placement)
 
 /** An equality key pair of a join, each side one column (possibly cast), both hashed as `hashType`.
+  * A cast, when present, targets `hashType` (qod-node writes a key as `col` plus `cast` only for
+  * one cast of a column, whose type is the comparison's, and DuckDB binds both sides of a
+  * comparison to one type).
   */
 final case class KeyPair(
     left: Int,
@@ -77,7 +80,7 @@ object Placement:
   def colocated(left: Placement, right: Placement, pairs: List[KeyPair]): Boolean =
     (left, right) match
       case (Hash(lk), Hash(rk)) =>
-        lk.size == rk.size && lk.zip(rk).forall { (l, r) =>
+        lk.nonEmpty && lk.size == rk.size && lk.zip(rk).forall { (l, r) =>
           l.typeName == r.typeName && pairs.exists { pair =>
             pair.hashType == l.typeName && l.cols(pair.left) && r.cols(pair.right)
           }
@@ -100,5 +103,5 @@ object Placement:
         val matched = keys.map { k =>
           pairs.find(p => p.hashType == k.typeName && k.cols(if leftSide then p.left else p.right))
         }
-        Option.when(matched.forall(_.isDefined))(matched.flatten)
+        Option.when(keys.nonEmpty && matched.forall(_.isDefined))(matched.flatten)
       case _ => None

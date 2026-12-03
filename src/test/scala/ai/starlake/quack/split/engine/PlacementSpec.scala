@@ -14,6 +14,13 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
       Hash(List(HashKey(Set(5), "BIGINT")))
     carry(Range(0, Set(1, 2)), Set(2), Nil) shouldBe Range(0, Set(2))
 
+  it should "lose a hash placement when any one of its keys loses all its columns" in:
+    carry(
+      Hash(List(HashKey(Set(1), "BIGINT"), HashKey(Set(2), "BIGINT"))),
+      Set(1),
+      Nil
+    ) shouldBe Opaque
+
   it should "lose a placement whose key leaves the output" in:
     carry(Hash(List(HashKey(Set(1), "BIGINT"))), Set(2), Nil) shouldBe Opaque
     carry(Range(0, Set(1)), Set(2), Nil) shouldBe Opaque
@@ -40,6 +47,54 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
       Hash(List(HashKey(Set(9), "BIGINT"))),
       pairs
     ) shouldBe false
+
+  it should "not meet when the key lists differ in size" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"), KeyPair(2, None, 8, None, "BIGINT"))
+    val two   = Hash(List(HashKey(Set(1), "BIGINT"), HashKey(Set(2), "BIGINT")))
+    val one   = Hash(List(HashKey(Set(7), "BIGINT")))
+    colocated(two, one, pairs) shouldBe false
+    colocated(one, two, pairs) shouldBe false
+
+  it should "not meet when the pair compares as another type than the keys hash" in:
+    val pairs = List(KeyPair(1, Some("DOUBLE"), 7, Some("DOUBLE"), "DOUBLE"))
+    colocated(
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      Hash(List(HashKey(Set(7), "BIGINT"))),
+      pairs
+    ) shouldBe false
+
+  it should "not meet when the keys are in another order on the two sides" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"), KeyPair(2, None, 8, None, "BIGINT"))
+    val left  = Hash(List(HashKey(Set(1), "BIGINT"), HashKey(Set(2), "BIGINT")))
+    colocated(
+      left,
+      Hash(List(HashKey(Set(7), "BIGINT"), HashKey(Set(8), "BIGINT"))),
+      pairs
+    ) shouldBe
+      true
+    colocated(
+      left,
+      Hash(List(HashKey(Set(8), "BIGINT"), HashKey(Set(7), "BIGINT"))),
+      pairs
+    ) shouldBe
+      false
+
+  it should "not meet when the pair is the other way round" in:
+    colocated(
+      Hash(List(HashKey(Set(7), "BIGINT"))),
+      Hash(List(HashKey(Set(1), "BIGINT"))),
+      List(KeyPair(1, None, 7, None, "BIGINT"))
+    ) shouldBe false
+
+  it should "not meet a hash against a range, in either order" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"))
+    val hash  = Hash(List(HashKey(Set(1), "BIGINT")))
+    colocated(hash, Range(0, Set(7)), pairs) shouldBe false
+    colocated(Range(0, Set(1)), Hash(List(HashKey(Set(7), "BIGINT"))), pairs) shouldBe false
+
+  it should "never meet on an empty key list" in:
+    colocated(Hash(Nil), Hash(Nil), List(KeyPair(1, None, 7, None, "BIGINT"))) shouldBe false
+    colocated(Hash(Nil), Hash(Nil), Nil) shouldBe false
 
   it should "match ranges of one family on a plain pair only" in:
     colocated(
@@ -69,6 +124,25 @@ class PlacementSpec extends AnyFlatSpec with Matchers:
       List(pairs(1))
     )
     matchingPairs(Hash(List(HashKey(Set(3), "BIGINT"))), pairs, leftSide = true) shouldBe None
+
+  it should "find nothing when a key's pair is hashed as another type" in:
+    val pairs = List(KeyPair(1, Some("DOUBLE"), 7, Some("DOUBLE"), "DOUBLE"))
+    matchingPairs(Hash(List(HashKey(Set(1), "BIGINT"))), pairs, leftSide = true) shouldBe None
+
+  it should "find nothing when any one key matches no pair" in:
+    val pairs = List(KeyPair(1, None, 7, None, "BIGINT"))
+    matchingPairs(
+      Hash(List(HashKey(Set(1), "BIGINT"), HashKey(Set(3), "BIGINT"))),
+      pairs,
+      leftSide = true
+    ) shouldBe None
+
+  it should "find nothing for a hash placement with no keys" in:
+    matchingPairs(
+      Hash(Nil),
+      List(KeyPair(1, None, 7, None, "BIGINT")),
+      leftSide = true
+    ) shouldBe None
 
   "Placement.hashable" should "refuse a collated type" in:
     hashable("VARCHAR") shouldBe true
