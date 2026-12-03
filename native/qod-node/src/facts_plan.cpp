@@ -487,6 +487,12 @@ void ClockPin::Restore() {
 //   parquet_can_have_nan (parquet): parquet_reader.cpp:1405 (ParquetOptions), read at parquet_reader.cpp:1871 and
 //     2145-2150 and parquet_statistics.cpp:113: whether a row group or a page of a file with no nan_count is pruned
 //     on its min and max under a FLOAT or DOUBLE filter, so which rows a filtered read answers.
+//   binary_as_string (parquet; parquet_reader.cpp:664 and 1403), enable_geoparquet_conversion (parquet;
+//     parquet_geometry.cpp:359): the type a Parquet file's column is read as when nothing says it. Pinned as a
+//     precaution. A stage reads catalog tables only, whose columns' types the catalog gives, and one run on 2.0.1
+//     with ducklake (a table (b BLOB, g GEOMETRY) written to a Parquet file, data inlining off) answered the same
+//     values and types under binary_as_string = true and enable_geoparquet_conversion = false; but that run does
+//     not cover a Parquet file another writer made and registered in a DuckLake catalog, so neither is excluded.
 //   preserve_identifier_case: client_context.cpp:1545, the parser's (peg/matcher.hpp:206 folds a non-quoted
 //     identifier); the exporter writes a struct's field names unquoted (struct_pack(K := ...), STRUCT(K INTEGER)).
 //   allow_parser_override_extension: client_context.cpp:1550, parser.cpp:262 and parse_iterator.cpp:84 (whether a
@@ -506,12 +512,6 @@ void ClockPin::Restore() {
 //   schema, search_path: the exported names are qualified, and the handle signs the session's path.
 //   order_by_non_integer_literal, disable_timestamptz_casts, table_function_identifier_conversion,
 //     max_expression_depth, ignore_unknown_crs, pivot_limit: an error or none, never other rows.
-//   binary_as_string (parquet_reader.cpp:664 and 1403), enable_geoparquet_conversion (parquet_geometry.cpp:359): the
-//     type a Parquet file's column is read as when nothing says it. A stage reads catalog tables only
-//     (unsupported_source otherwise), whose columns' types the catalog gives. Run on 2.0.1 with ducklake: a table
-//     (b BLOB, g GEOMETRY) written to a Parquet file (data inlining off) answers the same values and types under
-//     binary_as_string = true and enable_geoparquet_conversion = false. Nothing else was run for them: a file
-//     another writer made, registered in a DuckLake catalog, is not covered by that run.
 //   preserve_insertion_order and every threshold, optimizer and debug setting: the plan's shape or the order of
 //     rows no ORDER BY fixes.
 const std::vector<StageSetting> &StageSettings() {
@@ -525,6 +525,8 @@ const std::vector<StageSetting> &StageSettings() {
 	    {"old_implicit_casting", "false", true, false, false},
 	    {"json_geometry_format", "wkt", false, false, true},
 	    {"parquet_can_have_nan", "false", true, false, true},
+	    {"binary_as_string", "false", true, false, true},
+	    {"enable_geoparquet_conversion", "true", true, false, true},
 	    {"preserve_identifier_case", "preserve_case", false, true, false},
 	    {"allow_parser_override_extension", "DEFAULT", false, true, false},
 	};

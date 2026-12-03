@@ -334,6 +334,11 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 	    // Read by the Parquet reader when it prunes a file with no nan_count: shown here as the value a statement of
 	    // the task reads, since no file a test writes lacks the count.
 	    {"parquet_can_have_nan", "true", "SELECT current_setting('parquet_can_have_nan')", "BOOLEAN|false"},
+	    // The type a Parquet column is read as when nothing says it: shown the same way, as a catalog table's
+	    // columns have their types from the catalog.
+	    {"binary_as_string", "true", "SELECT current_setting('binary_as_string')", "BOOLEAN|false"},
+	    {"enable_geoparquet_conversion", "false", "SELECT current_setting('enable_geoparquet_conversion')",
+	     "BOOLEAN|true"},
 	};
 	auto plain = [&](const std::string &what) { Install(superuser, HandleFor("root", true), what); };
 	auto staged = [&](const std::string &what) {

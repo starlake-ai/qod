@@ -391,6 +391,8 @@ int main() {
 	    {"old_implicit_casting", "true"},
 	    {"json_geometry_format", "'geojson'"},
 	    {"parquet_can_have_nan", "true"},
+	    {"binary_as_string", "true"},
+	    {"enable_geoparquet_conversion", "false"},
 	    {"preserve_identifier_case", "'lowercase'"},
 	    {"allow_parser_override_extension", "'fallback'"},
 	};
