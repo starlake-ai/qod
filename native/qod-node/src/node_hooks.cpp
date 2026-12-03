@@ -10,6 +10,7 @@
 #include "json_writer.hpp"
 #include "locations.hpp"
 #include "plan_facts.hpp"
+#include "plan_write.hpp"
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
 #include "split_plan.hpp"
@@ -1300,6 +1301,7 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 
 	// The distributed engine's task relations, over this database's exchange store.
 	RegisterStageFunctions(loader, authz, std::make_shared<ExchangeStore>(db));
+	RegisterPlanWrite(loader, authz);
 
 	ScalarFunction screen("qod_screen", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                      ScreenFunction, nullptr, nullptr, nullptr, LogicalType(LogicalTypeId::INVALID),

@@ -200,6 +200,7 @@ set(QOD_NODE_CORE_SOURCES
   src/remote_path_guard.cpp
   src/options.cpp
   src/plan_facts.cpp
+  src/plan_write.cpp
   src/screen_rules.cpp
   src/split_ast.cpp
   src/split_combine.cpp
@@ -321,6 +322,8 @@ if(QOD_NODE_TESTS)
   add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
   qod_node_test(stage_sql_engine_test)
   add_test(NAME stage_sql_engine COMMAND stage_sql_engine_test)
+  qod_node_test(plan_write_engine_test)
+  add_test(NAME plan_write_engine COMMAND plan_write_engine_test)
   qod_node_test(facts_plan_test)
   add_test(NAME facts_plan COMMAND facts_plan_test)
   qod_node_test(plan_facts_test)

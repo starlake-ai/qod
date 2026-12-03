@@ -119,6 +119,9 @@ SUPERUSER_TABLE = {
     # qod-node's writer of a distributed query's fragments: the manager calls it as the system principal
     # (the node refuses every other principal, superusers too)
     "qod_split_write",
+    # qod-node's writer of a distributed run's stage tasks: the manager calls it as the system principal
+    # (the node refuses every other principal, superusers too)
+    "qod_plan_write",
 }
 
 # Whole families, superuser: DuckLake and Iceberg catalog functions (maintenance, raw catalog rows,

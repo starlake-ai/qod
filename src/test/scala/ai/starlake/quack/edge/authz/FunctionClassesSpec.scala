@@ -343,6 +343,7 @@ class FunctionClassesSpec extends AnyFlatSpec with Matchers:
       ("postgres_hstore_get", "scalar", Allowed) -> ("postgres_pin_connection", "scalar"),
       ("qod_session", "table", Allowed)          -> ("qod_screen", "scalar"),
       ("qod_session", "table", Allowed)          -> ("qod_authz_stats", "table"),
+      ("qod_input", "table", Allowed)            -> ("qod_plan_write", "table"),
       ("qod_exchange_send", "table", Allowed)    -> ("qod_split_write", "table"),
       ("lower", "scalar", Allowed)               -> ("current_setting", "scalar"),
       ("json_serialize_sql", "scalar", Allowed)  -> ("json_serialize_plan", "scalar"),
