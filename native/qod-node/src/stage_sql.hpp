@@ -99,7 +99,8 @@ struct StageGraph {
 
 //! Reads a stage graph (format version 1) strictly, as the manager's own output: every object holds exactly its
 //! members, of their kinds (a member the format allows to be null must be there all the same), ids and counts in
-//! their ranges, nothing listed twice (an exchange key included). Then checks what rendering relies on, as plan 2's
+//! their ranges, nothing listed twice but an exchange key (a join on `a.x = b.y AND a.x = b.z` hashes a on
+//! [x, x]). Then checks what rendering relies on, as plan 2's
 //! planner writes it: ids in order, stages in graph order with the final one last (one task, no outputs), each
 //! input on an exchange the stage reads, a hash exchange's readers running one task per partition, keys only on a
 //! hash exchange, a cut's ranges one per task covering the column once in task order (the first open below and

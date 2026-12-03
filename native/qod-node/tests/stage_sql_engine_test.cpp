@@ -366,6 +366,10 @@ int main() {
 		         "table t");
 		ExpectOk(setup, "CREATE TABLE u AS SELECT i::BIGINT AS k, 'name' || i::VARCHAR AS name FROM range(0, 1000, 3) r(i)",
 		         "table u");
+		ExpectOk(setup,
+		         "CREATE TABLE v AS SELECT i::BIGINT AS a, (CASE WHEN i % 10 = 0 THEN i + 1 ELSE i END)::BIGINT AS b "
+		         "FROM range(0, 1000, 2) r(i)",
+		         "table v");
 	}
 
 	// An aggregate split around a gather: three tasks each cut on k aggregate their range, one task regroups.
@@ -468,6 +472,34 @@ int main() {
 		                                               {"gather", 2, {}, 1, {3}}});
 	};
 	Composes(node, "a hash join", join_sql, [hash_join](const Planned &p) { return hash_join(p, false); }, true);
+
+	// A join on two pairs repeating a column (DuckDB keeps both conditions): t hashed on [k, k], v on [a, b], as
+	// Search.join's hashedBoth hashes them; matching rows hash alike.
+	Composes(
+	    node, "a hash join on a repeated key",
+	    "SELECT t.g, count(*) AS c, sum(v.a) AS s FROM t JOIN v ON t.k = v.a AND t.k = v.b GROUP BY t.g ORDER BY 1",
+	    [](const Planned &p) {
+		    auto join = p.Of("comparison_join")[0];
+		    auto aggregate = p.Of("aggregate")[0];
+		    auto t_slot = p.SlotOf(join, p.Get("t"));
+		    auto v_slot = 1 - t_slot;
+		    auto t_side = p.Op(join).children[static_cast<size_t>(t_slot)];
+		    auto v_side = p.Op(join).children[static_cast<size_t>(v_slot)];
+		    auto k = p.Column(t_side, "k");
+		    auto a = p.Column(v_side, "a");
+		    auto b = p.Column(v_side, "b");
+		    StageSpec left {t_side, 3, p.Under(t_side, {}), {}, {Cut(p.Get("t"), "k", {300, 700})}, {}, {0}};
+		    StageSpec right {v_side, 1, p.Under(v_side, {}), {}, {Whole(p.Get("v"))}, {}, {1}};
+		    StageSpec joined {aggregate, 2, p.Under(aggregate, {{join, 0}, {join, 1}}), {{aggregate, "partial"}}, {},
+		                      {{0, join, t_slot}, {1, join, v_slot}}, {2}};
+		    StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {},
+		                    {{2, aggregate, 0}}, {}};
+		    return GraphJson({left, right, joined, last},
+		                     {{"hash", 0, {{k, "BIGINT"}, {k, "BIGINT"}}, 2, {2}},
+		                      {"hash", 1, {{a, "BIGINT"}, {b, "BIGINT"}}, 2, {2}},
+		                      {"gather", 2, {}, 1, {3}}});
+	    },
+	    true);
 	Composes(
 	    node, "a semi join", "SELECT count(*) AS c, sum(v) AS s FROM t WHERE k IN (SELECT k FROM u WHERE k > 100)",
 	    [](const Planned &p) { return Broadcast(p, p.Of("comparison_join")[0], "u", "t", p.Of("aggregate")[0]); },
@@ -951,9 +983,9 @@ int main() {
 	for (auto &c : existing) {
 		read_refused("the reader's rule \"" + c.first + "\"", c.second, "bad stage graph: " + c.first);
 	}
-	read_refused("an exchange key twice",
-	             fake_hashed([](auto &, auto &e) { e[0].keys = {{0, "BIGINT"}, {0, "BIGINT"}}; }),
-	             "bad stage graph: an exchange key twice");
+	// A key may repeat (a join on `a.x = b.y AND a.x = b.z` hashes a on [x, x]).
+	auto repeated = read(fake_hashed([](auto &, auto &e) { e[0].keys = {{0, "BIGINT"}, {0, "BIGINT"}}; }));
+	Expect(repeated.empty(), "an exchange key twice reads (" + repeated + ")");
 	// A partial of two tasks whose only input is a broadcast: every task holds the same rows.
 	read_refused("a partial over a broadcast",
 	             GraphJson({{0, 1, {0}, {}, {Whole(0)}, {}, {0}}, {1, 2, {1}, {{1, "partial"}}, {}, {{0, 1, 0}}, {1}},

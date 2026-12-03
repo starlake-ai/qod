@@ -194,13 +194,9 @@ GraphExchange ReadExchange(const JsonValue &json) {
 		if (Int(key, "col") < 0) {
 			Bad("an exchange key's column");
 		}
-		ExchangeKey out {Int(key, "col"), key.Get("type", JsonValue::Kind::STRING).string};
-		for (auto &seen : exchange.keys) {
-			if (seen.col == out.col && seen.type == out.type) {
-				Bad("an exchange key twice");
-			}
-		}
-		exchange.keys.push_back(std::move(out));
+		// A key may repeat: a join on `a.x = b.y AND a.x = b.z` hashes a on [x, x] and b on [y, z] (Search.join's
+		// hashedBoth), and matching rows hash alike.
+		exchange.keys.push_back({Int(key, "col"), key.Get("type", JsonValue::Kind::STRING).string});
 	}
 	exchange.partitions = Int(json, "partitions");
 	for (auto &reader : json.Get("readers", JsonValue::Kind::ARRAY).array) {

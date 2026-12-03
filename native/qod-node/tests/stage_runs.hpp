@@ -74,14 +74,12 @@ inline qod::StageClock ClockOf(const qod::FactsClock &facts) {
 	return clock;
 }
 
-//! Two cells of a column of `type` (as DuckDB writes it) alike: equal text or, for a DOUBLE or a FLOAT only, two
-//! numbers within a relative 1e-9 (summed in another order). A DECIMAL, an integer and every other type compare
-//! exactly.
-inline bool SameCell(const std::string &a, const std::string &b, const std::string &type) {
+//! Two cells alike: equal text, or two numbers within a relative 1e-9 (a DOUBLE summed in another order).
+inline bool SameCell(const std::string &a, const std::string &b) {
 	if (a == b) {
 		return true;
 	}
-	if ((type != "DOUBLE" && type != "FLOAT") || a.empty() || b.empty()) {
+	if (a.empty() || b.empty()) {
 		return false;
 	}
 	char *end_a = nullptr;
@@ -94,10 +92,17 @@ inline bool SameCell(const std::string &a, const std::string &b, const std::stri
 	return std::fabs(x - y) <= 1e-9 * std::max(std::fabs(x), std::fabs(y));
 }
 
-//! The same rows, in the same order when `ordered`, else as multisets; `types` are the columns' types as DuckDB
-//! writes them (the facts' schema types), one per column.
-inline bool SameRows(std::vector<std::vector<std::string>> a, std::vector<std::vector<std::string>> b, bool ordered,
-                     const std::vector<std::string> &types) {
+//! Two cells of a column of `type` (as DuckDB writes it) alike: equal text or, for a DOUBLE or a FLOAT only, two
+//! numbers within a relative 1e-9 (summed in another order). A DECIMAL, an integer and every other type compare
+//! exactly.
+inline bool SameCell(const std::string &a, const std::string &b, const std::string &type) {
+	return a == b || ((type == "DOUBLE" || type == "FLOAT") && SameCell(a, b));
+}
+
+//! The same rows, in the same order when `ordered`, else as multisets, each cell compared by `same(column, a, b)`.
+template <class Same>
+inline bool SameRowsBy(std::vector<std::vector<std::string>> a, std::vector<std::vector<std::string>> b, bool ordered,
+                       Same same) {
 	if (!ordered) {
 		std::sort(a.begin(), a.end());
 		std::sort(b.begin(), b.end());
@@ -106,16 +111,37 @@ inline bool SameRows(std::vector<std::vector<std::string>> a, std::vector<std::v
 		return false;
 	}
 	for (size_t r = 0; r < a.size(); r++) {
-		if (a[r].size() != b[r].size() || a[r].size() != types.size()) {
+		if (a[r].size() != b[r].size()) {
 			return false;
 		}
 		for (size_t c = 0; c < a[r].size(); c++) {
-			if (!SameCell(a[r][c], b[r][c], types[c])) {
+			if (!same(c, a[r][c], b[r][c])) {
 				return false;
 			}
 		}
 	}
 	return true;
+}
+
+//! The same rows, in the same order when `ordered`, else as multisets; any two numbers within a relative 1e-9.
+inline bool SameRows(std::vector<std::vector<std::string>> a, std::vector<std::vector<std::string>> b, bool ordered) {
+	return SameRowsBy(std::move(a), std::move(b), ordered,
+	                  [](size_t, const std::string &x, const std::string &y) { return SameCell(x, y); });
+}
+
+//! The same rows, in the same order when `ordered`, else as multisets; `types` are the columns' types as DuckDB
+//! writes them (the facts' schema types), one per column: only DOUBLE and FLOAT cells within a relative 1e-9.
+inline bool SameRows(std::vector<std::vector<std::string>> a, std::vector<std::vector<std::string>> b, bool ordered,
+                     const std::vector<std::string> &types) {
+	for (auto *rows : {&a, &b}) {
+		for (auto &row : *rows) {
+			if (row.size() != types.size()) {
+				return false;
+			}
+		}
+	}
+	return SameRowsBy(std::move(a), std::move(b), ordered,
+	                  [&](size_t c, const std::string &x, const std::string &y) { return SameCell(x, y, types[c]); });
 }
 
 } // namespace stage_test
