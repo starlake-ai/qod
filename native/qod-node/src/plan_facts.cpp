@@ -411,12 +411,45 @@ private:
 		}
 	}
 
+	//! The format's spelling of a sort direction, never DuckDB's enum table (which may list an alias first).
+	static std::string OrderName(OrderType type) {
+		switch (type) {
+		case OrderType::ASCENDING:
+			return "ASCENDING";
+		case OrderType::DESCENDING:
+			return "DESCENDING";
+		case OrderType::ORDER_DEFAULT:
+			return "ORDER_DEFAULT";
+		default:
+			return "";
+		}
+	}
+
+	//! The format's spelling of a null order.
+	static std::string NullsName(OrderByNullType type) {
+		switch (type) {
+		case OrderByNullType::NULLS_FIRST:
+			return "NULLS_FIRST";
+		case OrderByNullType::NULLS_LAST:
+			return "NULLS_LAST";
+		case OrderByNullType::ORDER_DEFAULT:
+			return "ORDER_DEFAULT";
+		default:
+			return "";
+		}
+	}
+
 	JsonValue Orders(const vector<BoundOrderByNode> &orders) {
 		std::vector<JsonValue> out;
 		for (auto &order : orders) {
+			auto direction = OrderName(order.type);
+			auto nulls = NullsName(order.null_order);
+			if (direction.empty() || nulls.empty()) {
+				Refuse("unknown_operator");
+			}
 			out.push_back(JsonObject({{"key", Key(*order.expression)},
-			                          {"order", JsonString(EnumUtil::ToString(order.type))},
-			                          {"nulls", JsonString(EnumUtil::ToString(order.null_order))}}));
+			                          {"order", JsonString(direction)},
+			                          {"nulls", JsonString(nulls)}}));
 		}
 		return JsonArray(std::move(out));
 	}

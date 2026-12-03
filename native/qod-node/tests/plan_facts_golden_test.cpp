@@ -60,6 +60,23 @@ std::string GoldenText(const qod::JsonValue &facts) {
 	return out;
 }
 
+//! The first line where `want` and `got` differ, as "line N: expected ..., got ...".
+std::string FirstDifference(const std::string &want, const std::string &got) {
+	std::istringstream a(want), b(got);
+	std::string x, y;
+	for (size_t line = 1;; line++) {
+		auto more_a = static_cast<bool>(std::getline(a, x));
+		auto more_b = static_cast<bool>(std::getline(b, y));
+		if (!more_a && !more_b) {
+			return "no line differs";
+		}
+		if (more_a != more_b || x != y) {
+			return "line " + std::to_string(line) + ": expected " + (more_a ? x : "<end>") + ", got " +
+			       (more_b ? y : "<end>");
+		}
+	}
+}
+
 qod::JsonValue FactsOf(duckdb::Connection &con, const std::string &sql) {
 	qod::JsonValue facts;
 	con.context->RunFunctionInTransaction([&] {
@@ -83,12 +100,50 @@ std::vector<const qod::JsonValue *> Ops(const qod::JsonValue &facts, const std::
 	return out;
 }
 
+bool HasJoin(const qod::JsonValue &facts, const std::string &join_type) {
+	for (auto *join : Ops(facts, "comparison_join")) {
+		if (join->object.at("joinType").string == join_type) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void CheckStructure(const std::string &name, const qod::JsonValue &facts) {
 	if (name == "q01") {
 		auto aggregates = Ops(facts, "aggregate");
 		if (aggregates.size() != 1 || aggregates[0]->object.at("groups").array.size() != 2 ||
 		    aggregates[0]->object.at("aggregates").array.size() != 8) {
 			Fail("q01: one aggregate, two groups, eight aggregates");
+		}
+	}
+	if (!Ops(facts, "delim_join").empty() || !Ops(facts, "delim_get").empty()) {
+		Fail(name + ": decorrelation leaves no delim_join or delim_get");
+	}
+	if (name == "q02" || name == "q15" || name == "q17" || name == "q20" || name == "q22") {
+		auto ctes = Ops(facts, "materialized_cte");
+		if (ctes.size() != 1) {
+			Fail(name + ": exactly one materialized_cte, found " + std::to_string(ctes.size()));
+		} else {
+			auto id = ctes[0]->object.at("cteId").integer;
+			size_t reads = 0;
+			for (auto *ref : Ops(facts, "cte_ref")) {
+				reads += ref->object.at("cteId").integer == id ? 1 : 0;
+			}
+			if (reads != 2) {
+				Fail(name + ": the materialized_cte is read by exactly two cte_refs, found " + std::to_string(reads));
+			}
+		}
+	}
+	if (name == "q04" && !HasJoin(facts, "right_semi")) {
+		Fail("q04: EXISTS keeps a right_semi comparison_join");
+	}
+	if (name == "q21") {
+		if (!HasJoin(facts, "right_anti")) {
+			Fail("q21: NOT EXISTS keeps a right_anti comparison_join");
+		}
+		if (!HasJoin(facts, "right_semi")) {
+			Fail("q21: EXISTS keeps a right_semi comparison_join");
 		}
 	}
 	if (name == "q05" && !Ops(facts, "cross_product").empty()) {
@@ -135,31 +190,41 @@ int main(int argc, char **argv) {
 	if (names.size() != 22) {
 		Fail("expected the 22 TPC-H queries, found " + std::to_string(names.size()));
 	}
+	bool writes_ok = true;
 	for (auto &name : names) {
-		qod::JsonValue facts;
 		try {
-			facts = FactsOf(con, ReadFile(dir / (name + ".sql")));
+			auto facts = FactsOf(con, ReadFile(dir / (name + ".sql")));
+			auto before = failures;
+			auto refusal = facts.object.at("refusal").string;
+			if (!refusal.empty()) {
+				Fail(name + ": refused " + refusal);
+			}
+			CheckStructure(name, facts);
+			auto text = GoldenText(facts);
+			auto golden = dir / (name + ".facts");
+			if (updating) {
+				if (failures != before) {
+					Fail(name + ": golden not written, the query was refused or failed a structure check");
+					continue;
+				}
+				std::ofstream out(golden, std::ios::binary);
+				out << text;
+				out.close();
+				if (!out) {
+					Fail(name + ": could not write " + golden.string());
+					writes_ok = false;
+				}
+			} else if (!fs::exists(golden)) {
+				Fail(name + ": missing " + golden.string() + " (run with QOD_NODE_UPDATE_GOLDENS=1)");
+			} else if (ReadFile(golden) != text) {
+				Fail(name + ": facts differ from " + golden.string() + ", " + FirstDifference(ReadFile(golden), text) +
+				     "; run with QOD_NODE_UPDATE_GOLDENS=1 and review git diff");
+			}
 		} catch (std::exception &error) {
 			Fail(name + " threw: " + error.what());
-			continue;
-		}
-		auto refusal = facts.object.at("refusal").string;
-		if (!refusal.empty()) {
-			Fail(name + ": refused " + refusal);
-		}
-		CheckStructure(name, facts);
-		auto text = GoldenText(facts);
-		auto golden = dir / (name + ".facts");
-		if (updating) {
-			std::ofstream out(golden, std::ios::binary);
-			out << text;
-		} else if (!fs::exists(golden)) {
-			Fail(name + ": missing " + golden.string() + " (run with QOD_NODE_UPDATE_GOLDENS=1)");
-		} else if (ReadFile(golden) != text) {
-			Fail(name + ": facts differ from " + golden.string() + "; got:\n" + text);
 		}
 	}
 	std::cout << "plan_facts_golden_test: " << names.size() << " queries, " << failures << " failures"
-	          << (updating ? " (goldens written)" : "") << "\n";
+	          << (updating && writes_ok && failures == 0 ? " (goldens written)" : "") << "\n";
 	return failures ? 1 : 0;
 }

@@ -9,7 +9,7 @@ op {"children":[1,2],"conditions":[{"hashType":"BIGINT","left":{"col":3},"op":"=
 op {"children":[0,3],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":4}}],"id":4,"joinType":"inner","output":[0,1,2,3,4,5,6,7],"type":"comparison_join"}
 op {"aggregates":[{"args":[{"cols":[1,2],"expr":true,"type":"DECIMAL(18,4)"}],"column":11,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[4],"groups":[{"column":8,"key":{"col":4}},{"column":9,"key":{"col":5}},{"column":10,"key":{"col":6}}],"id":5,"output":[8,9,10,11],"type":"aggregate"}
 op {"children":[5],"id":6,"output":[12,13,14,15],"type":"projection"}
-op {"children":[6],"id":7,"limit":10,"offset":0,"orders":[{"key":{"col":13},"nulls":"NULLS LAST","order":"DESCENDING"},{"key":{"col":14},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[12,13,14,15],"type":"top_n"}
+op {"children":[6],"id":7,"limit":10,"offset":0,"orders":[{"key":{"col":13},"nulls":"NULLS_LAST","order":"DESCENDING"},{"key":{"col":14},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[12,13,14,15],"type":"top_n"}
 col {"id":0,"name":"l_orderkey","source":{"column":"l_orderkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"l_extendedprice","source":{"column":"l_extendedprice","op":0},"type":"DECIMAL(15,2)"}
 col {"id":2,"name":"l_discount","source":{"column":"l_discount","op":0},"type":"DECIMAL(15,2)"}

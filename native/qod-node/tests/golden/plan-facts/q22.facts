@@ -26,7 +26,7 @@ op {"children":[8,19],"cteId":0,"id":20,"output":[26,27],"type":"materialized_ct
 op {"children":[20],"id":21,"output":[28,29],"type":"projection"}
 op {"aggregates":[{"args":[],"column":31,"distinct":false,"filter":false,"function":"count_star","orderBy":false},{"args":[{"col":29}],"column":32,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[21],"groups":[{"column":30,"key":{"col":28}}],"id":22,"output":[30,31,32],"type":"aggregate"}
 op {"children":[22],"id":23,"output":[33,34,35],"type":"projection"}
-op {"children":[23],"id":24,"orders":[{"key":{"col":33},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[33,34,35],"type":"order"}
+op {"children":[23],"id":24,"orders":[{"key":{"col":33},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[33,34,35],"type":"order"}
 col {"id":0,"name":"c_phone","source":{"column":"c_phone","op":0},"type":"VARCHAR"}
 col {"id":1,"name":"c_acctbal","source":{"column":"c_acctbal","op":0},"type":"DECIMAL(15,2)"}
 col {"id":2,"name":"c_custkey","source":{"column":"c_custkey","op":0},"type":"BIGINT"}

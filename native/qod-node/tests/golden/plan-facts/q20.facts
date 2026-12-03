@@ -27,7 +27,7 @@ op {"catalog":"memory","children":[],"filters":[{"column":"n_name","op":"=","typ
 op {"children":[20,21],"conditions":[{"hashType":"INTEGER","left":{"col":35},"op":"=","right":{"col":38}}],"id":22,"joinType":"inner","output":[34,35,36,37,38],"type":"comparison_join"}
 op {"children":[19,22],"conditions":[{"hashType":"BIGINT","left":{"col":33},"op":"=","right":{"col":34}}],"id":23,"joinType":"right_semi","output":[34,35,36,37,38],"type":"comparison_join"}
 op {"children":[23],"id":24,"output":[39,40],"type":"projection"}
-op {"children":[24],"id":25,"orders":[{"key":{"col":39},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[39,40],"type":"order"}
+op {"children":[24],"id":25,"orders":[{"key":{"col":39},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[39,40],"type":"order"}
 col {"id":0,"name":"ps_partkey","source":{"column":"ps_partkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"ps_availqty","source":{"column":"ps_availqty","op":0},"type":"BIGINT"}
 col {"id":2,"name":"ps_suppkey","source":{"column":"ps_suppkey","op":0},"type":"BIGINT"}

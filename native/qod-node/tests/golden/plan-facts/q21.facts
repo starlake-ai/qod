@@ -19,7 +19,7 @@ op {"children":[2,12],"conditions":[{"hashType":"BIGINT","left":{"col":3},"op":"
 op {"children":[0,13],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":12}}],"id":14,"joinType":"inner","output":[0,11,12,13,14,15,16,17,18],"type":"comparison_join"}
 op {"aggregates":[{"args":[],"column":20,"distinct":false,"filter":false,"function":"count_star","orderBy":false}],"children":[14],"groups":[{"column":19,"key":{"col":17}}],"id":15,"output":[19,20],"type":"aggregate"}
 op {"children":[15],"id":16,"output":[21,22],"type":"projection"}
-op {"children":[16],"id":17,"limit":100,"offset":0,"orders":[{"key":{"col":22},"nulls":"NULLS LAST","order":"DESCENDING"},{"key":{"col":21},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[21,22],"type":"top_n"}
+op {"children":[16],"id":17,"limit":100,"offset":0,"orders":[{"key":{"col":22},"nulls":"NULLS_LAST","order":"DESCENDING"},{"key":{"col":21},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[21,22],"type":"top_n"}
 col {"id":0,"name":"o_orderkey","source":{"column":"o_orderkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"l_orderkey","source":{"column":"l_orderkey","op":1},"type":"BIGINT"}
 col {"id":2,"name":"l_suppkey","source":{"column":"l_suppkey","op":1},"type":"BIGINT"}

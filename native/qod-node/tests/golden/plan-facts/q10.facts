@@ -11,7 +11,7 @@ op {"children":[3,4],"conditions":[{"hashType":"BIGINT","left":{"col":3},"op":"=
 op {"children":[0,5],"conditions":[{"hashType":"BIGINT","left":{"col":0},"op":"=","right":{"col":13}}],"id":6,"joinType":"inner","output":[0,1,2,3,4,5,6,7,8,9,10,11,12,13],"type":"comparison_join"}
 op {"aggregates":[{"args":[{"cols":[1,2],"expr":true,"type":"DECIMAL(18,4)"}],"column":21,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[6],"groups":[{"column":14,"key":{"col":3}},{"column":15,"key":{"col":5}},{"column":16,"key":{"col":6}},{"column":17,"key":{"col":7}},{"column":18,"key":{"col":11}},{"column":19,"key":{"col":8}},{"column":20,"key":{"col":9}}],"id":7,"output":[14,15,16,17,18,19,20,21],"type":"aggregate"}
 op {"children":[7],"id":8,"output":[22,23,24,25,26,27,28,29],"type":"projection"}
-op {"children":[8],"id":9,"limit":20,"offset":0,"orders":[{"key":{"col":24},"nulls":"NULLS LAST","order":"DESCENDING"}],"output":[22,23,24,25,26,27,28,29],"type":"top_n"}
+op {"children":[8],"id":9,"limit":20,"offset":0,"orders":[{"key":{"col":24},"nulls":"NULLS_LAST","order":"DESCENDING"}],"output":[22,23,24,25,26,27,28,29],"type":"top_n"}
 col {"id":0,"name":"l_orderkey","source":{"column":"l_orderkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"l_extendedprice","source":{"column":"l_extendedprice","op":0},"type":"DECIMAL(15,2)"}
 col {"id":2,"name":"l_discount","source":{"column":"l_discount","op":0},"type":"DECIMAL(15,2)"}

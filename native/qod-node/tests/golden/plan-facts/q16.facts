@@ -12,7 +12,7 @@ op {"children":[3,5],"conditions":[{"hashType":"BIGINT","left":{"col":1},"op":"=
 op {"children":[6],"id":7,"output":[0,1,2,3,4,5,8],"type":"filter"}
 op {"aggregates":[{"args":[{"col":1}],"column":12,"distinct":true,"filter":false,"function":"count","orderBy":false}],"children":[7],"groups":[{"column":9,"key":{"col":3}},{"column":10,"key":{"col":4}},{"column":11,"key":{"col":5}}],"id":8,"output":[9,10,11,12],"type":"aggregate"}
 op {"children":[8],"id":9,"output":[13,14,15,16],"type":"projection"}
-op {"children":[9],"id":10,"orders":[{"key":{"col":16},"nulls":"NULLS LAST","order":"DESCENDING"},{"key":{"col":13},"nulls":"NULLS LAST","order":"ASCENDING"},{"key":{"col":14},"nulls":"NULLS LAST","order":"ASCENDING"},{"key":{"col":15},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[13,14,15,16],"type":"order"}
+op {"children":[9],"id":10,"orders":[{"key":{"col":16},"nulls":"NULLS_LAST","order":"DESCENDING"},{"key":{"col":13},"nulls":"NULLS_LAST","order":"ASCENDING"},{"key":{"col":14},"nulls":"NULLS_LAST","order":"ASCENDING"},{"key":{"col":15},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[13,14,15,16],"type":"order"}
 col {"id":0,"name":"ps_partkey","source":{"column":"ps_partkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"ps_suppkey","source":{"column":"ps_suppkey","op":0},"type":"BIGINT"}
 col {"id":2,"name":"p_partkey","source":{"column":"p_partkey","op":1},"type":"BIGINT"}

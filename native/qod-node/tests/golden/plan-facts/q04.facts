@@ -9,7 +9,7 @@ op {"catalog":"memory","children":[],"filters":[{"column":"o_orderdate","op":">=
 op {"children":[2,3],"conditions":[{"hashType":"BIGINT","left":{"col":3},"op":"=","right":{"col":4}}],"id":4,"joinType":"right_semi","output":[4,5],"type":"comparison_join"}
 op {"aggregates":[{"args":[],"column":7,"distinct":false,"filter":false,"function":"count_star","orderBy":false}],"children":[4],"groups":[{"column":6,"key":{"col":5}}],"id":5,"output":[6,7],"type":"aggregate"}
 op {"children":[5],"id":6,"output":[8,9],"type":"projection"}
-op {"children":[6],"id":7,"orders":[{"key":{"col":8},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[8,9],"type":"order"}
+op {"children":[6],"id":7,"orders":[{"key":{"col":8},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[8,9],"type":"order"}
 col {"id":0,"name":"l_orderkey","source":{"column":"l_orderkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"l_commitdate","source":{"column":"l_commitdate","op":0},"type":"DATE"}
 col {"id":2,"name":"l_receiptdate","source":{"column":"l_receiptdate","op":0},"type":"DATE"}

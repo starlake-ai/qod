@@ -17,7 +17,7 @@ op {"aggregates":[{"args":[{"cols":[10,11],"expr":true,"type":"DECIMAL(34,2)"}],
 op {"children":[11],"id":12,"output":[16],"type":"projection"}
 op {"children":[5,12],"conditions":[{"hashType":"DECIMAL(38,12)","left":{"cast":"DECIMAL(38,12)","col":8},"op":">","right":{"col":16}}],"id":13,"joinType":"inner","output":[7,8,16],"type":"comparison_join"}
 op {"children":[13],"id":14,"output":[17,18],"type":"projection"}
-op {"children":[14],"id":15,"orders":[{"key":{"col":18},"nulls":"NULLS LAST","order":"DESCENDING"}],"output":[17,18],"type":"order"}
+op {"children":[14],"id":15,"orders":[{"key":{"col":18},"nulls":"NULLS_LAST","order":"DESCENDING"}],"output":[17,18],"type":"order"}
 col {"id":0,"name":"ps_suppkey","source":{"column":"ps_suppkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"ps_partkey","source":{"column":"ps_partkey","op":0},"type":"BIGINT"}
 col {"id":2,"name":"ps_supplycost","source":{"column":"ps_supplycost","op":0},"type":"DECIMAL(15,2)"}

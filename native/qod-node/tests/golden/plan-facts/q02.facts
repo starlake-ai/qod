@@ -32,7 +32,7 @@ op {"children":[25],"id":26,"output":[66,67,68,69,70,71,72,73],"type":"projectio
 op {"children":[26],"id":27,"output":[74,75,76,77,78,79,80,81],"type":"projection"}
 op {"children":[10,27],"cteId":0,"id":28,"output":[74,75,76,77,78,79,80,81],"type":"materialized_cte"}
 op {"children":[28],"id":29,"output":[82,83,84,85,86,87,88,89],"type":"projection"}
-op {"children":[29],"id":30,"limit":100,"offset":0,"orders":[{"key":{"col":82},"nulls":"NULLS LAST","order":"DESCENDING"},{"key":{"col":84},"nulls":"NULLS LAST","order":"ASCENDING"},{"key":{"col":83},"nulls":"NULLS LAST","order":"ASCENDING"},{"key":{"col":85},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[82,83,84,85,86,87,88,89],"type":"top_n"}
+op {"children":[29],"id":30,"limit":100,"offset":0,"orders":[{"key":{"col":82},"nulls":"NULLS_LAST","order":"DESCENDING"},{"key":{"col":84},"nulls":"NULLS_LAST","order":"ASCENDING"},{"key":{"col":83},"nulls":"NULLS_LAST","order":"ASCENDING"},{"key":{"col":85},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[82,83,84,85,86,87,88,89],"type":"top_n"}
 col {"id":0,"name":"ps_partkey","source":{"column":"ps_partkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"ps_suppkey","source":{"column":"ps_suppkey","op":0},"type":"BIGINT"}
 col {"id":2,"name":"ps_supplycost","source":{"column":"ps_supplycost","op":0},"type":"DECIMAL(15,2)"}

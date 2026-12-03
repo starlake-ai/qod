@@ -20,7 +20,7 @@ op {"children":[10,13],"conditions":[{"hashType":"BIGINT","left":{"col":1},"op":
 op {"children":[14],"id":15,"output":[18,19,20],"type":"projection"}
 op {"aggregates":[{"args":[{"cols":[19,20],"expr":true,"type":"DECIMAL(18,4)"}],"column":22,"distinct":false,"filter":false,"function":"sum","orderBy":false},{"args":[{"col":19}],"column":23,"distinct":false,"filter":false,"function":"sum","orderBy":false}],"children":[15],"groups":[{"column":21,"key":{"col":18}}],"id":16,"output":[21,22,23],"type":"aggregate"}
 op {"children":[16],"id":17,"output":[24,25],"type":"projection"}
-op {"children":[17],"id":18,"orders":[{"key":{"col":24},"nulls":"NULLS LAST","order":"ASCENDING"}],"output":[24,25],"type":"order"}
+op {"children":[17],"id":18,"orders":[{"key":{"col":24},"nulls":"NULLS_LAST","order":"ASCENDING"}],"output":[24,25],"type":"order"}
 col {"id":0,"name":"l_partkey","source":{"column":"l_partkey","op":0},"type":"BIGINT"}
 col {"id":1,"name":"l_suppkey","source":{"column":"l_suppkey","op":0},"type":"BIGINT"}
 col {"id":2,"name":"l_orderkey","source":{"column":"l_orderkey","op":0},"type":"BIGINT"}

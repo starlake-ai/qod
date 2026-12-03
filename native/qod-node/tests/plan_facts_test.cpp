@@ -230,6 +230,16 @@ int main() {
 	           limited[0]->object.at("offset").integer == 2,
 	       "LIMIT 3 OFFSET 2");
 	Expect(Ops(FactsOf(con, "SELECT k FROM t ORDER BY k"), "order").size() == 1, "an order");
+	auto nullspelled_facts = FactsOf(con, "SELECT k FROM t ORDER BY k DESC NULLS FIRST");
+	auto nullspelled = Ops(nullspelled_facts, "order");
+	Expect(nullspelled.size() == 1 && nullspelled[0]->object.at("orders").array[0].object.at("order").string == "DESCENDING" &&
+	           nullspelled[0]->object.at("orders").array[0].object.at("nulls").string == "NULLS_FIRST",
+	       "DESC NULLS FIRST is spelled as the format does");
+	auto nullplain_facts = FactsOf(con, "SELECT k FROM t ORDER BY k");
+	auto nullplain = Ops(nullplain_facts, "order");
+	Expect(nullplain.size() == 1 && nullplain[0]->object.at("orders").array[0].object.at("order").string == "ASCENDING" &&
+	           nullplain[0]->object.at("orders").array[0].object.at("nulls").string == "NULLS_LAST",
+	       "ORDER BY k is ASCENDING NULLS_LAST");
 	auto distinct_facts = FactsOf(con, "SELECT DISTINCT ON (g) g, k FROM t ORDER BY g, k");
 	auto distinct = Ops(distinct_facts, "distinct");
 	Expect(distinct.size() == 1 && distinct[0]->object.at("distinctType").string == "distinct_on" &&
