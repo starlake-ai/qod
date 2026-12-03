@@ -542,6 +542,8 @@ int main() {
 			stages[0].reads.push_back(Whole(get));
 			stages[1].ops = {children[1]};
 			stages[1].reads = {};
+			// One task: a stage of two with no cut read is refused before any stage renders.
+			stages[1].tasks = 1;
 		}
 		last.ops = p.Under(p.root, cut);
 		stages.push_back(last);
@@ -833,6 +835,44 @@ int main() {
 		        scan.reads = {Whole(p.Get("t"))};
 	        }),
 	        "bad stage graph: a partial over rows every task holds");
+	// The final stage is rooted at the plan's root: rooted below it, the operators above (a DISTINCT, a top-n, a
+	// filter) would be in no stage, and the answer would hold the rows they drop, under the statement's own names
+	// and types.
+	for (std::string sql : {"SELECT k + 1 AS k1, v FROM t ORDER BY v DESC, k LIMIT 7",
+	                        "SELECT DISTINCT g FROM (SELECT g, k + 1 AS x FROM t) s",
+	                        "SELECT k1 FROM (SELECT k + 1 AS k1, d FROM t) s WHERE d * 2 > 100"}) {
+		Refused(node, "a final stage rooted below the plan's root (" + sql + ")", sql,
+		        [](const Planned &p) {
+			        auto below = p.Op(p.root).children[0];
+			        auto get = p.Of("get")[0];
+			        if (below == get) {
+				        throw std::runtime_error("the root sits right over the get");
+			        }
+			        auto under = p.Op(below).children[0];
+			        StageSpec scan {under, 3, p.Under(under, {}), {}, {Cut(get, "k", {300, 700})}, {}, {0}};
+			        StageSpec last {below, 1, p.Under(below, {{below, 0}}), {}, {}, {{0, below, 0}}, {}};
+			        return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
+		        },
+		        "QoD: bad stage graph: a final stage not rooted at the plan's root");
+	}
+	// A whole stage of several tasks reads rows its tasks split between them too: a get read whole by three tasks
+	// and gathered would answer every row three times.
+	Refused(node, "a whole stage of three tasks over a whole read", "SELECT g, k + 1 AS x FROM t",
+	        [](const Planned &p) {
+		        auto get = p.Of("get")[0];
+		        auto above = p.root;
+		        for (auto &op : p.ops) {
+			        for (auto child : op.children) {
+				        if (child == get) {
+					        above = op.id;
+				        }
+			        }
+		        }
+		        StageSpec scan {get, 3, {get}, {}, {Whole(get)}, {}, {0}};
+		        StageSpec last {p.root, 1, p.Under(p.root, {{above, 0}}), {}, {}, {{0, above, 0}}, {}};
+		        return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
+	        },
+	        "bad stage graph: a stage of several tasks over rows every task holds");
 	Refused(node, "a partial's exchange broadcast", count_sql,
 	        with([](const Planned &, StageSpec &, StageSpec &, ExchangeSpec &gather) { gather.kind = "broadcast"; }),
 	        "bad stage graph: a partial's exchange that neither gathers nor hashes");
@@ -1024,6 +1064,30 @@ int main() {
 	    {"a hash exchange's keys", fake_hashed([](auto &, auto &e) { e[0].keys.clear(); })},
 	    {"a reader that does not read its exchange", fake_hashed([](auto &s, auto &) { s[1].inputs.clear(); })},
 	    {"an exchange's partitions", fake_hashed([](auto &, auto &e) { e[0].partitions = 257; })},
+	    // Nine hash exchanges of 256 partitions: 2304 answers of one qod_exchange_send, which takes 2048.
+	    {"a stage feeding too many partitions", fake_hashed([](auto &s, auto &e) {
+		     s[0].tasks = 1;
+		     s[0].reads = {Whole(0)};
+		     s[1].tasks = 256;
+		     s[1].inputs.clear();
+		     e[1].from = 1;
+		     for (int64_t i = 0; i < 9; i++) {
+			     if (i > 0) {
+				     e.push_back({"gather", 1, {}, 1, {2}});
+				     s[1].outputs.push_back(i + 1);
+			     }
+			     e[static_cast<size_t>(i == 0 ? 0 : i + 1)] = {"hash", 0, {{0, "BIGINT"}}, 256, {1}};
+			     s[1].inputs.push_back({i == 0 ? 0 : i + 1, 1, i});
+		     }
+		     s[0].outputs = {0, 2, 3, 4, 5, 6, 7, 8, 9};
+		     s[1].outputs = {1};
+	     })},
+	    {"too many exchanges", fake([](auto &s, auto &e) {
+		     for (int64_t i = 1; i <= 4096; i++) {
+			     e.push_back({"gather", 0, {}, 1, {1}});
+			     s[0].outputs.push_back(i);
+		     }
+	     })},
 	    {"version", edited(fake(same), "\"v\":1}", "\"v\":2}")},
 	    {"the final stage last", edited(fake(same), "\"final\":1", "\"final\":0")},
 	    {"stage ids in order", edited(fake(same), "{\"id\":1,\"inputs\"", "{\"id\":7,\"inputs\"")},

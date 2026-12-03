@@ -3,6 +3,8 @@
 #include "split_write.hpp"
 #include "stage_functions.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -40,6 +42,11 @@ namespace qod {
 using namespace duckdb;
 
 namespace {
+
+// The reader admits a stage of up to kMaxSplitFragments tasks and a hash exchange of as many partitions (one per
+// task of its readers), and a task's directive (handle.hpp) takes a partition count up to kMaxStagePartitions: the
+// two are one number, so that no graph the reader admits makes a directive a worker refuses.
+static_assert(kMaxStagePartitions == kMaxSplitFragments, "a stage's most tasks is an exchange's most partitions");
 
 // ---- the stage graph ----------------------------------------------------------------------------------
 
@@ -370,6 +377,9 @@ public:
 			reached_inputs_.clear();
 			CheckReads();
 			auto final_stage = stage.id == graph_.final_stage;
+			if (final_stage) {
+				CheckFinalRoot();
+			}
 			for (int64_t task = 0; task < stage.tasks; task++) {
 				task_ = task;
 				auto body = RenderBody(final_stage);
@@ -396,6 +406,25 @@ public:
 private:
 	[[noreturn]] static void BadGraph(const std::string &rule) {
 		throw StageRefusal("bad stage graph", rule);
+	}
+
+	//! The operator a stage that runs `op` is rooted at: a materialized_cte is in no stage, so its body.
+	static const LogicalOperator &StageRootAt(const LogicalOperator &op) {
+		auto at = &op;
+		while (at->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			at = at->children[1].get();
+		}
+		return *at;
+	}
+
+	//! The final stage runs the plan's root (Assembly.graph: the root's plan is the last stage). Rooted lower, the
+	//! operators above would be in no stage, and one that keeps its child's columns (a DISTINCT, a filter, a limit,
+	//! an order) would be missing from an answer of the statement's own names and types.
+	void CheckFinalRoot() const {
+		auto found = id_of_.find(&StageRootAt(*facts_.plan));
+		if (found == id_of_.end() || found->second != stage_->root) {
+			BadGraph("a final stage not rooted at the plan's root");
+		}
 	}
 
 	//! A stage reads only gets.
@@ -602,10 +631,7 @@ private:
 				throw StageRefusal("unrenderable", "an input at a slot its operator lacks");
 			}
 		}
-		while (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
-			op = op->children[1].get();
-		}
-		auto found = id_of_.find(op);
+		auto found = id_of_.find(&StageRootAt(*op));
 		if (found == id_of_.end() || found->second != graph_.stages[static_cast<size_t>(ExchangeOf(input).from)].root) {
 			BadGraph("an input from a stage rooted elsewhere");
 		}
@@ -652,6 +678,18 @@ private:
 		SelectNode *select = nullptr;
 		BaseTableRef *table = nullptr;
 		auto found = FindTable(*relation.query, select, table);
+		// A DuckLake table is read at the run's snapshot by every task (the planner distributes only DuckLake gets,
+		// and measures them at it): unpinned, each task would read the table as it is when the task runs. The
+		// catalog's type is the facts' `kind` of the get. Any other catalog's table has no snapshot to pin.
+		auto entry = get.GetTable();
+		if (entry && entry->ParentCatalog().GetCatalogType() == "ducklake") {
+			if (!snapshot_) {
+				throw StageRefusal("bad spec", "snapshot");
+			}
+			if (!found) {
+				throw StageRefusal("unrenderable", "a DuckLake read that names no table");
+			}
+		}
 		if (found && snapshot_) {
 			auto pin = ParseExpression(std::to_string(*snapshot_));
 			table->at_clause = make_uniq<AtClause>(Identifier("VERSION"), std::move(pin[0]));
@@ -1099,6 +1137,11 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 	if (stages > kMaxStageGraphStages) {
 		Bad("too many stages");
 	}
+	// An exchange's id is its place in the list (checked below), and a task's directive takes no id past
+	// kMaxStageExchangeId.
+	if (exchanges > kMaxStageExchangeId + 1) {
+		Bad("too many exchanges");
+	}
 	if (stages < 2 || graph.final_stage != stages - 1) {
 		Bad("the final stage last");
 	}
@@ -1142,10 +1185,16 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 		}
 	}
 	for (auto &stage : graph.stages) {
+		int64_t fed = 0;
 		for (auto output : stage.outputs) {
 			if (output < 0 || output >= exchanges || graph.exchanges[static_cast<size_t>(output)].from != stage.id) {
 				Bad("an output");
 			}
+			fed += graph.exchanges[static_cast<size_t>(output)].partitions;
+		}
+		// qod_exchange_send answers one row per exchange and partition in one chunk, and refuses more.
+		if (fed > kMaxSendPartitions) {
+			Bad("a stage feeding too many partitions");
 		}
 		for (auto &input : stage.inputs) {
 			if (input.exchange < 0 || input.exchange >= exchanges) {
@@ -1217,17 +1266,19 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 	// Search.splitInTwo), from rows its tasks split between them: a cut read, or a hash exchange's partitions (the
 	// planner's Dist.Spread comes only from those). Over rows every task holds (whole reads and broadcasts), its
 	// final would count them once per task.
+	// The same holds of any stage: a stage of several tasks over rows every task holds would send, or answer, each
+	// row once per task (Search.tasksOf gives more than one task only to a Dist.Spread).
 	for (auto &stage : graph.stages) {
-		if (stage.ops.at(stage.root) != StageOpMode::PARTIAL) {
-			continue;
-		}
-		if (stage.outputs.size() != 1) {
-			// No graph that passes the rules above is known to reach this (a second output's reader is refused "a
-			// partial's exchange read other than by its final"). Kept as the guard of outputs[0] below.
-			Bad("a partial stage that does not feed one exchange");
-		}
-		if (graph.exchanges[static_cast<size_t>(stage.outputs[0])].kind == ExchangeKind::BROADCAST) {
-			Bad("a partial's exchange that neither gathers nor hashes");
+		auto partial = stage.ops.at(stage.root) == StageOpMode::PARTIAL;
+		if (partial) {
+			if (stage.outputs.size() != 1) {
+				// No graph that passes the rules above is known to reach this (a second output's reader is refused
+				// "a partial's exchange read other than by its final"). Kept as the guard of outputs[0] below.
+				Bad("a partial stage that does not feed one exchange");
+			}
+			if (graph.exchanges[static_cast<size_t>(stage.outputs[0])].kind == ExchangeKind::BROADCAST) {
+				Bad("a partial's exchange that neither gathers nor hashes");
+			}
 		}
 		auto cut = std::any_of(stage.reads.begin(), stage.reads.end(),
 		                       [](const StageRead &read) { return read.cut.has_value(); });
@@ -1235,7 +1286,7 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 			return graph.exchanges[static_cast<size_t>(input.exchange)].kind == ExchangeKind::HASH;
 		});
 		if (stage.tasks > 1 && !cut && !hashed) {
-			Bad("a partial over rows every task holds");
+			Bad(partial ? "a partial over rows every task holds" : "a stage of several tasks over rows every task holds");
 		}
 	}
 	return graph;

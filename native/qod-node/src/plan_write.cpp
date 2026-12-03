@@ -86,8 +86,9 @@ void ExpectMembers(const JsonValue &object, const std::set<std::string> &members
 	}
 }
 
-//! An exception a failed re-plan is the statement's for; an interrupt, a fatal error, running out of memory and an
-//! internal error are not (the rule of stage_sql.cpp's BindSql, except that this one lets an internal error through).
+//! An exception a failed re-plan, or a failed rendering, is the statement's for; an interrupt, a fatal error, running
+//! out of memory and an internal error are not (the rule of stage_sql.cpp's BindSql, except that this one lets an
+//! internal error through).
 bool IsPlanFailure(std::exception &error) {
 	ErrorData data(error);
 	auto type = data.Type();
@@ -185,8 +186,9 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 			throw;
 		}
 		// Not every failure is drift (a catalog connection can fail too): the type only, never the text.
-		std::cerr << "[qod-node] qod_plan_write: the re-plan failed (" << Exception::ExceptionTypeToString(ErrorData(error).Type())
-		          << "), refused as plan_drift" << std::endl;
+		std::cerr << "[qod-node] qod_plan_write: the re-plan failed ("
+		          << Exception::ExceptionTypeToString(ErrorData(error).Type()) << "), refused as plan_drift"
+		          << std::endl;
 		Refuse("plan_drift");
 	}
 	auto refusal = described.Get("refusal", JsonValue::Kind::STRING).string;
@@ -200,6 +202,17 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 		return RenderStages(context, *facts, ids, graph, run, snapshot);
 	} catch (StageRefusal &refusal_error) {
 		throw InvalidInputException(refusal_error.what());
+	} catch (std::exception &error) {
+		// The writer names its own refusals. Any other error of DuckDB's (the exporter's, the parser's over a
+		// rendered relation) would carry a text, and a position ProcessError applies to this call's text: the type
+		// only, as for a failed re-plan.
+		if (!IsPlanFailure(error)) {
+			throw;
+		}
+		std::cerr << "[qod-node] qod_plan_write: rendering failed ("
+		          << Exception::ExceptionTypeToString(ErrorData(error).Type()) << "), refused as unrenderable"
+		          << std::endl;
+		Refuse("unrenderable");
 	}
 }
 

@@ -27,6 +27,10 @@ constexpr const char *kExchangeSendFunction = "qod_exchange_send";
 constexpr const char *kInputFunction = "qod_input";
 // qod_input refuses kExchangeIncomplete (exchange_store.hpp) when the rows held differ from the producers' count.
 
+//! The most partitions one qod_exchange_send call feeds, over all its exchanges: it answers one row per exchange and
+//! partition, in one chunk. The stage graph's reader refuses a stage that feeds more.
+constexpr int64_t kMaxSendPartitions = STANDARD_VECTOR_SIZE;
+
 //! The refusal of `function` outside its stage task.
 std::string StageFunctionRefusal(const std::string &function);
 

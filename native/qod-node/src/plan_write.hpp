@@ -11,7 +11,9 @@
 // `plan_drift` when the facts it gets hash otherwise than `hash`, renders every task (stage_sql.hpp) and answers
 // one row per task: (stage BIGINT, task BIGINT, sql VARCHAR), stage by stage in graph order. Every other
 // principal, superusers included, is refused. Refusals read "QoD: <code>[: <detail>]": plan_drift, a facts
-// refusal code, bad stage graph, unrenderable, stage_schema, caller_time_travel; none quotes the statement.
+// refusal code, bad stage graph, unrenderable, stage_schema, caller_time_travel; none quotes the statement. A null
+// `snapshot` over a DuckLake table is refused `bad spec: snapshot`: each task would read its own current snapshot.
+// An error of DuckDB's own while rendering answers `unrenderable` with no detail.
 
 #include "authz.hpp"
 

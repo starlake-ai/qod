@@ -337,6 +337,10 @@ int main() {
 		auto travel_spec = lake_spec;
 		travel_spec.sql = travel_sql;
 		Drifts(system, travel_spec, "QoD: caller_time_travel", "the writer refuses a caller's time travel");
+		// With no snapshot each task would read the table as it is when the task runs: refused.
+		auto unpinned_spec = lake_spec;
+		unpinned_spec.snapshot = "null";
+		Drifts(system, unpinned_spec, "QoD: bad spec: snapshot", "a DuckLake read with no snapshot");
 		ExpectOk(setup, "DETACH lake", "DuckLake detach");
 		std::filesystem::remove_all(dir);
 	} else {

@@ -138,7 +138,7 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 		for (auto partitions : data->partitions) {
 			answers += partitions;
 		}
-		if (answers > static_cast<int64_t>(STANDARD_VECTOR_SIZE)) {
+		if (answers > kMaxSendPartitions) {
 			throw InvalidInputException("QoD: qod_exchange_send feeds too many partitions at once");
 		}
 	}

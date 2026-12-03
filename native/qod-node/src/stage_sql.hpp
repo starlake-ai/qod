@@ -106,13 +106,15 @@ struct StageGraph {
 //! ranges one per task covering the column once in task order (the first open below and alone holding the NULLs, the
 //! last open above, each starting where the one before ends), each operator run once whole or split in two (its
 //! partial half the root of the stage that sends it, its final half in a later stage reading exactly that exchange at
-//! the operator's input, nothing else reading it), and each partial half sending into one exchange, gathered or
-//! hashed, from rows its tasks split between them (a cut read or a hash input when it runs more than one task). Throws
-//! std::invalid_argument("bad stage graph: <rule>").
+//! the operator's input, nothing else reading it), each partial half sending into one exchange, gathered or hashed,
+//! every stage of more than one task running over rows its tasks split between them (a cut read or a hash input), no
+//! more exchanges than a directive's ids name (kMaxStageExchangeId + 1) and no stage feeding more partitions than one
+//! qod_exchange_send takes (kMaxSendPartitions). Throws std::invalid_argument("bad stage graph: <rule>").
 StageGraph ReadStageGraph(const JsonValue &graph);
 
-//! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph or caller_time_travel; the detail names an operator
-//! type, an expression class, an exporter issue or a member, never the statement's text.
+//! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph, bad spec (a DuckLake read with no
+//! snapshot) or caller_time_travel; the detail names an operator type, an expression class, an exporter issue or a
+//! member, never the statement's text.
 class StageRefusal : public std::runtime_error {
 public:
 	StageRefusal(const std::string &code, const std::string &detail)
@@ -133,17 +135,18 @@ struct StageTask {
 };
 
 //! Every task's statement, stage by stage in graph order, each bound and checked. `facts` is the plan
-//! DescribePlanFacts described into `ids`; `snapshot` pins every table read (none: read as the session reads).
-//! Refuses `bad stage graph` first for an exchange key's or a cut's type that DuckDB does not read as exactly one
-//! type (no second column, default, generated expression or collation); both are written into the task statements,
-//! which carry the parsed type's own text, never the graph's (`TIMESTAMPTZ` reads, and is written
-//! `TIMESTAMP WITH TIME ZONE`). Then, over the plan, for what the graph alone
-//! cannot show: a read of an operator that is not a get, a get the stage reaches but does not read, a read or an
-//! input the stage does not reach, an input whose producer stage is not rooted at the operator it replaces (for
-//! a cte_ref, its CTE's definition; for a final half, the operator itself), a cut of another type than its
-//! column's or with bounds not of that type or out of order, and a partial half the planner would not send so:
-//! a count of distinct values split but not alone, not over rows hashed right below it on exactly its value, or
-//! not gathered; another partial aggregate hashed on other than exactly its groups; a partial top-n or limit not
+//! DescribePlanFacts described into `ids`; `snapshot` pins every table read; with none a DuckLake table's read is
+//! refused `bad spec: snapshot` (each task would read its own current snapshot) and any other catalog's table is read
+//! as the session reads it. Refuses `bad stage graph` first for an exchange key's or a cut's type that DuckDB does
+//! not read as exactly one type (no second column, default, generated expression or collation); both are written into
+//! the task statements, which carry the parsed type's own text, never the graph's (`TIMESTAMPTZ` reads, and is
+//! written `TIMESTAMP WITH TIME ZONE`). Then, over the plan, for what the graph alone cannot show: a final stage not
+//! rooted at the plan's root, a read of an operator that is not a get, a get the stage reaches but does not read, a
+//! read or an input the stage does not reach, an input whose producer stage is not rooted at the operator it replaces
+//! (for a cte_ref, its CTE's definition; for a final half, the operator itself), a cut of another type than its
+//! column's or with bounds not of that type or out of order, and a partial half the planner would not send so: a
+//! count of distinct values split but not alone, not over rows hashed right below it on exactly its value, or not
+//! gathered; another partial aggregate hashed on other than exactly its groups; a partial top-n or limit not
 //! gathered. Needs an active transaction on `context`. Throws StageRefusal.
 std::vector<StageTask> RenderStages(duckdb::ClientContext &context, FactsPlan &facts, const FactsIds &ids,
                                     const StageGraph &graph, const std::string &run,
