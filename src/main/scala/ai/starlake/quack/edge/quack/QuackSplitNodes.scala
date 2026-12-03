@@ -112,10 +112,10 @@ final class QuackSplitNodes(
 
   /** The links' liveness while the move runs (decisions 10, 19): each link beats on its own loop,
     * [[QuackSplitNodes.beatEvery]] after its previous beat answered, and each beat is bounded by
-    * [[QuackSplitNodes.beatBound]], the lease less that interval and a slack, so two beats of a
-    * link never leave the node more than the lease less the slack apart and a slow beat on one link
-    * holds back no other. The first beat not answered within its bound, or refused, ends the move
-    * as failed. It never ends otherwise: the move's end cancels it.
+    * [[QuackSplitNodes.beatBound]], the lease less that interval and a slack, so the manager sends
+    * a link's beats at most the lease less the slack apart, the slack covering a beat's transit,
+    * and a slow beat on one link holds back no other. The first beat not answered within its bound,
+    * or refused, ends the move as failed. It never ends otherwise: the move's end cancels it.
     */
   private def heartbeats(worker: QuackNodeLink, loader: QuackNodeLink): IO[TransferResult] =
     val every                                       = QuackSplitNodes.beatEvery(lease)

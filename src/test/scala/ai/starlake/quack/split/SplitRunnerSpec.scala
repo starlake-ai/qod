@@ -696,17 +696,24 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
 
   it should "send every drop at once, one bound covering them all, when a kill or a cancel meets a coordinator that does not answer" in {
     // Each drop meets a coordinator that takes it and does not answer: it ends at its bound, here
-    // `stall`. Sent one after another, four would hold the answer for four bounds.
-    val fragments                            = 4
-    val stall                                = 600.millis
-    val drops                                = (0 until fragments).map(i => s"D$i").toList
+    // `stall`. Sent one after another, four would hold the answer for four bounds. Concurrency is
+    // proved by counting the drops in flight at once, not by a clock: `maxSeen` must reach every
+    // fragment. The wall-clock bound stays as a loose sanity check.
+    val fragments = 4
+    val stall     = 600.millis
+    val drops     = (0 until fragments).map(i => s"D$i").toList
+    val inFlight  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val maxSeen   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val answer    =
+      IO(maxSeen.accumulateAndGet(inFlight.incrementAndGet(), math.max(_, _))) *>
+        IO.sleep(stall).guarantee(IO(inFlight.decrementAndGet()).void).as(SystemAnswer.TimedOut)
     def harness(entered: Deferred[IO, Unit]) = new Harness(
       writer = IO.pure(SystemAnswer.Answered(Some(writtenFor(fragments)))),
       transfers = (0 until fragments)
         .map(i => i -> (IO.whenA(i == 0)(entered.complete(()).void) *> IO.never[TransferResult]))
         .toMap,
       nodeCount = fragments + 1,
-      dropAnswers = drops.map(_ -> IO.sleep(stall).as(SystemAnswer.TimedOut)).toMap
+      dropAnswers = drops.map(_ -> answer).toMap
     )
     // A kill during the fragments: the run answers Killed once every drop has ended.
     val killed  = harness(Deferred.unsafe[IO, Unit])
@@ -719,13 +726,15 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     val took = (System.nanoTime() - started).nanos
     result shouldBe a[SplitRunResult.Killed]
-    took should be < stall * 2
+    maxSeen.get shouldBe fragments
+    took should be < stall * 3
     killed.nodes.drops.sorted shouldBe drops
     killed.dropFailures shouldBe fragments.toDouble
     killed.allReleased shouldBe true
     killed.callers.busy("acme", "alice") shouldBe false
     killed.pins.runIds shouldBe empty
     // The caller's cancel during the fragments: its finalizer waits for one bound too.
+    maxSeen.set(0)
     val entered   = Deferred.unsafe[IO, Unit]
     val cancelled = harness(entered)
     val waited    = (for
@@ -737,7 +746,8 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
       _  <- fiber.cancel
       t1 <- IO.monotonic
     yield t1 - t0).unsafeRunSync()
-    waited should be < stall * 2
+    maxSeen.get shouldBe fragments
+    waited should be < stall * 3
     cancelled.nodes.drops.sorted shouldBe drops
     cancelled.dropFailures shouldBe fragments.toDouble
     cancelled.allReleased shouldBe true
@@ -745,19 +755,27 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "send no combine when a kill lands after the fragments and before the combine's send" in {
-    // A concatenating run has no cap's check: the combine follows the fragments at once. The
-    // clock's sixth read is the combine's start (before it: the run's start, then each fragment's
-    // start and end): the kill lands there, and the clock gives the run's race time to see it.
+    // A concatenating run has no cap's check: the combine follows the fragments at once. The kill
+    // fires on state, not on a count of clock reads: at the first read where every hold is given
+    // back and both partials moved, which is the combine's start. The clock then gives the run's
+    // race time to see it (1 s: it can only fail falsely on a slow runner).
     val kill  = new java.util.concurrent.CompletableFuture[Unit]()
-    val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+    val fired = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val seen  = new java.util.concurrent.atomic.AtomicReference[Option[(Boolean, Int)]](None)
+    val ref   = new java.util.concurrent.atomic.AtomicReference[Harness](null)
     val h     = new Harness(
       writer = IO.pure(SystemAnswer.Answered(Some(writtenFor(2, over = false)))),
       clock = () =>
-        if reads.incrementAndGet() == 6 then
+        val hh = ref.get
+        if hh != null && !fired.get && hh.allReleased && hh.nodes.moved.size == 2 &&
+          fired.compareAndSet(false, true)
+        then
+          seen.set(Some((hh.allReleased, hh.nodes.moved.size)))
           kill.complete(())
-          scala.concurrent.blocking(Thread.sleep(300))
+          scala.concurrent.blocking(Thread.sleep(1000))
         System.currentTimeMillis()
     )
+    ref.set(h)
     // Cancelable (`Some`): every earlier race of the run cancels it.
     val killed = IO.async[Unit] { cb =>
       IO {
@@ -779,6 +797,8 @@ class SplitRunnerSpec extends AnyFlatSpec with Matchers:
           ("n1", StatementTask.Fragment, "ok")
         )
       case other => fail(s"not killed: $other")
+    // The kill fired with every hold given back and both partials moved.
+    seen.get shouldBe Some((true, 2))
     h.combineSent.isEmpty shouldBe true
     h.nodes.drops.sorted shouldBe List("D0", "D1")
     h.runs("completed") shouldBe 0.0

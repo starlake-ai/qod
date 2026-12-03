@@ -131,6 +131,33 @@ class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValu
     stored(store, "acme_lake").value.metastore shouldBe fileMeta
   }
 
+  it should "refuse a tenant admin's move to a reserved alias before initSql's check starts a process" in {
+    val asked                   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val checker: InitSqlChecker = _ =>
+      asked.incrementAndGet()
+      IO.pure(InitSqlVerdict.Checked(1, Nil))
+    val (store, sup, plain) = fixture()
+    createFile(plain, fileMeta).isRight shouldBe true
+    val h = new TenantDbHandlers(sup, requireEncryption = false, initSqlChecker = checker)
+    def update(alias: String) =
+      h.update(
+        UpdateTenantDbRequest(
+          "acme",
+          "acme_lake",
+          metastore = Some(fileMeta + ("catalogAlias" -> alias)),
+          initSql = Some("SET threads = 2;")
+        ),
+        None
+      )(tenantAdmin)
+        .unsafeRunSync()
+    assertReserved(update("__qod_mine"))
+    asked.get shouldBe 0
+    stored(store, "acme_lake").value.metastore shouldBe fileMeta
+    // The premise: the same update with another alias reaches the check.
+    update("mine").isRight shouldBe true
+    asked.get shouldBe 1
+  }
+
   it should "keep taking updates that leave a stored reserved alias as it is" in {
     val (store, sup, h) = fixture()
     createFile(h, fileMeta).isRight shouldBe true
