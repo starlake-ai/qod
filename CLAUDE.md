@@ -206,7 +206,11 @@ bind-time settings that could change its rows held at DuckDB's defaults (`Settin
 `session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
 only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
 in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
-statement from a stage graph (`stage_sql.hpp`). No manager path sends `"stage"` yet either. On each node a
+statement from a stage graph (`stage_sql.hpp`). Each pin sets a setting only where it differs from what
+the session reads: a task on its node's own clock, on a node reading every pinned setting at its default,
+binds the principal's row and column policies, which refuse every session setting but `schema` /
+`search_path`, and any other task is refused for a policy holder, as one node refuses a session's own
+`SET`. No manager path sends `"stage"` yet either. On each node a
 run belongs to the principal of its first task there that binds either relation (`ExchangeStore::Claim`).
 A send may name its receivers (`to`: each node's id, exchange address and partitions, and a credential
 minted under that node's key, `exchange_tokens.hpp`); rows for another node go as Flight streams

@@ -2,10 +2,13 @@
 // store (exchange_store.hpp): qod_exchange_send fills partitions and answers what it sent, qod_input gives a
 // partition back with its declared columns, both only under a stage task's directive, and a partition
 // holding other than what the directive counts is refused exchange_incomplete. The tasks run as a tenant
-// user, so the node describes and decides them like any statement. Built with -DQOD_NODE_TESTS=ON.
+// user, so the node describes and decides them like any statement; a tenant user holding row or column policies
+// reads through a stage task what one node shows them. Built with -DQOD_NODE_TESTS=ON.
 
+#include "column_policies.hpp"
 #include "exchange_store.hpp"
 #include "facts_plan.hpp"
+#include "row_policies.hpp"
 #include "stage_functions.hpp"
 #include "stage_harness.hpp"
 
@@ -610,6 +613,134 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 	ExpectOk(superuser, "RESET GLOBAL ieee_floating_point_ops", "the node's float divisions reset");
 }
 
+//! A handle for tenant user `principal_id` holding `rows` and `columns`, with task `task` and the stage directive
+//! `stage` (raw JSON, empty for none).
+std::string PolicyHandle(const std::string &principal_id, const std::vector<qod::RowPolicy> &rows,
+                         const std::vector<qod::ColumnPolicy> &columns, const std::string &task = "",
+                         const std::string &stage = "") {
+	qod_test::MintSpec spec;
+	spec.principal_id = principal_id;
+	spec.exp = now_ms + 60000;
+	spec.task = task;
+	spec.stage = stage;
+	spec.row_policies = rows;
+	spec.column_policies = columns;
+	return qod_test::MintWith(spec);
+}
+
+//! A run of its own: a run belongs to the principal of its first task on a node (ExchangeStore::Claim).
+const std::string kPolicyRun = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
+
+//! A stage task binds a policy holder's row and column policies when its directive's clock is the node's own and
+//! the node reads every pinned setting at DuckDB's default: neither the clock pin nor the settings pin sets a setting
+//! the session already reads, so the policy binders, which refuse every setting a session overrides, see none, and
+//! the task reads what one node shows the principal. A clock that differs is pinned, and so is a pinned setting the
+//! node's GLOBAL value moves: the binders refuse each as they refuse a session's own SET; a principal holding no
+//! policy runs under them.
+void PolicyHolders(Node &node) {
+	duckdb::Connection setup(node.db);
+	ExpectOk(setup,
+	         "CREATE TABLE docs(id BIGINT, owner VARCHAR, secret VARCHAR); "
+	         "INSERT INTO docs VALUES (1, 'alice', 'a-1'), (2, 'bob', 'b-2'), (3, 'alice', 'a-3')",
+	         "the policy holders' table");
+	// The node's own clock: what a session with nothing set reads, which a facts call on such a session puts in
+	// the directive.
+	auto own = ExpectOk(setup, "SELECT current_setting('TimeZone'), current_setting('Calendar')", "the node's clock");
+	if (own.rows.size() != 1) {
+		Expect(false, "the node's clock reads one row");
+		return;
+	}
+	auto node_clock = qod_test::DefaultStageClock();
+	node_clock.time_zone = own.rows[0][0];
+	node_clock.calendar = own.rows[0][1];
+	auto other_clock = node_clock;
+	other_clock.time_zone = node_clock.time_zone == "Asia/Tokyo" ? "Pacific/Kiritimati" : "Asia/Tokyo";
+
+	struct Holder {
+		std::string what;
+		std::vector<qod::RowPolicy> rows;
+		std::vector<qod::ColumnPolicy> columns;
+		std::string refusal;
+		int64_t exchange;
+	};
+	std::vector<Holder> holders {
+	    {"a row policy holder", {{"r1", "memory", "main", "docs", "owner = 'alice'"}}, {},
+	     "QoD: row policy could not be bound to its table", 20},
+	    {"a column mask holder", {}, {{"m1", "memory", "main", "docs", "secret", "mask", "'*' || right(secret, 1)"}},
+	     "QoD: column mask cannot be applied safely with its original column type", 21}};
+	duckdb::Connection con(node.db);
+	TagAsQuackSession(con);
+	const std::string read = "SELECT id, owner, secret FROM docs ORDER BY id";
+	const std::string summary = "SELECT count(*), sum(id), min(secret) FROM docs";
+	for (auto &h : holders) {
+		Install(con, PolicyHandle("u-2", h.rows, h.columns), h.what + " on one node");
+		auto one = ExpectOk(con, read, h.what + " on one node");
+		auto one_summary = ExpectOk(con, summary, h.what + "'s summary on one node");
+		Expect(one.rows.size() == (h.rows.empty() ? 3u : 2u) && !one.rows.empty() &&
+		           (h.columns.empty() ? one.rows[0][2] == "a-1" : one.rows[0][2] == "*1"),
+		       h.what + " on one node reads its policies' rows and values");
+
+		// The node's own clock: the task binds the policies and reads what one node reads, directly and through
+		// the exchange.
+		Install(con,
+		        PolicyHandle("u-2", h.rows, h.columns, "stage",
+		                     qod_test::StageDirectiveJson(kPolicyRun, {{h.exchange, 1}}, {}, node_clock)),
+		        h.what + "'s producer task under the node's clock");
+		auto staged = ExpectOk(con, read, h.what + " in a stage task under the node's clock");
+		Expect(staged.rows == one.rows, h.what + ": a stage task under the node's clock reads what one node reads");
+		ExpectOk(con,
+		         Send(kPolicyRun, "SELECT id AS c0, secret AS c1, 0::BIGINT AS p FROM docs",
+		              "[" + std::to_string(h.exchange) + "]"),
+		         h.what + "'s send under the node's clock");
+		Install(con,
+		        PolicyHandle("u-2", h.rows, h.columns, "stage",
+		                     qod_test::StageDirectiveJson(kPolicyRun, {}, {{h.exchange, 0, static_cast<int64_t>(one.rows.size())}},
+		                                                  node_clock)),
+		        h.what + "'s consumer task under the node's clock");
+		auto through = ExpectOk(con, Input(kPolicyRun, h.exchange, 0), h.what + "'s rows through the exchange");
+		Expect(through.rows == one_summary.rows, h.what + ": the rows through the exchange are one node's");
+
+		// A node whose GLOBAL value of a pinned setting is not DuckDB's: the settings pin sets the default for the
+		// task, a setting its session did not choose, and the binders refuse it (a facts call under that value
+		// refuses session_setting, so no run of the manager's reaches this).
+		ExpectOk(setup, "SET GLOBAL ieee_floating_point_ops = false",
+		         h.what + ": a node-wide value of a pinned setting");
+		Install(con,
+		        PolicyHandle("u-2", h.rows, h.columns, "stage",
+		                     qod_test::StageDirectiveJson(kPolicyRun, {{h.exchange, 1}}, {}, node_clock)),
+		        h.what + "'s task on a node whose pinned setting moved");
+		ExpectRefused(con, read, h.refusal, h.what + ": a task the settings pin sets a value for is a settings override");
+		ExpectOk(setup, "RESET GLOBAL ieee_floating_point_ops", h.what + ": the node's value reset");
+
+		// Another clock: pinned, so the task holds a setting its session did not choose, and the policy binders
+		// refuse it, exactly as one node refuses a session that sets the zone itself.
+		Install(con,
+		        PolicyHandle("u-2", h.rows, h.columns, "stage",
+		                     qod_test::StageDirectiveJson(kPolicyRun, {{h.exchange, 1}}, {}, other_clock)),
+		        h.what + "'s task under another clock");
+		ExpectRefused(con, read, h.refusal, h.what + ": a task under another clock is a settings override");
+		Install(con, PolicyHandle("u-2", h.rows, h.columns), h.what + " on one node again");
+		ExpectOk(con, "SET TimeZone = " + Quoted(other_clock.time_zone), h.what + " sets the zone itself");
+		ExpectRefused(con, read, h.refusal, h.what + ": one node refuses the session's own zone the same way");
+		ExpectOk(con, "RESET TimeZone", h.what + " resets the zone");
+		auto again = ExpectOk(con, read, h.what + " on one node after the reset");
+		Expect(again.rows == one.rows, h.what + " reads its rows again after the reset");
+	}
+
+	// A principal holding no policy (on a connection of its own: a connection runs for one principal) runs under
+	// another clock: the pin applies, and current_date follows its zone.
+	duckdb::Connection plain(node.db);
+	TagAsQuackSession(plain);
+	auto dated = other_clock;
+	dated.start = 1704139200000000; // 2024-01-01 20:00:00 UTC: 2024-01-02 in Asia/Tokyo and in Pacific/Kiritimati
+	Install(plain, HandleFor("u-1", false, false, "stage", qod_test::StageDirectiveJson(kPolicyRun, {{22, 1}}, {}, dated)),
+	        "a task without policies under another clock");
+	auto date = ExpectOk(plain, "SELECT CAST(current_date AS VARCHAR), current_setting('TimeZone')",
+	                     "current_date under another clock");
+	Expect(date.rows.size() == 1 && date.rows[0][0] == "2024-01-02" && date.rows[0][1] == dated.time_zone,
+	       "a task without policies reads current_date in its directive's zone");
+}
+
 } // namespace
 
 int main() {
@@ -822,6 +953,8 @@ int main() {
 	ExpectOk(superuser, "RESET SESSION default_collation", "the session's own default collation reset");
 
 	StageSettingsPinned(node.db, superuser);
+
+	PolicyHolders(node);
 
 	// The writer's checks bind task statements with no directive; they never run.
 	Install(system, HandleFor("system", false, true), "the system principal again");
