@@ -134,21 +134,8 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
     stats.coolingDown(Key, "s") shouldBe false
   }
 
-  "SplitRun.writerMember" should "name the spec member a writer refusal names, else other" in {
-    SplitRun.writerMember(
-      "Invalid Input Error: QoD: qod_split_write: cuts[0].ref: out of range"
-    ) shouldBe "cuts"
-    SplitRun.writerMember("Invalid Input Error: QoD: qod_split_write: v: not 2") shouldBe "v"
-    SplitRun.writerMember(
-      "Invalid Input Error: QoD: qod_split_write: combine: the run combine reads more"
-    ) shouldBe "combine"
-    SplitRun.writerMember("Invalid Input Error: QoD: qod_split_write: secret: x") shouldBe "other"
-    SplitRun.writerMember("Binder Error: no such function") shouldBe "other"
-  }
-
   "SplitRun.newRunId" should "be 32 lowercase hex digits, fresh each time" in {
     val a = SplitRun.newRunId()
     a should fullyMatch regex "[0-9a-f]{32}"
     SplitRun.newRunId() should not be a
-    SplitRun.streamOf(a, 3) shouldBe s"p_${a}_3"
   }

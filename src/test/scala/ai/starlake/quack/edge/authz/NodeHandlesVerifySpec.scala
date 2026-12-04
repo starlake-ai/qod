@@ -140,8 +140,8 @@ class NodeHandlesVerifySpec extends AnyFlatSpec with Matchers:
     verified(Payload.mapObject(_.add("readOnly", Json.arr(Json.fromString("crm"))))).map(
       _.readOnly
     ) shouldBe Right(List("crm"))
-    verified(Payload.mapObject(_.add("task", Json.fromString("plan")))).map(_.task) shouldBe
-      Right(NodeTask.Plan)
+    verified(Payload.mapObject(_.add("task", Json.fromString("facts")))).map(_.task) shouldBe
+      Right(NodeTask.Facts)
     List(
       Payload.mapObject(_.remove("policyBundle")),
       Payload.mapObject(_.add("policyBundle", Json.fromString("not-a-digest"))),

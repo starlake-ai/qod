@@ -18,44 +18,32 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.split.maxOverlap shouldBe 1.5
     cfg.split.minGain shouldBe 1.5
     cfg.split.cooldownMin shouldBe 60
-    cfg.split.bytesPerFragment shouldBe 1073741824L
-    cfg.split.maxFragments shouldBe 8
     cfg.split.smallTableBytes shouldBe 1073741824L
-    cfg.split.maxSmallTables shouldBe 6
-    cfg.split.maxPartialRows shouldBe 1000000L
     cfg.split.planTimeoutMs shouldBe 500
     cfg.split.gateTimeoutMs shouldBe 50
 
   it should "honor camelCase overlays" in:
     val cfg = ConfigSource
       .string(
-        """quack-on-demand { split { enabled = false, maxFragments = 4, minSeconds = 2.5, gateTimeoutMs = 30000 } }"""
+        """quack-on-demand { split { enabled = false, maxOverlap = 2.0, minSeconds = 2.5, gateTimeoutMs = 30000 } }"""
       )
       .withFallback(ConfigSource.default)
       .at("quack-on-demand")
       .loadOrThrow[ManagerConfig]
     cfg.split.enabled shouldBe false
-    cfg.split.maxFragments shouldBe 4
+    cfg.split.maxOverlap shouldBe 2.0
     cfg.split.minSeconds shouldBe 2.5
     cfg.split.gateTimeoutMs shouldBe 30000
 
   it should "refuse values the planner cannot use" in:
-    an[IllegalArgumentException] should be thrownBy SplitConfig(maxFragments = 1)
     an[IllegalArgumentException] should be thrownBy SplitConfig(smallTableBytes = 0)
-    an[IllegalArgumentException] should be thrownBy SplitConfig(maxFragments = 257)
     an[IllegalArgumentException] should be thrownBy SplitConfig(maxOverlap = 0.5)
     an[IllegalArgumentException] should be thrownBy SplitConfig(minGain = 0.9)
-    an[IllegalArgumentException] should be thrownBy SplitConfig(bytesPerFragment = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(defaultSecPerGib = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(planTimeoutMs = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(gateTimeoutMs = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(gateTimeoutMs = 60001)
     SplitConfig(gateTimeoutMs = 60000).gateTimeoutMs shouldBe 60000
-    an[IllegalArgumentException] should be thrownBy SplitConfig(maxPartialRows = 0)
-    an[IllegalArgumentException] should be thrownBy SplitConfig(
-      maxPartialRows = 1000000000001L
-    )
-    SplitConfig(maxPartialRows = 1000000000000L).maxPartialRows shouldBe 1000000000000L
 
   "EngineConfig" should "load its defaults from application.conf" in:
     val cfg = ConfigSource.default.at("quack-on-demand").loadOrThrow[ManagerConfig]

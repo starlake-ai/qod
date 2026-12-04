@@ -15,15 +15,14 @@ import javax.crypto.spec.SecretKeySpec
 final case class MintedHandle(text: String, nonce: String, expiresAt: Long)
 
 /** What the manager sends a handle for (node protocol 12), as the handle's `task` carries it: an
-  * ordinary statement; the planning call of a distributed query, which qod-node answers with its
-  * analysis of the statement instead of running it (native/qod-node/src/split_plan.hpp); the facts
-  * call of the distributed engine, which qod-node answers with the statement's plan facts v2
-  * (native/qod-node/src/plan_facts.hpp), once the statement was decided like any other; or a stage
-  * task of a distributed run, whose handle carries its [[StageDirective]] as `stage`.
+  * ordinary statement; the facts call of the distributed engine, which qod-node answers with the
+  * statement's plan facts v2 (native/qod-node/src/plan_facts.hpp), once the statement was decided
+  * like any other; or a stage task of a distributed run, whose handle carries its
+  * [[StageDirective]] as `stage`. qod-node still reads a `plan` task (the text writer's analysis);
+  * the manager mints none, and a handle naming it does not verify here.
   */
 enum NodeTask(val wire: String):
   case Statement extends NodeTask("")
-  case Plan      extends NodeTask("plan")
   case Facts     extends NodeTask("facts")
   case Stage     extends NodeTask("stage")
 
@@ -79,10 +78,9 @@ object NodeHandles:
     * is node protocol 11's: an older node neither refuses DuckLake's `filename` (a data file's URL,
     * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
     * Version 10 is node protocol 12's: a required `task` ([[NodeTask]]), so an older node, which
-    * would run a planning call as an ordinary statement (the whole query, on the coordinator),
-    * never serves. This keeps an older node unhealthy and never routed to on every backend
-    * (Kubernetes pods and fleet servers are not checked by
-    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+    * would run a facts call as an ordinary statement (the whole query, on one node), never serves.
+    * This keeps an older node unhealthy and never routed to on every backend (Kubernetes pods and
+    * fleet servers are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
   val Version: Int = 10
 

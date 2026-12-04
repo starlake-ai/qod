@@ -391,9 +391,9 @@ class StdoutTelemetrySinkSpec extends AnyFlatSpec with Matchers:
     f.sink.appendStatements(
       List(
         stmt(1).copy(
-          runMode = "split_scan",
+          runMode = "engine",
           fragments = Some(2),
-          tasks = List(StatementTask("n1", StatementTask.Fragment, 12L, "ok")),
+          tasks = List(StatementTask("n1", StatementTask.Stage, 12L, "ok")),
           computeMs = Some(12L)
         )
       )
@@ -401,5 +401,5 @@ class StdoutTelemetrySinkSpec extends AnyFlatSpec with Matchers:
     val json = js(f.flushed().head)
     json.get[Long]("computeMs") shouldBe Right(12L)
     json.downField("tasks").downArray.get[String]("node") shouldBe Right("n1")
-    json.downField("tasks").downArray.get[String]("mode") shouldBe Right("fragment")
+    json.downField("tasks").downArray.get[String]("mode") shouldBe Right("stage")
   }

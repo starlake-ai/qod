@@ -67,12 +67,9 @@ final case class AuditRow(id: Long, event: AuditEvent)
 final case class StatementTask(node: String, mode: String, durationMs: Long, status: String)
 
 object StatementTask:
-  // The modes of a distributed run's tasks: an engine run's (a producer task of a stage, the final
-  // stage the caller reads) and plan E's (a fragment, the combine).
-  val Stage    = "stage"
-  val Final    = "final"
-  val Fragment = "fragment"
-  val Combine  = "combine"
+  // The modes of a distributed run's tasks.
+  val Stage = "stage"
+  val Final = "final"
 
   // How a task ended.
   val Ok        = "ok"

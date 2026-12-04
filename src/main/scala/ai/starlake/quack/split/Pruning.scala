@@ -1,16 +1,21 @@
 package ai.starlake.quack.split
 
-/** A filter of the planning call on a candidate column, its constants as keys of the column's type.
+/** A filter the plan facts found on one table's scan: `column op value` (`op` one of =, <, <=, >,
+  * >=) or `column in values`, the constants as DuckDB renders them and `valueType` their DuckDB
+  * type. A filter on a masked column is never reported.
   */
+final case class TableFilter(column: String, op: String, valueType: String, values: List[String])
+
+/** A filter of the plan facts on a candidate column, its constants as keys of the column's type. */
 final case class KeyFilter(op: String, values: List[BigDecimal])
 
 object Pruning:
 
   private val Ops = Set("=", "<", "<=", ">", ">=", "in")
 
-  /** The filter as keys of `splitType`; None when its operator is not one the planning call reports
-    * or a constant does not read as a key (a constant of another type), which then prunes nothing.
-    * The constants share the column's type: qod-node reports a filter only against a bare column
+  /** The filter as keys of `splitType`; None when its operator is not one the plan facts report or
+    * a constant does not read as a key (a constant of another type), which then prunes nothing. The
+    * constants share the column's type: qod-node reports a filter only against a bare column
     * reference, whose constant DuckDB has already cast to the column's type.
     */
   def keyed(filter: TableFilter, splitType: SplitType): Option[KeyFilter] =

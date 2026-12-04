@@ -1272,31 +1272,10 @@ final case class SplitConfig(
     )
     cooldownMin: Int = 60,
     @field @ConfigField(
-      envVar = "QOD_SPLIT_BYTES_PER_FRAGMENT",
-      description = "Target bytes per fragment."
-    )
-    bytesPerFragment: Long = 1073741824L,
-    @field @ConfigField(
-      envVar = "QOD_SPLIT_MAX_FRAGMENTS",
-      description = "Upper bound on fragments per statement (at most 256)."
-    )
-    maxFragments: Int = 8,
-    @field @ConfigField(
       envVar = "QOD_SPLIT_SMALL_TABLE_BYTES",
       description = "Largest table, after filtering, that every fragment may read whole."
     )
     smallTableBytes: Long = 1073741824L,
-    @field @ConfigField(
-      envVar = "QOD_SPLIT_MAX_SMALL_TABLES",
-      description = "Most small tables joined into one distributed query."
-    )
-    maxSmallTables: Int = 6,
-    @field @ConfigField(
-      envVar = "QOD_SPLIT_MAX_PARTIAL_ROWS",
-      description =
-        "Rows a fragment may return before its run is abandoned for one node, at most 1000000000000 (not counted when the combine is disjoint on group keys)."
-    )
-    maxPartialRows: Long = 1000000L,
     @field @ConfigField(
       envVar = "QOD_SPLIT_PLAN_TIMEOUT_MS",
       description =
@@ -1319,14 +1298,7 @@ final case class SplitConfig(
   require(maxOverlap >= 1, "split: maxOverlap must be >= 1")
   require(minGain >= 1, "split: minGain must be >= 1")
   require(cooldownMin >= 0, "split: cooldownMin must be >= 0")
-  require(bytesPerFragment >= 1, "split: bytesPerFragment must be >= 1")
-  require(maxFragments >= 2 && maxFragments <= 256, "split: maxFragments must be in 2..256")
   require(smallTableBytes >= 1, "split: smallTableBytes must be >= 1")
-  require(maxSmallTables >= 0, "split: maxSmallTables must be >= 0")
-  require(
-    maxPartialRows >= 1 && maxPartialRows <= 1000000000000L,
-    "split: maxPartialRows must be in 1..1000000000000"
-  )
   require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
   require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
 

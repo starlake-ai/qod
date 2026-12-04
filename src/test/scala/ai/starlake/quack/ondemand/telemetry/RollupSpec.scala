@@ -308,7 +308,7 @@ class RollupSpec extends AnyFlatSpec with Matchers:
       s.appendStatements(
         List(
           ev(h10.plusSeconds(60), 10L),
-          ev(h10.plusSeconds(120), 20L).copy(runMode = "split_scan", computeMs = Some(70L))
+          ev(h10.plusSeconds(120), 20L).copy(runMode = "engine", computeMs = Some(70L))
         )
       )
       s.recomputeRollups(None, h11.plusSeconds(1800))
@@ -334,7 +334,7 @@ class RollupSpec extends AnyFlatSpec with Matchers:
       s.appendStatements(
         List(
           ev(h10.plusSeconds(60), 10L),
-          ev(h10.plusSeconds(120), 20L).copy(runMode = "split_scan", computeMs = Some(70L))
+          ev(h10.plusSeconds(120), 20L).copy(runMode = "engine", computeMs = Some(70L))
         )
       )
       s.recomputeRollups(None, h11.plusSeconds(1800))
