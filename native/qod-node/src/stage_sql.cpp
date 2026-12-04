@@ -807,10 +807,25 @@ private:
 		}
 	}
 
-	static bool Decomposable(const std::string &name) {
-		static const std::set<std::string> names {"sum",     "count",     "count_star", "min",    "max",
-		                                          "avg",     "any_value", "bool_and",   "bool_or"};
-		return names.count(name) != 0;
+	//! Whether `call` is the overload of its name that the final half merges (Search.decomposable): count_star with
+	//! no argument, count with at most one, sum, min, max, avg, any_value, bool_and and bool_or with exactly one, and
+	//! min and max typed as their argument. DuckDB 2.0.1 also registers min(arg, n) and max(arg, n), which answer the n
+	//! smallest or largest as a list: a min or max of the partial lists keeps one task's list. A min or max DuckDB
+	//! binds through a collation is arg_min or arg_max by name, and is not split.
+	static bool Decomposable(const BoundAggregateExpression &call) {
+		static const std::set<std::string> unary {"sum", "min", "max", "avg", "any_value", "bool_and", "bool_or"};
+		auto name = call.Function().GetName().GetIdentifierName();
+		auto &children = call.GetChildren();
+		if (name == "count_star") {
+			return children.empty();
+		}
+		if (name == "count") {
+			return children.size() <= 1;
+		}
+		if (!unary.count(name) || children.size() != 1) {
+			return false;
+		}
+		return (name != "min" && name != "max") || call.GetReturnType() == children[0]->GetReturnType();
 	}
 
 	//! The column a key reads, unwrapped from a cast (plan facts' KeyColumn); null for any other expression.
@@ -845,7 +860,7 @@ private:
 		for (auto &expression : aggregate.expressions) {
 			auto &call = expression->Cast<BoundAggregateExpression>();
 			auto name = call.Function().GetName().GetIdentifierName();
-			if (!Decomposable(name) || (call.IsDistinct() && name != "count") || call.GetOrderBys()) {
+			if (!Decomposable(call) || (call.IsDistinct() && name != "count") || call.GetOrderBys()) {
 				throw StageRefusal("unrenderable", "a split aggregate " + name);
 			}
 			distinct = distinct || call.IsDistinct();

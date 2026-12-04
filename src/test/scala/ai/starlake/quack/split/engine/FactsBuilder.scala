@@ -96,19 +96,27 @@ final class FactsBuilder:
       estimate: Long,
       orderBy: Boolean = false
   ): Node =
+    val written = calls.map { (function, arg, distinct) =>
+      val t = if function.startsWith("count") then "BIGINT" else arg.map(typeOf).getOrElse("BIGINT")
+      (function, arg.toList.map(FactKey.Col(_, None)), t, distinct)
+    }
+    aggregateOf(child, groups, written, estimate, orderBy)
+
+  /** An aggregate grouping on `groups` and computing `calls` as qod-node describes them (function,
+    * arguments, result type, distinct): a constant argument is an expression over no column.
+    */
+  def aggregateOf(
+      child: Node,
+      groups: List[Int],
+      calls: List[(String, List[FactKey], String, Boolean)],
+      estimate: Long,
+      orderBy: Boolean = false
+  ): Node =
     val keys = groups.map(g =>
       GroupKey(column(typeOf(g), from = Some(g), source = cols(g).source), FactKey.Col(g, None))
     )
-    val aggs = calls.map { (function, arg, distinct) =>
-      val t = if function.startsWith("count") then "BIGINT" else arg.map(typeOf).getOrElse("BIGINT")
-      AggregateCall(
-        column(t),
-        function,
-        distinct,
-        false,
-        orderBy,
-        arg.toList.map(FactKey.Col(_, None))
-      )
+    val aggs = calls.map { (function, args, t, distinct) =>
+      AggregateCall(column(t), function, distinct, false, orderBy, args)
     }
     add(
       List(child),
