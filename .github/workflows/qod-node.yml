@@ -200,7 +200,9 @@ jobs:
           sudo "$(command -v ctest)" --test-dir native/qod-node/build -R spill_dir --output-on-failure --timeout 300
 
       # The exchange's tests on Linux: built with Arrow, which needs the container's compiler and glibc,
-      # so they run there (the release CLI is the process test's quack client).
+      # so they run there (the release CLI is the process test's quack client). A serving node needs httpfs
+      # installed (quack_serve refuses DuckDB's read-only crypto module; httpfs autoloads OpenSSL's): the run
+      # above has it in ~/.duckdb from the describer_extensions test, the container's fresh HOME does not.
       - name: Test the exchange (Linux, manylinux_2_28 container)
         if: runner.os == 'Linux'
         run: |
@@ -212,6 +214,7 @@ jobs:
                 -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME" \
                 -DQOD_NODE_EXCHANGE=ON -DQOD_NODE_ARROW_HOME="$ARROW_HOME"
               cmake --build native/qod-node/build-exchange --config Release -j "$(nproc)"
+              "$DUCKDB_HOME/bin/duckdb" -c "INSTALL httpfs;"
               DUCKDB_CLI="$DUCKDB_HOME/bin/duckdb" ctest --test-dir native/qod-node/build-exchange \
                 -R "^(exchange_tokens|exchange_engine|exchange_flight|stage_functions_engine|handle|process)$" \
                 --output-on-failure --timeout 600'
