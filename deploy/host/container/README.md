@@ -145,6 +145,30 @@ statements drain for up to 60 s first, so it is a short outage. It refuses an up
 release older than the target's `min_from_version`, and a rollback across a release that changed
 the schema one way, unless `--restore-backup FILE` restores the dump taken before the upgrade.
 
+**Upgrading an install made before the exchange ports.** Earlier releases put worker I's node on
+`21900+I` (21901, 21902, 21903, ...); this one puts it on `21900+2I-1`, with the node's exchange on
+the port above. Workers 2 and up therefore move, and the manager refuses a known worker that reports
+a new address (`address_change_refused`) unless it is drained and runs no node. Until the compose
+file is rendered again, worker 1's exchange port is worker 2's old node port. So, once, for this
+upgrade (`qod fleet` as an admin, from wherever `qod login` reaches the manager):
+
+```sh
+qod fleet drain <host>-w2                        # and every worker numbered 2 and up; their nodes
+                                                 # restart on a free worker or wait as pending slots
+qod-host status                                  # until those workers run no node
+# from this folder at the new release's tag: its scripts, whose qod-host renders the new ports
+install -m 0755 lib.sh qod-host switch.sh smoke-test.sh README.md /opt/qod/host/
+chmod 644 /opt/qod/host/lib.sh /opt/qod/host/README.md
+qod-host render                                  # compose.yaml with the new ports
+/opt/qod/host/switch.sh <version>                # every container restarts on its new ports
+qod fleet undrain <host>-w2                      # and every worker drained above
+qod-host status                                  # every worker approved and reachable
+```
+
+A drained worker that comes back on a new port is judged again, and a worker joining from
+`127.0.0.1` is approved again at once. `switch.sh` does not install a release's scripts, and
+`install.sh` refuses an installed host, hence the two lines that copy them.
+
 **Restarts.** `restart: unless-stopped` brings back an exited container, a JVM that ran out of heap
 (the manager runs with `-XX:+ExitOnOutOfMemoryError`) and everything after a reboot. A worker that
 hits its memory cap loses its node only, which its join restarts. A hung container turns unhealthy
