@@ -172,11 +172,11 @@ int main(int argc, char **argv) {
 	stale.ctx = std::string(64, 'b');
 	Expect(qod::RebindRequired(&stale, session, now_ms), "another session context");
 	stale = stored;
-	stale.task = "plan";
-	Expect(qod::RebindRequired(&stale, session, now_ms), "a planning call's verdict, executed as a statement");
-	session.task = "plan";
-	Expect(qod::RebindRequired(&stored, session, now_ms), "a statement's verdict, executed as a planning call");
-	Expect(!qod::RebindRequired(&stale, session, now_ms), "a planning call's verdict, planning again");
+	stale.task = "facts";
+	Expect(qod::RebindRequired(&stale, session, now_ms), "a facts call's verdict, executed as a statement");
+	session.task = "facts";
+	Expect(qod::RebindRequired(&stored, session, now_ms), "a statement's verdict, executed as a facts call");
+	Expect(!qod::RebindRequired(&stale, session, now_ms), "a facts call's verdict, answering facts again");
 	session.task = "";
 	// A stage task's verdict holds for its own directive only: another run, exchange, partition or count binds again.
 	auto directed = stored;

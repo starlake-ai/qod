@@ -68,9 +68,8 @@ struct Installed {
 	std::vector<std::string> read_only;
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
-	//! The handle's task (node protocol 12): "plan" answers the next statement's analysis instead of
-	//! running it (split_plan.hpp), "facts" its plan facts v2 (plan_facts.hpp), "stage" runs one task of a
-	//! distributed run under `stage`; "" runs it.
+	//! The handle's task (node protocol 12): "facts" answers the next statement's plan facts v2 instead of
+	//! running it (plan_facts.hpp), "stage" runs one task of a distributed run under `stage`; "" runs it.
 	std::string task;
 	//! A stage task's directive (task "stage"): what qod_input and qod_exchange_send admit.
 	StageDirective stage;
@@ -89,9 +88,8 @@ struct Admitted {
 	std::vector<std::string> read_only;
 	std::vector<RowPolicy> row_policies;
 	std::vector<ColumnPolicy> column_policies;
-	//! The handle's task (node protocol 12): a statement prepared as a planning call answers its
-	//! analysis, a facts call its plan facts, an ordinary one runs, so none is executed under another's
-	//! handle without a rebind.
+	//! The handle's task (node protocol 12): a statement prepared as a facts call answers its plan facts,
+	//! an ordinary one runs, so neither is executed under the other's handle without a rebind.
 	std::string task;
 	//! A stage task's directive: a statement prepared for one run, exchange or partition never executes
 	//! for another without a rebind, which binds qod_input and qod_exchange_send again.

@@ -38,7 +38,7 @@ set(QOD_NODE_ARROW_HOME "" CACHE PATH "Where cmake/build-arrow-flight.sh install
 option(QOD_NODE_STRIP "Drop unreached code, local symbols and debug information (the builds that ship)" OFF)
 
 # Handle and verdict protocol generation, recorded in the build marker.
-set(QOD_NODE_PROTOCOL 12)
+set(QOD_NODE_PROTOCOL 13)
 
 if(NOT DUCKDB_HOME)
   set(DUCKDB_HOME $ENV{DUCKDB_HOME})
@@ -219,10 +219,6 @@ set(QOD_NODE_CORE_SOURCES
   src/plan_facts.cpp
   src/plan_write.cpp
   src/screen_rules.cpp
-  src/split_ast.cpp
-  src/split_combine.cpp
-  src/split_plan.cpp
-  src/split_write.cpp
   src/secrets.cpp
   src/settings_list.cpp
   src/socket_compat.cpp
@@ -364,7 +360,7 @@ if(QOD_NODE_TESTS)
   qod_node_test(crypto_test)
   add_test(NAME crypto COMMAND crypto_test)
   qod_node_test(handle_test)
-  add_test(NAME handle COMMAND handle_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/handle-v10.txt)
+  add_test(NAME handle COMMAND handle_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/handle-v11.txt)
   qod_node_test(authz_test)
   add_test(NAME authz COMMAND authz_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/unavailable-marker-v1.txt)
   qod_node_test(authz_engine_test)
@@ -379,10 +375,6 @@ if(QOD_NODE_TESTS)
   add_test(NAME describer COMMAND describer_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/descriptions)
   qod_node_test(describer_extension_test)
   add_test(NAME describer_extensions COMMAND describer_extension_test)
-  qod_node_test(split_plan_engine_test)
-  add_test(NAME split_plan_engine COMMAND split_plan_engine_test)
-  qod_node_test(split_write_engine_test)
-  add_test(NAME split_write_engine COMMAND split_write_engine_test)
   qod_node_test(stage_functions_engine_test)
   add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
   qod_node_test(exchange_tokens_test)

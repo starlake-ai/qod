@@ -13,7 +13,6 @@
 #include "json_writer.hpp"
 #include "node_hooks.hpp"
 #include "plan_facts.hpp"
-#include "split_plan.hpp"
 #include "test_handles.hpp"
 
 #include <iostream>
@@ -232,10 +231,8 @@ int main() {
 	Expect(refused.kind == qod::JsonValue::Kind::OBJECT && refused.object.at("refusal").string == "volatile_function",
 	       "a volatile function is refused in the facts");
 
-	// ---- a planning call (task "plan") still answers split_plan
-	ExpectQuery(alice, Prelude(MintWith(Spec("u-alice", "plan"))), "", "a planning handle");
-	auto planned = Run(alice, "SELECT 42 AS answer");
-	Expect(planned.names == std::vector<std::string> {qod::kSplitPlanColumn}, "a planning call answers split_plan");
+	// ---- plan E's planning call (task "plan") is gone: its handle does not verify (node protocol 13)
+	ExpectQuery(alice, Prelude(MintWith(Spec("u-alice", "plan"))), "bad task", "a planning handle");
 
 	std::cout << "plan_facts_engine_test: " << failures << " failures\n";
 	return failures ? 1 : 0;

@@ -185,17 +185,16 @@ every statement on a quack connection without one. A refused handle drops the co
 (retryable). The health probe's canary runs a handle-less `SELECT 1`: a node that answers it is
 unhealthy and never routed to. A node started before session handles does not know `qod_session` and
 is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 10 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 12), and such a node
-refuses every handle of another version, the probe's included (and a protocol 12 node refuses theirs).
+`v` is 11 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 13), and such a node
+refuses every handle of another version, the probe's included (and a protocol 13 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
 statement's plan facts v2 (`plan_facts.hpp`: the statement planned again without the node's policy insertion,
 DuckDB's optimizer restricted to `FactsOptimizerHandling`'s allowlist) once it was decided like any
-statement, one row under the column `plan_facts`; a facts call does not run the statement, and a
-protocol 12 node built before facts refuses it. qod-node still reads `"plan"`, the earlier splitter's
-planning call: the manager mints none (`NodeTask` has no such case, and a handle naming it does not
-verify there), and the node's `split_*` code, that call and the `__qod_split` catalog go in a later
-cleanup. `split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
+statement, one row under the column `plan_facts`; a facts call does not run the statement. A handle
+naming `"plan"`, the earlier splitter's planning call, is refused: that call went with its `split_*`
+code and the `__qod_split` catalog every node attached at start (node protocol 13).
+`split.engine.PlanFacts` reads a facts answer and `split.engine.EnginePlanner` plans it into a
 `StageGraph` (format version 1: stages, the gets each reads whole or by range, hash, broadcast and
 gather exchanges) or a reason to stay on one node, reading the `engine` block (`QOD_ENGINE_*`) plus
 `QOD_SPLIT_SMALL_TABLE_BYTES` and `QOD_SPLIT_MAX_OVERLAP` ("Distributed queries" below).
@@ -266,7 +265,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 12).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 13).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs

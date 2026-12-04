@@ -1,7 +1,6 @@
 #include "stage_sql.hpp"
 
 #include "handle.hpp"
-#include "split_write.hpp"
 #include "stage_functions.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -44,10 +43,9 @@ using namespace duckdb;
 
 namespace {
 
-// The reader admits a stage of up to kMaxSplitFragments tasks and a hash exchange of as many partitions (one per
-// task of its readers), and a task's directive (handle.hpp) takes a partition count up to kMaxStagePartitions: the
-// two are one number, so that no graph the reader admits makes a directive a worker refuses.
-static_assert(kMaxStagePartitions == kMaxSplitFragments, "a stage's most tasks is an exchange's most partitions");
+// The reader admits a stage of up to kMaxStagePartitions tasks and a hash exchange of as many partitions (one per
+// task of its readers), the partition count a task's directive (handle.hpp) takes, so that no graph the reader
+// admits makes a directive a worker refuses.
 
 // ---- the stage graph ----------------------------------------------------------------------------------
 
@@ -114,7 +112,7 @@ GraphStage ReadStage(const JsonValue &json) {
 	stage.id = Int(json, "id");
 	stage.root = Int(json, "root");
 	stage.tasks = Int(json, "tasks");
-	if (stage.tasks < 1 || stage.tasks > kMaxSplitFragments) {
+	if (stage.tasks < 1 || stage.tasks > kMaxStagePartitions) {
 		Bad("a stage's tasks");
 	}
 	for (auto &op : json.Get("ops", JsonValue::Kind::ARRAY).array) {
@@ -1209,7 +1207,7 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 		if (exchange.id != e || exchange.from < 0 || exchange.from >= stages || exchange.readers.empty()) {
 			Bad("an exchange's ids");
 		}
-		if (exchange.partitions < 1 || exchange.partitions > kMaxSplitFragments ||
+		if (exchange.partitions < 1 || exchange.partitions > kMaxStagePartitions ||
 		    (exchange.kind != ExchangeKind::HASH && exchange.partitions != 1)) {
 			Bad("an exchange's partitions");
 		}

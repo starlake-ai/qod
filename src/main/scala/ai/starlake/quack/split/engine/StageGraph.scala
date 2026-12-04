@@ -92,7 +92,7 @@ object StageGraph:
   /** The format version this manager writes and qod-node's writer reads. */
   val Version = 1
 
-  /** Most tasks in one stage: qod-node's kMaxSplitFragments. */
+  /** Most tasks in one stage: qod-node's kMaxStagePartitions. */
   val MaxTasks = 256
 
   given Encoder[StageOp] =

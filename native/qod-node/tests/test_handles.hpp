@@ -35,8 +35,8 @@ struct MintSpec {
 	std::string creds;
 	//! The session default path the manager expects (CONTRACT Addendum 4 item 22); empty: none.
 	std::string path;
-	//! The handle's task (node protocol 12): "" an ordinary statement, "plan" the planning call,
-	//! "facts" the facts call, "stage" a stage task.
+	//! The handle's task (node protocol 12): "" an ordinary statement, "facts" the facts call, "stage" a stage
+	//! task.
 	std::string task;
 	//! A stage task's directive as raw JSON (StageDirectiveJson); empty: no `stage` member.
 	std::string stage;
@@ -171,7 +171,7 @@ inline std::string MintWith(const MintSpec &spec) {
 		    {"schema", qod::JsonString(p.schema)}, {"table", qod::JsonString(p.table)},
 		    {"column", qod::JsonString(p.column)}, {"action", qod::JsonString(p.action)}, {"sql", qod::JsonString(p.sql)}}));
 	}
-	auto payload = std::string("{\"v\":10,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
+	auto payload = std::string("{\"v\":11,\"node\":\"") + spec.node + "\",\"replica\":\"" + spec.replica +
 				   "\",\"principal\":{\"id\":\"" + spec.principal_id + "\",\"name\":\"" + spec.principal_id +
 				   "\",\"tenant\":" + (spec.superuser ? "null" : "\"acme\"") +
 				   ",\"superuser\":" + (spec.superuser ? "true" : "false") +

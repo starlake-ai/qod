@@ -36,7 +36,7 @@ namespace qod {
 
 //! The stage graph format this writer reads (plan 2's StageGraph.Version).
 constexpr int64_t kStageGraphVersion = 1;
-//! The most stages a graph may hold: with at most kMaxSplitFragments tasks each, a writer call renders at most
+//! The most stages a graph may hold: with at most kMaxStagePartitions tasks each, a writer call renders at most
 //! 65536 statements.
 constexpr int64_t kMaxStageGraphStages = 256;
 

@@ -240,7 +240,7 @@
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.16.2/CHANGELOG.md",
       "steps": [
         { "when": "before", "boot_refuses_until_done": false, "text": "Back up the control-plane database: Liquibase 0062 names every row policy and cannot be undone." },
-        { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 12: a node an earlier release started refuses this manager's handles (version 10) and is never routed to. On Kubernetes pull this release's node image; fleet servers need this release's qod fleet join." }
+        { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 13: a node an earlier release started refuses this manager's handles (version 11) and is never routed to. On Kubernetes pull this release's node image; fleet servers need this release's qod fleet join." }
       ]
     }
   ]

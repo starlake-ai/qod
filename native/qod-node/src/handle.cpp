@@ -236,7 +236,7 @@ Handle VerifyHandle(const std::string &text, const std::string &node_key, const 
 		handle.creds = json.Get("creds", JsonValue::Kind::STRING).string;
 		handle.path = json.Get("path", JsonValue::Kind::STRING).string;
 		handle.task = json.Get("task", JsonValue::Kind::STRING).string;
-		if (handle.task != "" && handle.task != "plan" && handle.task != "facts" && handle.task != "stage") {
+		if (handle.task != "" && handle.task != "facts" && handle.task != "stage") {
 			throw std::invalid_argument("bad task");
 		}
 		auto stage = json.GetOptional("stage", JsonValue::Kind::OBJECT);
