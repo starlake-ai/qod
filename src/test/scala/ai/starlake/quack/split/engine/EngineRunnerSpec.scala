@@ -637,6 +637,41 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     two.nodes.calls("qod_exchange_open").sorted shouldBe List("n0", "n1")
   }
 
+  it should "record each stream's rate, its bytes over its task's time, once it outgrows one window" in {
+    val big = new Harness(task =
+      (_, p, _) =>
+        IO.pure(
+          TaskAnswer.Sent(
+            p.stage.toList.flatMap(_.sends).map(s => SentRows(s.exchange, 0, 1L, 128L << 20))
+          )
+        )
+    )
+    big.run()
+    val rates = big.registry
+      .get(EngineInstruments.StreamRate)
+      .tags("tenant", "acme", "pool", "bi")
+      .summary()
+    rates.count() should be > 0L
+    // Each task lasts a whole number of the harness's seconds, so at most 128 MiB a second.
+    rates.max() should (be > 0.0 and be <= 128.0 * 1024 * 1024)
+    // 1 MiB a stream fits one window of the exchange, which no round trip slows: not recorded.
+    val small = new Harness()
+    small.run()
+    small.meters(EngineInstruments.StreamRate) shouldBe empty
+    // A policy holder's streams follow its stage graph, which the meters keep out: not recorded.
+    val held = new Harness(
+      task = (_, p, _) =>
+        IO.pure(
+          TaskAnswer.Sent(
+            p.stage.toList.flatMap(_.sends).map(s => SentRows(s.exchange, 0, 1L, 128L << 20))
+          )
+        ),
+      shapeShown = false
+    )
+    held.run()
+    held.meters(EngineInstruments.StreamRate) shouldBe empty
+  }
+
   it should "learn the pool's exchange throughput from the producers that sent enough to measure" in {
     val big = new Harness(task =
       (_, p, _) =>

@@ -73,3 +73,20 @@ class SplitInstrumentsSpec extends AnyFlatSpec with Matchers:
     Option(summary).map(_.totalAmount()) shouldBe Some(5.0)
     prom.scrape().linesIterator.exists(_.startsWith("qod_split_gain_count{")) shouldBe true
   }
+
+  it should "export the decision time per tenant, pool and outcome as a Prometheus histogram" in {
+    val prom = new PrometheusMeterRegistry(MmPrometheusConfig.DEFAULT)
+    val si   = new SplitInstruments(prom)
+    si.decideDuration("acme", "bi", "split", 12.0)
+    si.decideDuration("acme", "bi", "split", 30.0)
+    si.decideDuration("acme", "bi", "one_node", 500.0)
+    val lines = prom.scrape().linesIterator.toList
+    val split = """{outcome="split",pool="bi",tenant="acme"}"""
+    lines should contain(s"qod_split_decide_duration_ms_count$split 2")
+    lines should contain(s"qod_split_decide_duration_ms_sum$split 42.0")
+    lines should contain(s"qod_split_decide_duration_ms_max$split 30.0")
+    lines.exists(l =>
+      l.startsWith("qod_split_decide_duration_ms_bucket{") && l.contains("le=\"500.0\"") &&
+        l.contains("outcome=\"one_node\"") && l.endsWith(" 1")
+    ) shouldBe true
+  }

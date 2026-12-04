@@ -1632,9 +1632,10 @@ object Main extends IOApp with LazyLogging:
         )
 
       // The distributed-query decision: this replica's shape statistics, loaded from statement
-      // history while the kill switch is on, and the decider every door's statements ask.
-      val shapeStats = new ai.starlake.quack.split.ShapeStats()
-      if mgrCfg.split.enabled && telemetryStore.enabled then
+      // history while the kill switch is on and decisions learn, and the decider every door's
+      // statements ask.
+      val shapeStats = new ai.starlake.quack.split.ShapeStats(learning = mgrCfg.split.learn)
+      if mgrCfg.split.enabled && mgrCfg.split.learn && telemetryStore.enabled then
         try
           shapeStats.load(
             telemetryStore.recentMeasuredRuns(
@@ -1659,8 +1660,9 @@ object Main extends IOApp with LazyLogging:
       // decision's cost model reads and the run teaches, in this replica's memory.
       val exchangeAddress: RunningNode => Option[String] = n =>
         backend.exchangePort(n).map(p => ai.starlake.quack.split.engine.RunNode.address(n.host, p))
-      val exchangeRates = new ai.starlake.quack.split.engine.ExchangeRates()
-      val splitDecider  = new ai.starlake.quack.split.SplitDecider(
+      val exchangeRates =
+        new ai.starlake.quack.split.engine.ExchangeRates(learning = mgrCfg.split.learn)
+      val splitDecider = new ai.starlake.quack.split.SplitDecider(
         cfg = mgrCfg.split,
         engine = mgrCfg.engine,
         settingsOf = sup.splitSettings,

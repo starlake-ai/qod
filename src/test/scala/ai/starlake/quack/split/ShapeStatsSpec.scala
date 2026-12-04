@@ -119,3 +119,11 @@ class ShapeStatsSpec extends AnyFlatSpec with Matchers:
     stats.rate(PoolKey("acme", "sales", "bi"), Some("a"), 2.5) shouldBe Rate(6.0, RateBasis.Shape)
     stats.rate(PoolKey("globex", "tpch", "bi"), Some("a"), 2.5) shouldBe Rate(8.0, RateBasis.Shape)
   }
+
+  it should "learn nothing, from runs or from history, when learning is off" in {
+    val stats = new ShapeStats(learning = false)
+    stats.learn(Pool, "a", 1000L, Gib)
+    stats.load(List(MeasuredRun("acme", "tpch", "bi", "b", 2000L, Gib)))
+    stats.rate(Pool, Some("a"), 2.5) shouldBe Rate(2.5, RateBasis.Default)
+    stats.rate(Pool, Some("b"), 2.5) shouldBe Rate(2.5, RateBasis.Default)
+  }

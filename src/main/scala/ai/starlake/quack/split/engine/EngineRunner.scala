@@ -541,6 +541,13 @@ final class EngineRunner(
                             ran(StatementTask.Ok, Some(rows))
                           )
                           quietly("rates")(rates.learn(r.poolKey, bytes, d.ms))
+                          // A policy holder's streams follow its stage graph: kept out, as its tasks.
+                          if r.shapeShown then
+                            quietly("metrics")(
+                              rows.foreach(s =>
+                                instruments.stream(r.poolKey.tenant, r.poolKey.pool, s.bytes, d.ms)
+                              )
+                            )
                         } *> (st.finish(d.stage, d.task, d.node, rows) match
                           case Left(_)     => IO.pure(Left(EngineReasons.TaskFailed))
                           case Right(next) => loop(next))
