@@ -1,5 +1,6 @@
 #include "stage_functions.hpp"
 
+#include "exchange_codec.hpp"
 #include "node_hooks.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -8,7 +9,9 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
+#include <algorithm>
 #include <set>
+#include <stdexcept>
 
 namespace qod {
 
@@ -21,22 +24,24 @@ constexpr const char *kStageCheckKey = "qod_stage_check";
 struct StageCheckState : public ClientContextState {};
 
 struct StageFunctionInfo : public TableFunctionInfo {
-	StageFunctionInfo(std::shared_ptr<NodeAuthz> authz_p, std::shared_ptr<ExchangeStore> store_p)
-	    : authz(std::move(authz_p)), store(std::move(store_p)) {
+	StageFunctionInfo(std::shared_ptr<NodeAuthz> authz_p, std::shared_ptr<ExchangeNode> exchange_p)
+	    : authz(std::move(authz_p)), exchange(std::move(exchange_p)) {
 	}
 	std::shared_ptr<NodeAuthz> authz;
-	std::shared_ptr<ExchangeStore> store;
+	std::shared_ptr<ExchangeNode> exchange;
 };
 
 bool InCheck(ClientContext &context) {
 	return context.registered_state->Get<ClientContextState>(kStageCheckKey) != nullptr;
 }
 
-//! The current stage task's directive when it is one for `run`.
-bool DirectiveFor(ClientContext &context, NodeAuthz &authz, const std::string &run, StageDirective &out) {
+//! The current stage task's directive when it is one for `run`, the run then held on this node for the task's
+//! principal (ExchangeStore::Claim): a run another principal holds, or a closed one, is not this task's.
+bool DirectiveFor(ClientContext &context, NodeAuthz &authz, ExchangeStore &store, const std::string &run,
+                  StageDirective &out) {
 	Installed installed;
 	if (!SessionSnapshot(context, authz.Now(), installed) || installed.task != "stage" ||
-	    installed.stage.run != run) {
+	    installed.stage.run != run || !store.Claim(run, installed.principal)) {
 		return false;
 	}
 	out = installed.stage;
@@ -64,27 +69,39 @@ struct SendBindData : public TableFunctionData {
 	std::vector<int64_t> exchanges;
 	//! Each exchange's partition count, from the directive (0 under a StageCheck, which never runs).
 	std::vector<int64_t> partitions;
+	//! Each exchange's receivers, from the directive; none: the rows stay in this node's store (plan 3).
+	std::vector<std::vector<StageTarget>> targets;
 	vector<LogicalType> row_types;
-	//! This node's id: the sender its rows are counted under.
-	std::string sender;
-	std::shared_ptr<ExchangeStore> store;
+	std::shared_ptr<ExchangeNode> exchange;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<SendBindData>();
 		copy->run = run;
 		copy->exchanges = exchanges;
 		copy->partitions = partitions;
+		copy->targets = targets;
 		copy->row_types = row_types;
-		copy->sender = sender;
-		copy->store = store;
+		copy->exchange = exchange;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<SendBindData>();
 		return run == other.run && exchanges == other.exchanges && partitions == other.partitions &&
-		       row_types == other.row_types && sender == other.sender && store == other.store;
+		       targets == other.targets && row_types == other.row_types && exchange == other.exchange;
 	}
 };
+
+//! Whether any receiver of `targets` is another node than `self`.
+bool ReachesAnother(const std::vector<std::vector<StageTarget>> &targets, const std::string &self) {
+	for (auto &exchange : targets) {
+		for (auto &target : exchange) {
+			if (target.node != self) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput &input,
                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
@@ -120,22 +137,35 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 	}
 	if (InCheck(context)) {
 		data->partitions.assign(data->exchanges.size(), 0);
+		data->targets.resize(data->exchanges.size());
 	} else {
 		StageDirective directive;
-		if (!DirectiveFor(context, *info.authz, data->run, directive)) {
+		if (!DirectiveFor(context, *info.authz, info.exchange->Store(), data->run, directive)) {
 			throw PermissionException(StageFunctionRefusal(kExchangeSendFunction));
 		}
 		for (auto exchange : data->exchanges) {
-			int64_t partitions = 0;
+			const StageSend *found = nullptr;
 			for (auto &send : directive.sends) {
 				if (send.exchange == exchange) {
-					partitions = send.partitions;
+					found = &send;
 				}
 			}
-			if (partitions == 0) {
+			if (!found) {
 				throw PermissionException(StageFunctionRefusal(kExchangeSendFunction));
 			}
-			data->partitions.push_back(partitions);
+			data->partitions.push_back(found->partitions);
+			data->targets.push_back(found->targets);
+		}
+		if (ReachesAnother(data->targets, info.exchange->NodeId())) {
+			if (!info.exchange->Transport()) {
+				throw InvalidInputException(kNoExchange);
+			}
+			for (auto &type : data->row_types) {
+				if (!ExchangeCarries(context, type)) {
+					throw InvalidInputException("QoD: qod_exchange_send cannot carry a column of type " +
+					                            type.ToString() + " to another node");
+				}
+			}
 		}
 		int64_t answers = 0;
 		for (auto partitions : data->partitions) {
@@ -145,8 +175,7 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 			throw InvalidInputException("QoD: qod_exchange_send feeds too many partitions at once");
 		}
 	}
-	data->sender = info.authz->NodeId();
-	data->store = info.store;
+	data->exchange = info.exchange;
 	for (auto name : {"exchange", "partition", "rows", "bytes"}) {
 		return_types.push_back(LogicalType::BIGINT);
 		names.emplace_back(name);
@@ -154,12 +183,20 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 	return std::move(data);
 }
 
-//! One thread's rows, per exchange and partition, until the thread ends: then they move to the store at once. Each
-//! collection allocates from its partition's shared allocator (ExchangeStore::Allocator), so the threads that send to
-//! one partition fill its blocks together.
+//! One thread's rows, per exchange and partition, until the thread ends: then they move to the store, or go to their
+//! receivers. Without receivers each collection allocates from its partition's shared allocator
+//! (ExchangeStore::Allocator), so the threads that send to one partition fill its blocks together; with receivers each
+//! is the thread's own and goes out, as one stream per receiver, whenever it reaches its flush (SendTo), then again
+//! at the thread's end.
 struct SendLocalState : public LocalTableFunctionState {
 	std::vector<std::vector<unique_ptr<ColumnDataCollection>>> rows;
 	std::vector<std::vector<unique_ptr<ColumnDataAppendState>>> appends;
+	//! What went out of each partition already, rows and bytes.
+	std::vector<std::vector<int64_t>> sent;
+	std::vector<std::vector<int64_t>> bytes;
+	//! A partition with receivers streams once it holds this many bytes and a whole vector of rows: its share of
+	//! kExchangeThreadFlushBytes, at most kExchangeFlushBytes.
+	idx_t flush_bytes = kExchangeFlushBytes;
 	//! The input's row columns (the partition columns left off), referenced per chunk, and one partition's slice.
 	vector<column_t> row_columns;
 	DataChunk row_chunk;
@@ -183,6 +220,63 @@ struct SendGlobalState : public GlobalTableFunctionState {
 	}
 };
 
+//! Delivers `rows` of partition `partition` of exchange `e` to each node owning it: over the transport to
+//! another node, through this node's own admission to itself (last, as that moves the rows).
+void Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t partition,
+             ColumnDataCollection &rows) {
+	auto &node = *data.exchange;
+	const StageTarget *self = nullptr;
+	for (auto &target : data.targets[e]) {
+		if (std::find(target.partitions.begin(), target.partitions.end(), partition) == target.partitions.end()) {
+			continue;
+		}
+		if (target.node == node.NodeId()) {
+			self = &target;
+			continue;
+		}
+		auto transport = node.Transport();
+		if (!transport) {
+			throw InvalidInputException(kNoExchange);
+		}
+		try {
+			transport->Send(context, target.address, target.credential, partition, rows);
+		} catch (std::exception &error) {
+			throw IOException(std::string(kExchangeSendFailed) + ": " + target.node + ": " + error.what());
+		}
+	}
+	if (self) {
+		try {
+			auto credential = node.Admit(self->credential, partition);
+			node.Deliver(credential, partition, rows);
+		} catch (std::invalid_argument &error) {
+			throw InvalidInputException(std::string(kExchangeSendFailed) + ": " + self->node + ": " + error.what());
+		}
+	}
+}
+
+//! Sends what partition `p` of exchange `e` holds on this thread and starts it afresh.
+void Flush(ClientContext &context, const SendBindData &data, SendLocalState &local, idx_t e, idx_t p) {
+	auto &collection = local.rows[e][p];
+	if (!collection) {
+		return;
+	}
+	local.appends[e][p].reset();
+	local.sent[e][p] += static_cast<int64_t>(collection->Count());
+	// The bytes of this thread's own chunks: SizeInBytes would read a shared allocator, which other threads may still
+	// fill.
+	ColumnDataChunkCursor chunks(*collection);
+	while (chunks.Next()) {
+		local.bytes[e][p] += static_cast<int64_t>(chunks.AllocationSize());
+	}
+	if (data.targets[e].empty()) {
+		data.exchange->Store().Append(data.run, data.exchanges[e], static_cast<int64_t>(p), data.exchange->NodeId(),
+		                              *collection);
+	} else if (collection->Count() > 0) {
+		Deliver(context, data, e, static_cast<int64_t>(p), *collection);
+	}
+	collection.reset();
+}
+
 unique_ptr<GlobalTableFunctionState> SendInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	return make_uniq<SendGlobalState>();
 }
@@ -192,10 +286,17 @@ unique_ptr<LocalTableFunctionState> SendInitLocal(ExecutionContext &context, Tab
 	auto &data = input.bind_data->Cast<SendBindData>();
 	auto local = make_uniq<SendLocalState>();
 	idx_t most = 0;
-	for (auto partitions : data.partitions) {
+	idx_t received = 0;
+	for (idx_t e = 0; e < data.partitions.size(); e++) {
+		auto partitions = data.partitions[e];
+		if (!data.targets[e].empty()) {
+			received += static_cast<idx_t>(partitions);
+		}
 		local->rows.emplace_back(static_cast<size_t>(partitions));
 		local->appends.emplace_back(static_cast<size_t>(partitions));
 		most = MaxValue<idx_t>(most, static_cast<idx_t>(partitions));
+		local->sent.emplace_back(static_cast<size_t>(partitions), 0);
+		local->bytes.emplace_back(static_cast<size_t>(partitions), 0);
 	}
 	for (idx_t c = 0; c < data.row_types.size(); c++) {
 		local->row_columns.push_back(c);
@@ -207,19 +308,36 @@ unique_ptr<LocalTableFunctionState> SendInitLocal(ExecutionContext &context, Tab
 	local->starts.assign(most, 0);
 	local->reached.reserve(most);
 	local->order.Initialize(STANDARD_VECTOR_SIZE);
+	if (received > 0) {
+		local->flush_bytes = MinValue<idx_t>(kExchangeFlushBytes, kExchangeThreadFlushBytes / received);
+	}
 	return std::move(local);
 }
 
-//! Appends `rows` to this thread's collection for partition `partition` of the exchange at `e`.
-void SendTo(const SendBindData &data, SendLocalState &local, idx_t e, idx_t partition, DataChunk &rows) {
+//! Appends `rows` to this thread's collection for partition `partition` of the exchange at `e`; with receivers,
+//! streams the collection once it holds kExchangeFlushBytes, or its flush and a whole vector of rows.
+void SendTo(ClientContext &context, const SendBindData &data, SendLocalState &local, idx_t e, idx_t partition,
+            DataChunk &rows) {
 	auto &target = local.rows[e][partition];
+	auto received = !data.targets[e].empty();
 	if (!target) {
-		auto allocator = data.store->Allocator(data.run, data.exchanges[e], static_cast<int64_t>(partition));
-		target = make_uniq<ColumnDataCollection>(std::move(allocator), data.row_types);
+		if (received) {
+			target = make_uniq<ColumnDataCollection>(data.exchange->Store().Buffers(), data.row_types);
+		} else {
+			auto allocator =
+			    data.exchange->Store().Allocator(data.run, data.exchanges[e], static_cast<int64_t>(partition));
+			target = make_uniq<ColumnDataCollection>(std::move(allocator), data.row_types);
+		}
 		local.appends[e][partition] = make_uniq<ColumnDataAppendState>();
 		target->InitializeAppend(*local.appends[e][partition]);
 	}
 	target->Append(*local.appends[e][partition], rows);
+	if (received) {
+		auto held = target->SizeInBytes();
+		if (held >= kExchangeFlushBytes || (held >= local.flush_bytes && target->Count() >= STANDARD_VECTOR_SIZE)) {
+			Flush(context, data, local, e, partition);
+		}
+	}
 }
 
 OperatorResultType SendRows(ExecutionContext &context, TableFunctionInput &input_p, DataChunk &input,
@@ -252,7 +370,7 @@ OperatorResultType SendRows(ExecutionContext &context, TableFunctionInput &input
 			}
 		}
 		if (local.reached.size() == 1) {
-			SendTo(data, local, e, local.reached[0], local.row_chunk);
+			SendTo(context.client, data, local, e, local.reached[0], local.row_chunk);
 			continue;
 		}
 		idx_t start = 0;
@@ -268,7 +386,7 @@ OperatorResultType SendRows(ExecutionContext &context, TableFunctionInput &input
 			auto size = local.counts[partition];
 			SelectionVector selection(local.order.data() + start, size);
 			local.slice.Slice(local.row_chunk, selection, size);
-			SendTo(data, local, e, partition, local.slice);
+			SendTo(context.client, data, local, e, partition, local.slice);
 			start += size;
 		}
 	}
@@ -285,25 +403,11 @@ OperatorFinalizeResultType SendFinal(ExecutionContext &context, TableFunctionInp
 	idx_t row = 0;
 	for (idx_t e = 0; e < data.exchanges.size(); e++) {
 		for (idx_t p = 0; p < local.rows[e].size(); p++) {
-			auto &collection = local.rows[e][p];
-			int64_t sent = 0;
-			int64_t bytes = 0;
-			if (collection) {
-				local.appends[e][p].reset();
-				sent = static_cast<int64_t>(collection->Count());
-				// The bytes of this thread's own chunks: SizeInBytes would read the shared allocator, which other
-				// threads may still fill.
-				ColumnDataChunkCursor chunks(*collection);
-				while (chunks.Next()) {
-					bytes += static_cast<int64_t>(chunks.AllocationSize());
-				}
-				data.store->Append(data.run, data.exchanges[e], static_cast<int64_t>(p), data.sender, *collection);
-				collection.reset();
-			}
+			Flush(context.client, data, local, e, p);
 			output.data[0].Append(Value::BIGINT(data.exchanges[e]));
 			output.data[1].Append(Value::BIGINT(static_cast<int64_t>(p)));
-			output.data[2].Append(Value::BIGINT(sent));
-			output.data[3].Append(Value::BIGINT(bytes));
+			output.data[2].Append(Value::BIGINT(local.sent[e][p]));
+			output.data[3].Append(Value::BIGINT(local.bytes[e][p]));
 			row++;
 		}
 	}
@@ -322,7 +426,7 @@ struct InputBindData : public TableFunctionData {
 	//! The rows the directive says each sending node sent.
 	std::vector<StageSender> expected;
 	vector<LogicalType> types;
-	std::shared_ptr<ExchangeStore> store;
+	std::shared_ptr<ExchangeNode> exchange_node;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<InputBindData>();
@@ -332,14 +436,14 @@ struct InputBindData : public TableFunctionData {
 		copy->directed = directed;
 		copy->expected = expected;
 		copy->types = types;
-		copy->store = store;
+		copy->exchange_node = exchange_node;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<InputBindData>();
 		return run == other.run && exchange == other.exchange && partition == other.partition &&
 		       directed == other.directed && expected == other.expected && types == other.types &&
-		       store == other.store;
+		       exchange_node == other.exchange_node;
 	}
 };
 
@@ -359,7 +463,7 @@ unique_ptr<FunctionData> InputBind(ClientContext &context, TableFunctionBindInpu
 	}
 	if (!InCheck(context)) {
 		StageDirective directive;
-		if (!DirectiveFor(context, *info.authz, data->run, directive)) {
+		if (!DirectiveFor(context, *info.authz, info.exchange->Store(), data->run, directive)) {
 			throw PermissionException(StageFunctionRefusal(kInputFunction));
 		}
 		for (auto &receive : directive.receives) {
@@ -377,7 +481,7 @@ unique_ptr<FunctionData> InputBind(ClientContext &context, TableFunctionBindInpu
 		return_types.push_back(child.second);
 		names.emplace_back(child.first);
 	}
-	data->store = info.store;
+	data->exchange_node = info.exchange;
 	return std::move(data);
 }
 
@@ -398,8 +502,9 @@ struct InputLocalState : public LocalTableFunctionState {
 unique_ptr<GlobalTableFunctionState> InputInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &data = input.bind_data->Cast<InputBindData>();
 	auto state = make_uniq<InputGlobalState>();
-	state->rows = data.store->Partition(data.run, data.exchange, data.partition);
-	if (!data.directed || !data.store->Complete(data.run, data.exchange, data.partition, data.expected)) {
+	auto &store = data.exchange_node->Store();
+	state->rows = store.Partition(data.run, data.exchange, data.partition);
+	if (!data.directed || !store.Complete(data.run, data.exchange, data.partition, data.expected)) {
 		throw InvalidInputException(kExchangeIncomplete);
 	}
 	if (state->rows && state->rows->Types() != data.types) {
@@ -425,6 +530,87 @@ void InputScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 	global.rows->Scan(global.scan, input.local_state->Cast<InputLocalState>().scan, output);
 }
 
+// ---- qod_exchange_open, qod_exchange_close ----------------------------------------------------------------
+
+struct ControlBindData : public TableFunctionData {
+	std::string argument;
+	std::shared_ptr<ExchangeNode> exchange;
+};
+
+struct ControlState : public GlobalTableFunctionState {
+	bool done = false;
+};
+
+//! Binds `function`'s one VARCHAR argument for the system principal; every other principal is refused.
+unique_ptr<ControlBindData> ControlBind(ClientContext &context, TableFunctionBindInput &input,
+                                        const std::string &function) {
+	auto &info = input.info->Cast<StageFunctionInfo>();
+	Installed installed;
+	if (!SessionSnapshot(context, info.authz->Now(), installed) || !installed.principal.system) {
+		throw PermissionException("QoD: function " + function + " is internal");
+	}
+	if (input.inputs.size() != 1 || input.inputs[0].IsNull()) {
+		throw InvalidInputException("QoD: " + function + " needs its argument");
+	}
+	auto data = make_uniq<ControlBindData>();
+	data->argument = StringValue::Get(input.inputs[0]);
+	data->exchange = info.exchange;
+	return data;
+}
+
+unique_ptr<FunctionData> OpenBind(ClientContext &context, TableFunctionBindInput &input,
+                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto data = ControlBind(context, input, kExchangeOpenFunction);
+	return_types = {LogicalType::VARCHAR, LogicalType::BIGINT};
+	names = {Identifier("run"), Identifier("exchanges")};
+	return std::move(data);
+}
+
+unique_ptr<FunctionData> CloseBind(ClientContext &context, TableFunctionBindInput &input,
+                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto data = ControlBind(context, input, kExchangeCloseFunction);
+	return_types = {LogicalType::VARCHAR, LogicalType::BIGINT};
+	names = {Identifier("run"), Identifier("partitions")};
+	return std::move(data);
+}
+
+unique_ptr<GlobalTableFunctionState> ControlInit(ClientContext &context, TableFunctionInitInput &input) {
+	return make_uniq<ControlState>();
+}
+
+//! The work runs when the statement runs, not when it binds: a prepared call that never runs opens or closes
+//! nothing.
+void OpenScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<ControlState>();
+	if (state.done) {
+		return;
+	}
+	state.done = true;
+	auto &data = input.bind_data->Cast<ControlBindData>();
+	ExchangeNode::Opened opened;
+	try {
+		opened = data.exchange->Open(data.argument);
+	} catch (std::invalid_argument &error) {
+		throw InvalidInputException(error.what());
+	}
+	output.data[0].Append(Value(opened.run));
+	output.data[1].Append(Value::BIGINT(static_cast<int64_t>(opened.exchanges)));
+	output.CheckCardinality(1);
+}
+
+void CloseScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<ControlState>();
+	if (state.done) {
+		return;
+	}
+	state.done = true;
+	auto &data = input.bind_data->Cast<ControlBindData>();
+	auto dropped = data.exchange->Close(data.argument);
+	output.data[0].Append(Value(data.argument));
+	output.data[1].Append(Value::BIGINT(static_cast<int64_t>(dropped)));
+	output.CheckCardinality(1);
+}
+
 } // namespace
 
 std::string StageFunctionRefusal(const std::string &function) {
@@ -440,8 +626,8 @@ StageCheck::~StageCheck() {
 }
 
 void RegisterStageFunctions(ExtensionLoader &loader, std::shared_ptr<NodeAuthz> authz,
-                            std::shared_ptr<ExchangeStore> store) {
-	auto info = make_shared_ptr<StageFunctionInfo>(std::move(authz), std::move(store));
+                            std::shared_ptr<ExchangeNode> exchange) {
+	auto info = make_shared_ptr<StageFunctionInfo>(std::move(authz), std::move(exchange));
 
 	TableFunction send(kExchangeSendFunction,
 	                   {LogicalType::TABLE, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::BIGINT)}, nullptr,
@@ -455,6 +641,14 @@ void RegisterStageFunctions(ExtensionLoader &loader, std::shared_ptr<NodeAuthz> 
 	                    InputScan, InputBind, InputInitGlobal, InputInitLocal);
 	input.function_info = info;
 	loader.RegisterFunction(input);
+
+	TableFunction open(kExchangeOpenFunction, {LogicalType::VARCHAR}, OpenScan, OpenBind, ControlInit);
+	open.function_info = info;
+	loader.RegisterFunction(open);
+
+	TableFunction close(kExchangeCloseFunction, {LogicalType::VARCHAR}, CloseScan, CloseBind, ControlInit);
+	close.function_info = info;
+	loader.RegisterFunction(close);
 }
 
 } // namespace qod

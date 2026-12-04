@@ -33,6 +33,7 @@
 #include "static_extensions.hpp"
 #endif
 
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -138,8 +139,12 @@ int Serve(const NodeOptions &options) {
 	FreezeLinkedFunctionClasses();
 	// Before any SQL: qod_session, the parse screen and the post_bind backstop apply to every
 	// connection quack opens from here on.
-	RegisterNodeAuthz(*db.instance,
-	                  std::make_shared<NodeAuthz>(options.node_id, secrets.node_key, SystemNowMs, limits));
+	auto exchange = RegisterNodeAuthz(
+	    *db.instance, std::make_shared<NodeAuthz>(options.node_id, secrets.node_key, SystemNowMs, limits));
+	// The distributed engine's receiving side: runs whose directive expired go, every second. A node that
+	// starts holds no run (the store lives in this process; the spawn scripts give each start a fresh spill
+	// folder).
+	exchange->StartExpiry(std::chrono::seconds(1));
 	duckdb::Connection con(db);
 
 	// Before any CREATE SECRET or ATTACH: once duckdb_secrets() has put the secret manager in use,

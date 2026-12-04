@@ -345,6 +345,8 @@ class FunctionClassesSpec extends AnyFlatSpec with Matchers:
       ("qod_session", "table", Allowed)          -> ("qod_authz_stats", "table"),
       ("qod_input", "table", Allowed)            -> ("qod_plan_write", "table"),
       ("qod_exchange_send", "table", Allowed)    -> ("qod_split_write", "table"),
+      ("qod_exchange_send", "table", Allowed)    -> ("qod_exchange_open", "table"),
+      ("qod_input", "table", Allowed)            -> ("qod_exchange_close", "table"),
       ("lower", "scalar", Allowed)               -> ("current_setting", "scalar"),
       ("json_serialize_sql", "scalar", Allowed)  -> ("json_serialize_plan", "scalar"),
       ("nextval", "scalar", Allowed)             -> ("setval", "scalar"),

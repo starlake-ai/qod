@@ -120,14 +120,18 @@ inline void Install(duckdb::Connection &con, const std::string &handle, const st
 	ExpectOk(con, qod_test::Prelude(handle), what + ": prelude");
 }
 
-//! A DuckDB with qod-node's hooks, deciding every statement allowed.
+//! A DuckDB with qod-node's hooks, deciding every statement allowed: node `node_id` under `key`, on `clock`.
 struct Node {
 	duckdb::DuckDB db;
 	std::shared_ptr<qod::NodeAuthz> authz;
+	//! Its exchange side (plan 4).
+	std::shared_ptr<qod::ExchangeNode> exchange;
 
-	Node() : db(nullptr) {
-		authz = std::make_shared<qod::NodeAuthz>(qod_test::kNode, qod_test::kKey, [] { return now_ms; });
-		qod::RegisterNodeAuthz(*db.instance, authz, AllowAll);
+	explicit Node(const std::string &node_id = qod_test::kNode, const std::string &key = qod_test::kKey,
+	              std::function<int64_t()> clock = [] { return now_ms; })
+	    : db(nullptr) {
+		authz = std::make_shared<qod::NodeAuthz>(node_id, key, std::move(clock));
+		exchange = qod::RegisterNodeAuthz(*db.instance, authz, AllowAll);
 	}
 };
 

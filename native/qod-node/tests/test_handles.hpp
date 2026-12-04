@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,8 @@ struct MintSpec {
 	std::vector<qod::RowPolicy> row_policies;
 	std::vector<qod::ColumnPolicy> column_policies;
 	std::string policy_bundle;
+	//! The key the handle is signed with: the node's (plan 4's multi-node tests give each node its own).
+	std::string key = kKey;
 };
 
 //! `aliases` as a handle's readOnly array (the tests' aliases need no escaping).
@@ -115,6 +118,43 @@ inline std::string StageDirectiveJson(const std::string &run, const std::vector<
 	return StageDirectiveReading(run, sends, ReadsFrom(reads), clock);
 }
 
+//! A stage directive's JSON whose sends carry receivers (plan 4): each send's `to` as the directive writes it
+//! (none when a send has no target).
+inline std::string StageDirectiveWithTargets(const std::string &run, const std::vector<qod::StageSend> &sends,
+                                             const std::vector<qod::StageReceive> &reads,
+                                             const qod::StageClock &clock = DefaultStageClock()) {
+	std::vector<qod::JsonValue> send_json;
+	for (auto &send : sends) {
+		std::map<std::string, qod::JsonValue> members {{"exchange", qod::JsonInt(send.exchange)},
+		                                                {"partitions", qod::JsonInt(send.partitions)}};
+		if (!send.targets.empty()) {
+			std::vector<qod::JsonValue> to;
+			for (auto &target : send.targets) {
+				std::vector<qod::JsonValue> partitions;
+				for (auto p : target.partitions) {
+					partitions.push_back(qod::JsonInt(p));
+				}
+				to.push_back(qod::JsonObject({{"address", qod::JsonString(target.address)},
+				                              {"credential", qod::JsonString(target.credential)},
+				                              {"node", qod::JsonString(target.node)},
+				                              {"partitions", qod::JsonArray(partitions)}}));
+			}
+			members.emplace("to", qod::JsonArray(to));
+		}
+		send_json.push_back(qod::JsonObject(members));
+	}
+	std::vector<qod::JsonValue> read_json;
+	for (auto &read : reads) {
+		read_json.push_back(StageReadJson(read));
+	}
+	return qod::CanonicalJson(qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
+	                                                                       {"start", qod::JsonInt(clock.start)},
+	                                                                       {"timeZone", qod::JsonString(clock.time_zone)}})},
+	                                           {"run", qod::JsonString(run)},
+	                                           {"sends", qod::JsonArray(send_json)},
+	                                           {"reads", qod::JsonArray(read_json)}}));
+}
+
 //! A handle as `spec` says, with a fresh nonce.
 inline std::string MintWith(const MintSpec &spec) {
 	static int counter = 0;
@@ -142,7 +182,7 @@ inline std::string MintWith(const MintSpec &spec) {
 				   ",\"readOnly\":" + ReadOnlyJson(spec.read_only) +
 				   ",\"rowPolicies\":" + qod::CanonicalJson(qod::JsonArray(policies)) + ",\"columnPolicies\":" + qod::CanonicalJson(qod::JsonArray(columns)) + ",\"policyBundle\":\"" +
 				   spec.policy_bundle + "\",\"nonce\":\"" + nonce + "\",\"exp\":" + std::to_string(spec.exp) + "}";
-	return qod::ToBase64Url(payload) + "." + qod::Hex(qod::HmacSha256(kKey, payload));
+	return qod::ToBase64Url(payload) + "." + qod::Hex(qod::HmacSha256(spec.key, payload));
 }
 
 //! A handle for `principal_id` (tenant acme) on `node`, expiring at `exp`, with a fresh nonce.

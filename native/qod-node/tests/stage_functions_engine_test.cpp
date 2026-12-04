@@ -12,6 +12,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -83,13 +84,66 @@ void StoreUnit(duckdb::DuckDB &db) {
 	duckdb::ColumnDataCollection kept(buffers, types);
 	kept.Append(chunk);
 	store.Append(kOtherRun, 3, 0, qod_test::kNode, kept);
-	Expect(store.Close(kRun) == 1 && store.Rows(kRun, 0, 1) == 0 && store.Partition(kRun, 0, 1) == nullptr,
+	Expect(store.Close(kRun, 1000) == 1 && store.Rows(kRun, 0, 1) == 0 && store.Partition(kRun, 0, 1) == nullptr,
 	       "closing a run drops its partitions");
 	Expect(store.Rows(kOtherRun, 3, 0) == 5, "closing a run leaves the others");
-	duckdb::ColumnDataCollection again(buffers, other_types);
-	again.Append(text);
-	store.Append(kRun, 0, 1, qod_test::kNode, again);
-	Expect(store.Rows(kRun, 0, 1) == 1, "a closed run's exchange takes new columns");
+
+	// A closed run takes nothing more, until its time passes: no rows, no allocator, no principal, no open.
+	auto refused = [&](const std::function<void()> &call) {
+		try {
+			call();
+		} catch (duckdb::InvalidInputException &error) {
+			return duckdb::ErrorData(error).RawMessage();
+		} catch (std::exception &error) {
+			return std::string(error.what());
+		}
+		return std::string("no error");
+	};
+	duckdb::ColumnDataCollection late(buffers, types);
+	late.Append(chunk);
+	Expect(refused([&] { store.Append(kRun, 0, 1, qod_test::kNode, late); }) ==
+	               "QoD: exchange_incomplete: the run is closed on this node" &&
+	           late.Count() == 5 && store.Rows(kRun, 0, 1) == 0,
+	       "a closed run takes no rows");
+	Expect(refused([&] { store.Allocator(kRun, 0, 1); }) == "QoD: exchange_incomplete: the run is closed on this node",
+	       "a closed run gives no allocator");
+	qod::Principal alice {"u-1", "alice", "acme", false, false};
+	qod::Principal bob {"u-2", "bob", "acme", false, false};
+	Expect(store.IsClosed(kRun) && !store.Claim(kRun, alice), "a closed run binds nobody");
+	Expect(refused([&] { store.Open(kRun, 1000 + qod::kClosedRunMs * 2, {}, 1000); }).find("closed on this node") !=
+	           std::string::npos,
+	       "a closed run opens no more");
+	Expect(store.Expire(1000 + qod::kClosedRunMs - 1) == 0 && store.IsClosed(kRun), "a run stays closed for its time");
+	store.Expire(1000 + qod::kClosedRunMs);
+	Expect(!store.IsClosed(kRun), "a closed run is forgotten once its time passed");
+
+	// A run belongs to the principal of its first claim, until it closes.
+	Expect(store.Claim(kOtherRun, alice) && store.Claim(kOtherRun, alice), "the first principal holds the run");
+	Expect(!store.Claim(kOtherRun, bob), "another principal does not");
+	store.Close(kOtherRun, 0);
+	Expect(!store.Claim(kOtherRun, bob) && !store.Claim(kOtherRun, alice),
+	       "a closed run binds nobody, its holder included");
+
+	// A partition a reader took takes no row after: the reader's collection never changes.
+	duckdb::ColumnDataCollection first(buffers, types);
+	first.Append(chunk);
+	store.Append(kRun, 5, 0, qod_test::kNode, first);
+	auto taken = store.Partition(kRun, 5, 0);
+	duckdb::ColumnDataCollection after(buffers, types);
+	after.Append(chunk);
+	Expect(refused([&] { store.Append(kRun, 5, 0, qod_test::kNode, after); }) ==
+	               "QoD: exchange_incomplete: the partition was already read" &&
+	           taken && taken->Count() == 5 && after.Count() == 5,
+	       "a partition read takes no more rows");
+	Expect(refused([&] { store.Allocator(kRun, 5, 0); }) ==
+	           "QoD: exchange_incomplete: the partition was already read",
+	       "a partition read gives no allocator");
+	Expect(store.Partition(kRun, 6, 0) == nullptr &&
+	           refused([&] { store.Append(kRun, 6, 0, qod_test::kNode, after); }) ==
+	               "QoD: exchange_incomplete: the partition was already read",
+	       "a partition read empty stays empty");
+	store.Append(kRun, 5, 1, qod_test::kNode, after);
+	Expect(store.Rows(kRun, 5, 1) == 5, "a partition nobody read still takes rows");
 }
 
 const std::string kSendersRun = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
@@ -139,7 +193,7 @@ void SenderCounts(duckdb::DuckDB &db) {
 	Expect(complete(1, {{qod_test::kNode, 6}}), "a sender's two sends add up");
 	Expect(complete(2, {}) && complete(2, {{qod_test::kNode, 0}}), "a partition nothing was sent to");
 	Expect(!complete(2, {{qod_test::kNode, 1}}), "a partition nothing was sent to, counted: refused");
-	store.Close(kSendersRun);
+	store.Close(kSendersRun, 0);
 	Expect(complete(0, {}) && !complete(0, {{qod_test::kNode, 3}, {kOtherNode, 2}}),
 	       "closing a run drops its counts");
 }
@@ -159,7 +213,8 @@ const std::string kParallelRun = "0123456789abcdef0123456789abcdef";
 // Parallel sends: a table of 32 row groups (enough that a small runner still reads it on several threads) read by
 // four threads through a hash exchange of 256 partitions. Every row reaches its partition once, the answers add up to
 // what each partition holds, and the store holds about two blocks per partition, which its rows fill one and a half
-// of: the threads' rows share each partition's blocks, never a block per thread and partition.
+// of, while at least three threads sent to each: the threads' rows share each partition's blocks, never a block per
+// thread and partition.
 void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Connection &user) {
 	const int64_t rows = 32 * 122880;
 	const int64_t partitions = 256;
@@ -194,9 +249,11 @@ void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Co
 		reads.push_back({30, std::stoll(row[0]), count});
 	}
 	Expect(total == rows, "the answers count every row once: " + std::to_string(total));
-	Expect(filled > 0 && pairs >= 2 * filled,
-	       "several threads sent to each partition: " + std::to_string(pairs) + " (thread, partition) pairs for " +
-	           std::to_string(filled) + " partitions");
+	// At least three threads per partition: with two, a block per thread and partition would hold two blocks per
+	// partition too, within the bound below.
+	Expect(filled > 0 && pairs >= 3 * filled,
+	       "at least three threads sent to each partition: " + std::to_string(pairs) +
+	           " (thread, partition) pairs for " + std::to_string(filled) + " partitions");
 	auto block = static_cast<int64_t>(duckdb::BufferManager::GetBufferManager(*db.instance).GetBlockSize());
 	Expect(held > 0 && held <= filled * block * 5 / 2,
 	       "the store holds about two blocks per partition: " + std::to_string(held) + " bytes, " +
@@ -238,7 +295,7 @@ const std::string kPreparedRun = "fedcba9876543210fedcba9876543210";
 // A statement prepared under one stage directive and executed under another binds again under the new one: refused
 // when the new directive does not list what it reads or sends, and reading or sending only by what the new one says.
 void PreparedUnderAnotherDirective(duckdb::Connection &con, const std::string &principal, bool superuser, bool system,
-                                   const std::string &who) {
+                                   const std::string &who, const std::string &prepared_run) {
 	auto stage = [&](const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
 	                 const std::vector<std::vector<int64_t>> &reads, const std::string &what) {
 		Install(con, HandleFor(principal, superuser, system, "stage", Directive(run, sends, reads)), who + ": " + what);
@@ -276,49 +333,49 @@ void PreparedUnderAnotherDirective(duckdb::Connection &con, const std::string &p
 		return answer;
 	};
 
-	stage(kPreparedRun, {}, {{40, 0, 10}}, "a consumer of partition 0");
-	auto input = con.Prepare(Input(kPreparedRun, 40, 0));
+	stage(prepared_run, {}, {{40, 0, 10}}, "a consumer of partition 0");
+	auto input = con.Prepare(Input(prepared_run, 40, 0));
 	Expect(!input->HasError(), who + ": qod_input prepared under its directive: " + input->GetError());
 	if (!input->HasError()) {
-		stage(kPreparedRun, {}, {{40, 1, 10}}, "a consumer of partition 1");
+		stage(prepared_run, {}, {{40, 1, 10}}, "a consumer of partition 1");
 		execute(*input, "QoD: qod_input runs only", "executed under a directive naming another partition");
-		stage(kPreparedRun, {}, {{41, 0, 10}}, "a consumer of exchange 41");
+		stage(prepared_run, {}, {{41, 0, 10}}, "a consumer of exchange 41");
 		execute(*input, "QoD: qod_input runs only", "executed under a directive naming another exchange");
 		stage(kOtherRun, {}, {{40, 0, 10}}, "a consumer of another run");
 		execute(*input, "QoD: qod_input runs only", "executed under a directive naming another run");
-		stage(kPreparedRun, {}, {{40, 0, 11}}, "a consumer counting 11 rows");
+		stage(prepared_run, {}, {{40, 0, 11}}, "a consumer counting 11 rows");
 		execute(*input, "QoD: exchange_incomplete", "executed under a directive counting other rows");
-		stage(kPreparedRun, {}, {{40, 1, 10}, {40, 0, 10}}, "a consumer of both partitions");
+		stage(prepared_run, {}, {{40, 1, 10}, {40, 0, 10}}, "a consumer of both partitions");
 		auto read = execute(*input, "", "executed under a directive listing its partition among others");
 		Expect(read.rows.size() == 1 && read.rows[0][0] == "10" && read.rows[0][1] == "135",
 		       who + ": the rebound statement reads its own partition");
 	}
 
 	// The same through SQL's PREPARE and EXECUTE, whose verdict the node keeps with the statement it prepared.
-	stage(kPreparedRun, {}, {{40, 0, 10}}, "a consumer of partition 0 for a SQL PREPARE");
-	ExpectOk(con, "PREPARE stage_input AS " + Input(kPreparedRun, 40, 0), who + ": a SQL PREPARE of qod_input");
-	stage(kPreparedRun, {}, {{40, 1, 10}}, "a consumer of partition 1 for a SQL EXECUTE");
+	stage(prepared_run, {}, {{40, 0, 10}}, "a consumer of partition 0 for a SQL PREPARE");
+	ExpectOk(con, "PREPARE stage_input AS " + Input(prepared_run, 40, 0), who + ": a SQL PREPARE of qod_input");
+	stage(prepared_run, {}, {{40, 1, 10}}, "a consumer of partition 1 for a SQL EXECUTE");
 	ExpectRefused(con, "EXECUTE stage_input", "QoD: qod_input runs only",
 	              who + ": a SQL EXECUTE under a directive naming another partition");
-	stage(kPreparedRun, {}, {{40, 0, 11}}, "a consumer counting 11 rows for a SQL EXECUTE");
+	stage(prepared_run, {}, {{40, 0, 11}}, "a consumer counting 11 rows for a SQL EXECUTE");
 	ExpectRefused(con, "EXECUTE stage_input", "QoD: exchange_incomplete",
 	              who + ": a SQL EXECUTE under a directive counting other rows");
-	stage(kPreparedRun, {}, {{40, 0, 10}}, "a consumer of partition 0 for a SQL EXECUTE");
+	stage(prepared_run, {}, {{40, 0, 10}}, "a consumer of partition 0 for a SQL EXECUTE");
 	auto executed = ExpectOk(con, "EXECUTE stage_input", who + ": a SQL EXECUTE under its partition's directive");
 	Expect(executed.rows.size() == 1 && executed.rows[0][0] == "10",
 	       who + ": a SQL EXECUTE reads its partition under a directive that lists it");
 	ExpectOk(con, "DEALLOCATE stage_input", who + ": the SQL PREPARE dropped");
 
-	stage(kPreparedRun, {{42, 3}}, {}, "a producer of exchange 42");
+	stage(prepared_run, {{42, 3}}, {}, "a producer of exchange 42");
 	auto send = con.Prepare(
-	    Send(kPreparedRun, "SELECT i::BIGINT AS c0, 'x' AS c1, (i % 3)::BIGINT AS p FROM range(30) t(i)", "[42]"));
+	    Send(prepared_run, "SELECT i::BIGINT AS c0, 'x' AS c1, (i % 3)::BIGINT AS p FROM range(30) t(i)", "[42]"));
 	Expect(!send->HasError(), who + ": qod_exchange_send prepared under its directive: " + send->GetError());
 	if (!send->HasError()) {
-		stage(kPreparedRun, {{43, 3}}, {}, "a producer of exchange 43");
+		stage(prepared_run, {{43, 3}}, {}, "a producer of exchange 43");
 		execute(*send, "QoD: qod_exchange_send runs only", "executed under a directive naming another exchange");
 		stage(kOtherRun, {{42, 3}}, {}, "a producer of another run");
 		execute(*send, "QoD: qod_exchange_send runs only", "executed under a directive naming another run");
-		stage(kPreparedRun, {{42, 2}}, {}, "a producer of two partitions");
+		stage(prepared_run, {{42, 2}}, {}, "a producer of two partitions");
 		execute(*send, "partition number out of range", "executed under a directive with fewer partitions");
 	}
 }
@@ -674,15 +731,31 @@ int main() {
 
 	PartitionLimits(user);
 
-	// Statements prepared under one directive and executed under another, for every principal.
-	Install(user, HandleFor("u-1", false, false, "stage", Directive(kPreparedRun, {{40, 3}}, {})),
-	        "the prepared statements' producer");
-	ExpectOk(user,
-	         Send(kPreparedRun, "SELECT i::BIGINT AS c0, 'x' AS c1, (i % 3)::BIGINT AS p FROM range(30) t(i)", "[40]"),
-	         "the prepared statements' rows");
-	PreparedUnderAnotherDirective(user, "u-1", false, false, "a tenant user");
-	PreparedUnderAnotherDirective(superuser, "root", true, false, "a superuser");
-	PreparedUnderAnotherDirective(system, "system", false, true, "the system principal");
+	// Statements prepared under one directive and executed under another, for every principal, each under a run of
+	// its own: a run belongs to the principal of its first task on the node.
+	struct Prepared {
+		duckdb::Connection &con;
+		std::string principal;
+		bool superuser;
+		bool system;
+		std::string who;
+		std::string run;
+	};
+	for (auto &prepared : std::vector<Prepared> {
+	         {user, "u-1", false, false, "a tenant user", kPreparedRun},
+	         {superuser, "root", true, false, "a superuser", "fedcba9876543210fedcba9876543211"},
+	         {system, "system", false, true, "the system principal", "fedcba9876543210fedcba9876543212"}}) {
+		Install(prepared.con,
+		        HandleFor(prepared.principal, prepared.superuser, prepared.system, "stage",
+		                  Directive(prepared.run, {{40, 3}}, {})),
+		        prepared.who + ": the prepared statements' producer");
+		ExpectOk(prepared.con,
+		         Send(prepared.run, "SELECT i::BIGINT AS c0, 'x' AS c1, (i % 3)::BIGINT AS p FROM range(30) t(i)",
+		              "[40]"),
+		         prepared.who + ": the prepared statements' rows");
+		PreparedUnderAnotherDirective(prepared.con, prepared.principal, prepared.superuser, prepared.system,
+		                              prepared.who, prepared.run);
+	}
 
 	ParallelSends(node.db, superuser, user);
 

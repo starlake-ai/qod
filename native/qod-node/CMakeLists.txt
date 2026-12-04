@@ -178,6 +178,8 @@ set(QOD_NODE_CORE_SOURCES
   src/crypto.cpp
   src/decide_client.cpp
   src/describer.cpp
+  src/exchange_codec.cpp
+  src/exchange_node.cpp
   src/exchange_store.cpp
   src/exchange_tokens.cpp
   src/facts_plan.cpp
@@ -323,6 +325,8 @@ if(QOD_NODE_TESTS)
   add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
   qod_node_test(exchange_tokens_test)
   add_test(NAME exchange_tokens COMMAND exchange_tokens_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-tokens-v1.txt)
+  qod_node_test(exchange_engine_test)
+  add_test(NAME exchange_engine COMMAND exchange_engine_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-hash-v1.txt)
   qod_node_test(stage_sql_engine_test)
   add_test(NAME stage_sql_engine COMMAND stage_sql_engine_test)
   qod_node_test(plan_write_engine_test)

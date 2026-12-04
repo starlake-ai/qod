@@ -3,6 +3,7 @@
 #include "authz.hpp"
 #include "decide_client.hpp"
 #include "duckdb.hpp"
+#include "exchange_node.hpp"
 
 #include <functional>
 #include <memory>
@@ -42,9 +43,10 @@ using PlanDecider = std::function<DecideResult(const DecideCall &call)>;
 //!    finalization without a verdict, OnRebindPreparedStatement rebinds a prepared statement whose
 //!    verdict was taken for another principal, policy version, context or set of read-only
 //!    catalogs, or expired.
-//! A null `decider` is this node's DecideClient.
-void RegisterNodeAuthz(duckdb::DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz,
-                       PlanDecider decider = nullptr);
+//! A null `decider` is this node's DecideClient. Answers the node's exchange side (plan 4): its store, its
+//! runs, the transport serving starts (main.cpp).
+std::shared_ptr<ExchangeNode> RegisterNodeAuthz(duckdb::DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz,
+                                               PlanDecider decider = nullptr);
 
 //! The principal installed on the connection of `context` and the handle that last installed or
 //! refreshed it (with its replica), into `out`, while that handle is current at `now_ms` and the
