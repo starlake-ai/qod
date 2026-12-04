@@ -717,7 +717,8 @@ object TenantDb {
 
   /** The refusal of a catalog alias (`catalogAlias`, else `dbName`: [[catalogAlias]]) starting with
     * QoD's reserved prefix (decision 15), which `database/create` gives for every such alias and
-    * `database/update` for one the update moves to. A stored one keeps working.
+    * `database/update` for one the update moves to. A stored one blocks its database
+    * (`PoolSupervisor.reservedAliasBlock`), since no node attaches it (node protocol 13).
     */
   def reservedAliasError(metastore: Map[String, String]): Option[String] =
     Some(catalogAlias(metastore)).filter(DuckDbCatalogs.isReserved).map { a =>

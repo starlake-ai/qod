@@ -157,7 +157,9 @@ final class FederatedSourceHandlers(
     // tells the operator will happen.
     //
     // QoD's own catalogs take the `__qod_` prefix (decision 15): a NEW alias starting with it is
-    // refused, and a stored one stays editable in place, as the rule above treats its rows.
+    // refused, and a stored one stays editable in place, as the rule above treats its rows. Every
+    // node skips a stored one's ATTACH (node protocol 13): recreating the source under another alias
+    // is the fix.
     val aliasOrError: Either[(StatusCode, ErrorResponse), String] =
       Names.normalizeOrError(req.alias, "alias") match
         case Right(normalized)

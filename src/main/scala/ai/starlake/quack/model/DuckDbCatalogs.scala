@@ -12,8 +12,10 @@ package ai.starlake.quack.model
 object DuckDbCatalogs:
   val Builtins: Set[String] = Set("memory", "system", "temp")
 
-  /** The prefix of QoD's own catalog names (decision 15): no new catalog alias of a database and no
-    * new federated source alias may start with it. A stored one keeps working.
+  /** The prefix of the catalog names QoD keeps for itself (decision 15): no new catalog alias of a
+    * database and no new federated source alias may start with it, and every node refuses any
+    * principal but the system one a statement naming such a catalog (node protocol 13), so a stored
+    * database alias blocks its database (`PoolSupervisor.reservedAliasBlock`).
     */
   val ReservedPrefix: String = "__qod_"
 

@@ -298,7 +298,10 @@ the parse screen refuses an identifier a `.` follows (`ReservedCatalogNamed`; a 
 too, an accepted over-refusal), and post_bind a plan that reads, writes, creates, drops, attaches or
 detaches in one (`ReservedCatalogRefusal`: `QoD: catalog <name> is reserved`), before any verdict.
 A trusted init statement naming one is skipped and logged by position (`ReservedInitStatement`), as
-is an ATTACH with neither an alias nor a literal path.
+is an ATTACH with neither an alias nor a literal path. A stored database whose catalog alias starts
+with it is blocked (`PoolSupervisor.reservedAliasBlock`: reconcile starts none of its pools, the boot
+banner and `/api/pool/list` report it); a stored federated source so aliased stays, and every node
+skips its ATTACH.
 `post_bind` describes the bound plan (objects with access and read columns, functions, settings with
 the scope DuckDB applies, control operations; canonical JSON, fingerprint = SHA-256) and walks the call
 names as written, in the client text and transitively in every view, secure view, macro, table macro

@@ -5,6 +5,7 @@ import java.util.Locale
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.{
   BranchStatus,
+  DuckDbCatalogs,
   Names,
   NodePlacement,
   NodeSpec,
@@ -811,11 +812,25 @@ final class PoolSupervisor(
   private def azureAccountRefusal(key: PoolKey): Option[String] =
     findTenantDb(key.tenant, key.tenantDb).flatMap(azureAccountBlock).map(_.sentence)
 
-  /** What blocks `td`: its local data path, an Azure path no node could sign, else a pre-init
-    * guard's refusal.
+  /** Why `td` cannot run: its catalog alias (`TenantDb.sessionCatalog`) starts with QoD's reserved
+    * prefix, a name no node attaches and every node refuses (node protocol 13). A new create or
+    * update cannot give a database one (`TenantDb.reservedAliasError`); a row stored before that
+    * rule or imported from a manifest can hold one. Read from the row, so every replica agrees, and
+    * an update moving the alias ends it.
+    */
+  private def reservedAliasBlock(td: TenantDb): Option[PoolSupervisor.BlockReason] =
+    Some(TenantDb.sessionCatalog(td.kind, td.name, effectiveMetastoreFor(td)))
+      .filter(DuckDbCatalogs.isReserved)
+      .map(PoolSupervisor.reservedAliasBlockReason)
+
+  /** What blocks `td`: its local data path, an Azure path no node could sign, a reserved catalog
+    * alias, else a pre-init guard's refusal.
     */
   private def blockOf(td: TenantDb): Option[PoolSupervisor.BlockReason] =
-    localFilesBlock(td).orElse(azureAccountBlock(td)).orElse(dataPathBlocked.get(td.id))
+    localFilesBlock(td)
+      .orElse(azureAccountBlock(td))
+      .orElse(reservedAliasBlock(td))
+      .orElse(dataPathBlocked.get(td.id))
 
   /** True when `key`'s tenant-db is blocked ([[blockOf]]). False when the pool has no persisted row
     * (InMemory-only test pools): such a pool never wrote to the store, so it can't race a boot-time
@@ -6239,6 +6254,19 @@ object PoolSupervisor:
       List(
         "move its data to object storage and point the database there",
         s"unset ${ai.starlake.quack.NodeFilesConfig.AllowLocalEnv} and restart the manager"
+      )
+    )
+
+  /** Why a database whose catalog alias starts with QoD's reserved prefix is blocked, with the way
+    * out. Grants name the catalog, so they follow the new alias only when given again.
+    */
+  def reservedAliasBlockReason(alias: String): BlockReason =
+    BlockReason(
+      s"its catalog alias $alias (catalogAlias, else dbName) starts with " +
+        s"${DuckDbCatalogs.ReservedPrefix}, which names QoD's own catalogs: no node attaches it",
+      List(
+        s"set the database's catalogAlias to a name that does not start with " +
+          s"${DuckDbCatalogs.ReservedPrefix}, then grant its tables under that name"
       )
     )
 

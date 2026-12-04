@@ -1,11 +1,19 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
-import ai.starlake.quack.model.{DuckDbCatalogs, Tenant}
+import ai.starlake.quack.model.{DuckDbCatalogs, PoolKey, Tenant}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.initsql.{InitSqlChecker, InitSqlRefusal, InitSqlVerdict}
-import ai.starlake.quack.ondemand.manifest.{ConfigManifest, ManifestImporter}
+import ai.starlake.quack.ondemand.manifest.{
+  ConfigManifest,
+  ExportedFrom,
+  ManifestImporter,
+  ManifestPool,
+  ManifestRoleDistribution,
+  ManifestTenant,
+  ManifestTenantDb
+}
 import ai.starlake.quack.ondemand.runtime.testkit.{LogCapture, StubQuackBackend}
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import cats.effect.IO
@@ -16,11 +24,12 @@ import org.scalatest.OptionValues
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-/** `__qod_` names QoD's own catalogs on a node (`__qod_split`, decision 15): no new database's
-  * catalog alias (its catalogAlias, else its dbName) and no new federated source alias may start
-  * with it, in any case, `400 reserved_name` on create and update, for every caller. A stored one
-  * keeps working and keeps taking updates that leave it alone, and a manifest import keeps it with
-  * one ERROR line, so a backup always restores. The federated sources' REST side is in
+/** `__qod_` names the catalogs QoD keeps for itself (decision 15): no new database's catalog alias
+  * (its catalogAlias, else its dbName) and no new federated source alias may start with it, in any
+  * case, `400 reserved_name` on create and update, for every caller. Since no node attaches such a
+  * catalog (node protocol 13), a stored database alias blocks its database until an update moves
+  * it; the row keeps taking updates that leave it alone, and a manifest import keeps it with one
+  * ERROR line, so a backup always restores. The federated sources' REST side is in
   * [[FederatedSourceHandlersSpec]].
   */
 class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValues:
@@ -202,6 +211,77 @@ class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValu
       .unsafeRunSync()
       .isRight shouldBe true
     stored(store, "acme_lake").value.metastore.get("catalogAlias") shouldBe Some("sales")
+  }
+
+  "a stored reserved catalog alias" should "block its database on every surface, until an update moves it" in {
+    val store   = new InMemoryControlPlaneStore()
+    val backend = new StubQuackBackend()
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(backend, tracker, store)
+    val stored  = ConfigManifest(
+      ConfigManifest.ApiVersion,
+      ConfigManifest.Kind,
+      java.time.Instant.EPOCH,
+      ExportedFrom("test", "test"),
+      tenants = List(
+        ManifestTenant(
+          name = "acme",
+          tenantDbs = List(
+            ManifestTenantDb(
+              name = "acme_lake",
+              kind = "duckdb-file",
+              dataPath = "/nonexistent/ddb/acme_lake.duckdb",
+              metastore = fileMeta + ("catalogAlias" -> "__QOD_Old")
+            )
+          ),
+          pools = List(ManifestPool("bi", "acme_lake", ManifestRoleDistribution(0, 0, 1)))
+        )
+      )
+    )
+    ManifestImporter.apply(
+      stored,
+      store,
+      requireEncryption = false,
+      tenantFilesRoot = None
+    ) shouldBe
+      Right(())
+    sup.restore()
+    sup.reconcile().unsafeRunSync()
+    backend.discoverExisting().unsafeRunSync() shouldBe empty
+
+    val key = PoolKey("acme", "acme_lake", "bi")
+    sup.poolBlockReason(key).value should include("__QOD_Old")
+    sup.poolBlockReason(key).value should include("catalogAlias")
+    val problems = sup.startupProblems()
+    problems.map(p => (p.tenant, p.database, p.kind)) shouldBe
+      List(("acme", "acme_lake", PoolSupervisor.StartupProblem.Kind.Blocked))
+    problems.head.reason should include(DuckDbCatalogs.ReservedPrefix)
+    problems.head.pools shouldBe List("bi")
+    val listed = new PoolHandlers(sup, tracker)
+      .listPools(None)(superuser)
+      .unsafeRunSync()
+      .toOption
+      .value
+      .pools
+    listed.map(p => (p.pool, p.status)) shouldBe List(("bi", "blocked"))
+    listed.head.statusDetail.value should include("__QOD_Old")
+
+    // The fix: an alias of its own. The block ends, and reconcile starts the pool.
+    new TenantDbHandlers(sup, requireEncryption = false)
+      .update(
+        UpdateTenantDbRequest(
+          "acme",
+          "acme_lake",
+          metastore = Some(fileMeta + ("catalogAlias" -> "sales"))
+        ),
+        None
+      )(superuser)
+      .unsafeRunSync()
+      .isRight shouldBe true
+    sup.poolBlockReason(key) shouldBe None
+    sup.startupProblems() shouldBe Nil
+    sup.reconcile().unsafeRunSync()
+    backend.discoverExisting().unsafeRunSync().map(_.poolKey) shouldBe List(key)
   }
 
   // ---------- manifest import ----------
