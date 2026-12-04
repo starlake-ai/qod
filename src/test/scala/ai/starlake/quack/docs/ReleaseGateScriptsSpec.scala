@@ -533,11 +533,12 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       (d, plat) => d.resolve(s"qod-node-$plat/qod-node")
     )
 
-  private def fetch(root: Path, answers: Path): (Int, String) =
+  private def fetch(root: Path, answers: Path, ciRunId: Option[Int] = None): (Int, String) =
     val ghBin = tempDir.resolve("gh-bin")
+    val named = ciRunId.fold("")(id => s"QOD_NODE_CI_RUN=$id ")
     bash(
       root,
-      s"""FAKE_GH_ANSWERS="$answers" PATH="$ghBin:$$PATH" bash scripts/dev/fetch-qod-node-binaries.sh"""
+      s"""${named}FAKE_GH_ANSWERS="$answers" PATH="$ghBin:$$PATH" bash scripts/dev/fetch-qod-node-binaries.sh"""
     )
 
   it should "take a kept run of HEAD before a newer one of an older commit" in {
@@ -584,6 +585,41 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     val (code, out) = fetch(root, answers)
     code shouldBe 1
     out should include("no kept CI run built qod-node for HEAD")
+    Files.exists(root.resolve("native/qod-node/binaries")) shouldBe false
+  }
+
+  it should "take only push, workflow_dispatch and schedule runs, skipping a workflow_run one" in {
+    val (root, answers) = fetchClone()
+    val older           = headOf(root)
+    val head            = commit(root, "README.md", "not a qod-node input\n")
+    ciRun(answers, "qod-node.yml", 71, older, "2026-12-01T10:00:00Z", event = "schedule")
+    ciRun(answers, "snapshot.yml", 72, head, "2026-12-02T10:00:00Z", event = "workflow_run")
+    val (code, out) = fetch(root, answers)
+    withClue(out)(code shouldBe 0)
+    out should include("downloading qod-node from CI run 71")
+  }
+
+  it should "take a QOD_NODE_CI_RUN run of an allowed event" in {
+    val (root, answers) = fetchClone()
+    ciRun(
+      answers,
+      "qod-node.yml",
+      81,
+      headOf(root),
+      "2026-12-02T10:00:00Z",
+      event = "workflow_dispatch"
+    )
+    val (code, out) = fetch(root, answers, Some(81))
+    withClue(out)(code shouldBe 0)
+    out should include("downloading qod-node from CI run 81")
+  }
+
+  it should "refuse a QOD_NODE_CI_RUN naming a pull_request run" in {
+    val (root, answers) = fetchClone()
+    ciRun(answers, "qod-node.yml", 91, headOf(root), "2026-12-02T10:00:00Z", event = "pull_request")
+    val (code, out) = fetch(root, answers, Some(91))
+    code shouldBe 1
+    out should include("QOD_NODE_CI_RUN=91 is a pull_request run")
     Files.exists(root.resolve("native/qod-node/binaries")) shouldBe false
   }
 

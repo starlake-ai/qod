@@ -7,10 +7,11 @@
 # The run is QOD_NODE_CI_RUN when set. Else a successful run of HEAD by one of the workflows that build
 # qod-node for their own commit (qod-node.yml, and those that call it: WORKFLOWS); else the newest such
 # run whose commit has the qod-node inputs of HEAD (QOD_NODE_INPUTS: the paths qod-node.yml builds on).
-# Either way all four artifacts must still be kept. A pull_request or pull_request_target run is never
-# taken: it builds refs/pull/<n>/merge, not the commit it names, and a fork's runs the fork's own
-# workflow files. QOD_NODE_CI_RUN is taken as named: name only a run you trust. Needs gh, signed in, for the repository gh
-# resolves (GH_REPO, or `gh repo set-default`), and the run's commit in this clone.
+# Either way all four artifacts must still be kept, and the run was triggered by one of EVENTS (a
+# QOD_NODE_CI_RUN of another event is refused): only those build the commit they name from this
+# repository's own workflow files. A pull_request or pull_request_target run builds
+# refs/pull/<n>/merge, and a fork's runs the fork's own workflow files. Needs gh, signed in, for the
+# repository gh resolves (GH_REPO, or `gh repo set-default`), and the run's commit in this clone.
 #
 # A checkout whose qod-node inputs no kept run has built (a branch that changes them, before CI ran
 # on it) gets none: push the branch and let qod-node.yml run on it (or dispatch it: gh workflow run
@@ -33,6 +34,8 @@ QOD_NODE_INPUTS=(
 )
 WORKFLOWS=(qod-node.yml snapshot.yml one-image.yml quack-node-snapshot.yml nightly.yml release.yml)
 ARTIFACTS=(qod-node-linux-x86_64 qod-node-linux-aarch64 qod-node-osx-x86_64 qod-node-osx-aarch64)
+# The events whose runs build the commit they name from this repository's own workflow files.
+EVENTS=(push workflow_dispatch schedule)
 
 die() { echo "$*" >&2; exit 1; }
 command -v gh >/dev/null 2>&1 \
@@ -56,14 +59,26 @@ kept() {
   done
 }
 
+# allowed <event>: a run of that event is taken.
+allowed() {
+  local e
+  for e in "${EVENTS[@]}"; do [[ "$1" == "$e" ]] && return 0; done
+  return 1
+}
+
 head_sha="$(git rev-parse HEAD)"
 run="${QOD_NODE_CI_RUN:-}"
-if [[ -z "$run" ]]; then
-  # "<created at> <run id> <commit>", newest first, pull request runs left out.
+if [[ -n "$run" ]]; then
+  event="$(gh run view "$run" --json event --jq .event)" || die "cannot read CI run $run (QOD_NODE_CI_RUN)."
+  allowed "$event" \
+    || die "QOD_NODE_CI_RUN=$run is a $event run: only a run of ${EVENTS[*]} builds the commit it names from this repository's workflow files. Name another run, or unset QOD_NODE_CI_RUN."
+else
+  # "<created at> <run id> <commit>", newest first, runs of other events than EVENTS left out.
+  of_events="$(printf ' or .event == "%s"' "${EVENTS[@]}")"
   runs="$(for wf in "${WORKFLOWS[@]}"; do
             gh run list --workflow="$wf" --status=success --limit=100 \
               --json databaseId,headSha,createdAt,event \
-              --jq '.[] | select(.event != "pull_request" and .event != "pull_request_target")
+              --jq '.[] | select('"${of_events# or }"')
                     | "\(.createdAt) \(.databaseId) \(.headSha)"' \
               || echo "WARN: cannot list the runs of $wf" >&2
           done | sort -r)"
