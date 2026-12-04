@@ -10,7 +10,8 @@ one host: Docker Engine 24+, compose v2, cgroup v2
   qod-manager      network host, the fleet runtime
                    :31338 Flight SQL and :9494 Quack, TLS by QoD
                    127.0.0.1:20900 REST and console, 127.0.0.1:20901 verdict listener
-  qod-worker-1..N  network host, one node each, on 127.0.0.1:21901..2190N
+  qod-worker-1..N  network host, one node each: worker I on 127.0.0.1:21900+2I-1 (21901, 21903, ...)
+                   and its exchange on the port above (21902, 21904, ...)
   qod-postgres     only with --postgres bundled, 127.0.0.1:5432
   systemd          qod.service, qod-health.timer (and qod-backup.timer with bundled PostgreSQL)
 ```

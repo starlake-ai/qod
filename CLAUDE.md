@@ -206,7 +206,24 @@ bind-time settings that could change its rows held at DuckDB's defaults (`Settin
 `session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
 only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
 in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
-statement from a stage graph (`stage_sql.hpp`). No manager path sends `"stage"` yet either.
+statement from a stage graph (`stage_sql.hpp`). No manager path sends `"stage"` yet either. On each node a
+run belongs to the principal of its first task there that binds either relation (`ExchangeStore::Claim`).
+A send may name its receivers (`to`: each node's id, exchange address and partitions, and a credential
+minted under that node's key, `exchange_tokens.hpp`); rows for another node go as Flight streams
+(`exchange_flight.hpp`, one DoPut per sender and partition, its row count last, admitted from the
+credential in its call headers before any message is read, each message at most 64 MiB) to that node's
+exchange port (`--exchange-port`), which takes them only for a run the manager opened there with
+`qod_exchange_open('<directive>')` (signed under that node's key) and drops them at
+`qod_exchange_close('<run>')` or the directive's expiry, after which the run takes nothing more there for
+an hour or its expiry, whichever is later (every attempt runs under a run id of its own); a stream cut
+short appends nothing, so its reader gets `exchange_incomplete` (`exchange_node.hpp`). Only Linux and
+macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
+`native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
+`exchange=false`. The exchange port is the node port plus one on every runtime (`ExchangePort`): the local
+`PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
+two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
+(fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
+apart), and the chart opens `networkPolicy.nodeExchangePort` between node pods.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 

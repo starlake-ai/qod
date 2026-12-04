@@ -26,7 +26,9 @@ _PLATFORMS = {
     ("darwin", "aarch64"): "osx-aarch64",
 }
 
-_MARKER = re.compile(r"qod-node-build-info:protocol=(\d+);duckdb=v([0-9.]+);duckdb_source=([0-9a-f]+)")
+_MARKER = re.compile(
+    r"qod-node-build-info:protocol=(\d+);duckdb=v([0-9.]+);duckdb_source=([0-9a-f]+)(?:;exchange=(true|false))?"
+)
 
 #: The node protocol this qod speaks, the manager's of the same release (QOD_NODE_PROTOCOL in
 #: native/qod-node/CMakeLists.txt; tests/test_qod_node_bundle.py pins the two).
@@ -36,6 +38,11 @@ NODE_PROTOCOL = 12
 class WrongProtocol(RuntimeError):
     """A qod-node of another node protocol: the manager's handles do not reach it, and one of an
     earlier protocol enforces nothing in the engine, so the join refuses to run it."""
+
+
+class NoExchange(RuntimeError):
+    """A qod-node built without the distributed engine's exchange (its marker lacks exchange=true):
+    the manager streams partitions to every fleet node's exchange port, so the join refuses it."""
 
 
 def platform_dir(os_name: str = sys.platform, arch: str | None = None) -> str | None:
@@ -89,7 +96,7 @@ def probe_version(binary: Path, run=subprocess.run) -> str | None:
     """The DuckDB release a qod-node is built against, from its `--build-info` ("2.0.0"); None when
     it does not start here (it checks the libduckdb it loads) or prints no marker. Raises
     WrongProtocol when it speaks another node protocol than NODE_PROTOCOL, as the manager's
-    QodNodeBinary refuses one."""
+    QodNodeBinary refuses one, and NoExchange when it does not serve the exchange."""
     try:
         out = run([str(binary), "--build-info"], capture_output=True, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.SubprocessError):
@@ -101,5 +108,10 @@ def probe_version(binary: Path, run=subprocess.run) -> str | None:
         raise WrongProtocol(
             f"{binary} speaks node protocol {m.group(1)}; this qod speaks {NODE_PROTOCOL}. Use the qod-node "
             "of this release: the one this qod bundles, or pass --qod-node-bin with a build of it."
+        )
+    if m.group(4) != "true":
+        raise NoExchange(
+            f"{binary} does not serve the distributed engine's exchange, which every fleet node does. Use the "
+            "qod-node this qod bundles, or pass --qod-node-bin with a build configured -DQOD_NODE_EXCHANGE=ON."
         )
     return m.group(2)
