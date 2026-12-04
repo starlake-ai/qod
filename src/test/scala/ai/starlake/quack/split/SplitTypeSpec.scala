@@ -3,6 +3,8 @@ package ai.starlake.quack.split
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.sql.DriverManager
+
 class SplitTypeSpec extends AnyFlatSpec with Matchers:
 
   "SplitType.of" should "map DuckLake's names of the candidate types to DuckDB's" in {
@@ -12,7 +14,21 @@ class SplitTypeSpec extends AnyFlatSpec with Matchers:
     SplitType.of("decimal(12,2)").map(_.duckdb) shouldBe Some("DECIMAL(12,2)")
     SplitType.of("date").map(_.duckdb) shouldBe Some("DATE")
     SplitType.of("timestamp").map(_.duckdb) shouldBe Some("TIMESTAMP")
-    SplitType.of("timestamptz").map(_.duckdb) shouldBe Some("TIMESTAMPTZ")
+    SplitType.of("timestamptz").map(_.duckdb) shouldBe Some("TIMESTAMP WITH TIME ZONE")
+  }
+
+  it should "write each type as DuckDB writes it, which is how the stage writer reads a cut's type" in {
+    val names = List("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64") ++
+      List("decimal(4,1)", "decimal(12,2)", "decimal(38,10)", "date", "timestamp", "timestamptz")
+    val conn = DriverManager.getConnection("jdbc:duckdb:")
+    try
+      names.foreach { name =>
+        val duckdb = SplitType.of(name).get.duckdb
+        val rs     = conn.createStatement().executeQuery(s"SELECT typeof(CAST(NULL AS $duckdb))")
+        rs.next()
+        withClue(name)(rs.getString(1) shouldBe duckdb)
+      }
+    finally conn.close()
   }
 
   it should "refuse floats, text, 128-bit integers and nested types" in {
