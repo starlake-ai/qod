@@ -157,6 +157,27 @@ final class NodeKeys(
         }
       case None => false
 
+  /** The open directive of receiving node `nodeId` for `run` ([[ExchangeTokens.open]]). */
+  def openDirective(
+      nodeId: String,
+      run: String,
+      exchanges: List[ExchangeOpening],
+      expires: Long
+  ): String = ExchangeTokens.open(key(nodeId), nodeId, run, exchanges, expires)
+
+  /** The credential `sender` presents to receiving node `nodeId` for `partitions` of `exchange`
+    * ([[ExchangeTokens.credential]]).
+    */
+  def exchangeCredential(
+      nodeId: String,
+      sender: String,
+      run: String,
+      exchange: Int,
+      partitions: List[Int],
+      expires: Long
+  ): String =
+    ExchangeTokens.credential(key(nodeId), nodeId, sender, run, exchange, partitions, expires)
+
   /** [[handle]] as the prelude statement the node runs before the statement itself. */
   def prelude(
       node: RunningNode,
