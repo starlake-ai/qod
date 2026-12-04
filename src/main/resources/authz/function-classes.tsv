@@ -1032,7 +1032,6 @@ qod_input	main	table	allowed
 qod_plan_write	main	table	superuser
 qod_screen	main	scalar	superuser
 qod_session	main	table	allowed
-qod_split_write	main	table	superuser
 quack_active_connections	main	table	superuser
 quack_cancel	main	table	superuser
 quack_check_token	main	scalar	superuser

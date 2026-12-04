@@ -5,6 +5,7 @@ import java.util.Locale
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.{
   BranchStatus,
+  DuckDbCatalogs,
   Names,
   NodePlacement,
   NodeSpec,
@@ -105,6 +106,11 @@ final class PoolSupervisor(
       * entirely for a tenant-db outside the set instead of opening a connection for it.
       */
     federatedTenantDbIds: () => Option[Set[String]] = () => None,
+    /** The tenant-db id and alias of every enabled federated source, read when [[startupProblems]]
+      * runs, so that a stored alias starting with QoD's reserved prefix, whose ATTACH every node
+      * skips, is reported there. A supplier that throws reads as none.
+      */
+    federatedSourceAliases: () => List[(String, String)] = () => Nil,
     /** Upper bound on a single federationBlobOf call during restore(). A stall past this (e.g. a
       * half-dead federation Postgres) degrades to the existing WARN + fallback path instead of
       * hanging restore()/boot; see the resolvedBlobFor comment below.
@@ -811,11 +817,25 @@ final class PoolSupervisor(
   private def azureAccountRefusal(key: PoolKey): Option[String] =
     findTenantDb(key.tenant, key.tenantDb).flatMap(azureAccountBlock).map(_.sentence)
 
-  /** What blocks `td`: its local data path, an Azure path no node could sign, else a pre-init
-    * guard's refusal.
+  /** Why `td` cannot run: its catalog alias (`TenantDb.sessionCatalog`) starts with QoD's reserved
+    * prefix, a name no node attaches and every node refuses (node protocol 13). A new create or
+    * update cannot give a database one (`TenantDb.reservedAliasError`); a row stored before that
+    * rule or imported from a manifest can hold one. Read from the row, so every replica agrees, and
+    * an update moving the alias ends it.
+    */
+  private def reservedAliasBlock(td: TenantDb): Option[PoolSupervisor.BlockReason] =
+    Some(TenantDb.sessionCatalog(td.kind, td.name, effectiveMetastoreFor(td)))
+      .filter(DuckDbCatalogs.isReserved)
+      .map(PoolSupervisor.reservedAliasBlockReason)
+
+  /** What blocks `td`: its local data path, an Azure path no node could sign, a reserved catalog
+    * alias, else a pre-init guard's refusal.
     */
   private def blockOf(td: TenantDb): Option[PoolSupervisor.BlockReason] =
-    localFilesBlock(td).orElse(azureAccountBlock(td)).orElse(dataPathBlocked.get(td.id))
+    localFilesBlock(td)
+      .orElse(azureAccountBlock(td))
+      .orElse(reservedAliasBlock(td))
+      .orElse(dataPathBlocked.get(td.id))
 
   /** True when `key`'s tenant-db is blocked ([[blockOf]]). False when the pool has no persisted row
     * (InMemory-only test pools): such a pool never wrote to the store, so it can't race a boot-time
@@ -859,11 +879,14 @@ final class PoolSupervisor(
       .map(b => textForTenant(b.reason))
 
   /** What this replica found wrong while restoring and initializing its databases, for the boot
-    * banner: every blocked tenant-db (its pools are never started) and every tenant-db whose
-    * federation blob failed to resolve (its nodes lack federation aliases), both for a database
-    * that has both, so fixing one never uncovers the other later. Sorted by tenant and database,
-    * blocked ones first. An HA follower lists only what it reads from the rows, a local data path
-    * with local files off ([[localFilesBlock]]), until it leads: it runs no DuckLake init.
+    * banner: every blocked tenant-db (its pools are never started), every tenant-db whose
+    * federation blob failed to resolve (its nodes lack federation aliases) and every enabled
+    * federated source whose alias starts with QoD's reserved prefix (its nodes lack that alias, as
+    * every node skips its ATTACH; its database is not blocked), all of them for a database that has
+    * several, so fixing one never uncovers another later. Sorted by tenant and database, blocked
+    * ones first. An HA follower lists only what it reads from the rows (a local data path with
+    * local files off, [[localFilesBlock]], a reserved alias) until it leads: it runs no DuckLake
+    * init.
     */
   def startupProblems(): List[PoolSupervisor.StartupProblem] =
     import PoolSupervisor.StartupProblem
@@ -896,6 +919,23 @@ final class PoolSupervisor(
           )
         }
       }
+    val reservedSources =
+      Try(federatedSourceAliases()).getOrElse(Nil).sortBy(_._2).flatMap { case (id, alias) =>
+        Option
+          .when(DuckDbCatalogs.isReserved(alias))(alias)
+          .flatMap(a => named(id).map { case (t, db) => (t, db, a) })
+          .map { case (t, db, a) =>
+            val reason = PoolSupervisor.reservedSourceReason(a)
+            StartupProblem(
+              t,
+              db,
+              StartupProblem.Kind.Federation,
+              reason.reason,
+              reason.fixes,
+              poolsOf(id)
+            )
+          }
+      }
     val initFailed =
       duckLakeInitFailed.toList.flatMap { case (id, f) =>
         named(id).map { case (t, db) =>
@@ -917,7 +957,7 @@ final class PoolSupervisor(
         }
       }
     blocked.sortBy(p => (p.tenant, p.database)) ++
-      federation.sortBy(p => (p.tenant, p.database)) ++
+      (federation ++ reservedSources).sortBy(p => (p.tenant, p.database)) ++
       initFailed.sortBy(p => (p.tenant, p.database))
 
   /** Test-only seam: record a federation resolution failure as restore() would. */
@@ -6242,9 +6282,36 @@ object PoolSupervisor:
       )
     )
 
+  /** Why a database whose catalog alias starts with QoD's reserved prefix is blocked, with the way
+    * out. Grants name the catalog, so they follow the new alias only when given again.
+    */
+  def reservedAliasBlockReason(alias: String): BlockReason =
+    BlockReason(
+      s"its catalog alias $alias (catalogAlias, else dbName) starts with " +
+        s"${DuckDbCatalogs.ReservedPrefix}, which names QoD's own catalogs: no node attaches it",
+      List(
+        s"set the database's catalogAlias to a name that does not start with " +
+          s"${DuckDbCatalogs.ReservedPrefix}, then grant its tables under that name"
+      )
+    )
+
+  /** Why an enabled federated source whose alias starts with QoD's reserved prefix is a boot
+    * problem, with the way out: no new alias can take the prefix, a stored one keeps it until the
+    * source is created again under another, and grants name the alias.
+    */
+  def reservedSourceReason(alias: String): BlockReason =
+    BlockReason(
+      s"its federated source $alias starts with ${DuckDbCatalogs.ReservedPrefix}, which names " +
+        "QoD's own catalogs: every node skips its ATTACH, so its nodes start without that alias",
+      List(
+        s"delete the source and create it again under an alias that does not start with " +
+          s"${DuckDbCatalogs.ReservedPrefix}, then grant its tables under that name"
+      )
+    )
+
   /** Something boot found wrong that leaves the manager up but a database degraded, as the boot
-    * banner reports it: `Blocked` (its pools are never started) or `Federation` (its nodes start
-    * without its federation aliases).
+    * banner reports it: `Blocked` (its pools are never started), `Federation` (its nodes start
+    * without its federation aliases, or without one of them) or `InitFailed`.
     */
   final case class StartupProblem(
       tenant: String,

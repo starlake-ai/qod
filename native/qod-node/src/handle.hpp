@@ -120,7 +120,7 @@ struct StageDirective {
 //! Most exchanges a directive names on each side, and the highest exchange id it takes.
 constexpr int64_t kMaxStageDirectiveEntries = 256;
 constexpr int64_t kMaxStageExchangeId = 4095;
-//! Most partitions of one exchange: qod-node's kMaxSplitFragments, a stage's most tasks.
+//! Most partitions of one exchange, and a stage's most tasks.
 constexpr int64_t kMaxStagePartitions = 256;
 //! The longest TimeZone or Calendar name a stage clock carries.
 constexpr size_t kMaxStageClockName = 64;
@@ -147,11 +147,10 @@ struct Handle {
 	//! target of the USE prelude the router sends before the pool's statements, empty when it sends
 	//! none. Required, as a string, since node protocol 3 (CONTRACT Addendum 4 item 22).
 	std::string path;
-	//! What the manager sends this handle for (node protocol 12): "" for an ordinary statement, "plan"
-	//! for the planning call of a distributed query, which the node answers with its analysis instead
-	//! of running it (split_plan.hpp), "facts" for its facts call, answered with the statement's plan
-	//! facts v2 (plan_facts.hpp), "stage" for one task of a distributed run, which `stage` directs.
-	//! Required; any other value refuses the handle.
+	//! What the manager sends this handle for (node protocol 12): "" for an ordinary statement, "facts" for
+	//! the facts call of a distributed query, answered with the statement's plan facts v2 (plan_facts.hpp)
+	//! instead of running it, "stage" for one task of a distributed run, which `stage` directs. Required; any
+	//! other value refuses the handle, "plan" included (plan E's planning call, gone with node protocol 13).
 	std::string task;
 	//! A stage task's directive, exactly when `task` is "stage" (the member is absent or null otherwise).
 	StageDirective stage;
@@ -181,8 +180,11 @@ struct Handle {
 //! protocol 11's: a node that reads version 8 neither refuses DuckLake's `filename` (each data file's
 //! URL, the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
 //! Version 10 is protocol 12's: a required `task`, so a node that would run a planning call as an
-//! ordinary statement (the whole query, on the coordinator) never serves.
-constexpr int64_t kHandleVersion = 10;
+//! ordinary statement (the whole query, on the coordinator) never serves. Version 11 is protocol 13's:
+//! no planning call, no `__qod_split` catalog attached at start, and no catalog whose name starts with
+//! `__qod_` named by any principal but the system one, so a node that still attaches that catalog, or
+//! lets a superuser attach one, never serves.
+constexpr int64_t kHandleVersion = 11;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it

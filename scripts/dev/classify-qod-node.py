@@ -116,9 +116,6 @@ SUPERUSER_TABLE = {
     # qod-node's authorization counters: the manager's health probe reads them as the system principal
     # (the node refuses every other principal, superusers too)
     "qod_authz_stats",
-    # qod-node's writer of a distributed query's fragments: the manager calls it as the system principal
-    # (the node refuses every other principal, superusers too)
-    "qod_split_write",
     # qod-node's writer of a distributed run's stage tasks: the manager calls it as the system principal
     # (the node refuses every other principal, superusers too)
     "qod_plan_write",

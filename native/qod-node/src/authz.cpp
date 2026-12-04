@@ -164,11 +164,33 @@ std::string ReadOnlyRefusal(const std::set<std::string> &written, const std::vec
 	return "";
 }
 
-std::string InternalCatalogRefusal(const std::set<std::string> &catalogs, bool system) {
-	if (system || catalogs.count(kSplitCatalog) == 0) {
+bool IsReservedCatalog(const std::string &name) {
+	static const std::string prefix = kReservedCatalogPrefix;
+	if (name.size() < prefix.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < prefix.size(); i++) {
+		auto c = name[i];
+		if (c >= 'A' && c <= 'Z') {
+			c = static_cast<char>(c - 'A' + 'a');
+		}
+		if (c != prefix[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string ReservedCatalogRefusal(const std::set<std::string> &catalogs, bool system) {
+	if (system) {
 		return "";
 	}
-	return std::string("QoD: catalog ") + kSplitCatalog + " is internal";
+	for (auto &catalog : catalogs) {
+		if (IsReservedCatalog(catalog)) {
+			return "QoD: catalog " + catalog + " is reserved";
+		}
+	}
+	return "";
 }
 
 } // namespace qod

@@ -107,6 +107,9 @@ int main() {
 	                     "{\"aliasOf\":null,\"name\":\"qod_authz_stats\",\"schema\":\"main\",\"type\":\"table\"}"}) {
 		Expect(Contains(fns, listed), std::string("functions: missing ") + listed);
 	}
+	// Plan E's fragment writer is gone with node protocol 13.
+	Expect(!Contains(fns, "{\"aliasOf\":null,\"name\":\"qod_split_write\",\"schema\":\"main\",\"type\":\"table\"}"),
+	       "functions: qod_split_write is still listed");
 	for (auto &e : fns) {
 		auto v = qod::ParseJson(e);
 		Expect(v.object.size() == 4 && v.object.count("aliasOf") && v.object.count("name") && v.object.count("schema") &&

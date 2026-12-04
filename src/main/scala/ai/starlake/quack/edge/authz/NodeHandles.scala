@@ -18,8 +18,8 @@ final case class MintedHandle(text: String, nonce: String, expiresAt: Long)
   * ordinary statement; the facts call of the distributed engine, which qod-node answers with the
   * statement's plan facts v2 (native/qod-node/src/plan_facts.hpp), once the statement was decided
   * like any other; or a stage task of a distributed run, whose handle carries its
-  * [[StageDirective]] as `stage`. qod-node still reads a `plan` task (the text writer's analysis);
-  * the manager mints none, and a handle naming it does not verify here.
+  * [[StageDirective]] as `stage`. A `plan` task (plan E's planning call) verifies nowhere: qod-node
+  * refuses it since node protocol 13, and so does this manager.
   */
 enum NodeTask(val wire: String):
   case Statement extends NodeTask("")
@@ -79,10 +79,14 @@ object NodeHandles:
     * the operator's bucket for a managed database) nor hides the files EXPLAIN ANALYZE lists.
     * Version 10 is node protocol 12's: a required `task` ([[NodeTask]]), so an older node, which
     * would run a facts call as an ordinary statement (the whole query, on one node), never serves.
-    * This keeps an older node unhealthy and never routed to on every backend (Kubernetes pods and
-    * fleet servers are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+    * Version 11 is node protocol 13's: no planning call, no `__qod_split` catalog attached at a
+    * node's start, and no catalog whose name starts with `__qod_` named by any principal but the
+    * system one, so a protocol 12 node, which attaches that catalog and lets a superuser attach
+    * another under the prefix, never serves. This keeps an older node unhealthy and never routed to
+    * on every backend (Kubernetes pods and fleet servers are not checked by
+    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 10
+  val Version: Int = 11
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024

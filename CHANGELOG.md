@@ -4,8 +4,8 @@
 
 ### Upgrading
 
-- **Restart every node after upgrading: this release speaks node protocol 12** (session handle
-  version 10). A node an earlier release started refuses this manager's handles, the health probe's
+- **Restart every node after upgrading: this release speaks node protocol 13** (session handle
+  version 11). A node an earlier release started refuses this manager's handles, the health probe's
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
   image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
   the task a handle now carries, which is why an older one may not serve.

@@ -12,9 +12,9 @@ import java.util.concurrent.{CountDownLatch, Executors, TimeUnit, TimeoutExcepti
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 
-/** `JdkHttpTransport.send` (plan E, decisions 10 and 28): a body sent as a head and a slice of a
-  * blob, never joined in memory, and a request that ends when its caller is cancelled, so a kill
-  * never waits for a node that does not answer. Against a local HTTP server, no node.
+/** `JdkHttpTransport.send` (plan E, decision 10): a request that ends when its caller is cancelled,
+  * so a kill never waits for a node that does not answer, read otherwise as `post` reads one.
+  * Against a local HTTP server, no node.
   */
 class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
@@ -38,18 +38,14 @@ class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers with BeforeAndA
     e.getResponseBody.write(body)
     e.close()
 
-  "send" should "post the head and the blob's slice as one body" in:
+  "send" should "post its body and answer the node's" in:
     val got = new AtomicReference[Array[Byte]]()
     serving { e =>
       got.set(e.getRequestBody.readAllBytes())
       answer(e, 200, Array[Byte](7, 8))
     } { uri =>
-      transport
-        .send(uri, Array[Byte](1, 2), Array[Byte](9, 9, 3, 4, 5), 2)
-        .unsafeRunSync()
-        .toSeq shouldBe
-        Seq[Byte](7, 8)
-      got.get().toSeq shouldBe Seq[Byte](1, 2, 3, 4, 5)
+      transport.send(uri, Array[Byte](1, 2, 3)).unsafeRunSync().toSeq shouldBe Seq[Byte](7, 8)
+      got.get().toSeq shouldBe Seq[Byte](1, 2, 3)
     }
 
   it should "end the request when its caller is cancelled, whatever the node does" in:
@@ -60,7 +56,7 @@ class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers with BeforeAndA
     } { uri =>
       val started = System.nanoTime()
       val out     = transport
-        .send(uri, Array[Byte](1), Array.emptyByteArray, 0)
+        .send(uri, Array[Byte](1))
         .timeout(1.second)
         .attempt
         .unsafeRunSync()
@@ -76,7 +72,7 @@ class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers with BeforeAndA
     ) { uri =>
       val five = URI.create(uri.toString + "5")
       transport
-        .send(five, Array[Byte](1), Array.emptyByteArray, 0)
+        .send(five, Array[Byte](1))
         .attempt
         .unsafeRunSync()
         .left
@@ -84,7 +80,7 @@ class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers with BeforeAndA
         .get shouldBe
         a[QuackWireError.Transient]
       transport
-        .send(uri, Array[Byte](1), Array.emptyByteArray, 0)
+        .send(uri, Array[Byte](1))
         .attempt
         .unsafeRunSync()
         .left
@@ -98,29 +94,10 @@ class JdkHttpTransportSendSpec extends AnyFlatSpec with Matchers with BeforeAndA
     val free = port.getLocalPort
     port.close()
     val e = transport
-      .send(URI.create(s"http://127.0.0.1:$free/quack"), Array[Byte](1), Array.emptyByteArray, 0)
+      .send(URI.create(s"http://127.0.0.1:$free/quack"), Array[Byte](1))
       .attempt
       .unsafeRunSync()
       .left
       .toOption
       .get
     e shouldBe QuackWireError.Transient(QuackProtocol.CannotConnect)
-
-  it should "send the head alone when from is the blob's length, and refuse a from outside it" in:
-    val got = new AtomicReference[Array[Byte]]()
-    serving { e =>
-      got.set(e.getRequestBody.readAllBytes())
-      answer(e, 200, Array[Byte](1))
-    } { uri =>
-      transport.send(uri, Array[Byte](1, 2), Array[Byte](9, 9), 2).unsafeRunSync()
-      got.get().toSeq shouldBe Seq[Byte](1, 2)
-      Seq(3, -1).foreach { from =>
-        transport
-          .send(uri, Array[Byte](1), Array[Byte](9, 9), from)
-          .attempt
-          .unsafeRunSync()
-          .left
-          .toOption
-          .get shouldBe a[IllegalArgumentException]
-      }
-    }

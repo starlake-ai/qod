@@ -940,7 +940,6 @@
 {"aliasOf":null,"name":"qod_plan_write","schema":"main","type":"table"},
 {"aliasOf":null,"name":"qod_screen","schema":"main","type":"scalar"},
 {"aliasOf":null,"name":"qod_session","schema":"main","type":"table"},
-{"aliasOf":null,"name":"qod_split_write","schema":"main","type":"table"},
 {"aliasOf":null,"name":"quack_active_connections","schema":"main","type":"table"},
 {"aliasOf":null,"name":"quack_cancel","schema":"main","type":"table"},
 {"aliasOf":null,"name":"quack_check_token","schema":"main","type":"scalar"},

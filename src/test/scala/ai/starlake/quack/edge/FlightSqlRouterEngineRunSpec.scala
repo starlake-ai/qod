@@ -922,4 +922,44 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     commits.get shouldBe 0
     s.router.registry.list() shouldBe empty
   }
+
+  /** A stamped write's answer as the client builds it (`QuackHttpClient.queryStamped`): its close
+    * COMMITs, counted in `commits`, unless it was disarmed first.
+    */
+  private def stampedAnswer(commits: AtomicInteger): QuackResponse =
+    val armed  = new AtomicBoolean(true)
+    val reader = new ArrowReader(TestArrow.sharedAllocator) with CommitOnClose {
+      def disarm(): Unit                             = armed.set(false)
+      override def loadNextBatch(): Boolean          = false
+      override def bytesRead(): Long                 = 0L
+      override protected def closeReadSource(): Unit =
+        if armed.getAndSet(false) then commits.incrementAndGet()
+      override protected def readSchema(): Schema = new Schema(java.util.List.of())
+    }
+    QuackResponse.Ok(reader, 5L, () => reader.close())
+
+  it should "roll a stamped write's answer back on its first node, sending no COMMIT, when it is cancelled on its way out of the router" in {
+    val commits = new AtomicInteger(0)
+    val entered = new CountDownLatch(1)
+    val gate    = new CountDownLatch(1)
+    val s       = setup(
+      new StubDecisions(None),
+      EngineRunning.Off,
+      answer = () => stampedAnswer(commits),
+      history = holding(entered, gate)
+    )
+    val fiber = s.router.execute("handed-3", "alice", poolKey, Sql).start.unsafeRunSync()
+    entered.await(3, TimeUnit.SECONDS) shouldBe true
+    val rest = cancelNow(fiber)
+    gate.countDown()
+    rest.timeout(5.seconds).unsafeRunSync()
+    commits.get shouldBe 0
+    s.router.registry.list() shouldBe empty
+    inFlight(s) shouldBe 0
+    // The same answer, taken by its caller, COMMITs at its close.
+    val taken =
+      setup(new StubDecisions(None), EngineRunning.Off, answer = () => stampedAnswer(commits))
+    taken.router.execute("handed-4", "alice", poolKey, Sql).unsafeRunSync().toOption.get.close()
+    commits.get shouldBe 1
+  }
 }

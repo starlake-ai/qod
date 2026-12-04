@@ -1381,10 +1381,11 @@ final class FlightSqlRouter(
             }
         }
 
-    // The close of the statement's answer once built (a split run's, plan E, or its node's), until
-    // it leaves this call: a cancel taking effect on its way out (the slot's bracket, the event
-    // below) drops the answer, so the cancel closes it, giving the registry entry, the link, and a
-    // run's caller and partials back.
+    // The close of the statement's answer once built (a run's or its node's), until it leaves this
+    // call: a cancel taking effect on its way out (the slot's bracket, the event below) drops the
+    // answer, so the cancel closes it, giving the registry entry, the link and a run's caller back.
+    // A node's answer is disarmed first, as a kill does: a stamped write its caller never had
+    // rolls back.
     val handedOut = new java.util.concurrent.atomic.AtomicReference[Option[() => Unit]](None)
 
     // The engine's run of a statement the decision splits, `node` (the router's pick) its
@@ -1890,7 +1891,15 @@ final class FlightSqlRouter(
                                         new java.util.concurrent.atomic.AtomicBoolean(false)
                                       val closeOnce: () => Unit =
                                         () => if closedOnce.compareAndSet(false, true) then close()
-                                      stmtId.foreach(registry.attachCancel(_, closeOnce))
+                                      // A kill stops the statement: a stamped write's reader is
+                                      // disarmed before the close, which would otherwise COMMIT
+                                      // what the admin killed.
+                                      stmtId.foreach(
+                                        registry.attachCancel(
+                                          _,
+                                          () => { QueryResults.disarm(reader); closeOnce() }
+                                        )
+                                      )
                                       val closeAndDeregister: () => Unit = () => {
                                         stmtId.foreach(registry.deregister)
                                         closeOnce()
@@ -1905,8 +1914,11 @@ final class FlightSqlRouter(
                                         ran = ran
                                       )
                                       // Closed by `executeGuarded` should a cancel drop it before
-                                      // it leaves the router.
-                                      handedOut.set(Some(closeAndDeregister))
+                                      // it leaves the router, disarmed first, as a kill does.
+                                      handedOut.set(Some { () =>
+                                        QueryResults.disarm(reader)
+                                        closeAndDeregister()
+                                      })
                                       IO.pure(
                                         Right(Routed(reader, closeAndDeregister, nodeId, latency))
                                       )
@@ -2244,7 +2256,10 @@ final class FlightSqlRouter(
                       val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
                       val closeOnce: () => Unit =
                         () => if closedOnce.compareAndSet(false, true) then close()
-                      stmtId.foreach(registry.attachCancel(_, closeOnce))
+                      // As on the primary path: a kill sends no COMMIT.
+                      stmtId.foreach(
+                        registry.attachCancel(_, () => { QueryResults.disarm(reader); closeOnce() })
+                      )
                       val closeAndDeregister: () => Unit = () => {
                         stmtId.foreach(registry.deregister)
                         closeOnce()

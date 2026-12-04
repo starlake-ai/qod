@@ -718,10 +718,13 @@ object ManifestImporter extends LazyLogging:
   /** One line per catalog alias of a database (`catalogAlias`, else `dbName`) and per federated
     * source alias of `m` starting with QoD's reserved prefix (decision 15), which a new create
     * refuses: the import keeps them, so a backup always restores, and an operator hears about them.
+    * No node attaches such a catalog (node protocol 13): its database is blocked, its source
+    * skipped.
     */
   private[quack] def reservedAliases(m: ConfigManifest): List[String] =
-    val Kept = "imported as it is, but a new create would refuse it: names starting with " +
-      s"${ai.starlake.quack.model.DuckDbCatalogs.ReservedPrefix} are QoD's own catalogs"
+    val Kept =
+      "imported as it is, but a new create would refuse it and no node attaches it: names " +
+        s"starting with ${ai.starlake.quack.model.DuckDbCatalogs.ReservedPrefix} are QoD's own catalogs"
     for
       t     <- m.tenants
       db    <- t.tenantDbs

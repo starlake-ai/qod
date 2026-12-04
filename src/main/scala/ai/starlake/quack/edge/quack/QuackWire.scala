@@ -353,41 +353,6 @@ object QuackWire:
         case None    => throw DecodeError("FETCH_REQUEST without a uuid")
     }
 
-  /** A FETCH_RESPONSE as a distributed query's transfer reads it (plan E): its counters (field 1
-    * `chunk_count`, omitted when 0; 2 `total_batches` and 3 `batch_index`, each omitted when unset)
-    * and the offset where its chunk blob starts, right after the body object. The blob is never
-    * decoded: it travels on in a SEND_DATA_REQUEST ([[encodeSendData]]), whose blob upstream quack
-    * reads with the same `DecodeQuackChunkBlob`.
-    */
-  final case class FetchPayload(
-      chunkCount: Long,
-      totalBatches: Option[Long],
-      batchIndex: Option[Long],
-      blobStart: Int
-  )
-
-  def fetchPayload(bytes: Array[Byte]): Either[DecodeError, FetchPayload] =
-    frame(bytes).flatMap { f =>
-      if f.header.msgType != Type.FetchResponse then
-        Left(DecodeError(s"not a FETCH_RESPONSE: type ${f.header.msgType}"))
-      else
-        attempt("FETCH_RESPONSE") {
-          val r     = bodyReader(f)
-          var count = 0L
-          var total = Option.empty[Long]
-          var batch = Option.empty[Long]
-          var done  = false
-          while !done do
-            r.u16() match
-              case Terminator => done = true
-              case 1          => count = r.varintU()
-              case 2          => total = Some(r.varintU())
-              case 3          => batch = Some(r.varintU())
-              case other      => throw DecodeError(s"unknown field $other in FETCH_RESPONSE")
-          FetchPayload(count, total, batch, r.pos)
-        }
-    }
-
   /** The message (field 1) of an ERROR_RESPONSE. The exception type (2), the transferable extra
     * info map (3) and the `must_invalidate` flag (4) are read past: the client gets the node's
     * bytes verbatim, so the manager only needs the text for its own logs and history.
@@ -554,56 +519,6 @@ object QuackWire:
 
   def encodeDisconnect(connectionId: String): Array[Byte] =
     header(new Writer, Header(Type.Disconnect, connectionId, InvalidIndex)).end().bytes
-
-  /** A SEND_DATA_REQUEST (upstream `SendDataRequestMessage`): field 1 the stream id, 2 the chunk
-    * count (omitted when 0), 3 the total of batches (only on the terminal message), 4 the 1-based
-    * batch index (omitted on the terminal message), then `blob` from `blobStart`, as it is.
-    *
-    * The reference form, joined into one array: the relay sends a batch as [[encodeSendDataHead]]
-    * followed by a slice of its FETCH answer, never through this (decision 28). Only the terminal
-    * message, which carries no blob, is sent in this form.
-    */
-  def encodeSendData(
-      connectionId: String,
-      clientQueryId: Long,
-      streamId: String,
-      chunkCount: Long,
-      totalBatches: Option[Long],
-      batchIndex: Option[Long],
-      blob: Array[Byte],
-      blobStart: Int
-  ): Array[Byte] =
-    sendDataHead(connectionId, clientQueryId, streamId, chunkCount, totalBatches, batchIndex)
-      .raw(blob, blobStart)
-      .bytes
-
-  /** [[encodeSendData]] up to its blob: a transfer sends it followed by a slice of the FETCH
-    * answer, so the blob is never copied (decision 28).
-    */
-  def encodeSendDataHead(
-      connectionId: String,
-      clientQueryId: Long,
-      streamId: String,
-      chunkCount: Long,
-      totalBatches: Option[Long],
-      batchIndex: Option[Long]
-  ): Array[Byte] =
-    sendDataHead(connectionId, clientQueryId, streamId, chunkCount, totalBatches, batchIndex).bytes
-
-  private def sendDataHead(
-      connectionId: String,
-      clientQueryId: Long,
-      streamId: String,
-      chunkCount: Long,
-      totalBatches: Option[Long],
-      batchIndex: Option[Long]
-  ): Writer =
-    val w = header(new Writer, Header(Type.DataRequest, connectionId, clientQueryId))
-    if streamId.nonEmpty then w.u16(1).string(streamId)
-    if chunkCount != 0L then w.u16(2).varintU(chunkCount)
-    totalBatches.foreach(n => w.u16(3).varintU(n))
-    batchIndex.foreach(n => w.u16(4).varintU(n))
-    w.end()
 
   /** A HEARTBEAT_REQUEST, which renews the connection's lease (upstream answers SUCCESS_RESPONSE).
     */

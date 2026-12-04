@@ -13,8 +13,6 @@
 #include "plan_write.hpp"
 #include "row_policies.hpp"
 #include "screen_rules.hpp"
-#include "split_plan.hpp"
-#include "split_write.hpp"
 #include "stage_functions.hpp"
 
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
@@ -298,16 +296,23 @@ public:
 		return true;
 	}
 
-	//! The plan a planning call or a facts call answers with (AnswerInstead): pre_optimize leaves it
-	//! alone, since it reads nothing and the statement it replaced was already decided.
+	//! The plan a facts call answers with (AnswerInstead): pre_optimize leaves it alone once (TakeAnswer),
+	//! since it reads nothing and the statement it replaced was already decided.
 	void RecordAnswer(const LogicalOperator *answer) {
 		std::lock_guard<std::mutex> guard(lock_);
 		answer_ = answer;
 	}
 
-	bool IsAnswer(const LogicalOperator *plan) {
+	//! Whether `plan` is the answer RecordAnswer recorded, which the first match consumes. Only a childless
+	//! LogicalColumnDataGet, which reads nothing, passes: a plan that took the freed answer's address, or an
+	//! answer an extension gave children, is checked like any other.
+	bool TakeAnswer(const LogicalOperator *plan) {
 		std::lock_guard<std::mutex> guard(lock_);
-		return plan && plan == answer_;
+		if (!plan || plan != answer_) {
+			return false;
+		}
+		answer_ = nullptr;
+		return plan->type == LogicalOperatorType::LOGICAL_CHUNK_GET && plan->children.empty();
 	}
 
 	//! A stage task's statement runs under its directive's clock (StageClock), from its start to its end: every
@@ -383,6 +388,9 @@ public:
 	RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared_statement,
 	                                  PreparedStatementMode mode) override {
 		std::lock_guard<std::mutex> guard(lock_);
+		// The statement is planned: its answer, if it had one, is freed with its logical plan, and a prepare
+		// runs no QueryBegin that would forget it.
+		answer_ = nullptr;
 		auto privileged = installed_ && (current_.principal.superuser || current_.principal.system);
 		// A verdict for this session, still valid: not one left by another principal, policy version or
 		// context, nor one that expired.
@@ -439,7 +447,7 @@ private:
 	//! The node's checks (its clock), set at the first install; outlives the connection.
 	NodeAuthz *authz_ = nullptr;
 	bool query_active_ = false;
-	//! The current statement's planning-call or facts-call answer, if it is one (RecordAnswer).
+	//! The current statement's facts-call answer, if it is one (RecordAnswer).
 	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
 	//! The clock of the stage task statement running now (QueryBegin), none otherwise.
@@ -657,67 +665,6 @@ void StatsScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 	output.CheckCardinality(1);
 }
 
-// ---- qod_split_write -----------------------------------------------------------------------------
-
-//! The refusal of qod_split_write() to every principal but the system's: the manager calls it on its
-//! own connection; a superuser has no use for it.
-constexpr const char *kSplitWriteRefused = "QoD: function qod_split_write is internal";
-
-struct SplitWriteBindData : public TableFunctionData {
-	explicit SplitWriteBindData(std::string answer_p) : answer(std::move(answer_p)) {
-	}
-	std::string answer;
-
-	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<SplitWriteBindData>(answer);
-	}
-	bool Equals(const FunctionData &other) const override {
-		return answer == other.Cast<SplitWriteBindData>().answer;
-	}
-};
-
-struct SplitWriteScanState : public GlobalTableFunctionState {
-	bool done = false;
-};
-
-//! Writes at bind: the writer only parses and renders text (split_write.hpp), and its spec is a constant.
-unique_ptr<FunctionData> SplitWriteBind(ClientContext &context, TableFunctionBindInput &input,
-                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto authz = input.info->Cast<AuthzTableInfo>().authz;
-	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
-	Installed installed;
-	if (!IsQuackSession(context) || !session || !session->Snapshot(authz->Now(), installed) ||
-	    !installed.principal.system) {
-		throw PermissionException(kSplitWriteRefused);
-	}
-	if (input.inputs.empty() || input.inputs[0].IsNull()) {
-		throw InvalidInputException("QoD: qod_split_write needs a spec");
-	}
-	std::string answer;
-	try {
-		answer = WriteSplit(context, StringValue::Get(input.inputs[0]));
-	} catch (std::invalid_argument &error) {
-		throw InvalidInputException(std::string("QoD: qod_split_write: ") + error.what());
-	}
-	return_types.push_back(LogicalType::VARCHAR);
-	names.emplace_back(kSplitWriteColumn);
-	return make_uniq<SplitWriteBindData>(std::move(answer));
-}
-
-unique_ptr<GlobalTableFunctionState> SplitWriteInit(ClientContext &context, TableFunctionInitInput &input) {
-	return make_uniq<SplitWriteScanState>();
-}
-
-void SplitWriteScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &state = input.global_state->Cast<SplitWriteScanState>();
-	if (state.done) {
-		return;
-	}
-	state.done = true;
-	output.data[0].Append(Value(input.bind_data->Cast<SplitWriteBindData>().answer));
-	output.CheckCardinality(1);
-}
-
 //! The scopes of this node's own S3 secrets: outside connection storage, of the types httpfs reads for
 //! an s3:// URL (S3SecretConfig::SecretTypes, httpfs 77392a7). DuckDB signs a URL with one of them
 //! over a user's when it scores higher (decision 23, ShadowingScope), so each scope comes with its
@@ -756,11 +703,18 @@ std::string LocalRefusal(NodeAuthz &authz, std::string refusal) {
 }
 
 //! The parse screen's content rules for a statement on a connection whose principal is current
-//! (`recorded`): nothing for a superuser or the manager itself; else ScreenStatement, then, when the
+//! (`recorded`): a catalog name QoD keeps for itself (ReservedCatalogNamed), refused to every principal but
+//! the manager itself; then nothing more for a superuser or the manager; else ScreenStatement, then, when the
 //! statement names locations, a refusal of any s3:// one a node secret would sign over the user's own
 //! (decision 23), then a screen verdict from the replica that minted the connection's handle
 //! (never cached: a new database can claim a folder at any time). Empty to admit, else the refusal.
 std::string ScreenContent(ClientContext &context, NodeAuthz &authz, const Installed &recorded, const string &sql) {
+	if (!recorded.principal.system) {
+		auto reserved = ReservedCatalogRefusal({ReservedCatalogNamed(sql)}, false);
+		if (!reserved.empty()) {
+			return LocalRefusal(authz, reserved);
+		}
+	}
 	if (recorded.principal.superuser || recorded.principal.system) {
 		return "";
 	}
@@ -1134,11 +1088,11 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 		if (!read_only.empty()) {
 			throw PermissionException(read_only);
 		}
-		// Plan E: the partials of distributed queries, which only the manager's own statements (the
-		// system principal) name, refused to every other principal before any verdict.
-		auto internal = InternalCatalogRefusal(described.catalogs, installed.principal.system);
-		if (!internal.empty()) {
-			throw PermissionException(internal);
+		// QoD's own catalog names (node protocol 13), which only the manager's own statements (the system
+		// principal) use, refused to every other principal before any verdict.
+		auto reserved = ReservedCatalogRefusal(described.catalogs, installed.principal.system);
+		if (!reserved.empty()) {
+			throw PermissionException(reserved);
 		}
 		if (!privileged) {
 			RefuseForeignCopyFunction(context, plan);
@@ -1158,9 +1112,8 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 	session->Admit(Decide(gate, installed, described), plan);
 }
 
-//! Replaces `statement` with one row holding `answer` under the column `column`: what a planning call
-//! (kSplitPlanColumn, split_plan.hpp) or a facts call (kPlanFactsColumn, plan_facts.hpp) answers instead of
-//! running the statement.
+//! Replaces `statement` with one row holding `answer` under the column `column`: what a facts call
+//! (kPlanFactsColumn, plan_facts.hpp) answers instead of running the statement.
 void AnswerInstead(PlannerExtensionInput &input, BoundStatement &statement, const std::string &answer,
                    SessionState &session, const char *column) {
 	auto &context = input.context;
@@ -1193,20 +1146,6 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 	Installed installed;
 	auto current = SessionSnapshot(context, gate.authz->Now(), installed);
-	// A planning call (the handle's task, node protocol 12): its analysis is taken from the caller's own
-	// plan, before the node's policy boundaries go in, and answered only once the statement below is
-	// decided like any other, so nothing leaves the node for a statement the caller may not run, and
-	// nothing the statement names (the constants its filters compare with) is evaluated before then.
-	auto plan_task = current && installed.task == "plan" && !IsPrelude(*statement.plan);
-	std::unique_ptr<SplitAnalysis> analysis;
-	if (plan_task) {
-		auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
-		auto text = session ? session->StatementText(context) : std::nullopt;
-		if (!text) {
-			throw PermissionException("QoD: a planning call needs its statement's text");
-		}
-		analysis = AnalyzeSplit(context, *statement.plan, statement.types, statement.names, *text, installed);
-	}
 	// A facts call (the distributed engine's plan facts v2): the statement is decided below like any other; only
 	// then is its text planned again, without the node's policies, and answered in place of its rows.
 	auto facts_task = current && installed.task == "facts" && !IsPrelude(*statement.plan);
@@ -1253,10 +1192,6 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (!ReadsLocations(context, *gate.authz)) {
 		HideScanLocations(*statement.plan);
 	}
-	if (plan_task) {
-		AnswerInstead(input, statement, AnswerSplit(context, *analysis),
-		              *context.registered_state->Get<SessionState>(SessionState::kKey), kSplitPlanColumn);
-	}
 	if (facts_task) {
 		// A privileged principal reads under no column policy (above), so its facts mark no column masked.
 		auto privileged = installed.principal.superuser || installed.principal.system;
@@ -1275,7 +1210,7 @@ void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &pl
 		return;
 	}
 	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
-	if (session && session->IsAnswer(plan.get())) {
+	if (session && session->TakeAnswer(plan.get())) {
 		return;
 	}
 	Enforce(context, *static_cast<GateOptimizerInfo &>(*input.info).gate, *plan);
@@ -1319,11 +1254,6 @@ std::shared_ptr<ExchangeNode> RegisterNodeAuthz(DatabaseInstance &db, std::share
 	TableFunction stats("qod_authz_stats", vector<LogicalType>(), StatsScan, StatsBind, StatsInit);
 	stats.function_info = make_shared_ptr<StatsTableInfo>(authz, exchange);
 	loader.RegisterFunction(stats);
-
-	TableFunction split_write("qod_split_write", {LogicalType::VARCHAR}, SplitWriteScan, SplitWriteBind,
-	                          SplitWriteInit);
-	split_write.function_info = make_shared_ptr<AuthzTableInfo>(authz);
-	loader.RegisterFunction(split_write);
 
 	// The distributed engine's task relations and exchange calls.
 	RegisterStageFunctions(loader, authz, exchange);

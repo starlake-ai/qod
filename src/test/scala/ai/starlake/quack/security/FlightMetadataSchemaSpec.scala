@@ -43,12 +43,8 @@ class FlightMetadataSchemaSpec extends AnyFlatSpec with Matchers:
     ).!(ProcessLogger(l => out.append(l).append('\n'), l => err.append(l).append('\n')))
     (rc, out.toString.trim, err.toString.trim)
 
-  /** An edge whose node is one DuckDB with a catalog `lake` holding `lake.sales.orders` and, with
-    * `internal`, a split run's partial in the nodes' internal catalog.
-    */
-  private def withEdge[A](run: FlightEdgeHarness.Harness => A): A = withEdge(internal = false)(run)
-
-  private def withEdge[A](internal: Boolean)(run: FlightEdgeHarness.Harness => A): A =
+  /** An edge whose node is one DuckDB with a catalog `lake` holding `lake.sales.orders`. */
+  private def withEdge[A](run: FlightEdgeHarness.Harness => A): A =
     val base = DriverManager
       .getConnection("jdbc:duckdb:", InProcessDuckDb.properties)
       .asInstanceOf[DuckDBConnection]
@@ -57,9 +53,6 @@ class FlightMetadataSchemaSpec extends AnyFlatSpec with Matchers:
       setup.execute("ATTACH ':memory:' AS lake")
       setup.execute("CREATE SCHEMA lake.sales")
       setup.execute("CREATE TABLE lake.sales.orders AS SELECT 1 AS id, 'a' AS name")
-      if internal then
-        setup.execute("ATTACH ':memory:' AS __qod_split")
-        setup.execute("CREATE TABLE __qod_split.main.p_0123_0 AS SELECT 1 AS k")
       val node: String => QuackResponse = sql =>
         val conn = base.duplicate()
         try
@@ -120,40 +113,6 @@ class FlightMetadataSchemaSpec extends AnyFlatSpec with Matchers:
       rows(sql.getExportedKeys(orders, credentials)) shouldBe 0L
       rows(sql.getXdbcTypeInfo(credentials)) should be > 0L
       rows(sql.getSqlInfo(Array.empty[Int], credentials)) should be > 0L
-    finally client.close()
-  }
-
-  /** The first column of every row of a call's stream. */
-  private def firsts(client: FlightClient, info: FlightInfo): List[String] =
-    val stream = client.getStream(info.getEndpoints.get(0).getTicket, credentials)
-    try
-      val out = List.newBuilder[String]
-      while stream.next() do
-        val v = stream.getRoot.getVector(0)
-        (0 until stream.getRoot.getRowCount).foreach(i => out += String.valueOf(v.getObject(i)))
-      out.result()
-    finally stream.close()
-
-  "the catalog, schema and table calls" should "never list the nodes' internal catalog" in withEdge(
-    internal = true
-  ) { h =>
-    val client = h.newClient()
-    val sql    = new FlightSqlClient(client)
-    try
-      firsts(client, sql.getCatalogs(credentials)) shouldBe List("lake")
-      val schemas = firsts(client, sql.getSchemas(null, null, credentials))
-      schemas should contain("lake")
-      schemas should not contain "__qod_split"
-      firsts(client, sql.getSchemas("%", "%", credentials)) should not contain "__qod_split"
-      firsts(client, sql.getSchemas("__qod_split", null, credentials)) shouldBe empty
-      for withSchema <- List(false, true) do
-        val tables = firsts(client, sql.getTables(null, null, null, null, withSchema, credentials))
-        tables should contain("lake")
-        tables should not contain "__qod_split"
-        firsts(
-          client,
-          sql.getTables("__qod_split", null, null, null, withSchema, credentials)
-        ) shouldBe empty
     finally client.close()
   }
 

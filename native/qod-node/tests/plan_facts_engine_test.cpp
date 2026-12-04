@@ -2,18 +2,24 @@
 // under a handle whose task is "facts" is decided like any statement, then answered with its plan facts v2, one
 // row under the column plan_facts, instead of running. The facts are the statement's own plan, planned again
 // without the node's policy insertion: a row policy adds no filter to them, a column policy shows as `masked`.
-// A connection stands in for a quack client connection by carrying quack's session tag.
+// pre_optimize leaves a facts call's answer unchecked only while it is the childless chunk the node made: an
+// extension that hands it children has them checked. A connection stands in for a quack client connection by
+// carrying quack's session tag.
 
 #include "authz.hpp"
 #include "decide_client.hpp"
 #include "duckdb.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "json.hpp"
 #include "json_writer.hpp"
 #include "node_hooks.hpp"
 #include "plan_facts.hpp"
-#include "split_plan.hpp"
 #include "test_handles.hpp"
 
 #include <iostream>
@@ -142,6 +148,21 @@ qod::JsonValue FactsOf(duckdb::Connection &con, MintSpec spec, const std::string
 	}
 }
 
+//! While set, an extension registered after qod-node gives a facts call's answer a child: the plan of `SELECT x
+//! FROM secret`, bound on the spot, as an extension could rewrite a plan once qod-node's post_bind is done.
+bool graft = false;
+
+void GraftOntoAnswer(duckdb::PlannerExtensionInput &input, duckdb::BoundStatement &statement) {
+	if (!graft || !statement.plan || statement.plan->type != duckdb::LogicalOperatorType::LOGICAL_CHUNK_GET) {
+		return;
+	}
+	duckdb::Parser parser(input.context);
+	parser.ParseQuery("SELECT x FROM secret");
+	auto binder = duckdb::Binder::CreateBinder(input.context);
+	auto bound = binder->Bind(*parser.statements[0]);
+	statement.plan->children.push_back(std::move(bound.plan));
+}
+
 std::vector<const qod::JsonValue *> Ops(const qod::JsonValue &facts, const std::string &type) {
 	std::vector<const qod::JsonValue *> out;
 	if (facts.kind != qod::JsonValue::Kind::OBJECT || !facts.object.count("operators")) {
@@ -161,6 +182,9 @@ int main() {
 	duckdb::DuckDB db(nullptr);
 	auto authz = std::make_shared<qod::NodeAuthz>(qod_test::kNode, qod_test::kKey, [] { return now_ms; });
 	qod::RegisterNodeAuthz(*db.instance, authz, Decide);
+	duckdb::PlannerExtension grafter;
+	grafter.post_bind_function = GraftOntoAnswer;
+	duckdb::PlannerExtension::Register(duckdb::DBConfig::GetConfig(*db.instance), grafter);
 
 	duckdb::Connection internal(db);
 	ExpectQuery(internal,
@@ -232,10 +256,30 @@ int main() {
 	Expect(refused.kind == qod::JsonValue::Kind::OBJECT && refused.object.at("refusal").string == "volatile_function",
 	       "a volatile function is refused in the facts");
 
-	// ---- a planning call (task "plan") still answers split_plan
-	ExpectQuery(alice, Prelude(MintWith(Spec("u-alice", "plan"))), "", "a planning handle");
-	auto planned = Run(alice, "SELECT 42 AS answer");
-	Expect(planned.names == std::vector<std::string> {qod::kSplitPlanColumn}, "a planning call answers split_plan");
+	// ---- an answer is left unchecked only as the node made it: one an extension gave a child is checked again
+	ExpectQuery(alice, Prelude(MintWith(Spec("u-alice", "facts"))), "", "a facts handle");
+	graft = true;
+	ExpectQuery(alice, "SELECT count(*) AS c FROM t", "table secret is not granted",
+	            "a facts call's answer with a child that reads secret");
+	graft = false;
+
+	// ---- a statement prepared under an ordinary handle, executed after a facts call, rebinds and runs
+	ExpectQuery(alice, Prelude(MintWith(Spec("u-alice", ""))), "", "an ordinary handle before a prepare");
+	auto prepared = alice.Prepare("SELECT count(*) AS c FROM t WHERE k < 5");
+	Expect(!prepared->HasError(), "a statement prepares: " + prepared->GetError());
+	FactsOf(alice, Spec("u-alice", ""), "SELECT k FROM t", "a facts call between the prepare and the execute");
+	ExpectQuery(alice, Prelude(MintWith(Spec("u-alice", ""))), "", "an ordinary handle again");
+	auto executed = prepared->Execute();
+	Expect(!executed->HasError(), "the prepared statement runs: " + executed->GetError());
+	if (!executed->HasError()) {
+		auto chunk = executed->Fetch();
+		Expect(chunk && chunk->size() == 1 && chunk->GetValue(0, 0).ToString() == "5", "and answers its rows");
+	}
+	ExpectQuery(alice, "SELECT x FROM secret", "table secret is not granted",
+	            "an ordinary statement after a facts call is checked");
+
+	// ---- plan E's planning call (task "plan") is gone: its handle does not verify (node protocol 13)
+	ExpectQuery(alice, Prelude(MintWith(Spec("u-alice", "plan"))), "bad task", "a planning handle");
 
 	std::cout << "plan_facts_engine_test: " << failures << " failures\n";
 	return failures ? 1 : 0;

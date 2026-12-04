@@ -159,12 +159,6 @@ int Serve(const NodeOptions &options) {
 	// DuckDB's default (.tmp under the working directory) never counts as a superuser's folder below.
 	RunStrict(con, "SET GLOBAL temp_directory = " + QuoteLiteral(options.spill_dir), "setting the spill directory");
 
-	// Plan E: the catalog the manager loads a distributed query's partials into, in memory (DuckDB spills
-	// it like any in-memory table). No statement but the system principal's names it
-	// (InternalCatalogRefusal). Before the init SQL, so no init statement can attach another database
-	// under its name first.
-	RunStrict(con, std::string("ATTACH ':memory:' AS ") + qod::kSplitCatalog, "attaching the split partials catalog");
-
 	// A superuser's initSql may set temp_directory: every node of the database would then share that
 	// folder. Each node spills to a leaf of its own under it instead. The check runs before every trusted
 	// init statement and every admitted tenant one (so it reads what the one before left, and a leaf is set

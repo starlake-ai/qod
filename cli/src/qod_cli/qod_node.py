@@ -34,7 +34,7 @@ _MARKER = re.compile(
 
 #: The node protocol this qod speaks, the manager's of the same release (QOD_NODE_PROTOCOL in
 #: native/qod-node/CMakeLists.txt; tests/test_qod_node_bundle.py pins the two).
-NODE_PROTOCOL = 12
+NODE_PROTOCOL = 13
 
 
 class WrongProtocol(RuntimeError):
