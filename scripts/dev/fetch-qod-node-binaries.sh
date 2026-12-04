@@ -7,11 +7,13 @@
 # The run is QOD_NODE_CI_RUN when set. Else a successful run of HEAD by one of the workflows that build
 # qod-node for their own commit (qod-node.yml, and those that call it: WORKFLOWS); else the newest such
 # run whose commit has the qod-node inputs of HEAD (QOD_NODE_INPUTS: the paths qod-node.yml builds on).
-# Either way all four artifacts must still be kept, and the run was triggered by one of EVENTS (a
-# QOD_NODE_CI_RUN of another event is refused): only those build the commit they name from this
-# repository's own workflow files. A pull_request or pull_request_target run builds
-# refs/pull/<n>/merge, and a fork's runs the fork's own workflow files. Needs gh, signed in, for the
-# repository gh resolves (GH_REPO, or `gh repo set-default`), and the run's commit in this clone.
+# Either way all four artifacts must still be kept, and the run was triggered by one of EVENTS, a
+# release.yml run by a tag push only (a QOD_NODE_CI_RUN of another event is refused): only those
+# build the commit they name from this repository's own workflow files. A pull_request or
+# pull_request_target run builds refs/pull/<n>/merge, and a fork's runs the fork's own workflow
+# files; release.yml dispatched by hand builds the tag it is given, while its run names the commit of
+# the ref it was dispatched from. Needs gh, signed in, for the repository gh resolves (GH_REPO, or
+# `gh repo set-default`), and the run's commit in this clone.
 #
 # A checkout whose qod-node inputs no kept run has built (a branch that changes them, before CI ran
 # on it) gets none: push the branch and let qod-node.yml run on it (or dispatch it: gh workflow run
@@ -36,6 +38,9 @@ WORKFLOWS=(qod-node.yml snapshot.yml one-image.yml quack-node-snapshot.yml night
 ARTIFACTS=(qod-node-linux-x86_64 qod-node-linux-aarch64 qod-node-osx-x86_64 qod-node-osx-aarch64)
 # The events whose runs build the commit they name from this repository's own workflow files.
 EVENTS=(push workflow_dispatch schedule)
+# release.yml builds the tag it is given (qod-node.yml called with `ref: <tag>`), which is the run's
+# commit only for a tag push.
+RELEASE_EVENTS=(push)
 
 die() { echo "$*" >&2; exit 1; }
 command -v gh >/dev/null 2>&1 \
@@ -59,23 +64,35 @@ kept() {
   done
 }
 
-# allowed <event>: a run of that event is taken.
+# events_of <workflow file>: the events whose runs of that workflow are taken.
+events_of() {
+  if [[ "$1" == release.yml ]]; then echo "${RELEASE_EVENTS[*]}"; else echo "${EVENTS[*]}"; fi
+}
+
+# allowed <workflow file> <event>: a run of that workflow and event is taken.
 allowed() {
   local e
-  for e in "${EVENTS[@]}"; do [[ "$1" == "$e" ]] && return 0; done
+  for e in $(events_of "$1"); do [[ "$2" == "$e" ]] && return 0; done
   return 1
 }
 
 head_sha="$(git rev-parse HEAD)"
 run="${QOD_NODE_CI_RUN:-}"
 if [[ -n "$run" ]]; then
-  event="$(gh run view "$run" --json event --jq .event)" || die "cannot read CI run $run (QOD_NODE_CI_RUN)."
-  allowed "$event" \
-    || die "QOD_NODE_CI_RUN=$run is a $event run: only a run of ${EVENTS[*]} builds the commit it names from this repository's workflow files. Name another run, or unset QOD_NODE_CI_RUN."
+  # "<event> <workflow path>"; a workflow called from another names the caller's file, which may
+  # carry "@<ref>".
+  read -r event wf_path < <(gh api "repos/{owner}/{repo}/actions/runs/$run" \
+                              --jq '"\(.event) \(.path)"') \
+    || die "cannot read CI run $run (QOD_NODE_CI_RUN)."
+  wf="${wf_path##*/}"
+  wf="${wf%%@*}"
+  allowed "$wf" "$event" \
+    || die "QOD_NODE_CI_RUN=$run is a $event run of $wf: only a run of $(events_of "$wf") of that workflow builds the commit it names from this repository's workflow files. Name another run, or unset QOD_NODE_CI_RUN."
 else
-  # "<created at> <run id> <commit>", newest first, runs of other events than EVENTS left out.
-  of_events="$(printf ' or .event == "%s"' "${EVENTS[@]}")"
+  # "<created at> <run id> <commit>", newest first, runs of other events than the workflow's left out.
   runs="$(for wf in "${WORKFLOWS[@]}"; do
+            read -r -a wf_events <<<"$(events_of "$wf")"
+            of_events="$(printf ' or .event == "%s"' "${wf_events[@]}")"
             gh run list --workflow="$wf" --status=success --limit=100 \
               --json databaseId,headSha,createdAt,event \
               --jq '.[] | select('"${of_events# or }"')

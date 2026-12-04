@@ -783,12 +783,15 @@ qod-node.yml only through snapshot.yml, the one caller whose run uploads the Win
 snapshot pre-release. In a checkout, `scripts/dev/fetch-qod-node-binaries.sh` downloads with `gh` the
 artifacts of a successful run of HEAD by qod-node.yml or a workflow calling it, else of the newest such
 run whose commit has HEAD's qod-node inputs (qod-node.yml's `paths`, which `ReleaseGateScriptsSpec` pins equal
-to the script's list), or of `QOD_NODE_CI_RUN`, and stages them the same way; a branch that changes
+to the script's list), or of `QOD_NODE_CI_RUN`, and stages them the same way. It takes only push,
+workflow_dispatch and schedule runs, and release.yml's only on a tag push (a dispatched release builds the tag
+it is given, not the commit its run names); a `QOD_NODE_CI_RUN` naming another is refused. A branch that changes
 those inputs has binaries once qod-node.yml ran on it. `QOD_VERSION=BUILD ./scripts/run-jar.sh`
 builds and stages the host's binary alone with cmake (Arrow included). A jar built with nothing
 staged bundles no qod-node, and its manager boots only with `QOD_NODE_BIN`.
 Windows' static `qod-node.exe` is too large to bundle: release.yml publishes
-`qod-node-windows-<arch>.exe` with each release (qod-node.yml refreshes the snapshot's), and
+`qod-node-windows-<arch>.exe` with each release (snapshot.yml's `qod-node-windows-assets` job refreshes the
+snapshot's), and
 `qod start` / `qod serve` / `run-jar.ps1` download the one of the jar's release. The Kubernetes node
 image ships the staged Linux binary and libduckdb in `/opt/qod-node`, and no DuckDB CLI; the root
 image installs the wheel's at `/opt/qod-node` and drops the jar's. Build and test

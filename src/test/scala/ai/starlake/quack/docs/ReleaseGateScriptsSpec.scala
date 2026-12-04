@@ -623,6 +623,50 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     Files.exists(root.resolve("native/qod-node/binaries")) shouldBe false
   }
 
+  // release.yml dispatched by hand builds the tag it is given (qod-node.yml called with `ref: <tag>`)
+  // while its run names the dispatching ref's commit: only its tag pushes are taken.
+  it should "skip a release.yml workflow_dispatch run" in {
+    val (root, answers) = fetchClone()
+    val older           = headOf(root)
+    val head            = commit(root, "README.md", "not a qod-node input\n")
+    ciRun(answers, "qod-node.yml", 101, older, "2026-12-01T10:00:00Z")
+    ciRun(
+      answers,
+      "release.yml",
+      102,
+      head,
+      "2026-12-02T10:00:00Z",
+      event = "workflow_dispatch"
+    )
+    val (code, out) = fetch(root, answers)
+    withClue(out)(code shouldBe 0)
+    out should include("downloading qod-node from CI run 101")
+  }
+
+  it should "take a release.yml tag push run" in {
+    val (root, answers) = fetchClone()
+    ciRun(answers, "release.yml", 111, headOf(root), "2026-12-02T10:00:00Z")
+    val (code, out) = fetch(root, answers)
+    withClue(out)(code shouldBe 0)
+    out should include("downloading qod-node from CI run 111")
+  }
+
+  it should "refuse a QOD_NODE_CI_RUN naming a release.yml workflow_dispatch run" in {
+    val (root, answers) = fetchClone()
+    ciRun(
+      answers,
+      "release.yml",
+      121,
+      headOf(root),
+      "2026-12-02T10:00:00Z",
+      event = "workflow_dispatch"
+    )
+    val (code, out) = fetch(root, answers, Some(121))
+    code shouldBe 1
+    out should include("QOD_NODE_CI_RUN=121 is a workflow_dispatch run of release.yml")
+    Files.exists(root.resolve("native/qod-node/binaries")) shouldBe false
+  }
+
   it should "refuse, naming both ways out, when no run built HEAD's qod-node inputs" in {
     val (root, answers) = fetchClone()
     val older           = headOf(root)
