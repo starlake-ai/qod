@@ -50,10 +50,12 @@ class DuckDb20SyntaxSpec extends AnyFunSuite with Matchers:
       case e: StatementResult.Extracted =>
         e.unsupported.exists(_.startsWith("data-modifying CTE")) shouldBe true
       case other => fail(s"expected Extracted, got $other")
-    outcome("SELECT * FROM lake.finance.reports.r") match
-      case e: StatementResult.Extracted =>
-        e.qualificationErrors.exists(_.isInstanceOf[DenyReason.NestedSchemaRef]) shouldBe true
-      case other => fail(s"expected Extracted, got $other")
+    reads("SELECT * FROM lake.finance.reports.r") shouldBe Set(
+      TableRef("lake", "finance.reports", "r")
+    )
+    reads("SELECT * FROM lake.partner.project.main.events") shouldBe Set(
+      TableRef("lake", "partner.project.main", "events")
+    )
   }
 
   // --- What a DuckDB 2.0 quack client sends through an attached catalog ---
