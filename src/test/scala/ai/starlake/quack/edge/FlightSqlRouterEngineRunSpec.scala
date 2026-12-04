@@ -872,4 +872,44 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     s.router.registry.list() shouldBe empty
     inFlight(s) shouldBe 0
   }
+
+  it should "close a statement's answer on the retry node when it is cancelled on its way out of the router" in {
+    val closes  = new AtomicInteger(0)
+    val calls   = new AtomicInteger(0)
+    val entered = new CountDownLatch(1)
+    val gate    = new CountDownLatch(1)
+    val s       = setup(new StubDecisions(None), EngineRunning.Off, nodes = 2)
+    // The first node fails before sending; the retry node answers at the end of a masked region,
+    // as a real node call does (the client's hand-over, the load tracker's bookkeeping), so the
+    // cancel requested meanwhile is seen only once the router holds the answer.
+    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+      if calls.getAndIncrement() == 0 then
+        IO.pure(NodeOutcome.Transient("no connection", 1L, notSent = true))
+      else
+        IO.uncancelable(_ =>
+          IO {
+            entered.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+          } *> IO.pure(NodeOutcome.Ok("answer", 5L, () => { closes.incrementAndGet(); () }))
+        )
+    val fiber = s.router
+      .executeWith(
+        "handed-retry",
+        "alice",
+        poolKey,
+        Sql,
+        None,
+        send,
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+      )
+      .start
+      .unsafeRunSync()
+    entered.await(3, TimeUnit.SECONDS) shouldBe true
+    val rest = cancelNow(fiber)
+    gate.countDown()
+    rest.timeout(5.seconds).unsafeRunSync()
+    calls.get shouldBe 2
+    closes.get shouldBe 1
+    s.router.registry.list() shouldBe empty
+  }
 }

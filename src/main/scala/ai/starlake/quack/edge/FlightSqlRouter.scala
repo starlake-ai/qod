@@ -1961,7 +1961,8 @@ final class FlightSqlRouter(
                                           patId = patId,
                                           excerptWithheld = excerptWithheld,
                                           recordOutcome = (n, l, st, e) =>
-                                            maybeRecord(n, l, st, e, split = split, ran = ran)
+                                            maybeRecord(n, l, st, e, split = split, ran = ran),
+                                          handOut = close => handedOut.set(Some(close))
                                         )
 
                                     case NodeOutcome.Permanent(raw, latency) =>
@@ -2200,7 +2201,10 @@ final class FlightSqlRouter(
       prelude: Option[String],
       patId: Option[String],
       excerptWithheld: Boolean,
-      recordOutcome: (String, Long, String, Option[String]) => Unit
+      recordOutcome: (String, Long, String, Option[String]) => Unit,
+      // Takes the close of the answer the retry node built, as the first try's `handedOut.set`
+      // does, so a cancel dropping that answer on its way out of the router closes it.
+      handOut: (() => Unit) => Unit
   ): IO[Either[RouterFailure, Routed[A]]] =
     supervisor.snapshot(poolKey) match
       case None          => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
@@ -2237,6 +2241,7 @@ final class FlightSqlRouter(
                       // Pin the session on the retry node: a BEGIN that retried onto node B
                       // must have its COMMIT land there too, not be re-routed by load.
                       sessions.onStatement(connectionId, kind, nodeId)
+                      handOut(closeAndDeregister)
                       Right(Routed(reader, closeAndDeregister, nodeId, latency))
                     case NodeOutcome.Transient(m, _, notSent) =>
                       stmtId.foreach(registry.deregister)
