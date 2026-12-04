@@ -163,7 +163,7 @@ verify_qod_node_binaries() {
     [[ -f "$f.sha256" ]] || { echo "missing checksum $f.sha256. Run scripts/release/refresh-qod-node-binaries.sh." >&2; return 1; }
     [[ "$(sha256_of "$f")" == "$(cat "$f.sha256")" ]] \
       || { echo "checksum mismatch for $f. Run scripts/release/refresh-qod-node-binaries.sh." >&2; return 1; }
-    id="$(qod_node_check_marker "$f")" || return 1
+    id="$(qod_node_check_marker "$f" true)" || return 1
     ids+=("$id")
     if [[ "$plat" == linux-* ]]; then
       glibc_floor_check "$f" || return 1

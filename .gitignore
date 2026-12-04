@@ -80,6 +80,8 @@ certs/
 # spill scratch dirs the load-{tpch,tpcds}-dbgen.sh scripts anchor for
 # SF>=10 dsdgen / dbgen runs. Both regenerate on demand from the network.
 .duckdb/
+# Arrow C++ with Flight, built once by scripts/release/refresh-qod-node-binaries.sh for the vendored qod-node.
+.arrow-flight/
 .tmp/
 
 datasets/

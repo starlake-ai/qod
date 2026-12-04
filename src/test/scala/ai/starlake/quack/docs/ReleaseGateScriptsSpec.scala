@@ -266,6 +266,13 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     out should include("DuckDB v1.5.6")
   }
 
+  it should "refuse a binary that does not serve the exchange" in {
+    val (code, out) =
+      verifyNodes(nodeTree(markers = Map("osx-x86_64" -> Some(nodeMarker(exchange = "false")))))
+    code shouldBe 1
+    out should include("osx-x86_64/qod-node says exchange=false")
+  }
+
   it should "refuse a marker without the exchange field" in {
     val (code, out) = verifyNodes(
       nodeTree(markers =

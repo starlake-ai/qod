@@ -4,9 +4,15 @@ name: qod-node
 # libraries (never a patched or source build) on the six platforms nodes run on, and uploads each
 # binary as an artifact (qod-node-<platform>):
 #
-#   - Linux and macOS link the shared libduckdb. A development build runs ctest (statement
-#     splitting, the serve statement, and the process tests with the release CLI as quack client);
-#     the vendored build (QOD_NODE_RELATIVE_RPATH: libduckdb only in ../lib) then runs the process
+#   - Linux and macOS link the shared libduckdb and serve the distributed engine's Flight exchange
+#     (QOD_NODE_EXCHANGE: Arrow C++ with Flight, static, built by native/qod-node/cmake/build-arrow-flight.sh
+#     and cached per platform and script; on Linux inside the manylinux_2_28 container, like the binary).
+#     A development build runs ctest (statement
+#     splitting, the serve statement, and the process tests with the release CLI as quack client): on
+#     macOS with the exchange; on Linux without it on the runner (the path a build without the exchange
+#     takes), then the exchange tests with it inside the container;
+#     the vendored build (QOD_NODE_RELATIVE_RPATH: libduckdb only in ../lib; QOD_NODE_STRIP: no unreached
+#     code, local symbol or debug information; on macOS, checked to run on macOS 11.0) then runs the process
 #     tests again from a {bin,lib} layout like the one the manager installs, and is the artifact
 #     scripts/release/refresh-qod-node-binaries.sh vendors under native/qod-node/binaries/.
 #   - Windows links the release static libraries (the release duckdb.dll does not export the
@@ -25,6 +31,7 @@ on:
       - 'scripts/release/glibc-floor.sh'
       - 'project/Versions.scala'
       - '.github/workflows/qod-node.yml'
+      - 'scripts/release/qod-node-build-info.sh'
   pull_request:
     paths:
       - 'native/qod-node/**'
@@ -32,6 +39,7 @@ on:
       - 'scripts/release/glibc-floor.sh'
       - 'project/Versions.scala'
       - '.github/workflows/qod-node.yml'
+      - 'scripts/release/qod-node-build-info.sh'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -70,10 +78,12 @@ jobs:
     name: ${{ matrix.platform }}
     needs: pin
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # A cold Arrow build (no cache) takes most of it.
+    timeout-minutes: 90
     env:
       DUCKDB_VERSION: ${{ needs.pin.outputs.duckdb }}
       DUCKDB_PLATFORM: ${{ matrix.duckdb_platform }}
+      MANYLINUX_IMAGE: ${{ matrix.manylinux_image }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,12 +133,42 @@ jobs:
           echo "DUCKDB_HOME=$home" >> "$GITHUB_ENV"
           ls -l "$home/lib" "$home/bin"
 
+      # Arrow with Flight, static: what QOD_NODE_EXCHANGE links. Built where the binary is (Linux: the
+      # manylinux_2_28 container, as root for OpenSSL's perl modules, then handed to the runner's user).
+      - name: Locate Arrow with Flight
+        run: echo "ARROW_HOME=$RUNNER_TEMP/arrow-flight" >> "$GITHUB_ENV"
+
+      - name: Restore Arrow with Flight
+        id: arrow
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ARROW_HOME }}
+          key: arrow-flight-${{ matrix.platform }}-${{ matrix.manylinux_image || matrix.runner }}-${{ hashFiles('native/qod-node/cmake/build-arrow-flight.sh') }}
+
+      - name: Build Arrow with Flight
+        if: steps.arrow.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARROW_HOME"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            docker run --rm -e HOME=/tmp -v "$PWD:$PWD:ro" -v "$ARROW_HOME:$ARROW_HOME" -w "$PWD" \
+              "$MANYLINUX_IMAGE" bash -euc "dnf install -y -q perl-IPC-Cmd perl-Time-Piece > /dev/null
+                native/qod-node/cmake/build-arrow-flight.sh '$ARROW_HOME'
+                chown -R $(id -u):$(id -g) '$ARROW_HOME'"
+          else
+            native/qod-node/cmake/build-arrow-flight.sh "$ARROW_HOME"
+          fi
+
       - name: Build and test (development build)
         run: |
           set -euo pipefail
           export DUCKDB_CLI="$DUCKDB_HOME/bin/duckdb"
+          exchange=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            exchange=(-DQOD_NODE_EXCHANGE=ON -DQOD_NODE_ARROW_HOME="$ARROW_HOME")
+          fi
           cmake -S native/qod-node -B native/qod-node/build -DCMAKE_BUILD_TYPE=Release \
-            -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME"
+            -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME" ${exchange[@]+"${exchange[@]}"}
           cmake --build native/qod-node/build --config Release
           # The row and column policy engine tests run their DuckLake cases only when LOAD ducklake
           # works, and the stage SQL composition test its TPC-H queries only when LOAD tpch works:
@@ -148,28 +188,50 @@ jobs:
           set -euo pipefail
           sudo "$(command -v ctest)" --test-dir native/qod-node/build -R spill_dir --output-on-failure --timeout 300
 
+      # The exchange's tests on Linux: built with Arrow, which needs the container's compiler and glibc,
+      # so they run there (the release CLI is the process test's quack client).
+      - name: Test the exchange (Linux, manylinux_2_28 container)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DUCKDB_HOME -e ARROW_HOME \
+            -v "$PWD:$PWD" -v "$DUCKDB_HOME:$DUCKDB_HOME:ro" -v "$ARROW_HOME:$ARROW_HOME:ro" -w "$PWD" \
+            "$MANYLINUX_IMAGE" bash -euc '
+              cmake -S native/qod-node -B native/qod-node/build-exchange -DCMAKE_BUILD_TYPE=Release \
+                -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME" \
+                -DQOD_NODE_EXCHANGE=ON -DQOD_NODE_ARROW_HOME="$ARROW_HOME"
+              cmake --build native/qod-node/build-exchange --config Release -j "$(nproc)"
+              DUCKDB_CLI="$DUCKDB_HOME/bin/duckdb" ctest --test-dir native/qod-node/build-exchange \
+                -R "^(exchange_tokens|exchange_engine|exchange_flight|stage_functions_engine|handle|process)$" \
+                --output-on-failure --timeout 600'
+
       # On Linux the shipped binary is built in a manylinux_2_28 container, not on the runner: it links
       # the glibc it is built against, and the runner's would refuse to start on older distributions
       # (scripts/release/glibc-floor.sh). The tests above and below stay on the runner.
       - name: Build the vendored binary (relative rpath only)
-        env:
-          MANYLINUX_IMAGE: ${{ matrix.manylinux_image }}
         run: |
           set -euo pipefail
           build='cmake -S native/qod-node -B native/qod-node/build-release -DCMAKE_BUILD_TYPE=Release \
-            -DQOD_NODE_RELATIVE_RPATH=ON -DDUCKDB_HOME="$DUCKDB_HOME"
+            -DQOD_NODE_RELATIVE_RPATH=ON -DDUCKDB_HOME="$DUCKDB_HOME" \
+            -DQOD_NODE_EXCHANGE=ON -DQOD_NODE_ARROW_HOME="$ARROW_HOME" -DQOD_NODE_STRIP=ON
           cmake --build native/qod-node/build-release --config Release --target qod-node'
           if [[ "$RUNNER_OS" == Linux ]]; then
-            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DUCKDB_HOME \
-              -v "$PWD:$PWD" -v "$DUCKDB_HOME:$DUCKDB_HOME:ro" -w "$PWD" \
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DUCKDB_HOME -e ARROW_HOME \
+              -v "$PWD:$PWD" -v "$DUCKDB_HOME:$DUCKDB_HOME:ro" -v "$ARROW_HOME:$ARROW_HOME:ro" -w "$PWD" \
               "$MANYLINUX_IMAGE" bash -euc "$build"
             source scripts/release/glibc-floor.sh
             glibc_floor_check native/qod-node/build-release/qod-node
           else
             bash -euc "$build"
+            # The oldest macOS it runs on: 11.0, the target of CMakeLists.txt and of the Arrow build. Once
+            # scripts/release/macos-floor.sh (the fix on main) reaches this branch, call its macos_floor_check.
+            minos="$(otool -l native/qod-node/build-release/qod-node | awk '$1 == "minos" { print $2; exit }')"
+            if [[ "$minos" != 11.0 ]]; then
+              echo "::error::the vendored qod-node needs macOS ${minos:-<unknown>}, not 11.0"; exit 1
+            fi
           fi
           source scripts/release/qod-node-build-info.sh
-          qod_node_check_marker native/qod-node/build-release/qod-node
+          qod_node_check_marker native/qod-node/build-release/qod-node true
 
       - name: Test the vendored binary from a {bin,lib} layout
         run: |
@@ -287,7 +349,7 @@ jobs:
           # The DuckLake and TPC-H composition cases skip here: this leg installs neither extension.
           ctest --test-dir native/qod-node/build -C Release --output-on-failure --timeout 300
           source scripts/release/qod-node-build-info.sh
-          qod_node_check_marker native/qod-node/build/Release/qod-node.exe
+          qod_node_check_marker native/qod-node/build/Release/qod-node.exe false
 
       - name: Smoke through spawn-quack-node.ps1
         shell: pwsh

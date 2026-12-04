@@ -14,6 +14,9 @@
 #include "authz.hpp"
 #include "build_info.hpp"
 #include "duckdb.hpp"
+#ifdef QOD_NODE_EXCHANGE
+#include "exchange_flight.hpp"
+#endif
 #include "extra_extensions.hpp"
 #include "functions_list.hpp"
 #include "init_policy.hpp"
@@ -238,6 +241,15 @@ int Serve(const NodeOptions &options) {
 	// After the init SQL, so nothing it ran can replace the screen.
 	RunStrict(con, std::string("SET GLOBAL quack_authorization_function = ") + QuoteLiteral(kScreenFunction),
 	          "installing the parse screen");
+#ifdef QOD_NODE_EXCHANGE
+	// Before quack serves: a node that answers serves the exchange too, or does not start.
+	std::unique_ptr<ExchangeServer> exchange_server;
+	if (options.exchange_port != 0) {
+		exchange_server = StartExchangeServer(*db.instance, exchange, options.bind, options.exchange_port);
+		exchange->SetTransport(MakeFlightTransport());
+		std::cerr << "[qod-node] exchange on " << options.bind << ":" << exchange_server->Port() << std::endl;
+	}
+#endif
 	auto served = RunStrict(con, ServeStatement(options.bind, options.port, secrets.token), "quack_serve");
 	auto chunk = served->FetchRaw();
 	std::cerr << "[qod-node] serving on " << (chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : "?")

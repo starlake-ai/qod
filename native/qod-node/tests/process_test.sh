@@ -722,6 +722,43 @@ if [[ -n "$leaf" ]]; then
 fi
 stop_spill_node spill-untrusted
 
+# --- serve: the exchange listens beside quack; one it cannot bind stops the node ---------------------
+if [[ "$exchange_built" == true ]]; then
+  new_node_dirs exchange
+  exchange_port="$(port)"
+  { nonce_line; printf 'SELECT 1;'; } |
+    "$node_bin" --port "$(port)" --exchange-port "$exchange_port" --bind 127.0.0.1 \
+      --secrets-dir "$(new_secrets token-exchange)" --secret-directory "$work/secret-dir" "${node_dirs[@]}" \
+      --node-id "$node_id" --init - > "$work/exchange.out" 2>&1 &
+  exchange_node=$!
+  pids+=("$exchange_node")
+  if wait_for '\[qod-node\] ready' "$work/exchange.out"; then
+    grep -q "\[qod-node\] exchange on 127.0.0.1:$exchange_port" "$work/exchange.out" ||
+      fail "exchange: no 'exchange on 127.0.0.1:$exchange_port'"
+    (exec 3<> "/dev/tcp/127.0.0.1/$exchange_port") 2> /dev/null || fail "exchange: nothing listens on $exchange_port"
+  else
+    fail "exchange: the node never became ready"
+    cat "$work/exchange.out"
+  fi
+  kill_quietly "$exchange_node"
+
+  new_node_dirs exchange-unbindable
+  "$node_bin" --port "$(port)" --exchange-port "$(port)" --bind 192.0.2.1 --secrets-dir "$(new_secrets token-xu)" \
+    --secret-directory "$work/secret-dir" "${node_dirs[@]}" --node-id "$node_id" > "$work/exchange-unbindable.out" 2>&1 &
+  exchange_unbindable=$!
+  pids+=("$exchange_unbindable")
+  if wait_exit "$exchange_unbindable"; then
+    [[ "$exit_status" -eq 1 ]] || fail "unbindable exchange: exit $exit_status, expected 1"
+    grep -q 'cannot serve the exchange on 192.0.2.1:' "$work/exchange-unbindable.out" ||
+      fail "unbindable exchange: $(grep '\[qod-node\]' "$work/exchange-unbindable.out" | tail -1)"
+  else
+    fail "unbindable exchange: the node kept running"
+    cat "$work/exchange-unbindable.out"
+  fi
+else
+  echo "SKIP: the exchange listener (this build has exchange=false)"
+fi
+
 # --- serve: a quack_serve failure is fatal ---------------------------------------------------------
 # 192.0.2.1 (TEST-NET-1) is never a local address, so binding it fails. (A busy port is no test: quack
 # does not refuse a port another listener holds.)

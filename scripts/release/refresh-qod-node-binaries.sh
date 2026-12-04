@@ -8,7 +8,9 @@
 # launchers download.
 #
 # Builds the HOST platform via cmake against the pinned libduckdb ($DUCKDB_CACHE_DIR/<abi>/,
-# default .duckdb/<abi>/) with the relative rpath a vendored binary needs
+# default .duckdb/<abi>/) with the distributed engine's Flight exchange (QOD_NODE_EXCHANGE: Arrow with
+# Flight from native/qod-node/cmake/build-arrow-flight.sh, built once into $QOD_ARROW_HOME, default
+# .arrow-flight/<platform>/) and the relative rpath a vendored binary needs
 # (QOD_NODE_RELATIVE_RPATH: libduckdb only in ../lib next to it), downloads the other Linux and
 # macOS platforms from a green 'qod-node' CI run of the commit being refreshed (FETCH_CI=0
 # vendors the host platform alone). A Linux host takes its own platform from CI too: a binary links
@@ -73,13 +75,23 @@ if [[ "$build_host" == "1" ]]; then
   duckdb_home="${DUCKDB_CACHE_DIR:-$REPO_DIR/.duckdb}/$pin"
   [[ -f "$duckdb_home/include/duckdb/planner/planner_extension.hpp" && -e "$duckdb_home/lib" ]] \
     || { echo "pinned libduckdb cache missing at $duckdb_home (need lib/ and include/ with the internal header tree). Run 'QOD_VERSION=BUILD ./scripts/run-jar.sh' once to populate it, then re-run." >&2; exit 1; }
-  echo "cmake build [$host_platform] (DUCKDB_HOME=$duckdb_home)..."
+  # Built again whenever the build script changed since (its pins, its flags), like CI's cache key.
+  arrow_home="${QOD_ARROW_HOME:-$REPO_DIR/.arrow-flight/$host_platform}"
+  arrow_script=native/qod-node/cmake/build-arrow-flight.sh
+  arrow_stamp="$(shasum -a 256 "$arrow_script" | cut -d' ' -f1)"
+  if [[ "$(cat "$arrow_home/BUILD_SCRIPT_SHA256" 2>/dev/null || true)" != "$arrow_stamp" ]]; then
+    echo "building Arrow with Flight into $arrow_home..."
+    "$arrow_script" "$arrow_home"
+    echo "$arrow_stamp" > "$arrow_home/BUILD_SCRIPT_SHA256"
+  fi
+  echo "cmake build [$host_platform] (DUCKDB_HOME=$duckdb_home, QOD_NODE_ARROW_HOME=$arrow_home)..."
   rm -rf native/qod-node/build-release
   cmake -S native/qod-node -B native/qod-node/build-release -DCMAKE_BUILD_TYPE=Release \
-    -DQOD_NODE_RELATIVE_RPATH=ON -DDUCKDB_HOME="$duckdb_home"
+    -DQOD_NODE_RELATIVE_RPATH=ON -DDUCKDB_HOME="$duckdb_home" \
+    -DQOD_NODE_EXCHANGE=ON -DQOD_NODE_ARROW_HOME="$arrow_home" -DQOD_NODE_STRIP=ON
   cmake --build native/qod-node/build-release --config Release --target qod-node
   host_built=native/qod-node/build-release/qod-node
-  source_id="$(qod_node_check_marker "$host_built")" \
+  source_id="$(qod_node_check_marker "$host_built" true)" \
     || { echo "the host build does not match the pin; nothing was changed." >&2; exit 1; }
   if [[ "$host_os" == linux ]]; then
     glibc_floor_check "$host_built" || { echo "nothing was changed." >&2; exit 1; }
@@ -107,7 +119,7 @@ if [[ "$FETCH_CI" == "1" ]]; then
     [[ "$plat" == "$host_platform" && "$build_host" == "1" ]] && continue
     f="$tmp_artifacts/qod-node-$plat/qod-node"
     [[ -f "$f" ]] || { echo "CI run $ci_run_id has no qod-node-$plat artifact; nothing was changed." >&2; exit 1; }
-    id="$(qod_node_check_marker "$f")" \
+    id="$(qod_node_check_marker "$f" true)" \
       || { echo "CI run $ci_run_id: the $plat artifact does not match the pin; nothing was changed." >&2; exit 1; }
     [[ -n "$source_id" ]] || source_id="$id"
     [[ "$id" == "$source_id" ]] \
