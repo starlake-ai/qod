@@ -249,9 +249,9 @@ private:
 				if (chunk.app_metadata) {
 					Refuse("a batch carries metadata");
 				}
-				auto valid = chunk.data->ValidateFull();
-				if (!valid.ok()) {
-					Refuse("a malformed batch: " + Message(valid));
+				// A fixed reason: ValidateFull's own can quote a cell ("Decimal value <v> does not fit ...").
+				if (!chunk.data->ValidateFull().ok()) {
+					Refuse("a malformed batch: its arrays do not match their declared layout");
 				}
 				ArrowArray array;
 				array.release = nullptr;
@@ -360,6 +360,19 @@ public:
 	}
 };
 
+//! Arms the capture into `slot` for this thread while it lives, and disarms it however the scope ends.
+class CaptureScope {
+public:
+	explicit CaptureScope(std::atomic<grpc::ClientContext *> &slot) {
+		starting_call = &slot;
+	}
+	~CaptureScope() {
+		starting_call = nullptr;
+	}
+	CaptureScope(const CaptureScope &) = delete;
+	CaptureScope &operator=(const CaptureScope &) = delete;
+};
+
 //! Cancels `call` once `context`'s statement is cancelled or passes its deadline, polling every kCancelPoll from a
 //! thread of its own, until destroyed. It must be destroyed before the call's context is.
 class CancelWatch {
@@ -418,9 +431,10 @@ public:
 		call.timeout = std::chrono::milliseconds(std::max(left, kMinSendTimeoutMs));
 		std::atomic<grpc::ClientContext *> started {nullptr};
 		CallCapture::Install();
-		starting_call = &started;
-		auto opened = client->DoPut(call, descriptor, schema);
-		starting_call = nullptr;
+		auto opened = [&] {
+			CaptureScope capture(started);
+			return client->DoPut(call, descriptor, schema);
+		}();
 		auto put = Check(std::move(opened));
 		// A cancel ends the call wherever it blocks; destroyed before `put`, which holds the call's context.
 		CancelWatch watch(context, started.load());

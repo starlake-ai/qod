@@ -1073,8 +1073,13 @@ int TestMain() {
 	ExpectRaw(RawMalformed(b, Credential(b, a.id, {run2, 12, {0}}), "length"),
 	          "QoD: exchange stream refused: a malformed batch: ", "a batch longer than its columns");
 	ExpectIncomplete(b, run2, 12, 0, {{a.id, 1000}}, "a partition whose only batch was longer than its columns");
-	ExpectRaw(RawMalformed(b, Credential(b, a.id, {run2, 13, {0}}), "offsets"),
-	          "QoD: exchange stream refused: a malformed batch: ", "a batch whose offsets point past its data");
+	// Refused in a fixed text: Arrow's own reason can quote a cell (a decimal past its precision).
+	const std::string malformed =
+	    "QoD: exchange stream refused: a malformed batch: its arrays do not match their declared layout";
+	auto offsets = RawMalformed(b, Credential(b, a.id, {run2, 13, {0}}), "offsets");
+	ExpectRaw(offsets, malformed, "a batch whose offsets point past its data");
+	Expect(offsets.find("ffset") == std::string::npos,
+	       "a malformed batch's refusal quotes nothing of Arrow's reason (" + offsets + ")");
 	ExpectIncomplete(b, run2, 13, 0, {{a.id, 2}}, "a partition whose only batch had offsets past its data");
 	// The partition is read only once the whole stream below arrived: a partition read takes no more rows.
 	ExpectRaw(RawStream(b, raw, StreamCmd(0), 2, "200"), "", "a raw stream with its row count");
@@ -1169,8 +1174,15 @@ int TestMain() {
 	       "a send blocked writing to a peer that reads nothing ends at its credential's expiry (" + expiring.error +
 	           " after " + std::to_string(expiring.seconds) + " s)");
 
-	std::cerr << "sends to wedged peers ended after " << unread.seconds << " s, " << unanswered.seconds << " s and "
-	          << expiring.seconds << " s" << std::endl;
+	// Past the 5 s floor the deadline is the credential's own: one expiring in 7 s ends the send then, not at 5 s.
+	auto later = SendToWedged(false, 7000, -1, wide_rows);
+	Expect(later.ended && later.error == "the stream did not finish before its credential expired" &&
+	           later.seconds > 6.5 && later.seconds < 10,
+	       "a send blocked writing ends at its credential's own expiry past the floor (" + later.error + " after " +
+	           std::to_string(later.seconds) + " s)");
+
+	std::cerr << "sends to wedged peers ended after " << unread.seconds << " s, " << unanswered.seconds << " s, "
+	          << expiring.seconds << " s and " << later.seconds << " s" << std::endl;
 
 	// ---- a node stops while an admitted stream's sender stalls: the server gives its calls a grace, then ends them.
 	Child e {"quack--acme--db--bi--5", std::string(32, '\x55')};

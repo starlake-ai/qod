@@ -17,11 +17,13 @@
 // control window, kExchangeStreamWindowBytes of unread bytes, which a refused stream never reopens. The handler
 // then reads the descriptor, which arrives with the first message, and refuses a stream whose descriptor names
 // another partition than its headers, and validates each batch whole (lengths, offsets, buffers: Arrow's IPC reader
-// and RecordBatch::ValidateFull) before DuckDB reads it, refusing the stream at a malformed one ("a malformed batch:
-// <Arrow's reason>"), as DuckDB's Arrow scan trusts what it is handed. It appends the rows only when the count
-// arrived and matches, in one step, while the run is still open and the partition unread: a stream cut short,
-// refused or past its run's expiry appends nothing, and the consumer reading that partition gets exchange_incomplete (a consumer of a run closed
-// or expired on its node is refused when it binds).
+// and RecordBatch::ValidateFull) before DuckDB reads it, as DuckDB's Arrow scan trusts what it is handed. It refuses
+// the stream at a malformed one: "a malformed batch: <the IPC reader's reason>" for a message the reader cannot
+// decode, and "a malformed batch: its arrays do not match their declared layout" for a batch ValidateFull refuses,
+// whose own reason can quote a cell. It appends the rows only when the count arrived and matches, in one step,
+// while the run is still open and the partition unread: a stream cut short, refused or past its run's expiry
+// appends nothing, and the consumer reading that partition gets exchange_incomplete (a consumer of a run closed or
+// expired on its node is refused when it binds).
 // Refusals travel as the stream's error status, "QoD: ..." text, never quoting the credential.
 //
 // A message is at most kMaxExchangeMessageBytes, the server's gRPC receive limit, which binds a sender the
@@ -70,8 +72,9 @@ std::unique_ptr<ExchangeServer> StartExchangeServer(duckdb::DatabaseInstance &db
 //! The transport to other nodes' exchange servers. A send ends at its credential's expiry (the run's) at the
 //! latest, at least a few seconds after it starts, and as soon as its statement is cancelled or passes DuckDB's own
 //! deadline, wherever its call blocks (writing into a full window or waiting for the answer): an interrupt then
-//! throws duckdb::InterruptException. Both sides keep their connections alive with pings, so a peer that vanished
-//! fails its streams within a minute.
+//! throws duckdb::InterruptException. A cancel cannot reach the call's connect phase (the cancel watch starts once
+//! DoPut returned): the deadline and gRPC's fail-fast connect bound that phase. Both sides keep their connections
+//! alive with pings, so a peer that vanished fails its streams within a minute.
 std::shared_ptr<ExchangeTransport> MakeFlightTransport();
 
 } // namespace qod
