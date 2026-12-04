@@ -83,6 +83,9 @@ install -m 0755 "/tmp/qod-node-binaries/$PLATFORM/qod-node" /opt/qod-node/bin/qo
 /opt/qod-node/bin/qod-node --build-info
 /opt/qod-node/bin/qod-node --build-info | grep -q "qod-node-build-info:protocol=${QOD_NODE_PROTOCOL};duckdb=v${DUCKDB_VERSION};" \
   || { echo "the vendored qod-node is not node protocol ${QOD_NODE_PROTOCOL}: run scripts/release/refresh-qod-node-binaries.sh" >&2; exit 1; }
+# Every pod serves the distributed engine's exchange beside quack (QOD_EXCHANGE_PORT, set by the manager).
+/opt/qod-node/bin/qod-node --build-info | grep -q ';exchange=true' \
+  || { echo "the vendored qod-node does not serve the exchange: run scripts/release/refresh-qod-node-binaries.sh" >&2; exit 1; }
 # Pre-install every extension a node's init SQL INSTALLs, since the pod's root filesystem is
 # read-only and may have no outbound network: ducklake, postgres, quack, httpfs and aws; avro, which
 # the spawn script INSTALLs at every node start; azure for an Azure data path; iceberg (with avro)

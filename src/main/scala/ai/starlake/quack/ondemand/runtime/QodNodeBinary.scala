@@ -37,14 +37,27 @@ object QodNodeBinary extends LazyLogging:
 
   val EnvVar: String = "QOD_NODE_BIN"
 
-  /** What a binary says it was built against (its `--build-info` marker). */
-  final case class BuildInfo(protocol: Int, duckdb: String, duckdbSource: String)
+  /** What a binary says it was built against (its `--build-info` marker), and whether it serves the
+    * distributed engine's exchange (`exchange=true`; a marker without the field predates it).
+    */
+  final case class BuildInfo(protocol: Int, duckdb: String, duckdbSource: String, exchange: Boolean)
 
   private val Marker =
-    """qod-node-build-info:protocol=(\d+);duckdb=([^;\s]+);duckdb_source=([0-9a-f]+)""".r
+    """qod-node-build-info:protocol=(\d+);duckdb=([^;\s]+);duckdb_source=([0-9a-f]+)(?:;exchange=(true|false))?""".r
 
   def parseMarker(text: String): Option[BuildInfo] =
-    Marker.findFirstMatchIn(text).map(m => BuildInfo(m.group(1).toInt, m.group(2), m.group(3)))
+    Marker
+      .findFirstMatchIn(text)
+      .map(m => BuildInfo(m.group(1).toInt, m.group(2), m.group(3), m.group(4) == "true"))
+
+  /** Whether `bin` (a binary [[resolve]] accepted) serves the exchange: its marker says
+    * `exchange=true`. False when it does not answer.
+    */
+  def servesExchange(
+      bin: Path,
+      buildInfo: Path => Either[String, String] = runBuildInfo
+  ): Boolean =
+    buildInfo(bin).toOption.flatMap(parseMarker).exists(_.exchange)
 
   /** The DuckDB release a qod-node of this build links, as its marker spells it: `v<x.y.z>`. */
   val expectedDuckdb: String = "v" + BuildVersions.duckdb.split('.').take(3).mkString(".")
@@ -146,7 +159,7 @@ object QodNodeBinary extends LazyLogging:
         case Some(info) =>
           logger.info(
             s"local nodes run $bin (node protocol ${info.protocol}, DuckDB ${info.duckdb} " +
-              s"${info.duckdbSource})"
+              s"${info.duckdbSource}, exchange ${if info.exchange then "on" else "off"})"
           )
           Right(bin)
     }

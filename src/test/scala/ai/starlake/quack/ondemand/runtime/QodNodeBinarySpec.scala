@@ -46,9 +46,25 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
   "the build marker" should "parse into protocol, DuckDB release and source id" in {
     QodNodeBinary.parseMarker("noise\n" + marker() + "\n") shouldBe
       Some(
-        QodNodeBinary.BuildInfo(QodNodeBinary.Protocol, QodNodeBinary.expectedDuckdb, "d54cbbe3df")
+        QodNodeBinary.BuildInfo(
+          QodNodeBinary.Protocol,
+          QodNodeBinary.expectedDuckdb,
+          "d54cbbe3df",
+          exchange = false
+        )
       )
     QodNodeBinary.parseMarker("qod-node 1.0") shouldBe None
+  }
+
+  it should "say whether the binary serves the exchange" in {
+    QodNodeBinary.parseMarker(marker() + ";exchange=true").map(_.exchange) shouldBe Some(true)
+    QodNodeBinary.parseMarker(marker() + ";exchange=false").map(_.exchange) shouldBe Some(false)
+    QodNodeBinary.parseMarker(marker() + ";exchange=true;extra=search").map(_.exchange) shouldBe
+      Some(true)
+    val bin = tmp.resolve("qod-node")
+    QodNodeBinary.servesExchange(bin, _ => Right(marker() + ";exchange=true\n")) shouldBe true
+    QodNodeBinary.servesExchange(bin, _ => Right(marker() + ";exchange=false\n")) shouldBe false
+    QodNodeBinary.servesExchange(bin, _ => Left("does not start")) shouldBe false
   }
 
   it should "name the node protocol native/qod-node/CMakeLists.txt compiles in" in {
@@ -63,6 +79,14 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
     dockerfile should include(
       "grep -q \"qod-node-build-info:protocol=${QOD_NODE_PROTOCOL};duckdb=v${DUCKDB_VERSION};\""
     )
+    // Kubernetes pods serve the exchange (KubernetesQuackBackend.exchangePort): the image's must.
+    dockerfile should include("grep -q ';exchange=true'")
+  }
+
+  it should "be served by the fleet worker image's qod-node" in {
+    // qod fleet join refuses a qod-node without the exchange, so the image refuses to build with one.
+    val dockerfile = Files.readString(Paths.get("Dockerfile"))
+    dockerfile should include("/opt/qod-node/bin/qod-node --build-info | grep -q ';exchange=true'")
   }
 
   it should "expect the pinned DuckDB release" in {

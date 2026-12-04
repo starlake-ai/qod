@@ -192,6 +192,10 @@ install -m 0755 "$bundle/$plat/qod-node" /opt/qod-node/bin/qod-node
 ln -s /usr/local/lib /opt/qod-node/lib
 rm -rf "$bundle"/*/
 /opt/qod-node/bin/qod-node --build-info
+# A fleet worker's node serves the distributed engine's exchange beside its port: qod fleet join refuses a
+# qod-node that does not.
+/opt/qod-node/bin/qod-node --build-info | grep -q ';exchange=true' \
+  || { echo "the bundled qod-node does not serve the exchange: run scripts/release/refresh-qod-node-binaries.sh" >&2; exit 1; }
 /opt/qod/bin/qod --help >/dev/null
 EOF
 
