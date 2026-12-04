@@ -231,8 +231,10 @@ final class PostgresTelemetryStore(
         val ps = c.prepareStatement(
           "INSERT INTO qodstate_stmt_history" +
             " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id," +
-            " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker, tasks, compute_ms)" +
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?)"
+            " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker, tasks, compute_ms," +
+            " run_profile)" +
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?," +
+            " CAST(? AS jsonb))"
         )
         try
           events.foreach { e =>
@@ -272,6 +274,7 @@ final class PostgresTelemetryStore(
               e.computeMs.map(java.lang.Long.valueOf).orNull,
               java.sql.Types.BIGINT
             )
+            ps.setString(21, e.runProfile.orNull)
             ps.addBatch()
           }
           ps.executeBatch()
@@ -319,60 +322,75 @@ final class PostgresTelemetryStore(
         else builtParts.map(_._1).mkString(" WHERE ", " AND ", "")
       val limitVal = math.max(1, math.min(q.limit, 500))
       val sql      =
-        "SELECT id, ts, username, tenant, pool, node_id, sql," +
-          " status, duration_ms, prepare_ms, error, pat_id," +
-          " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker," +
-          " tasks::text AS tasks, compute_ms" +
+        s"SELECT $StatementColumns" +
           s" FROM qodstate_stmt_history$whereSql ORDER BY id ${orderOf(q.afterId)} LIMIT $limitVal"
       val ps = c.prepareStatement(sql)
       try
         builtParts.foldLeft(1) { case (idx, (_, setter)) => setter(ps, idx) }
         val rs  = ps.executeQuery()
         val out = ListBuffer.empty[StatementRow]
-        while rs.next() do
-          val prepMs = {
-            val v = rs.getLong("prepare_ms")
-            if rs.wasNull() then None else Some(v)
-          }
-          val fragments = {
-            val v = rs.getInt("fragments")
-            if rs.wasNull() then None else Some(v)
-          }
-          val bytesRead = {
-            val v = rs.getLong("bytes_read")
-            if rs.wasNull() then None else Some(v)
-          }
-          out += StatementRow(
-            rs.getLong("id"),
-            StatementEvent(
-              rs.getTimestamp("ts").toInstant,
-              rs.getString("username"),
-              rs.getString("tenant"),
-              rs.getString("pool"),
-              rs.getString("node_id"),
-              rs.getString("sql"),
-              rs.getLong("duration_ms"),
-              prepMs,
-              rs.getString("status"),
-              Option(rs.getString("error")),
-              Option(rs.getString("pat_id")),
-              tenantDb = Option(rs.getString("tenant_db")),
-              shape = Option(rs.getString("shape")),
-              runMode = rs.getString("run_mode"),
-              fragments = fragments,
-              bytesRead = bytesRead,
-              splitReason = Option(rs.getString("split_reason")),
-              pipelineBreaker = rs.getBoolean("pipeline_breaker"),
-              tasks = StatementTask.fromJson(Option(rs.getString("tasks"))),
-              computeMs = {
-                val v = rs.getLong("compute_ms")
-                if rs.wasNull() then None else Some(v)
-              }
-            )
-          )
+        while rs.next() do out += statementRowOf(rs, runProfile = None)
         out.toList
       finally ps.close()
     }
+
+  override def statementById(id: Long): Option[StatementRow] =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        s"SELECT $StatementColumns, run_profile::text AS run_profile" +
+          " FROM qodstate_stmt_history WHERE id = ?"
+      )
+      try
+        ps.setLong(1, id)
+        val rs = ps.executeQuery()
+        if rs.next() then Some(statementRowOf(rs, runProfile = Option(rs.getString("run_profile"))))
+        else None
+      finally ps.close()
+    }
+
+  /** The columns a statement row is read from (never `run_profile`, which only [[statementById]]
+    * reads).
+    */
+  private val StatementColumns: String =
+    "id, ts, username, tenant, pool, node_id, sql," +
+      " status, duration_ms, prepare_ms, error, pat_id," +
+      " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker," +
+      " tasks::text AS tasks, compute_ms"
+
+  private def statementRowOf(rs: java.sql.ResultSet, runProfile: Option[String]): StatementRow =
+    def long(column: String): Option[Long] =
+      val v = rs.getLong(column)
+      if rs.wasNull() then None else Some(v)
+    val fragments = {
+      val v = rs.getInt("fragments")
+      if rs.wasNull() then None else Some(v)
+    }
+    StatementRow(
+      rs.getLong("id"),
+      StatementEvent(
+        rs.getTimestamp("ts").toInstant,
+        rs.getString("username"),
+        rs.getString("tenant"),
+        rs.getString("pool"),
+        rs.getString("node_id"),
+        rs.getString("sql"),
+        rs.getLong("duration_ms"),
+        long("prepare_ms"),
+        rs.getString("status"),
+        Option(rs.getString("error")),
+        Option(rs.getString("pat_id")),
+        tenantDb = Option(rs.getString("tenant_db")),
+        shape = Option(rs.getString("shape")),
+        runMode = rs.getString("run_mode"),
+        fragments = fragments,
+        bytesRead = long("bytes_read"),
+        splitReason = Option(rs.getString("split_reason")),
+        pipelineBreaker = rs.getBoolean("pipeline_breaker"),
+        tasks = StatementTask.fromJson(Option(rs.getString("tasks"))),
+        computeMs = long("compute_ms"),
+        runProfile = runProfile
+      )
+    )
 
   override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
     withConn { c =>

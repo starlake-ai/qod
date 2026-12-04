@@ -100,6 +100,18 @@ class StdoutTelemetrySinkSpec extends AnyFlatSpec with Matchers:
     f.inner.searchStatements(StatementQuery()).map(_.event.sql) shouldBe List(secretSql)
   }
 
+  it should "leave a distributed run's profile out of the line but hand it to the store" in {
+    val f       = new Fixture
+    val profile = """{"v":1,"tasks":[{"range":{"lo":"7501"}}]}"""
+    f.sink.appendStatements(List(stmt(0).copy(runMode = "engine", runProfile = Some(profile))))
+
+    val line = f.flushed().head
+    line should not include "7501"
+    js(line).get[Option[String]]("runProfile") shouldBe Right(None)
+    val id = f.inner.searchStatements(StatementQuery()).head.id
+    f.inner.statementById(id).flatMap(_.event.runProfile) shouldBe Some(profile)
+  }
+
   // Review of #156, reproduced against DuckDB 1.5.5: error text echoes the secret in its own
   // quoting, on a line whose sql field is already redacted.
   it should "scrub secrets an engine error echoes, on statements and audit detail" in {

@@ -284,6 +284,49 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       case other => fail(s"not answered: $other")
   }
 
+  it should "record a profile of the run: every task under a stage of the graph, the final task last" in {
+    val h = new Harness()
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, record) =>
+        close()
+        val p = record.profile.getOrElse(fail("no profile"))
+        p.stages.map(s => (s.id, s.tasks, s.isFinal)) shouldBe
+          Graph.stages.map(s => (s.id, s.tasks, s.id == Graph.finalStage))
+        p.tasks.size shouldBe 17
+        p.tasks.map(_.stage).toSet shouldBe Set(0, 1, 2)
+        p.tasks.last.stage shouldBe Graph.finalStage
+        p.tasks.last.rows shouldBe None
+        p.tasks.filter(_.stage != Graph.finalStage).forall(_.rows.isDefined) shouldBe true
+        p.tasks.forall(t => t.startMs >= 0L && t.durationMs > 0L) shouldBe true
+        p.tasks.forall(_.status == StatementTask.Ok) shouldBe true
+        // Every producer sends 1 MiB to each partition it writes: e0 has 8 partitions per leaf
+        // task, e1 one per stage 1 task.
+        p.exchanges.map(_.bytes) shouldBe List(64L << 20, 8L << 20)
+        p.wallMs should be > 0L
+        RunProfile.json(p) should not include Sql
+      case other => fail(s"not answered: $other")
+  }
+
+  it should "record no profile for a policy holder" in {
+    val h = new Harness(shapeShown = false)
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, record) =>
+        close()
+        record.profile shouldBe None
+      case other => fail(s"not answered: $other")
+  }
+
+  it should "record the cancelled tasks of a killed run in its profile" in {
+    val h = new Harness(task = (_, _, _) => IO.never, killed = IO.sleep(100.millis))
+    h.run() match
+      case SplitRunResult.Killed(record) =>
+        val p = record.profile.getOrElse(fail("no profile"))
+        p.tasks should not be empty
+        p.tasks.map(_.status).distinct shouldBe List(StatementTask.Cancelled)
+        p.tasks.forall(_.startMs >= 0L) shouldBe true
+      case other => fail(s"not killed: $other")
+  }
+
   it should "end with plan_drift or plan_refused when the writer refuses, logging only the codes that mean a bad spec" in {
     val appender = new ListAppender[ILoggingEvent]
     val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]

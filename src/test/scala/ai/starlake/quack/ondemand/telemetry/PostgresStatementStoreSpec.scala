@@ -264,3 +264,22 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
     rows("SELECT 2").tasks shouldBe Nil
     rows("SELECT 2").computeMs shouldBe None
   }
+
+  it should "keep a distributed run's profile, read back by id only" in withStore { s =>
+    val profile = """{"v":1,"wallMs":1400,"stages":[],"exchanges":[],"tasks":[]}"""
+    s.appendStatements(
+      List(
+        ev("SELECT 1").copy(runMode = "engine", fragments = Some(3), runProfile = Some(profile)),
+        ev("SELECT 2")
+      )
+    )
+    val listed = s.searchStatements(StatementQuery())
+    listed.map(_.event.runProfile).distinct shouldBe List(None)
+    val ids = listed.map(r => r.event.sql -> r.id).toMap
+    val one = s.statementById(ids("SELECT 1")).get
+    one.event.sql shouldBe "SELECT 1"
+    one.event.runMode shouldBe "engine"
+    io.circe.parser.parse(one.event.runProfile.get) shouldBe io.circe.parser.parse(profile)
+    s.statementById(ids("SELECT 2")).get.event.runProfile shouldBe None
+    s.statementById(ids.values.max + 1000L) shouldBe None
+  }

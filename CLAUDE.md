@@ -1134,8 +1134,22 @@ the final stage's end past it, reads `run_timeout`.
 **History and metrics.** A run's history row reads `run_mode` `engine` (answered, or killed) or
 `engine_rerun`, its stage count (`fragments`, a column older than the engine), its tasks (node, mode
 `stage` or `final`, duration, outcome `ok` / `failed` / `refused` / `cancelled`, never SQL) and its
-compute time (`computeMs`, every task's duration, a rerun's included), which metering counts; the
-console's history line reads it (`ui/src/history/splitLine.ts`). Meters, per tenant and pool:
+compute time (`computeMs`, every task's duration, a rerun's included), which metering counts, and its
+profile (`run_profile` JSONB, Liquibase `0066`, `split.engine.RunProfile`, format `v` 1): each stage's
+operators labelled from the facts (projections left out) with DuckDB's estimates, its cuts, each
+exchange's kind, keys and the bytes its producers sent, and every task's node, start offset, duration,
+rows and bytes sent, outcome and cut range; no SQL and no row value but the cut bounds; at most 256 KiB
+(ranges dropped first, then the tasks, counted in `tasksDropped`); left out of the audit sink's lines.
+`GET /api/history/statements/{id}/run` (an admin, under the history list's tenant scope) and `GET
+/api/profile/statements/{id}/run` (the caller's own rows, a profile route matched as a template on
+whole segments, `ManagerServer.ProfileApiRoutes`) answer `{runMode, shapeShown, profile}`, the same 404
+for a missing, another's or a one-node row (`HistoryHandlers.runOf`); `qod history run <id>` and `qod
+profile statement-run <id>` print it. `GET /api/profile/statements` reads statement history (the
+caller's user name within the tenants it sees, the admin list's rows), not the replica's ring. The
+console's statement list (`StatementTable`, a pill from `ui/src/history/runPill.ts`) opens
+`StatementDrawer`: the SQL laid out by `sql-formatter` (DuckDB dialect, "show as sent" toggle) and, for
+a run with a profile, the stage graph (`RunGraph`, `graphLayout.ts`) and node timeline (`RunTimeline`,
+`timelineLayout.ts`), linked by selection. Meters, per tenant and pool:
 `qod_engine_runs_total{outcome=completed|rerun|failed}`, `qod_engine_stages`,
 `qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
 `qod_engine_writer_refusals_total{code}` (`EngineInstruments`), beside `qod_split_decisions_total`,
@@ -1145,7 +1159,8 @@ holding column or row policies** (neither a superuser nor the system principal,
 `EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages` and no
 `qod_engine_tasks_total`, because the planner measures tables before any row predicate applies, so the
 stages and tasks follow rows the policies hide, and `/metrics` answers anyone; the run mode and the
-compute time stay, for metering, and the console's line names the mode alone.
+compute time stay, for metering, no profile is recorded (the run routes answer `shapeShown: false`),
+and the console names the mode alone.
 
 ### HA mode (opt-in, Kubernetes or fleet)
 

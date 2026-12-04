@@ -2159,7 +2159,6 @@ object Main extends IOApp with LazyLogging:
         // same self-scoped profile a login session would.
         bearerSessionOf,
         telemetryStore,
-        stmtHistory,
         id => sup.getTenantById(id),
         sup,
         restCaller,

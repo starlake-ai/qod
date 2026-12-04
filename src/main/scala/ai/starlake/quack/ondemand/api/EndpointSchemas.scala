@@ -35,6 +35,7 @@ object EndpointSchemas:
   given Schema[StatementTaskEntry]       = Schema.derived
   given Schema[StatementHistoryRowEntry] = Schema.derived
   given Schema[StatementSearchResponse]  = Schema.derived
+  given Schema[StatementRunResponse]     = Schema.derived
   given Schema[UsageDayEntry]            = Schema.derived
   given Schema[UsageGroupEntry]          = Schema.derived
   given Schema[UsageResponse]            = Schema.derived

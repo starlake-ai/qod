@@ -115,8 +115,12 @@ class RecordingTelemetryStore extends TelemetryStore:
       stmtRows += ((id, e))
     }
 
+  override def statementById(id: Long): Option[StatementRow] =
+    stmtRows.find(_._1 == id).map((i, e) => StatementRow(i, e))
+
+  /** As the Postgres store: a listing never carries the run profile ([[statementById]] does). */
   override def searchStatements(q: StatementQuery): List[StatementRow] =
-    var filtered = stmtRows.toList
+    var filtered = stmtRows.toList.map((id, e) => (id, e.copy(runProfile = None)))
 
     // Keyset cursor: exclude rows with id >= beforeId
     q.beforeId.foreach { bid => filtered = filtered.filter(_._1 < bid) }

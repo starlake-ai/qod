@@ -232,9 +232,41 @@ final class EngineRunner(
     private val deadline    = System.nanoTime() + runTimeout.toNanos
     private val schedule    = Schedule(graph, claimed.size)
     private val tasks       = new AtomicReference[Vector[StatementTask]](Vector.empty)
+    private val runTasks    = new AtomicReference[Vector[RunTask]](Vector.empty)
 
+    /** The run's record: its stage count, its tasks and, when its shape is shown, its profile for
+      * the console ([[RunProfile]]). `extra` is the final task, which started its duration before
+      * now.
+      */
     private def record(extra: List[StatementTask] = Nil): SplitRecord =
-      SplitRecord(graph.stages.size, tasks.get.toList ++ extra)
+      SplitRecord(graph.stages.size, tasks.get.toList ++ extra, profile(extra))
+
+    /** The run's profile; None for a policy holder or a run that started no task, and None, logged
+      * at ERROR by run id alone, when it cannot be built.
+      */
+    private def profile(extra: List[StatementTask]): Option[RunProfile] =
+      if !r.shapeShown then None
+      else
+        try
+          val now  = clock() - startedAt
+          val last = extra.map(t =>
+            RunTask(
+              graph.finalStage,
+              0,
+              t.node,
+              (now - t.durationMs).max(0L),
+              t.durationMs,
+              t.status,
+              None
+            )
+          )
+          val ran = runTasks.get.toList ++ last
+          // A run that ended before any task started has nothing to draw.
+          Option.when(ran.nonEmpty)(RunProfile.of(r.planned.facts, graph, ran, now))
+        catch
+          case scala.util.control.NonFatal(_) =>
+            quietly("profile")(EngineRunner.log.error(s"engine run $runId: no run profile"))
+            None
 
     /** What is left of the run's time, and whether it is spent. */
     private def remaining(): FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
@@ -260,8 +292,9 @@ final class EngineRunner(
     private def taskMeter(status: String): Unit =
       if r.shapeShown then quietly("metrics")(instruments.task(tenant, pool, status))
 
-    private def addTask(t: StatementTask): Unit =
+    private def addTask(t: StatementTask, run: RunTask): Unit =
       tasks.updateAndGet(_ :+ t): Unit
+      runTasks.updateAndGet(_ :+ run): Unit
       taskMeter(t.status)
 
     /** Node `n` closed, once: its exchanges and their rows dropped. Never fails. */
@@ -434,7 +467,14 @@ final class EngineRunner(
               case Some(rule) =>
                 IO(failureLog("directive", EngineRunner.BadDirective(rule))) *>
                   ends.offer(
-                    EngineRunner.Done(s, t, n, TaskAnswer.Ended(EngineReasons.TaskFailed), 0L)
+                    EngineRunner.Done(
+                      s,
+                      t,
+                      n,
+                      TaskAnswer.Ended(EngineReasons.TaskFailed),
+                      0L,
+                      clock() - startedAt
+                    )
                   )
               case None =>
                 IO(clock()).flatMap { t0 =>
@@ -444,18 +484,32 @@ final class EngineRunner(
                       failureLog("task", e)
                       TaskAnswer.Ended(EngineReasons.TaskFailed)
                     }
-                    .flatMap(answer => ends.offer(EngineRunner.Done(s, t, n, answer, clock() - t0)))
+                    .flatMap(answer =>
+                      ends.offer(
+                        EngineRunner.Done(s, t, n, answer, clock() - t0, t0 - startedAt)
+                      )
+                    )
                     .onCancel(
-                      IO(
+                      IO {
+                        val ms = clock() - t0
                         addTask(
                           StatementTask(
                             node.nodeId,
                             EngineRun.StageTask,
-                            clock() - t0,
+                            ms,
                             StatementTask.Cancelled
+                          ),
+                          RunTask(
+                            s,
+                            t,
+                            node.nodeId,
+                            t0 - startedAt,
+                            ms,
+                            StatementTask.Cancelled,
+                            None
                           )
                         )
-                      )
+                      }
                     )
                 }
             body.start.flatMap(f => fibers.update(f :: _))
@@ -476,11 +530,16 @@ final class EngineRunner(
                 else
                   ends.take.flatMap { d =>
                     val node = claimed(d.node)._1.nodeId
+                    def ran(status: String, sent: Option[List[SentRows]]): RunTask =
+                      RunTask(d.stage, d.task, node, d.startMs, d.ms, status, sent)
                     d.answer match
                       case TaskAnswer.Sent(rows) =>
                         val bytes = rows.map(_.bytes).sum
                         IO {
-                          addTask(StatementTask(node, EngineRun.StageTask, d.ms, StatementTask.Ok))
+                          addTask(
+                            StatementTask(node, EngineRun.StageTask, d.ms, StatementTask.Ok),
+                            ran(StatementTask.Ok, Some(rows))
+                          )
                           quietly("rates")(rates.learn(r.poolKey, bytes, d.ms))
                         } *> (st.finish(d.stage, d.task, d.node, rows) match
                           case Left(_)     => IO.pure(Left(EngineReasons.TaskFailed))
@@ -488,14 +547,20 @@ final class EngineRunner(
                       case TaskAnswer.Interrupted =>
                         IO(
                           addTask(
-                            StatementTask(node, EngineRun.StageTask, d.ms, StatementTask.Cancelled)
+                            StatementTask(node, EngineRun.StageTask, d.ms, StatementTask.Cancelled),
+                            ran(StatementTask.Cancelled, None)
                           )
                         ).as(Left(EngineRunner.Interrupted))
                       case TaskAnswer.Ended(reason) =>
                         val status =
                           if reason == EngineReasons.TaskRefused then StatementTask.Refused
                           else StatementTask.Failed
-                        IO(addTask(StatementTask(node, EngineRun.StageTask, d.ms, status)))
+                        IO(
+                          addTask(
+                            StatementTask(node, EngineRun.StageTask, d.ms, status),
+                            ran(status, None)
+                          )
+                        )
                           .as(Left(atDeadline(reason)))
                   }
               }
@@ -659,5 +724,12 @@ object EngineRunner:
     */
   private val Interrupted = "interrupted"
 
-  /** A task's end, as the stage loop takes it. */
-  private final case class Done(stage: Int, task: Int, node: Int, answer: TaskAnswer, ms: Long)
+  /** A task's end, as the stage loop takes it: `startMs` after the run's start, lasting `ms`. */
+  private final case class Done(
+      stage: Int,
+      task: Int,
+      node: Int,
+      answer: TaskAnswer,
+      ms: Long,
+      startMs: Long
+  )

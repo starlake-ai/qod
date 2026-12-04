@@ -44,6 +44,21 @@
 
 ### Added
 
+- **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
+  Recent statements opens a detail drawer: who ran it, its timings and error, its SQL laid out on
+  several lines (with a "show as sent" toggle and a copy button) and, for a distributed run, its stage
+  graph (each stage's operators, cuts and tasks, the exchanges between stages with the bytes they
+  moved) above a node timeline of every task, the two linked by selection. Up and Down move through the
+  list, Esc closes. The list keeps each statement on one line, with a pill for a distributed run.
+  Statement history records the profile of each distributed run (a new `run_profile` column), except
+  for a principal holding column or row policies, whose run shape stays withheld. New routes `GET
+  /api/history/statements/{id}/run` (admins, tenant-scoped) and `GET /api/profile/statements/{id}/run`
+  (the caller's own statements), and the commands `qod history run <id>` and `qod profile statement-run
+  <id>`.
+- **Profile > Recent statements reads statement history**, like the admin list, so every replica answers
+  the same list and each row opens its detail; a statement shows there a few seconds after it ran, and
+  the list is empty with `QOD_TELEMETRY_STORE=none`. `GET /api/profile/statements` (and MCP `my_usage`)
+  now answer the admin list's rows (`username`, `id`, the run fields) instead of the ring's.
 - **Row policy names in the console, MCP and CLI.** The role's row-policy section shows name and
   command, and the edit form renames a policy, moves it to another role and changes its predicate.
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the

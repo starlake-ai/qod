@@ -2759,6 +2759,45 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/history/statements/{id}/run:
+    get:
+      operationId: getApiHistoryStatementsIdRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatementRunResponse'
+        '400':
+          description: 'Invalid value for: header X-API-Key, Invalid value for: cookie
+            qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/history/statements:
     get:
       operationId: getApiHistoryStatements
@@ -3535,6 +3574,45 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/profile/statements/{id}/run:
+    get:
+      operationId: getApiProfileStatementsIdRun
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatementRunResponse'
+        '400':
+          description: 'Invalid value for: header X-API-Key, Invalid value for: cookie
+            qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/profile/statements:
     get:
       operationId: getApiProfileStatements
@@ -3561,7 +3639,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StatementHistoryResponse'
+                $ref: '#/components/schemas/StatementSearchResponse'
         '400':
           description: 'Invalid value for: query parameter limit, Invalid value for:
             header X-API-Key, Invalid value for: cookie qod_session'
@@ -12080,6 +12158,18 @@ components:
         computeMs:
           type: integer
           format: int64
+    StatementRunResponse:
+      title: StatementRunResponse
+      type: object
+      required:
+      - runMode
+      - shapeShown
+      properties:
+        runMode:
+          type: string
+        shapeShown:
+          type: boolean
+        profile: {}
     StatementSearchResponse:
       title: StatementSearchResponse
       type: object
