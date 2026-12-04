@@ -703,11 +703,18 @@ std::string LocalRefusal(NodeAuthz &authz, std::string refusal) {
 }
 
 //! The parse screen's content rules for a statement on a connection whose principal is current
-//! (`recorded`): nothing for a superuser or the manager itself; else ScreenStatement, then, when the
+//! (`recorded`): a catalog name QoD keeps for itself (ReservedCatalogNamed), refused to every principal but
+//! the manager itself; then nothing more for a superuser or the manager; else ScreenStatement, then, when the
 //! statement names locations, a refusal of any s3:// one a node secret would sign over the user's own
 //! (decision 23), then a screen verdict from the replica that minted the connection's handle
 //! (never cached: a new database can claim a folder at any time). Empty to admit, else the refusal.
 std::string ScreenContent(ClientContext &context, NodeAuthz &authz, const Installed &recorded, const string &sql) {
+	if (!recorded.principal.system) {
+		auto reserved = ReservedCatalogRefusal({ReservedCatalogNamed(sql)}, false);
+		if (!reserved.empty()) {
+			return LocalRefusal(authz, reserved);
+		}
+	}
 	if (recorded.principal.superuser || recorded.principal.system) {
 		return "";
 	}
@@ -1081,11 +1088,11 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 		if (!read_only.empty()) {
 			throw PermissionException(read_only);
 		}
-		// Plan E: the partials of distributed queries, which only the manager's own statements (the
-		// system principal) name, refused to every other principal before any verdict.
-		auto internal = InternalCatalogRefusal(described.catalogs, installed.principal.system);
-		if (!internal.empty()) {
-			throw PermissionException(internal);
+		// QoD's own catalog names (node protocol 13), which only the manager's own statements (the system
+		// principal) use, refused to every other principal before any verdict.
+		auto reserved = ReservedCatalogRefusal(described.catalogs, installed.principal.system);
+		if (!reserved.empty()) {
+			throw PermissionException(reserved);
 		}
 		if (!privileged) {
 			RefuseForeignCopyFunction(context, plan);

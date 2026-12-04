@@ -29,8 +29,8 @@ struct Described {
 	//! fingerprinted.
 	std::set<std::string> written_catalogs;
 	//! Every catalog the plan names: those of the objects it reads, writes, creates, drops or alters,
-	//! and the written ones, lowercased: what the internal catalog rule reads (plan E,
-	//! InternalCatalogRefusal). Not part of the description: never sent, never fingerprinted.
+	//! and the written ones, lowercased: what the reserved catalog rule reads (ReservedCatalogRefusal).
+	//! Not part of the description: never sent, never fingerprinted.
 	std::set<std::string> catalogs;
 };
 
@@ -120,6 +120,12 @@ std::vector<ReachedCall> ReachedCalls(duckdb::ClientContext &context, const std:
 //! of current_setting(...) that fails). When the walk itself cannot resolve a name, returns: the binder's
 //! error stands.
 void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &statement);
+
+//! The first name of `sql` that qualifies another and IsReservedCatalog (authz.hpp), lowercased: an identifier a '.'
+//! follows, read from DuckDB's tokens, so before anything binds and in a view's body too. A table alias so named
+//! reads as one, which only refuses more. Empty when there is none. An ATTACH or DETACH naming such a catalog
+//! without a qualifier is refused when it binds (Described::catalogs).
+std::string ReservedCatalogNamed(const std::string &sql);
 
 //! `given` as a description carries it, rendered as the parse screen renders it (MakeLocation): an
 //! s3:// URL naming a bucket unchanged, an absolute local path as ResolveLocalPath resolves it. Anything

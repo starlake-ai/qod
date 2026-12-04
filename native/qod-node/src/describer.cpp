@@ -1,5 +1,6 @@
 #include "describer.hpp"
 #include "row_policies.hpp"
+#include "authz.hpp"
 #include "protected_scan.hpp"
 
 #include "crypto.hpp"
@@ -3660,6 +3661,15 @@ std::string CopyFromLiteralPath(duckdb::ClientContext &context, const std::strin
 	}
 	auto &info = *statement->Cast<duckdb::CopyStatement>().info;
 	return info.is_from ? LiteralPath(info) : "";
+}
+
+std::string ReservedCatalogNamed(const std::string &sql) {
+	for (auto &name : QualifiersIn(sql)) {
+		if (IsReservedCatalog(name)) {
+			return name;
+		}
+	}
+	return "";
 }
 
 } // namespace qod

@@ -292,6 +292,13 @@ Every principal, superusers and the manager included, is refused SET / RESET of
 `quack_authentication_function` and `quack_authorization_function` on a quack connection (`QoD:
 <name> cannot be changed`, the describer's `IsLockedSetting`); only a trusted init statement can
 touch them, and qod-node puts `remote_pushdown` back after the init SQL.
+Every principal but the system one is refused a statement naming a catalog whose name starts with
+`__qod_` (`DuckDbCatalogs.ReservedPrefix`, qod-node's `kReservedCatalogPrefix`, ASCII case folded):
+the parse screen refuses an identifier a `.` follows (`ReservedCatalogNamed`; a table alias so named
+too, an accepted over-refusal), and post_bind a plan that reads, writes, creates, drops, attaches or
+detaches in one (`ReservedCatalogRefusal`: `QoD: catalog <name> is reserved`), before any verdict.
+A trusted init statement naming one is skipped and logged by position (`ReservedInitStatement`), as
+is an ATTACH with neither an alias nor a literal path.
 `post_bind` describes the bound plan (objects with access and read columns, functions, settings with
 the scope DuckDB applies, control operations; canonical JSON, fingerprint = SHA-256) and walks the call
 names as written, in the client text and transitively in every view, secure view, macro, table macro
