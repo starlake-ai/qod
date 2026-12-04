@@ -1,7 +1,10 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.split.ShapeStats
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import java.nio.charset.StandardCharsets
 
 /** The planner's rules (design: distributed SELECT engine, "Planner") on hand-built plans over
   * three 8 GiB tables and a small one: which inputs may sit whole in every task, when a join or an
@@ -264,6 +267,86 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     EnginePlanner
       .plan(Left("bad json"), Catalog, "memory", 1L, 8, EngineSettings.Default, Cost)
       .outcome shouldBe Left("facts_unreadable")
+
+  it should "refuse facts holding a join past PlanFacts.MaxJoinConditions conditions" in:
+    def joined(conditions: Int): PlanFacts =
+      val cols  = (0 until conditions).map(i => s"c$i" -> "INTEGER").toList
+      val b     = new FactsBuilder
+      val left  = b.get("big", cols, BigRows)
+      val right = b.get("big2", cols, BigRows)
+      val join  = b.join("inner", left, right, left.cols.zip(right.cols), BigRows)
+      b.build(b.projection(join, List(left.cols(0))))
+    PlanFacts.MaxJoinConditions shouldBe 256
+    plan(joined(257)) shouldBe EnginePlanning(None, Left("facts_too_large"))
+    plan(joined(256)).outcome should not be Left("facts_too_large")
+
+  it should "refuse facts text past PlanFacts.MaxTextBytes UTF-8 bytes before parsing it" in:
+    val text                      = TpchFacts.document("q06", 1).noSpaces
+    val bytes                     = text.getBytes(StandardCharsets.UTF_8).length
+    def padded(size: Int): String = text + " " * (size - bytes)
+    PlanFacts.MaxTextBytes shouldBe 16 * 1024 * 1024
+    PlanFacts.read(padded(PlanFacts.MaxTextBytes)) match
+      case Right(FactsAnswer.Described(_)) => succeed
+      case other                           => fail(s"facts at the bound: $other")
+    val past = PlanFacts.read(padded(PlanFacts.MaxTextBytes + 1))
+    past shouldBe Right(FactsAnswer.Refused("facts_too_large"))
+    EnginePlanner.plan(past, Catalog, "memory", 1L, 8, EngineSettings.Default, Cost) shouldBe
+      EnginePlanning(None, Left("facts_too_large"))
+    // Never parsed: text past the bound that no parser reads is refused the same way.
+    PlanFacts.read("x" * (PlanFacts.MaxTextBytes + 1)) shouldBe
+      Right(FactsAnswer.Refused("facts_too_large"))
+    // Bytes, not characters: each "é" takes 2 bytes, so this text is at the bound in about half
+    // as many characters.
+    val wide = "{\"v\":2,\"refusal\":\"" + "é" * ((PlanFacts.MaxTextBytes - 20) / 2) + "\"}"
+    wide.getBytes(StandardCharsets.UTF_8).length shouldBe PlanFacts.MaxTextBytes
+    PlanFacts.read(wide) should not be Right(FactsAnswer.Refused("facts_too_large"))
+    PlanFacts.read(wide + " ") shouldBe Right(FactsAnswer.Refused("facts_too_large"))
+
+  it should "count a character's bytes as UTF-8 encodes it, a surrogate pair as 4" in:
+    for c <- List("a", "é", "\u20ac", "\uD800\uDF48") do
+      val bytes = c.getBytes(StandardCharsets.UTF_8).length * 1000
+      PlanFacts.utf8Exceeds(c * 1000, bytes) shouldBe false
+      PlanFacts.utf8Exceeds(c * 1000, bytes - 1) shouldBe true
+
+  // ---- groups DuckDB has no count of ----
+
+  it should "read an aggregate's groups as unknown from half its input rows, rounded down" in:
+    CostModel.AssumedGroups shouldBe 100000
+    CostModel.groupsUnknown(15000, 30001) shouldBe true
+    CostModel.groupsUnknown(14999, 30001) shouldBe false
+    CostModel.groupsUnknown(8000, 8000) shouldBe true
+    CostModel.groupsUnknown(5, 30001) shouldBe false
+
+  it should "price unknown groups at most CostModel.AssumedGroups per task, known ones as estimated" in:
+    // Four tasks over 2,000,000 rows: 500,000 each.
+    CostModel.partialRows(1000000, 2000000, 4) shouldBe 4 * CostModel.AssumedGroups
+    CostModel.partialRows(999999, 2000000, 4) shouldBe 2000000
+    CostModel.partialRows(50, 2000000, 4) shouldBe 200
+    // Fewer rows per task than the assumed groups: each task sends its own rows.
+    CostModel.partialRows(40000, 80000, 4) shouldBe 80000
+
+  it should "gather the final of an aggregate whose groups DuckDB does not know" in:
+    // Unknown, the 8 partials are priced at 100,000 rows each, which one task finishes; known at
+    // just under half the input, they are priced at all of it, hashed over 8 tasks.
+    def modes(estimate: Long): List[(OpMode, Int)] =
+      val b   = new FactsBuilder
+      val big = b.get("big", BigCols, BigRows)
+      val sum =
+        b.aggregate(big, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), estimate)
+      plan(b.build(b.projection(sum, sum.cols))).outcome.fold(
+        r => fail(s"not planned: $r"),
+        p => runs(p.graph, sum.op).map((_, mode, tasks) => (mode, tasks))
+      )
+    modes(BigRows / 2) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
+    modes(BigRows) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
+    modes(BigRows / 2 - 1) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 8))
+
+  it should "report the bytes its gets read after pruning beside the one-node time" in:
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, BigRows)
+    val p   = plan(b.build(summed(b, big, big.cols(1))))
+    p.bytesRead.isDefined shouldBe true
+    p.oneNodeSec shouldBe p.bytesRead.map(_ / ShapeStats.Gib * Cost.secPerGib)
 
   // ---- where an outer join leaves its rows ----
 

@@ -1272,36 +1272,25 @@ final case class SplitConfig(
     )
     cooldownMin: Int = 60,
     @field @ConfigField(
-      envVar = "QOD_SPLIT_BYTES_PER_FRAGMENT",
-      description = "Target bytes per fragment."
-    )
-    bytesPerFragment: Long = 1073741824L,
-    @field @ConfigField(
-      envVar = "QOD_SPLIT_MAX_FRAGMENTS",
-      description = "Upper bound on fragments per statement (at most 256)."
-    )
-    maxFragments: Int = 8,
-    @field @ConfigField(
       envVar = "QOD_SPLIT_SMALL_TABLE_BYTES",
       description = "Largest table, after filtering, that every fragment may read whole."
     )
     smallTableBytes: Long = 1073741824L,
     @field @ConfigField(
-      envVar = "QOD_SPLIT_MAX_SMALL_TABLES",
-      description = "Most small tables joined into one distributed query."
-    )
-    maxSmallTables: Int = 6,
-    @field @ConfigField(
-      envVar = "QOD_SPLIT_MAX_PARTIAL_ROWS",
-      description =
-        "Rows a fragment may return before its run is abandoned for one node, at most 1000000000000 (not counted when the combine is disjoint on group keys)."
-    )
-    maxPartialRows: Long = 1000000L,
-    @field @ConfigField(
       envVar = "QOD_SPLIT_PLAN_TIMEOUT_MS",
-      description = "Time allowed for the planning call; past it, the statement runs on one node."
+      description =
+        "Time allowed for the facts call and the planner together, 1 to 60000 ms, for a " +
+          "statement past the gate only; past it, the statement runs on one node."
     )
-    planTimeoutMs: Int = 500
+    planTimeoutMs: Int = 500,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_GATE_TIMEOUT_MS",
+      description =
+        "Time allowed for the gate's read of table sizes not read in the last 10 s, 1 to 60000 " +
+          "ms; past it, the statement runs on one node. Every lone SELECT of a split pool may " +
+          "wait it, those that never distribute included, so it stays small."
+    )
+    gateTimeoutMs: Int = 50
 ):
   require(minBytes >= 0, "split: minBytes must be >= 0")
   require(minSeconds >= 0, "split: minSeconds must be >= 0")
@@ -1309,18 +1298,12 @@ final case class SplitConfig(
   require(maxOverlap >= 1, "split: maxOverlap must be >= 1")
   require(minGain >= 1, "split: minGain must be >= 1")
   require(cooldownMin >= 0, "split: cooldownMin must be >= 0")
-  require(bytesPerFragment >= 1, "split: bytesPerFragment must be >= 1")
-  require(maxFragments >= 2 && maxFragments <= 256, "split: maxFragments must be in 2..256")
   require(smallTableBytes >= 1, "split: smallTableBytes must be >= 1")
-  require(maxSmallTables >= 0, "split: maxSmallTables must be >= 0")
-  require(
-    maxPartialRows >= 1 && maxPartialRows <= 1000000000000L,
-    "split: maxPartialRows must be in 1..1000000000000"
-  )
   require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
+  require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
 
-/** Tuning of the distributed SELECT engine's planner (design: distributed SELECT engine,
-  * "Planner"). Read by the planner only; the engine runs no plan before plan 5 wires it.
+/** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
+  * "Run"): the planner's bounds and the run's time limit.
   */
 final case class EngineConfig(
     @field @ConfigField(
@@ -1342,12 +1325,31 @@ final case class EngineConfig(
       envVar = "QOD_ENGINE_TARGET_PARTITION_BYTES",
       description = "Bytes a hash exchange aims to put in each partition."
     )
-    targetPartitionBytes: Long = 536870912L
+    targetPartitionBytes: Long = 536870912L,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_RUN_TIMEOUT_SEC",
+      description =
+        "Longest a distributed run may take, 1 to 86400 seconds: past it before its answer's " +
+          "first byte the statement runs on one node, after it the statement fails. Every " +
+          "exchange text the run signs expires then."
+    )
+    runTimeoutSec: Int = 3600
 ):
   require(maxStages >= 2, "engine: maxStages must be >= 2")
   require(maxWorkers >= 2 && maxWorkers <= 256, "engine: maxWorkers must be in 2..256")
   require(broadcastMaxBytes >= 0, "engine: broadcastMaxBytes must be >= 0")
   require(targetPartitionBytes >= 1, "engine: targetPartitionBytes must be >= 1")
+  require(
+    runTimeoutSec >= 1 && runTimeoutSec <= EngineConfig.MaxRunTimeoutSec,
+    s"engine: runTimeoutSec must be in 1..${EngineConfig.MaxRunTimeoutSec}"
+  )
+
+object EngineConfig:
+
+  /** The longest run timeout: a run's exchange texts expire at its start plus the timeout, and a
+    * node refuses one that expires more than 24 hours ahead (the exchange texts' format 1).
+    */
+  val MaxRunTimeoutSec: Int = 24 * 3600
 
 /** Idle-pool hibernation: the leader suspends a running pool once it has served no statements for
   * its idle window; the FlightSQL edge wakes it on the next statement. Participation is per-pool

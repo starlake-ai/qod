@@ -58,9 +58,9 @@ final class QuackFrontDoor(
       response: Array[Byte],
       stamped: Boolean,
       txReused: Boolean,
-      // The system principal's statement (plan E: a split run's combine, whose text is the
-      // writer's, or an admin result, whose text is the manager's): its errors reach every caller
-      // without DuckDB's excerpt (decision 29).
+      // The statement of the system principal (an admin result, whose text is the manager's) or
+      // of a stage task (an engine run's final stage, whose text is the writer's): its errors
+      // reach every caller without DuckDB's excerpt (decision 29).
       systemAnswered: Boolean
   )
 
@@ -672,7 +672,13 @@ final class QuackFrontDoor(
                   // stores its statement (`QuackSession.handoff`).
                   IO(if !reused then s.handoff.set(Some(link))) *> elapsed().map(ms =>
                     NodeOutcome.Ok(
-                      PrepareOutcome(link, resp, stamped, reused, principal.system),
+                      PrepareOutcome(
+                        link,
+                        resp,
+                        stamped,
+                        reused,
+                        principal.system || principal.stage.isDefined
+                      ),
                       ms,
                       closer(s, link, cq, reused || opensTx)
                     )

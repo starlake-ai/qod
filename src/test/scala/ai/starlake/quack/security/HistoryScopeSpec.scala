@@ -303,12 +303,12 @@ class HistoryScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
           S1.copy(
             ts = BaseTs.plusSeconds(10),
             shape = Some("cd34"),
-            runMode = "split_scan",
+            runMode = "engine",
             fragments = Some(2),
             tasks = List(
-              StatementTask("n1", StatementTask.Fragment, 120L, "ok"),
-              StatementTask("n2", StatementTask.Fragment, 140L, "ok"),
-              StatementTask("n1", StatementTask.Combine, 15L, "ok")
+              StatementTask("n1", StatementTask.Stage, 120L, "ok"),
+              StatementTask("n2", StatementTask.Stage, 140L, "ok"),
+              StatementTask("n1", StatementTask.Final, 15L, "ok")
             ),
             computeMs = Some(275L)
           )
@@ -322,13 +322,13 @@ class HistoryScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
           .find(_.hcursor.get[Option[String]]("shape").toOption.flatten.contains("cd34"))
           .get
           .hcursor
-        run.get[String]("runMode") shouldBe Right("split_scan")
+        run.get[String]("runMode") shouldBe Right("engine")
         run.get[Option[Long]]("computeMs") shouldBe Right(Some(275L))
         val tasks = run.downField("tasks").focus.flatMap(_.asArray).get
         tasks
           .map(_.hcursor.get[String]("node")) shouldBe Vector(Right("n1"), Right("n2"), Right("n1"))
         tasks.map(_.hcursor.get[String]("mode")) shouldBe
-          Vector(Right("fragment"), Right("fragment"), Right("combine"))
+          Vector(Right("stage"), Right("stage"), Right("final"))
         tasks.flatMap(_.asObject).flatMap(_.keys).toSet shouldBe
           Set("node", "mode", "durationMs", "status")
       }

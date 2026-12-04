@@ -358,7 +358,7 @@ class UsageScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers 
           E1.copy(
             ts = at,
             durationMs = 100L,
-            runMode = "split_scan",
+            runMode = "engine",
             fragments = Some(2),
             computeMs = Some(275L)
           )

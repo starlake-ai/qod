@@ -6,8 +6,9 @@ import scala.util.Try
 /** A column type a split may cut on: integers, decimals, dates and timestamps, whose DuckLake
   * statistics are exact and order as the values do (floats and text are never cut: NaN ordering and
   * collations). `ducklake` is DuckLake's name of the type, `duckdb` the one the writer casts the
-  * bounds to. A statistic is kept as DuckLake wrote it, which the writer casts back exactly; `key`
-  * only orders it.
+  * bounds to, spelled as DuckDB writes it, which is the text the stage writer renders (it reads
+  * another spelling of the type too). A statistic is kept as DuckLake wrote it, which the writer
+  * casts back exactly; `key` only orders it.
   */
 final case class SplitType(ducklake: String, duckdb: String, kind: SplitType.Kind):
 
@@ -73,7 +74,7 @@ object SplitType:
         case DecimalType(p, s) => Some(SplitType(t, s"DECIMAL($p,$s)", Kind.Decimal))
         case "date"            => Some(SplitType(t, "DATE", Kind.Date))
         case "timestamp"       => Some(SplitType(t, "TIMESTAMP", Kind.Timestamp))
-        case "timestamptz"     => Some(SplitType(t, "TIMESTAMPTZ", Kind.TimestampTz))
+        case "timestamptz"     => Some(SplitType(t, "TIMESTAMP WITH TIME ZONE", Kind.TimestampTz))
         case _                 => None
     }
 

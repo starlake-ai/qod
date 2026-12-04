@@ -92,12 +92,12 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
       "",
       Set.empty,
       1000L,
-      task = NodeTask.Plan
+      task = NodeTask.Facts
     )
-    HandleInspector.payload(plan.text).hcursor.get[String]("task") shouldBe Right("plan")
+    HandleInspector.payload(plan.text).hcursor.get[String]("task") shouldBe Right("facts")
     val key = NodeHandles.nodeKey("s" * 32, "n")
     NodeHandles.verify(plain.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Statement)
-    NodeHandles.verify(plan.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Plan)
+    NodeHandles.verify(plan.text, key, "n", 1000L).map(_.task) shouldBe Right(NodeTask.Facts)
   }
 
   it should "write a facts call's task as facts" in {
@@ -527,7 +527,8 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
 
   "NodeTask" should "read back only the tasks qod-node knows" in {
     NodeTask.fromWire("") shouldBe Some(NodeTask.Statement)
-    NodeTask.fromWire("plan") shouldBe Some(NodeTask.Plan)
     NodeTask.fromWire("facts") shouldBe Some(NodeTask.Facts)
+    NodeTask.fromWire("stage") shouldBe Some(NodeTask.Stage)
+    NodeTask.fromWire("plan") shouldBe None
     NodeTask.fromWire("fragment") shouldBe None
   }

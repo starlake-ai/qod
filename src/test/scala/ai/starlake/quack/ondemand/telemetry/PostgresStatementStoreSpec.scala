@@ -243,14 +243,14 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
   }
   it should "keep a distributed run's tasks and compute time" in withStore { s =>
     val tasks = List(
-      StatementTask("n1", StatementTask.Fragment, 120L, "ok"),
-      StatementTask("n2", StatementTask.Fragment, 140L, "ok"),
-      StatementTask("n1", StatementTask.Combine, 15L, "ok")
+      StatementTask("n1", StatementTask.Stage, 120L, "ok"),
+      StatementTask("n2", StatementTask.Stage, 140L, "ok"),
+      StatementTask("n1", StatementTask.Final, 15L, "ok")
     )
     s.appendStatements(
       List(
         ev("SELECT 1").copy(
-          runMode = "split_scan",
+          runMode = "engine",
           fragments = Some(2),
           tasks = tasks,
           computeMs = Some(275L)

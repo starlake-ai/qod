@@ -108,8 +108,7 @@ final class QuackHttpAdapter(
 
   /** The prelude producer for statements of `principal` on `node`: a fresh session handle each
     * call, so a PREPARE sent long after another (a COMMIT) still carries a valid one. `onMint` is
-    * told each handle minted; `task` is the handle's task (a planning call's is [[NodeTask.Plan]],
-    * a facts call's [[NodeTask.Facts]]).
+    * told each handle minted; `task` is the handle's task (a facts call's is [[NodeTask.Facts]]).
     */
   def authorizer(
       node: RunningNode,
@@ -311,31 +310,40 @@ final class QuackHttpAdapter(
       }
       .handleError(_ => false)
 
-  /** The split planning call (spec, step 3): `sql` on `node`, the coordinator, under a `plan` task
-    * handle of `principal`, so the node answers its analysis (one row, one JSON cell) instead of
-    * its rows. `use`, the pool's USE prelude, runs first as its own PREPARE under a statement
-    * handle, since a planning call refuses more than a lone SELECT. Every request is bounded by
-    * `within`, and so is the call: past it the answer is [[PlanningAnswer.TimedOut]] and the call
-    * is cancelled in the background, and a cancel of the caller cancels the call too. Once the
+  /** The distributed engine's facts call on `node`: `use` (the pool's USE prelude) under a
+    * statement handle, then `sql` as `principal` under a `facts` task handle, on one connection, so
+    * the node answers the statement's plan facts (one row, one JSON cell) instead of its rows, once
+    * it was decided like any other statement of `principal`. Every request and the call are bounded
+    * by `within`, and so is the call: past it the answer is [[PlanningAnswer.TimedOut]] and the
+    * call is cancelled in the background, and a cancel of the caller cancels the call too. Once the
     * node's response is in hand, reading its cell and closing its reader are uncancelable, so a
     * cancel landing then never leaks the node connection (whose heartbeat lease would keep it
-    * open). No load, latency or health bookkeeping: the statement itself runs on this node next.
-    * The answer's text is never logged, and an exception is handed to `onFailure`, never logged
-    * here.
+    * open). No load, latency or health bookkeeping: the statement itself runs on a node next. The
+    * answer's text is never logged, and an exception is handed to `onFailure`, never logged here.
     */
-  def planningCall(
+  def factsCall(
       node: RunningNode,
       use: Option[String],
       sql: String,
       principal: NodePrincipal,
       within: FiniteDuration,
       onFailure: Throwable => Unit
+  ): IO[PlanningAnswer] = planned(node, use, sql, principal, within, onFailure, NodeTask.Facts)
+
+  private def planned(
+      node: RunningNode,
+      use: Option[String],
+      sql: String,
+      principal: NodePrincipal,
+      within: FiniteDuration,
+      onFailure: Throwable => Unit,
+      task: NodeTask
   ): IO[PlanningAnswer] =
     boundedPlanQuery(
       node,
       use.map(statement => statement -> authorizer(node, principal)).toList,
       sql,
-      authorizer(node, principal, task = NodeTask.Plan),
+      authorizer(node, principal, task = task),
       within
     )(
       read = rows =>
@@ -350,25 +358,21 @@ final class QuackHttpAdapter(
         PlanningAnswer.Failed
     )
 
-  /** One statement of the manager's own on `node`, as the system principal, its first cell read
-    * (plan E: the writer's call, the partial-row check, a drop). `use` (the pool's USE prelude)
-    * runs first on the same connection, under a system handle of its own: the writer binds the
-    * caller's statement, whose unqualified names resolve on the session's path, and a quack
-    * connection starts in `memory.main` (the handle's `path` is recorded, never applied). Every
-    * request and the call are bounded by `within`: past it the answer is [[SystemAnswer.TimedOut]]
-    * and the call is cancelled in the background, as it is when the caller is cancelled. Reading
-    * the cell and closing the reader are uncancelable, as in [[planningCall]]. No load, latency or
-    * health bookkeeping; the text is never logged. An exception, and a read of the answer that
-    * fails, is [[SystemAnswer.Failed]] and is handed to `onFailure` (the caller's log, which must
-    * not show the statement's text); a statement that answered no row is `Answered(None)`.
+  /** One statement of the manager's own on `node`, as the system principal, every row of its answer
+    * read back ([[EngineRows]]): the distributed engine's writer (`qod_plan_write`), an exchange's
+    * open and close. `use` (the pool's USE prelude) runs first on the same connection, under a
+    * system handle of its own: the writer binds the caller's statement, whose unqualified names
+    * resolve on the session's path. Bounded and cancelled as [[factsCall]]; the text is never
+    * logged. More rows than [[EngineRows.MaxRows]] is [[SystemRows.Failed]], handed to `onFailure`
+    * as a read that failed.
     */
-  def systemCell(
+  def systemRows(
       node: RunningNode,
       use: Option[String],
       sql: String,
       within: FiniteDuration,
       onFailure: Throwable => Unit
-  ): IO[SystemAnswer] =
+  ): IO[SystemRows] =
     boundedPlanQuery(
       node,
       use.map(statement => statement -> authorizer(node, NodePrincipal.System)).toList,
@@ -377,24 +381,24 @@ final class QuackHttpAdapter(
       within
     )(
       read = rows =>
-        QuackHttpAdapter.firstCellRead(rows) match
-          case Right(cell) => SystemAnswer.Answered(cell)
-          case Left(e)     =>
-            QuackHttpAdapter.report(onFailure, e)
-            SystemAnswer.Failed,
-      refused = SystemAnswer.Refused(_),
-      failed = SystemAnswer.Failed,
-      timedOut = SystemAnswer.TimedOut,
+        EngineRows.read(rows) match
+          case Right(read) => SystemRows.Answered(read)
+          case Left(why)   =>
+            QuackHttpAdapter.report(onFailure, new IllegalStateException(why))
+            SystemRows.Failed,
+      refused = SystemRows.Refused(_),
+      failed = SystemRows.Failed,
+      timedOut = SystemRows.TimedOut,
       raised = e =>
         QuackHttpAdapter.report(onFailure, e)
-        SystemAnswer.Failed
+        SystemRows.Failed
     )
 
-  /** The bracket [[planningCall]] and [[systemCell]] share: `sql` through `queryPlan` (`setup`
-    * first, every request bounded by `within`), the response read by `read` on a blocking thread
-    * with its reader closed after, the whole call run on its own fiber that is cancelled in the
-    * background when `within` passes or the caller is cancelled. Once the response is in hand, its
-    * reading and closing are uncancelable, so a cancel landing then never leaks the connection.
+  /** The bracket [[factsCall]] and [[systemRows]] share: `sql` through `queryPlan` (`setup` first,
+    * every request bounded by `within`), the response read by `read` on a blocking thread with its
+    * reader closed after, the whole call run on its own fiber that is cancelled in the background
+    * when `within` passes or the caller is cancelled. Once the response is in hand, its reading and
+    * closing are uncancelable, so a cancel landing then never leaks the connection.
     */
   private def boundedPlanQuery[A](
       node: RunningNode,

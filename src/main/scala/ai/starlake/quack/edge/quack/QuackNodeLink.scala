@@ -69,7 +69,7 @@ final class QuackNodeLink(
     val node: RunningNode,
     stillServes: () => Boolean,
     /** Every request through `QuackTransport.send` (plan E): cancelled with its caller, a batch as
-      * its head and a slice. Only `QuackSplitNodes` opens such links.
+      * its head and a slice. Only `QuackEngineNodes` opens such links.
       */
     cancelable: Boolean = false
 ) extends LazyLogging:
@@ -232,7 +232,7 @@ final class QuackNodeLink(
             )
       }
 
-  // ---- plan E: a distributed query's transfer (QuackSplitNodes) -------------------------------
+  // ---- the calls of a cancelable link (QuackEngineNodes: heartbeat and cancel) -----------------
 
   /** Start `sql` on this connection after a fresh session handle and leave its result on the node
     * for [[fetchRaw]] and [[finish]]: a fragment, whose every batch then travels in a FETCH whose

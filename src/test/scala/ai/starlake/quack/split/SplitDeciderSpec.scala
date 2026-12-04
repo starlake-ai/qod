@@ -1,11 +1,24 @@
 package ai.starlake.quack.split
 
-import ai.starlake.quack.SplitConfig
+import ai.starlake.quack.{EngineConfig, SplitConfig}
 import ai.starlake.quack.edge.adapter.PlanningAnswer
 import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode, SplitSettings, StatementKind}
 import ai.starlake.quack.observability.metrics.SplitInstruments
 import ai.starlake.quack.route.{NodeLoad, PoolSnapshot}
+import ai.starlake.quack.split.engine.{
+  CostModel,
+  EnginePlan,
+  EnginePlanned,
+  EnginePlanning,
+  EngineSettings,
+  ExchangeRates,
+  FactsAnswer,
+  FactsBuilder,
+  PlanFacts,
+  ScheduleSpec,
+  TpchStageGraphsSpec
+}
 import ch.qos.logback.classic.Logger as LogbackLogger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
@@ -18,6 +31,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.slf4j.LoggerFactory
 
+import java.nio.file.Files
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -37,28 +51,13 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
 
   private val TwoIdle = PoolSnapshot(Key, List(node(0), node(1)), Map.empty)
 
-  private val Plan = ScanPlan(
-    WriterSpec(Sql, Some(7L), 2, "", Nil, Nil),
-    TableFacts(0, "lake", "main", "t", "ducklake", Nil, Nil, Nil, Nil),
-    CutChoice(
-      CatalogColumn(1, "k", "int64"),
-      SplitType.of("int64").get,
-      Nil,
-      Vector(Bound(BigDecimal(5), "5")),
-      1.0,
-      "test"
-    ),
-    Vector(1L, 1L),
-    0L
-  )
-
-  // The analysis of Sql: an aggregate, so the node's first answer follows the whole run.
+  // TPC-H Q1's facts as qod-node answered them (an aggregate, so the node's first answer follows
+  // the whole run) and the stage graph the planner makes of them.
   private val Accepted =
-    """{"v":1,"refusal":"","schema":[],"tables":[],"joins":[],"aggregate":"decomposable","groups":[],"countDistinct":false,"windows":"none","windowPartitions":[],"orderBy":false,"limit":false}"""
-  // A filtered scan: no aggregate, ORDER BY or window, so its rows stream from the first chunk.
-  private val Streaming =
-    """{"v":1,"refusal":"","schema":[],"tables":[],"joins":[],"aggregate":"none","groups":[],"countDistinct":false,"windows":"none","windowPartitions":[],"orderBy":false,"limit":false}"""
-  private val RefusedAnalysis = """{"v":1,"refusal":"caller_time_travel","schema":[],"tables":[]}"""
+    Files.readString(TpchStageGraphsSpec.FactsDir.resolve("q01.facts"))
+  private val Facts        = TpchStageGraphsSpec.facts("q01")
+  private val Plan         = EnginePlan(ScheduleSpec.golden("q01"), 1.0)
+  private val RefusedFacts = """{"v":2,"refusal":"caller_time_travel"}"""
 
   /** A catalog whose only reads are the gate's sizes and the current snapshot. `cached`: its size
     * cache holds every name, so the gate opens no connection.
@@ -97,10 +96,14 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       val catalog: FakeCatalog = new FakeCatalog(),
       catalogFound: Boolean = true,
       answer: IO[PlanningAnswer] = IO.pure(PlanningAnswer.Answered(Accepted)),
-      planned: SplitPlanning = SplitPlanning(3 * (1L << 30), Nil, Right(Plan)),
+      bytes: Option[Long] = Some(3 * (1L << 30)),
+      outcome: Either[String, EnginePlan] = Right(Plan),
+      planned: Option[EnginePlanning] = None,
+      exchangeOf: RunningNode => Option[String] = n => Some(s"127.0.0.1:${n.port + 1}"),
       plannerThrows: Boolean = false,
+      plannerOverflows: Boolean = false,
       plannerDelayMs: Long = 0L,
-      gateBound: FiniteDuration = 5.seconds,
+      gateTimeoutMs: Int = 5000,
       failureLog: SplitDecider.FailureLog = new SplitDecider.FailureLog(
         LoggerFactory.getLogger("test.split.harness"),
         () => System.currentTimeMillis(),
@@ -110,6 +113,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       throwingCounts: Boolean = false
   ):
     val stats          = new ShapeStats()
+    val rates          = new ExchangeRates()
     val plannerEntered = new CountDownLatch(1)
     val callers        = new SplitCallers
     val registry       = new SimpleMeterRegistry
@@ -123,9 +127,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val planningCalls = new AtomicInteger()
     @volatile var planningArgs
         : Option[(RunningNode, Option[String], String, NodePrincipal, FiniteDuration)] = None
-    @volatile var plannerArgs: Option[(String, Long, Int, PlannerSettings)] = None
-    val decider                                                             = new SplitDecider(
-      cfg = cfg,
+    @volatile var plannerArgs
+        : Option[(Either[String, FactsAnswer], String, Long, Int, EngineSettings, CostModel)] =
+      None
+    val decider = new SplitDecider(
+      cfg = cfg.copy(gateTimeoutMs = gateTimeoutMs),
+      engine = EngineConfig(),
       settingsOf = settingsOf.getOrElse((k: PoolKey) => Option.when(k == Key)(split)),
       catalogOf = _ => Option.when(catalogFound)(catalog),
       planning = (n, use, sql, principal, within, _) =>
@@ -133,17 +140,21 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
           planningCalls.incrementAndGet()
           planningArgs = Some((n, use, sql, principal, within))
         } *> answer,
+      exchangeAddress = exchangeOf,
+      rates = rates,
       stats = stats,
       callers = callers,
       instruments = new SplitInstruments(registry),
-      gateBound = gateBound,
       failureLog = failureLog,
-      planner = (_, _, _, alias, snapshot, idle, settings) => {
-        plannerArgs = Some((alias, snapshot, idle, settings))
+      planner = (answer, _, alias, snapshot, idle, settings, cost) => {
+        plannerArgs = Some((answer, alias, snapshot, idle, settings, cost))
         plannerEntered.countDown()
         if plannerDelayMs > 0 then Thread.sleep(plannerDelayMs)
         if plannerThrows then throw new IllegalStateException("secret_planner_text")
-        planned
+        if plannerOverflows then throw new StackOverflowError()
+        planned.getOrElse(
+          EnginePlanning(bytes.map(_ / ShapeStats.Gib * cost.secPerGib), outcome, bytes)
+        )
       }
     )
     def decide(r: SplitRequest = request()): Option[SplitDecision] =
@@ -285,25 +296,86 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         "would_split",
         Some("default_rate"),
         Some(3 * Gib),
-        Some(Plan),
+        Some(EnginePlanned(Facts, Plan, Some(7L), 2)),
         pipelineBreaker = true
       )
     )
     h.planningArgs shouldBe Some((node(0), Some("USE lake.main"), Sql, Alice, 500.millis))
-    h.plannerArgs shouldBe Some(("lake", 7L, 2, PlannerSettings.of(SplitConfig())))
+    h.plannerArgs shouldBe Some(
+      (
+        Right(FactsAnswer.Described(Facts)),
+        "lake",
+        7L,
+        2,
+        EngineSettings.of(EngineConfig(), SplitConfig()),
+        CostModel(2.5)
+      )
+    )
     h.noFallbackCounted shouldBe true
     h.decisions("split", "default_rate") shouldBe 1.0
   }
 
+  it should "hand the planner the pool's learned exchange throughput" in {
+    val h = new Harness()
+    (1 to 3).foreach(_ => h.rates.learn(Key, 128L << 20, 1000L)) // 128 MiB a second
+    h.decide().map(_.decision) shouldBe Some("split")
+    h.plannerArgs.map(_._6) shouldBe Some(CostModel(2.5, exchangeBytesPerSec = 128.0 * (1 << 20)))
+  }
+
+  it should "run on one node a pool with a node that can read and does not exchange" in {
+    val h = new Harness(exchangeOf = n => Option.when(n.nodeId != "n1")("127.0.0.1:1"))
+    h.decide() shouldBe Some(oneNode("no_exchange"))
+    h.planningCalls.get() shouldBe 0
+    h.catalog.sizeReads.get() shouldBe 0
+    h.fallbacks("no_exchange") shouldBe 1.0
+    // a node that cannot read takes no task, so its exchange does not matter
+    val writer = PoolSnapshot(Key, List(node(0), node(1), node(2, Role.WriteOnly)), Map.empty)
+    new Harness(exchangeOf = n => Option.when(n.nodeId != "n2")("127.0.0.1:1"))
+      .decide(request(snapshot = writer))
+      .map(_.decision) shouldBe Some("split")
+  }
+
   it should "run on one node what reads too little once pruned" in {
-    val h = new Harness(planned = SplitPlanning(Gib, Nil, Right(Plan))) // 1 GiB x 2.5 s = 2.5 s
+    val h = new Harness(bytes = Some(Gib)) // 1 GiB x 2.5 s = 2.5 s
     h.decide() shouldBe
       Some(oneNode("not_worth_it", Some("default_rate"), Some(Gib), pipelineBreaker = true))
     h.decisions("one_node", "default_rate") shouldBe 1.0
   }
 
+  it should "run on one node a plan predicted under QOD_SPLIT_MIN_GAIN times faster, and remember the shape" in {
+    // 3 GiB x 2.5 s = 7.5 s on one node: 6 s distributed gains 1.25, 4 s gains 1.875
+    val slow = new Harness(outcome = Right(Plan.copy(predictedSec = 6.0)))
+    slow.decide() shouldBe
+      Some(oneNode("not_worth_it", Some("default_rate"), Some(3 * Gib), pipelineBreaker = true))
+    slow.decide() shouldBe Some(oneNode("not_worth_it", Some("remembered")))
+    slow.planningCalls.get() shouldBe 1
+    new Harness(outcome = Right(Plan.copy(predictedSec = 4.0))).decide().map(_.decision) shouldBe
+      Some("split")
+  }
+
+  it should "run on one node a plan whose producing stage would send an ENUM" in {
+    val graph = Plan.graph
+    val col   = Facts.op(graph.stages.head.root).output.head
+    val doc   = io.circe.parser.parse(Accepted).fold(e => throw e, identity)
+    val enums = doc.hcursor
+      .downField("columns")
+      .withFocus(_.mapArray(_.map { c =>
+        if c.hcursor.get[Int]("id").contains(col) then
+          c.deepMerge(io.circe.Json.obj("type" -> io.circe.Json.fromString("ENUM('A', 'N', 'R')")))
+        else c
+      }))
+      .top
+      .get
+      .noSpaces
+    val h = new Harness(answer = IO.pure(PlanningAnswer.Answered(enums)))
+    h.decide() shouldBe Some(
+      oneNode("exchange_type", bytesRead = Some(3 * Gib), pipelineBreaker = true)
+    )
+    h.fallbacks("exchange_type") shouldBe 1.0
+  }
+
   it should "remember a shape the rule ran on one node, and skip its planning call while it does" in {
-    val h = new Harness(planned = SplitPlanning(Gib, Nil, Right(Plan))) // 1 GiB x 2.5 s = 2.5 s
+    val h = new Harness(bytes = Some(Gib)) // 1 GiB x 2.5 s = 2.5 s
     h.decide() shouldBe
       Some(oneNode("not_worth_it", Some("default_rate"), Some(Gib), pipelineBreaker = true))
     h.planningCalls.get() shouldBe 1
@@ -318,9 +390,9 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "not remember a shape the planner refused or split" in {
-    val refused = new Harness(planned = SplitPlanning(3 * Gib, Nil, Left("no_split_column")))
-    refused.decide().map(_.reason) shouldBe Some("no_split_column")
-    refused.decide().map(_.reason) shouldBe Some("no_split_column")
+    val refused = new Harness(outcome = Left("too_many_stages"))
+    refused.decide().map(_.reason) shouldBe Some("too_many_stages")
+    refused.decide().map(_.reason) shouldBe Some("too_many_stages")
     refused.planningCalls.get() shouldBe 2
     val split = new Harness()
     split.decide().map(_.decision) shouldBe Some("split")
@@ -338,7 +410,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
 
   it should "run a cooling shape on one node before any other reason, once its planning call measured it" in {
     val until = System.currentTimeMillis() + 60000L
-    val h     = new Harness(planned = SplitPlanning(3 * Gib, Nil, Left("no_split_column")))
+    val h     = new Harness(outcome = Left("too_many_stages"))
     h.stats.coolDown(Key, "s1", until)
     h.decide() shouldBe
       Some(oneNode("cooling_down", Some("cooling_down"), Some(3 * Gib), pipelineBreaker = true))
@@ -346,51 +418,98 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     h.decisions("one_node", "cooling_down") shouldBe 1.0
     h.fallbacks("cooling_down") shouldBe 1.0
     // ahead of a refusal the planner reached before measuring anything too
-    val early = new Harness(planned = SplitPlanning(0L, Nil, Left("multi_catalog")))
+    val early = new Harness(bytes = None, outcome = Left("multi_catalog"))
     early.stats.coolDown(Key, "s1", until)
     early.decide() shouldBe
       Some(oneNode("cooling_down", Some("cooling_down"), pipelineBreaker = true))
   }
 
   it should "keep the planner's reason ahead of not_worth_it, with the bytes it measured when it measured any" in {
-    new Harness(planned = SplitPlanning(3 * Gib, Nil, Left("no_split_column"))).decide() shouldBe
-      Some(oneNode("no_split_column", bytesRead = Some(3 * Gib), pipelineBreaker = true))
-    new Harness(planned = SplitPlanning(0L, Nil, Left("multi_catalog"))).decide() shouldBe
+    new Harness(outcome = Left("too_many_stages")).decide() shouldBe
+      Some(oneNode("too_many_stages", bytesRead = Some(3 * Gib), pipelineBreaker = true))
+    new Harness(bytes = None, outcome = Left("multi_catalog")).decide() shouldBe
       Some(oneNode("multi_catalog", pipelineBreaker = true))
     // 1 GiB x 2.5 s is under QOD_SPLIT_MIN_SECONDS, but the planner's refusal comes first
-    val small = new Harness(planned = SplitPlanning(Gib, Nil, Left("no_split_column")))
+    val small = new Harness(bytes = Some(Gib), outcome = Left("one_node_cheaper"))
     small.decide() shouldBe
-      Some(oneNode("no_split_column", bytesRead = Some(Gib), pipelineBreaker = true))
+      Some(oneNode("one_node_cheaper", bytesRead = Some(Gib), pipelineBreaker = true))
     small.noDecisionCounted shouldBe true
-    small.fallbacks("no_split_column") shouldBe 1.0
+    small.fallbacks("one_node_cheaper") shouldBe 1.0
   }
 
-  it should "mark a decision whose analysis has an aggregate, an ORDER BY or a window, and no other" in {
-    def marked(analysis: String) =
-      new Harness(answer = IO.pure(PlanningAnswer.Answered(analysis)))
-        .decide()
-        .map(_.pipelineBreaker)
-    marked(Accepted) shouldBe Some(true)
-    marked(Streaming) shouldBe Some(false)
-    marked(Streaming.replace("\"orderBy\":false", "\"orderBy\":true")) shouldBe Some(true)
-    marked(Streaming.replace("\"windows\":\"none\"", "\"windows\":\"partitioned\"")) shouldBe
-      Some(true)
-    // a decision made before the analysis has nothing to mark
+  it should "mark a decision whose facts hold an aggregate, a DISTINCT, an ORDER BY, a top-n or a window, and no other" in {
+    new Harness().decide().map(_.pipelineBreaker) shouldBe Some(true)
+    def facts(
+        op: (
+            FactsBuilder,
+            ai.starlake.quack.split.engine.Node
+        ) => ai.starlake.quack.split.engine.Node
+    ): PlanFacts =
+      val b   = new FactsBuilder
+      val get = b.get("t", List("k" -> "BIGINT", "v" -> "DOUBLE"), 1000L)
+      b.build(op(b, get))
+    SplitDecider.pipelineBreaker(facts((b, g) => b.filter(g, 10L))) shouldBe false
+    SplitDecider.pipelineBreaker(facts((b, g) => b.limit(g, 5L))) shouldBe false
+    SplitDecider.pipelineBreaker(facts((b, g) => b.order(g, List(g.cols(0))))) shouldBe true
+    SplitDecider.pipelineBreaker(facts((b, g) => b.topN(g, List(g.cols(0)), 5L))) shouldBe true
+    SplitDecider.pipelineBreaker(facts((b, g) => b.window(g, List(List(g.cols(0)))))) shouldBe
+      true
+    SplitDecider.pipelineBreaker(
+      facts((b, g) => b.distinct(g, "hash", List(g.cols(0)), 10L))
+    ) shouldBe
+      true
+    SplitDecider.pipelineBreaker(
+      facts((b, g) => b.aggregate(g, Nil, List(("sum", Some(g.cols(1)), false)), 1L))
+    ) shouldBe
+      true
+    // a decision made before the facts has nothing to mark
     new Harness().decide(request(kind = StatementKind.Dml)).map(_.pipelineBreaker) shouldBe Some(
       false
     )
   }
 
-  it should "read the planning call's refusals and failures as one node" in {
-    def reason(answer: IO[PlanningAnswer]) = new Harness(answer = answer).decide().map(_.reason)
+  it should "read the facts call's refusals and failures as one node, an unreadable answer quietly" in {
+    val (log, out) = recording("test.split.failurelog.facts")
+    val failures   = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    def reason(answer: IO[PlanningAnswer]) =
+      new Harness(answer = answer, failureLog = failures).decide().map(_.reason)
     reason(IO.pure(PlanningAnswer.Refused)) shouldBe Some("plan_refused")
     reason(IO.pure(PlanningAnswer.Failed)) shouldBe Some("plan_failed")
     reason(IO.pure(PlanningAnswer.TimedOut)) shouldBe Some("timeout")
+    out.list.size shouldBe 0
+    reason(IO.pure(PlanningAnswer.Answered("not json"))) shouldBe Some("facts_unreadable")
+    reason(IO.pure(PlanningAnswer.Answered(Accepted.replace("\"v\":2", "\"v\":3")))) shouldBe
+      Some("facts_unreadable")
+    out.list.size shouldBe 0
     reason(IO.raiseError(new RuntimeException("down"))) shouldBe Some("plan_failed")
-    reason(IO.pure(PlanningAnswer.Answered("not json"))) shouldBe Some("plan_failed")
-    val refused = new Harness(answer = IO.pure(PlanningAnswer.Answered(RefusedAnalysis)))
+    out.list.size shouldBe 1
+    val refused = new Harness(answer = IO.pure(PlanningAnswer.Answered(RefusedFacts)))
     refused.decide() shouldBe Some(oneNode("caller_time_travel"))
     refused.plannerArgs shouldBe None
+  }
+
+  it should "answer plan_too_deep when the planner overflows its thread's stack" in {
+    val h = new Harness(plannerOverflows = true)
+    h.decide() shouldBe Some(oneNode("plan_too_deep", pipelineBreaker = true))
+    h.fallbacks("plan_too_deep") shouldBe 1.0
+  }
+
+  it should "log invalid_graph once a minute at ERROR, as a bug of the manager's" in {
+    val (log, out) = recording("test.split.failurelog.graph")
+    val h          = new Harness(
+      outcome = Left("invalid_graph"),
+      failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    )
+    h.decide().map(_.reason) shouldBe Some("invalid_graph")
+    h.decide().map(_.reason) shouldBe Some("invalid_graph")
+    out.list.size shouldBe 1
+    out.list.get(0).getLevel shouldBe ch.qos.logback.classic.Level.ERROR
+    out.list.get(0).getFormattedMessage should include("planner answered invalid_graph")
+    new Harness(
+      outcome = Left("too_many_stages"),
+      failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    ).decide()
+    out.list.size shouldBe 1
   }
 
   it should "give a planning call that never answers up at QOD_SPLIT_PLAN_TIMEOUT_MS" in {
@@ -411,21 +530,47 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     h.decide() shouldBe Some(oneNode("timeout"))
   }
 
-  it should "give a size read up after 50 ms whatever QOD_SPLIT_PLAN_TIMEOUT_MS, and answer planner_busy while it still holds the catalog" in {
+  it should "give a size read up at QOD_SPLIT_GATE_TIMEOUT_MS, 50 ms by default, whatever QOD_SPLIT_PLAN_TIMEOUT_MS, and answer planner_busy while it still holds the catalog" in {
     val release = new CountDownLatch(1)
     try
       val h = new Harness(
         cfg = SplitConfig(planTimeoutMs = 5000),
         catalog = new FakeCatalog(sizeLatch = Some(release)),
-        gateBound = SplitDecider.GateReadBound
+        gateTimeoutMs = SplitConfig().gateTimeoutMs
       )
-      SplitDecider.GateReadBound shouldBe 50.millis
+      SplitConfig().gateTimeoutMs shouldBe 50
       val start = System.nanoTime()
       h.decide() shouldBe Some(oneNode("timeout"))
       (System.nanoTime() - start).nanos should be < 2.seconds
       h.decide() shouldBe Some(oneNode("planner_busy"))
       h.planningCalls.get() shouldBe 0
     finally release.countDown()
+  }
+
+  it should "wait for a slow size read up to QOD_SPLIT_GATE_TIMEOUT_MS" in {
+    // A size read of 500 ms: past a bound of 100 ms, well within one of 30 s.
+    val short = new Harness(catalog = new FakeCatalog(sizeDelayMs = 500L), gateTimeoutMs = 100)
+    short.decide() shouldBe Some(oneNode("timeout"))
+    val raised = new Harness(catalog = new FakeCatalog(sizeDelayMs = 500L), gateTimeoutMs = 30000)
+    raised.decide().map(_.reason) shouldBe Some("would_split")
+    raised.catalog.sizeReads.get() shouldBe 1
+  }
+
+  it should "leave the shape free after a size read past its bound" in {
+    val release = new CountDownLatch(1)
+    try
+      val h = new Harness(catalog = new FakeCatalog(sizeLatch = Some(release)), gateTimeoutMs = 50)
+      h.decide() shouldBe Some(oneNode("timeout"))
+      h.stats.coolingDown(Key, "s1") shouldBe false
+    finally release.countDown()
+  }
+
+  it should "leave the shape free after a decision past QOD_SPLIT_PLAN_TIMEOUT_MS, so its next statement is planned again" in {
+    val h = new Harness(cfg = SplitConfig(planTimeoutMs = 100), answer = IO.never)
+    h.decide() shouldBe Some(oneNode("timeout"))
+    h.stats.coolingDown(Key, "s1") shouldBe false
+    h.decide() shouldBe Some(oneNode("timeout"))
+    h.planningCalls.get() shouldBe 2
   }
 
   it should "pass the gate on cached sizes without the catalog's permit while a planning run holds it" in {
@@ -473,7 +618,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     SplitDecision.label("Permission Error: QoD: no") shouldBe "other"
     SplitDecision.label("") shouldBe "other"
     SplitDecision.label(null) shouldBe "other"
-    val odd = """{"v":1,"refusal":"Not A Reason!","schema":[],"tables":[]}"""
+    val odd = """{"v":2,"refusal":"Not A Reason!"}"""
     new Harness(answer = IO.pure(PlanningAnswer.Answered(odd))).decide().map(_.reason) shouldBe
       Some("other")
   }
@@ -532,6 +677,20 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     last should not include "inner_secret"
   }
 
+  it should "note a code once a minute per step, at ERROR" in {
+    val (log, out) = recording("test.split.failurelog.note")
+    var now        = 1000L
+    val failures   = new SplitDecider.FailureLog(log, () => now, 60000L)
+    failures.note("planner", "invalid_graph")
+    failures.note("planner", "invalid_graph")
+    out.list.size shouldBe 1
+    now += 60000L
+    failures.note("planner", "invalid_graph")
+    out.list.size shouldBe 2
+    out.list.get(0).getFormattedMessage shouldBe
+      "split decision: planner answered invalid_graph, a bug of the manager's; the statement runs on one node"
+  }
+
   it should "never throw" in {
     val (log, _) = recording("test.split.failurelog.never")
     val failures = new SplitDecider.FailureLog(log, () => throw new IllegalStateException("x"), 1L)
@@ -555,7 +714,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   it should "log a throw of the rule, after the planner, under step planning" in {
     val (log, out) = recording("test.split.failurelog.planning")
     val h          = new Harness(
-      planned = null,
+      planned = Some(null),
       failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
     )
     h.decide() shouldBe Some(oneNode("plan_failed"))
@@ -572,12 +731,6 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val counting = new Harness(throwingCounts = true)
     counting.decider.decide(request()).attempt.unsafeRunSync().map(_.map(_.decision)) shouldBe
       Right(Some("split"))
-  }
-
-  "PlannerSettings.of" should "take the planner's five values from SplitConfig, whose defaults agree" in {
-    PlannerSettings.of(SplitConfig()) shouldBe PlannerSettings()
-    PlannerSettings.of(SplitConfig(maxFragments = 4, maxOverlap = 2.0)) shouldBe
-      PlannerSettings(maxFragments = 4, maxOverlap = 2.0)
   }
 
   "SplitDecider.tablesIn" should "keep the reads of the session's catalog, as (schema, table)" in {

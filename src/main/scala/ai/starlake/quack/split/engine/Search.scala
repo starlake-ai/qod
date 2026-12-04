@@ -33,11 +33,39 @@ final case class CostModel(
 
 object CostModel:
 
-  /** What one node sends or receives per second before plan 5 learns the pool's own. */
+  /** What one node sends or receives per second until the pool's producer tasks teach its own
+    * ([[ExchangeRates]]).
+    */
   val DefaultExchangeBytesPerSec: Double = 256.0 * 1024 * 1024
 
   /** The fixed cost of a stage: its statements bound and started on every node. */
   val DefaultStageOverheadSec: Double = 0.25
+
+  /** The most groups an aggregate is assumed to hold when DuckDB's estimate of its groups is
+    * unknown ([[groupsUnknown]]): each task's partial then sends at most this many rows, so the
+    * exchange and the final stage are priced as if the partials shrank the data. A key that is
+    * nearly unique has as many groups as rows: its partials shrink nothing, every row crosses the
+    * exchange, and the run may take longer than one node would.
+    */
+  val AssumedGroups: Double = 100000
+
+  /** Whether `groups`, DuckDB's estimate of an aggregate's groups over `inputRows` rows, is
+    * unknown: at least half the input, the half rounded down as DuckDB rounds it. DuckDB estimates
+    * so when it has no count of a key's distinct values (an expression, or any key on a DuckLake
+    * table, whose statistics hold none): half its input for an expression, all of it for a column.
+    * An estimate under half is DuckDB's count and is used as it is.
+    */
+  def groupsUnknown(groups: Double, inputRows: Double): Boolean =
+    groups >= math.floor(inputRows / 2)
+
+  /** The rows the partials of an aggregate send together, from `tasks` tasks over `inputRows` rows:
+    * each task at most its own rows and at most the aggregate's groups, which are DuckDB's
+    * estimate, or at most [[AssumedGroups]] when that estimate is unknown.
+    */
+  def partialRows(groups: Double, inputRows: Double, tasks: Int): Double =
+    val assumed =
+      if groupsUnknown(groups, inputRows) then math.min(groups, AssumedGroups) else groups
+    math.min(inputRows, assumed * tasks)
 
 /** The planner's search ("Planner" in the design): bottom-up over the operators (ids are
   * post-order), each keeping its cheapest alternative per distribution; the root's cheapest
@@ -466,7 +494,7 @@ final class Search(
     val decomposes = calls.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
     def within(p: Placement): Boolean        = covers(p, plainInput)
     def split(a: Alt, tasks: Int): List[Alt] =
-      val partialBytes         = math.min(rows(c), rows(op) * tasks) * width(op.output)
+      val partialBytes         = CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
       val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
       def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
       val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))

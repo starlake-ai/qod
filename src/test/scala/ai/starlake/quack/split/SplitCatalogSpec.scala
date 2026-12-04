@@ -289,32 +289,6 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
         Try(conn.close())
     }
 
-  /** facts (ref 0) with these filters and keys, as a planning call answers it. */
-  private def factsAnalysis(filters: List[TableFilter], keys: List[String]) = SplitAnalysis(
-    "",
-    List(ResultColumn("s", "DOUBLE")),
-    List(TableFacts(0, "lake", "tpch1", "facts", "ducklake", Nil, filters, keys, List("k", "v"))),
-    Nil,
-    "decomposable",
-    Nil,
-    countDistinct = false,
-    "none",
-    Nil,
-    orderBy = false,
-    limit = false
-  )
-
-  private val AllKept = List(
-    TableFilter("k", "<", "BIGINT", List("10000")),
-    TableFilter("d", "<", "DATE", List("2030-01-01")),
-    TableFilter("r", "<", "INTEGER", List("100000"))
-  )
-
-  // A plan over one table issues: the table's id, its columns, its files, the filter columns'
-  // statistics (one statement for them all, when a filter keys), its table stats, its partition
-  // columns, its sort keys, then the candidates' statistics on the files left (one statement for
-  // those not cached yet): at most 8 statements, at most 2 of them statistics reads, whatever the
-  // number of filter and candidate columns.
   it should "size a statement's tables in one statement, from the stats DuckLake keeps current" in
     withCatalog("split", Seed) { (reader, _) =>
       val recording = Recording(reader.dataSource)
@@ -341,43 +315,6 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
         Some(Map(("tpch1", "facts") -> sizes(("tpch1", "facts"))))
       catalog.cachedSizes(Set(("tpch1", "facts"), ("tpch1", "other"))) shouldBe None
       recording.statements - start shouldBe 1
-    }
-
-  "SplitScanPlanner on SplitCatalog" should "plan in a few catalog statements and read no statistics twice" in
-    withCatalog("split", Seed) { (reader, _) =>
-      // e is added after the files were written: no file holds a statistics row for it.
-      runSqlOnCatalog("ALTER TABLE lake.tpch1.facts ADD COLUMN e BIGINT;")
-      val recording = Recording(reader.dataSource)
-      // A catalog key per case, so that each starts with no statistic cached.
-      def cold(name: String) = new SplitCatalog(recording, s"${currentDbName.get}/$name")
-      val s                  = cold("snapshot").currentSnapshot().get
-      def run(catalog: SplitCatalog, filters: List[TableFilter], keys: List[String]): (Int, Int) =
-        val (statements, stats) = (recording.statements, recording.statsReads)
-        val out                 = SplitScanPlanner.plan(
-          "SELECT sum(v) AS s FROM facts",
-          factsAnalysis(filters, keys),
-          catalog,
-          "lake",
-          s,
-          idleNodes = 2,
-          PlannerSettings(smallTableBytes = 1, bytesPerFragment = 1)
-        )
-        // The plan reached the candidates: a split, or none of them cuts well.
-        out.outcome.left.toOption.filterNot(_ == "no_split_column") shouldBe None
-        (recording.statements - statements, recording.statsReads - stats)
-      // No filter, one candidate.
-      run(cold("one"), Nil, List("k")) shouldBe ((7, 1))
-      // Three filters keeping every file, four candidates (e among them).
-      val warm = cold("warm")
-      run(warm, AllKept, List("k", "d", "r", "e")) shouldBe ((8, 2))
-      // Every statistic is cached, e's absence included.
-      run(warm, AllKept, List("k", "d", "r", "e")) shouldBe ((6, 0))
-      // k < 400 leaves the first two files: d is read on those two only.
-      val pruned = cold("pruned")
-      val below  = List(TableFilter("k", "<", "BIGINT", List("400")))
-      run(pruned, below, List("k", "d")) shouldBe ((8, 2))
-      run(pruned, Nil, List("d")) shouldBe ((7, 1)) // the third file's d
-      run(pruned, Nil, List("d")) shouldBe ((6, 0))
     }
 
   "SplitCatalog.entryBytes" should "weigh a cached statistic by its bounds' text, under 64 MiB for the whole manager" in {

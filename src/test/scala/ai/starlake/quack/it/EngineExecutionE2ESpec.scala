@@ -1,7 +1,7 @@
 package ai.starlake.quack.it
 
 import ai.starlake.quack.it.authz.AuthzStack
-import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
+import ai.starlake.quack.ondemand.runtime.{QodNodeBinary, QodNodeTestBinary}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import io.circe.Json
 import io.circe.parser.parse
@@ -16,24 +16,25 @@ import scala.concurrent.duration.*
 import scala.sys.process.{Process, ProcessLogger}
 import scala.util.Try
 
-/** End-to-end spec of split execution (plan E): a real manager booted in-process ([[AuthzStack]])
-  * with the split forced by configuration (`quack-on-demand.split`, see
-  * [[SplitExecutionE2ESpec.SplitHocon]]), a pool `split` of three dual qod-node processes with
-  * `split` on and a pool `one` of one node with it off, both on one DuckLake database. Every answer
-  * of `split` equals the answer of `one` at the same snapshot: exact for integer, DECIMAL, date and
-  * text cells, DOUBLE within 1e-9 times the sum of the absolute values the statement adds (a cell
-  * pair is compared as DOUBLE only when one of them reads as no integer or DECIMAL can: an exponent
-  * or more fractional digits than [[SplitExecutionE2ESpec.DecimalScale]]), multisets unless the
-  * statement orders its rows.
+/** End-to-end spec of the distributed engine's run: a real manager booted in-process
+  * ([[AuthzStack]]) with the split forced by configuration (`quack-on-demand.split` and `.engine`,
+  * see [[EngineExecutionE2ESpec.EngineHocon]]), a pool `split` of three dual qod-node processes
+  * that serve the exchange with `split` on and a pool `one` of one node with it off, both on one
+  * DuckLake database. Every answer of `split` equals the answer of `one` at the same snapshot:
+  * exact for integer, DECIMAL, date and text cells, DOUBLE within 1e-9 times the sum of the
+  * absolute values the statement adds (a cell pair is compared as DOUBLE only when one of them
+  * reads as no integer or DECIMAL can: an exponent or more fractional digits than
+  * [[EngineExecutionE2ESpec.DecimalScale]]), multisets unless the statement orders its rows.
   *
   * Environment gate: every test CANCELS (never fails, never aborts the suite) on Windows (the stack
   * spawns nodes through the bash script and freezes them with kill), without the test Postgres
-  * (`SL_TEST_PG_*`), or without a qod-node build (`QOD_NODE_BIN`); the native front door case also
-  * without a DuckDB 2.0 CLI. A setup step that fails for any other reason FAILS every test.
+  * (`SL_TEST_PG_*`), or without a qod-node build that serves the exchange (`QOD_NODE_BIN`, its
+  * marker saying `exchange=true`); the native front door case also without a DuckDB 2.0 CLI. A
+  * setup step that fails for any other reason FAILS every test.
   */
-class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
+class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
-  import SplitExecutionE2ESpec.*
+  import EngineExecutionE2ESpec.*
 
   private val run = java.lang.Long.toHexString(System.nanoTime() & 0xffffffL)
   // Tenant ids are letters and digits only.
@@ -45,11 +46,15 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     if scala.util.Properties.isWin then Some("the bash spawn script and kill")
     else if !TestPostgres.reachable then
       Some(s"test Postgres not reachable at ${TestPostgres.pgHost}:${TestPostgres.pgPort}")
-    else if QodNodeTestBinary.path.isEmpty then Some("no qod-node build (QOD_NODE_BIN)")
-    else None
+    else
+      QodNodeTestBinary.path match
+        case None => Some("no qod-node build (QOD_NODE_BIN)")
+        case Some(bin) if !QodNodeBinary.servesExchange(bin) =>
+          Some("a qod-node build that serves the exchange (QOD_NODE_BIN, exchange=true)")
+        case Some(_) => None
 
   // The real path: the node resolves symlinks before judging (macOS /var is /private/var).
-  private lazy val work: Path = Files.createTempDirectory("qod-split-e2e").toRealPath()
+  private lazy val work: Path = Files.createTempDirectory("qod-engine-e2e").toRealPath()
 
   private var stack: AuthzStack               = null
   private var lake: String                    = "" // the DuckLake tenant-db, also its catalog
@@ -73,7 +78,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
           filesRoot = work,
           relayed = false,
           stackPrefixes = List("acmesplitx"),
-          extraManagerConfig = SplitHocon,
+          extraManagerConfig = EngineHocon,
           extraConfig = """quack-data-edge {
                           |  enabled = true
                           |  stmtTimeoutSec = 120
@@ -96,7 +101,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   /** Cancels without the environment, fails every test after a broken setup. */
   override def withFixture(test: NoArgTest): org.scalatest.Outcome =
     missing match
-      case Some(m) => org.scalatest.Canceled(s"split execution end-to-end needs $m")
+      case Some(m) => org.scalatest.Canceled(s"engine execution end-to-end needs $m")
       case None    =>
         setupFailure match
           case Some(t) => org.scalatest.Failed(s"end-to-end setup failed: $t", t)
@@ -166,7 +171,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     readerRole = idOf(
       stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_reader")))
     )
-    List("facts", "dim", "tiny", "inl", "events", "nulls").foreach(grant(readerRole, _))
+    List("facts", "dim", "tiny", "inl", "events", "nulls", "bulk").foreach(grant(readerRole, _))
     val carolRole = idOf(
       stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_carol")))
     )
@@ -220,7 +225,8 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   /** The tables, each big one sorted on its cut column and loaded as several files with disjoint
     * ranges of it: `facts` (six files of 5,000 rows, one inlined row, delete files), `events` (a
     * TIMESTAMPTZ cut, four files), `nulls` (a nullable cut, two files), `moved` (renamed after its
-    * load); the small `dim` (16 rows, no id 7) and `tiny` (20 rows); `inl` (three inlined rows).
+    * load), `bulk` (six files of 100,000 rows, see [[LargeGroups]]); the small `dim` (16 rows, no
+    * id 7) and `tiny` (20 rows); `inl` (three inlined rows).
     */
   private def provisionData(): Unit =
     List("split", "one").foreach(awaitPool)
@@ -235,7 +241,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     (0 until 6).foreach(i =>
       admin("one", s"INSERT INTO $c.facts ${factsRows(i * 5000L, (i + 1) * 5000L)}")
     )
-    // One row under the inlining limit: inlined in the catalog, read by every fragment's cut.
+    // One row under the inlining limit: inlined in the catalog, read by the task that reads it.
     admin("one", s"INSERT INTO $c.facts ${factsRows(30000L, 30001L)}")
     admin("one", s"DELETE FROM $c.facts WHERE k % 97 = 0")
     admin("one", s"CREATE TABLE $c.events (ts TIMESTAMPTZ, amount DECIMAL(12,2), cat VARCHAR)")
@@ -265,6 +271,15 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       )
     }
     admin("one", s"ALTER TABLE $c.moved_first RENAME TO moved")
+    admin(
+      "one",
+      s"CREATE TABLE $c.bulk (k BIGINT, d DECIMAL(12,2), day DATE, label VARCHAR, cat VARCHAR, " +
+        "pad VARCHAR)"
+    )
+    admin("one", s"ALTER TABLE $c.bulk SET SORTED BY (k)")
+    (0 until 6).foreach(i =>
+      admin("one", s"INSERT INTO $c.bulk ${bulkRows(i * 100000L, (i + 1) * 100000L)}")
+    )
     admin(
       "one",
       s"CREATE TABLE $c.dim AS SELECT i::INTEGER AS id, 'n' || i AS name, " +
@@ -307,6 +322,28 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       Option.when(rows.size > before)(rows.head)
     }
 
+  /** Until `sql` is listed active on `pool`: its statement's grants are read by then (the session's
+    * effective set, which every handle of the statement carries), however loaded the machine.
+    */
+  /** Once `sql` runs on `pool`, the node the router picked for it: a statement is listed active
+    * from its pick, under the picked node.
+    */
+  private def awaitActive(pool: String, sql: String): String =
+    stack.await(s"$sql active on $pool", 60.seconds) {
+      val active = stack
+        .get("/api/node/active-statements")
+        .hcursor
+        .downField("statements")
+        .as[List[Json]]
+        .getOrElse(Nil)
+      active.collectFirst {
+        case a
+            if a.hcursor.get[String]("pool").contains(pool) &&
+              a.hcursor.get[String]("sql").contains(sql) =>
+          a.hcursor.get[String]("nodeId").getOrElse("")
+      }
+    }
+
   /** `act`, and the history row it added for `sql` on `pool`. */
   private def recorded[A](pool: String, sql: String)(act: => A): (A, Json) =
     val before = history(pool, sql).size
@@ -316,14 +353,23 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   private def runMode(row: Json): String        = row.hcursor.get[String]("runMode").getOrElse("")
   private def reason(row: Json): Option[String] =
     row.hcursor.get[Option[String]]("splitReason").toOption.flatten
-  private def fragments(row: Json): Option[Int] =
+
+  /** A run's stage count: history keeps it under `fragments`. */
+  private def stages(row: Json): Option[Int] =
     row.hcursor.get[Option[Int]]("fragments").toOption.flatten
-  private def taskNodes(row: Json): List[String] =
+  private def tasksOf(row: Json): List[(String, String)] =
     row.hcursor
       .downField("tasks")
       .as[List[Json]]
       .getOrElse(Nil)
-      .flatMap(_.hcursor.get[String]("node").toOption)
+      .flatMap(t =>
+        t.hcursor.get[String]("node").toOption.zip(t.hcursor.get[String]("mode").toOption)
+      )
+  private def taskNodes(row: Json): List[String] = tasksOf(row).map(_._1)
+
+  /** The nodes the run's producer tasks ran on. */
+  private def stageNodes(row: Json): List[String] =
+    tasksOf(row).collect { case (node, "stage") => node }
 
   /** `split` equals `one`: cell by cell, a DOUBLE within [[tolerance]] and every other cell
     * exactly, rows in order or as multisets (sorted as text: every unordered case's first cell is
@@ -349,34 +395,40 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       }
     }
 
-  /** The nodes a split of the corpus's first case ran on: the pool's three. */
+  /** The nodes the producer tasks of a run of the corpus's first case ran on: the pool's three. */
   private def splitNodes(): List[String] =
     val sql      = Corpus.head.sql
     val (_, row) = recorded("split", sql)(alice("split", sql))
-    taskNodes(row).distinct
+    stageNodes(row).distinct
 
   // ---------- the corpus ----------
 
-  "a split-on pool" should "answer every case of the corpus as one node does, split across its nodes" in
-    Corpus.foreach { c =>
-      withClue(s"${c.name}: ") {
-        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
+  "a split-on pool" should "answer every case of the corpus as one node does, its stages across its nodes" in {
+    // Every case's run mode first, so a failure names every case the engine did not serve.
+    val runs = Corpus.map(c => c -> recorded("split", c.sql)(alice("split", c.sql)))
+    runs.collect {
+      case (c, (_, row)) if runMode(row) != "engine" => s"${c.name}: ${runMode(row)} ${reason(row)}"
+    } shouldBe empty
+    runs.foreach { case (c, (answer, row)) =>
+      withClue(s"${c.name} (${runMode(row)}, ${reason(row)}): ") {
         same(answer, alice("one", c.sql), c.ordered)
-        runMode(row) shouldBe "split_scan"
+        runMode(row) shouldBe "engine"
         reason(row) shouldBe None
-        val n = fragments(row).getOrElse(fail("no fragments"))
-        n should be >= 2
-        taskNodes(row) should have size (n + 1).toLong
-        taskNodes(row).distinct.size should be >= 2
+        stages(row).getOrElse(fail("no stage count")) should be >= 2
+        // Every producer task, then the final stage, on the router's pick.
+        tasksOf(row).map(_._2).last shouldBe "final"
+        tasksOf(row).init.map(_._2).distinct shouldBe List("stage")
+        stageNodes(row).distinct.size should be >= 2
       }
     }
+  }
 
-  it should "run on one node what reads no big table, with the planner's reason" in {
+  it should "run on one node what one node answers sooner, with the planner's reason" in {
     val sql           = "SELECT count(*), sum(x) FROM tiny"
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     answer shouldBe alice("one", sql)
     runMode(row) shouldBe "one_node"
-    reason(row) shouldBe Some("no_big_table")
+    reason(row) shouldBe Some("one_node_cheaper")
   }
 
   it should "run on one node what reads only inlined rows" in {
@@ -390,55 +442,69 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
 
   // ---------- policies ----------
 
-  it should "split a row-policy holder's statement under the policy" in {
+  // A policy holder's stage tasks bind its policies as one node does (the stage clock is the node's
+  // own, so the pin sets nothing: plan 4 Task 9). Its history row keeps the run mode and the compute
+  // time, never the stage count or the tasks (EngineRun.shapeShown).
+
+  /** A policy holder's run: served by the engine, its shape left out of history. */
+  private def policyHolderRun(row: Json): Unit =
+    runMode(row) shouldBe "engine"
+    reason(row) shouldBe None
+    stages(row) shouldBe None
+    tasksOf(row) shouldBe empty
+    row.hcursor.get[Option[Long]]("computeMs").toOption.flatten.getOrElse(0L) should be > 0L
+
+  it should "answer a row-policy holder's statement under the policy, across the nodes" in {
     val sql           = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
     val (answer, row) = recorded("split", sql)(carol("split", sql))
     answer shouldBe carol("one", sql)
     answer.map(_.split(",")(0)) shouldBe List("0", "1", "2", "4")
-    runMode(row) shouldBe "split_scan"
+    policyHolderRun(row)
   }
 
-  it should "split a join with a masked small table under the mask" in {
+  it should "answer a join with a masked small table under the mask, across the nodes" in {
     val sql =
       "SELECT d.name, count(*), sum(f.d) FROM facts f JOIN dim d ON f.dim_id = d.id GROUP BY d.name"
     val (answer, row) = recorded("split", sql)(carol("split", sql))
     answer shouldBe carol("one", sql)
     answer.map(_.split(",")(0)) shouldBe List("***")
-    runMode(row) shouldBe "split_scan"
+    policyHolderRun(row)
   }
 
-  it should "run a full outer join with a small table on one node, as no fragment can extend the small side" in {
+  it should "split a full outer join, both sides exchanged by its key" in {
     val sql =
       "SELECT d.region, count(*) FROM facts f FULL OUTER JOIN dim d ON f.dim_id = d.id GROUP BY d.region"
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     same(answer, alice("one", sql), ordered = false)
-    runMode(row) shouldBe "one_node"
-    // The planner's join rule: either side of a full join can lose rows (SplitScanPlanner).
-    reason(row) shouldBe Some("shuffle_unavailable")
+    runMode(row) shouldBe "engine"
   }
 
-  it should "run rows ordered with no LIMIT on one node, as no combine sorts every row" in {
-    // The analysis refuses an ORDER BY over rows with no LIMIT (order_without_limit).
+  it should "split rows ordered with no LIMIT, the final stage sorting every row" in {
     val sql           = "SELECT k, v FROM facts WHERE k % 1000 = 3 ORDER BY k"
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     same(answer, alice("one", sql), ordered = true)
     answer should not be empty
-    runMode(row) shouldBe "one_node"
-    reason(row) shouldBe Some("distributed_sort")
+    runMode(row) shouldBe "engine"
   }
 
-  it should "run duplicate output names on one node, answered under the names the client wrote" in {
-    // The writer refuses them: the run combine's SELECT * over the CTE's aliases (k, k) would name
-    // its columns k, k_1, which the writer's name compare refuses (plan_refused). No ORDER BY: the
-    // analysis refuses an ORDER BY with no LIMIT over rows first (distributed_sort), and with a
-    // LIMIT plan D's concatenate cannot place an ORDER BY on a column output twice, so neither
-    // would reach the name compare. Pinned, so a change that splits such a statement has to
-    // answer k, k.
+  it should "run on one node a statement whose exchange would carry an ENUM" in {
+    // The stage that reads `facts` sends the ENUM it computes, which the final stage orders by and
+    // the exchange cannot carry (it reads back as VARCHAR, which orders otherwise): the decision
+    // refuses the plan before any node is claimed. The answer casts it to VARCHAR, as the FlightSQL
+    // edge cannot stream a dictionary-encoded column.
+    val sql           = EnumRows
+    val (answer, row) = recorded("split", sql)(alice("split", sql))
+    answer should not be empty
+    same(answer, alice("one", sql), ordered = true)
+    runMode(row) shouldBe "one_node"
+    reason(row) shouldBe Some("exchange_type")
+  }
+
+  it should "answer duplicate output names under the names the client wrote" in {
     val sql           = "SELECT k, k FROM facts WHERE k % 1000 = 3"
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     same(answer, alice("one", sql), ordered = false)
-    runMode(row) shouldBe "one_node"
-    reason(row) shouldBe Some("plan_refused")
+    runMode(row) shouldBe "engine"
     // The stream carries the names the client wrote. FlightInfo announces what the edge's schema
     // probe binds (`SELECT * FROM (...) AS _qod_probe LIMIT 0`, which DuckDB names k, k_1), on
     // one node as on a split-on pool, so the two pools announce alike.
@@ -448,41 +514,39 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   }
 
   it should "never regroup a collated key without its collation" in {
-    // A third of the rows upper-cased: under nocase 500 groups, without it more. DuckDB groups a
-    // collated key by its collated value and binds a first() of it (`__collated_group`), which no
-    // combine re-aggregates, over a group key that is no column of the cut table: the planner
-    // sends it to one node (shuffle_unavailable) before any writer sees it.
+    // A third of the rows upper-cased: under nocase 500 groups, without it more.
     val sql =
       "SELECT count(*) AS c, min(lower(label)) AS key FROM facts " +
         "GROUP BY (CASE WHEN k % 3 = 0 THEN upper(label) ELSE label END) COLLATE nocase"
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     same(answer, alice("one", sql), ordered = false)
     answer should have size 500
+    // The planner refuses a collated column: no stage ever sends a key without its collation.
     runMode(row) shouldBe "one_node"
-    reason(row) shouldBe Some("shuffle_unavailable")
+    reason(row) shouldBe Some("collated_column")
   }
 
-  it should "never write a partial column that loses its collation" in {
-    // Rows in order under a LIMIT, which the planner admits. The key's type is VARCHAR COLLATE
-    // nocase, which prints VARCHAR: a partial table declared by that name would hold the key
-    // without its collation and the combine would sort it case-sensitively (every upper-cased key
-    // first). The writer binds fragment 0, finds the type does not survive its name and refuses
-    // (plan_refused); the statement runs on one node.
+  it should "never sort a collated key without its collation" in {
+    // Rows in order of a key whose type is VARCHAR COLLATE nocase, which prints VARCHAR: a stage
+    // sending it without its collation would have the final stage sort it case-sensitively (every
+    // upper-cased key first).
     val sql           = CollatedKeyRows
     val (answer, row) = recorded("split", sql)(alice("split", sql))
     same(answer, alice("one", sql), ordered = true)
     answer should have size 50
     runMode(row) shouldBe "one_node"
-    reason(row) shouldBe Some("plan_refused")
+    reason(row) shouldBe Some("collated_column")
   }
 
-  it should "run on one node a policy holder's statement whose fragments would time-travel a renamed table" in {
+  it should "split a statement of a policy holder over a table no policy names" in {
+    // carol's policies name `facts` and `dim`; `moved`, renamed before the run's snapshot, is read
+    // by each stage task under the name it has there, its current one, so the node's time-travel
+    // rule for policy holders (an old name read) refuses nothing.
     val sql           = "SELECT g, count(*) FROM moved GROUP BY g ORDER BY g"
     val (answer, row) = recorded("split", sql)(carol("split", sql))
     answer shouldBe carol("one", sql)
     answer should have size 5
-    runMode(row) shouldBe "one_node"
-    reason(row) shouldBe Some("time_travel_refused")
+    runMode(row) shouldBe "engine"
   }
 
   // ---------- what a user is shown ----------
@@ -507,16 +571,16 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
   // ---------- every door ----------
 
   it should "split a prepared statement" in {
-    val sql           = Corpus(2).sql
+    val sql           = Corpus(1).sql
     val held          = stack.heldFlight("alice", AlicePw, Acme, "split")
     val (answer, row) =
       try recorded("split", sql)(held.runPrepared(sql).fold(e => fail(e), identity))
       finally held.close()
     same(answer, alice("one", sql), ordered = false)
-    runMode(row) shouldBe "split_scan"
+    runMode(row) shouldBe "engine"
   }
 
-  it should "split a statement of the native front door, its combine's bytes relayed" in {
+  it should "split a statement of the native front door, its final stage's bytes relayed" in {
     assume(AuthzStack.cliPresent, "no DuckDB 2.0 CLI on PATH")
     val sql           = Corpus(3).sql
     val (answer, row) =
@@ -524,7 +588,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         stack.door(sql, "alice", AlicePw, Acme, "split").fold(e => fail(e), identity)
       )
     answer shouldBe stack.door(sql, "alice", AlicePw, Acme, "one").fold(e => fail(e), identity)
-    runMode(row) shouldBe "split_scan"
+    runMode(row) shouldBe "engine"
   }
 
   /** A personal access token of alice's, from her own session. */
@@ -536,11 +600,10 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       .get[String]("token")
       .fold(e => throw e, identity)
 
-  it should "cap MCP's combined answer, never a fragment" in {
+  it should "cap MCP's answer at max_rows, never a stage task's" in {
     val pat = alicePat("split-mcp")
-    // Rows in order under a LIMIT, which splits (an ORDER BY over rows with none runs on one node,
-    // distributed_sort). Each fragment returns its few rows of the 29, under the 200-row partial
-    // cap: only the combined answer is cut to MCP's max_rows.
+    // Each producer task sends its few rows of the 29 to the final stage: only the final answer
+    // is cut to MCP's max_rows.
     val sql                      = "SELECT k FROM facts WHERE k % 1000 = 3 ORDER BY k LIMIT 100"
     def call(pool: String): Json =
       stack
@@ -560,7 +623,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     answer.hcursor.get[Boolean]("truncated") shouldBe Right(true)
     answer.hcursor.downField("rows").as[List[Json]].map(_.size) shouldBe Right(3)
     answer.hcursor.downField("rows").focus shouldBe call("one").hcursor.downField("rows").focus
-    runMode(row) shouldBe "split_scan"
+    runMode(row) shouldBe "engine"
   }
 
   it should "split a page of the REST data edge" in {
@@ -604,19 +667,42 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     }
     // The edge's own statement: a page of 5 reads one row more, to know whether another follows.
     row.hcursor.get[String]("sql").getOrElse("") should include("LIMIT 6")
-    runMode(row) shouldBe "split_scan"
+    runMode(row) shouldBe "engine"
   }
 
-  // ---------- the partial-row cap ----------
+  // ---------- groups DuckDB cannot count ----------
 
-  it should "rerun on one node a run whose partials pass the cap" in {
-    val sql           = "SELECT label, count(*) FROM facts GROUP BY label"
-    val (answer, row) = recorded("split", sql)(alice("split", sql))
-    same(answer, alice("one", sql), ordered = false)
-    answer should have size 500
-    runMode(row) shouldBe "split_scan_rerun"
-    reason(row) shouldBe Some("too_many_groups")
-  }
+  it should "split the groups DuckDB cannot count once each task reads more rows than the assumed groups" in
+    LargeGroups.foreach { c =>
+      withClue(c.name) {
+        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
+        same(answer, alice("one", c.sql), c.ordered)
+        runMode(row) shouldBe "engine"
+        reason(row) shouldBe None
+        stages(row).getOrElse(fail("no stage count")) should be >= 2
+        stageNodes(row).distinct.size should be >= 2
+      }
+    }
+
+  it should "run on one node the groups DuckDB cannot count over fewer rows per task than the assumed groups" in
+    SmallGroups.foreach { c =>
+      withClue(c.name) {
+        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
+        same(answer, alice("one", c.sql), c.ordered)
+        runMode(row) shouldBe "one_node"
+        reason(row) shouldBe Some("one_node_cheaper")
+      }
+    }
+
+  it should "run on one node, as one_node_cheaper, the shapes of plan E the cost model prices there" in
+    CostGaps.foreach { c =>
+      withClue(c.name) {
+        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
+        same(answer, alice("one", c.sql), c.ordered)
+        runMode(row) shouldBe "one_node"
+        reason(row) shouldBe Some("one_node_cheaper")
+      }
+    }
 
   // ---------- a concurrent writer ----------
 
@@ -628,13 +714,11 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     val stop    = new java.util.concurrent.atomic.AtomicBoolean(false)
     val written = new java.util.concurrent.atomic.AtomicInteger()
     val failure = new java.util.concurrent.atomic.AtomicReference[Throwable]()
-    // Each commit reaches the first fragment's range and the last one's: it deletes one row of the
-    // first (k from 1 up, every one there, as none is a multiple of 97) and inserts 50 rows past
-    // every bound. A run whose first fragment saw a commits and whose last saw b would answer
-    // base - a + 50b rows, a snapshot's count (base + 49c) only when a = b while fewer than 49
-    // commits land, so a mixed read matches no snapshot. One transaction, one commit. Not one
-    // INSERT of both ranges: its file's k would span every range, which opens it in every
-    // fragment, and a few such files stop `facts` from cutting well (Cutting.cutsWell).
+    // Each commit deletes one row of the first file (k from 1 up, every one there, as none is a
+    // multiple of 97) and inserts 50 rows in a file of its own. A run whose task reading the first
+    // file saw a commits and whose task reading the new files saw b would answer base - a + 50b
+    // rows, a snapshot's count (base + 49c) only when a = b while fewer than 49 commits land, so a
+    // mixed read matches no snapshot. One transaction, one commit.
     val writer = new Thread(() =>
       try
         var i = 0
@@ -668,7 +752,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         .toSet
     runs.foreach { (answer, row) =>
       possible should contain(answer)
-      runMode(row) shouldBe "split_scan"
+      runMode(row) shouldBe "engine"
     }
   }
 
@@ -694,30 +778,27 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       .map(l => l.substring(l.lastIndexOf(' ') + 1).toDouble)
       .sum
 
-  it should "count completed runs, their fallbacks and the writer's refusals in the metrics" in {
+  it should "count runs, their stages and tasks, and the decision's fallbacks in the metrics" in {
     // Deltas between two fresh scrapes around this case's own statements, so it holds run alone:
-    // one run that completes, one past the partial cap, and the collated case's statement, whose
-    // refusal is the writer's own (`schema`, the spec member it refused).
+    // one run that completes and one statement the decision keeps on one node (exchange_type).
     val before        = freshScrape()
     val split         = Corpus.head.sql
     val (_, splitRow) = recorded("split", split)(alice("split", split))
-    runMode(splitRow) shouldBe "split_scan"
-    val cap         = "SELECT label, count(*) FROM facts GROUP BY label"
-    val (_, capRow) = recorded("split", cap)(alice("split", cap))
-    runMode(capRow) shouldBe "split_scan_rerun"
-    reason(capRow) shouldBe Some("too_many_groups")
-    val (_, refusedRow) = recorded("split", CollatedKeyRows)(alice("split", CollatedKeyRows))
-    reason(refusedRow) shouldBe Some("plan_refused")
+    runMode(splitRow) shouldBe "engine"
+    val (_, enumRow) = recorded("split", EnumRows)(alice("split", EnumRows))
+    reason(enumRow) shouldBe Some("exchange_type")
     val after                                                  = freshScrape()
     def delta(name: String, labels: (String, String)*): Double =
       val of = ("tenant" -> Acme) :: ("pool" -> "split") :: labels.toList
       sampled(after, name, of*) - sampled(before, name, of*)
-    delta("qod_split_total", "mode" -> "split_scan", "outcome" -> "completed") shouldBe 1
-    delta("qod_split_total", "mode" -> "split_scan", "outcome" -> "rerun") shouldBe 1
-    delta("qod_split_fallback_total", "reason" -> "too_many_groups") shouldBe 1
-    // Every run whose fragments launched records its fragment count: the split's and the cap's.
-    delta("qod_split_fragments_count") shouldBe 2
-    delta("qod_split_writer_refusals_total", "member" -> "schema") shouldBe 1
+    delta("qod_engine_runs_total", "outcome" -> "completed") shouldBe 1
+    delta("qod_engine_runs_total", "outcome" -> "rerun") shouldBe 0
+    delta("qod_engine_stages_count") shouldBe 1
+    delta("qod_engine_stages_sum") shouldBe stages(splitRow).get.toDouble
+    // Every producer task and the final stage, each ok.
+    delta("qod_engine_tasks_total", "outcome" -> "ok") shouldBe tasksOf(splitRow).size.toDouble
+    delta("qod_split_fallback_total", "reason" -> "exchange_type") shouldBe 1
+    delta("qod_split_gain_count") shouldBe 1
   }
 
   // ---------- failures (last: the kill takes a node away) ----------
@@ -752,16 +833,17 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         field[String]("nodeId") -> (field[Int]("inFlight"), field[Double]("avgDurationMs"))
       }
 
-  /** A node of `split` that runs a fragment of the next statement and is not its coordinator,
+  /** A node of `split` that runs a producer task of the next statement and is not its coordinator,
     * whatever the cases before ran. The coordinator is the router's pick (`Router.pick`: the
     * routable node of least `inFlight`, then least EWMA latency, a tie to the first in the pool's
     * order; the lake lies on a local path, so no placement request applies), the same for the
     * GetFlightInfo schema probe and the statement, as the probe books no load. A run of
-    * [[splitNodes]] first shows the pool's three nodes each taking a task; then nothing runs on
-    * `split` until the case's statement, so the loads read here are the ones it is picked by, and a
-    * node whose load is strictly above the least is never the pick, tie or not: the one of greatest
-    * load. When every load is equal (no latency booked apart), the next run of [[splitNodes]] books
-    * its latency on its coordinator, one of them, and the loads are read again.
+    * [[splitNodes]] first shows the pool's three nodes each taking a producer task; then nothing
+    * runs on `split` until the case's statement, so the loads read here are the ones it is picked
+    * by, and a node whose load is strictly above the least is never the pick, tie or not: the one
+    * of greatest load. When every load is equal (no latency booked apart), the next run of
+    * [[splitNodes]] books its latency on its coordinator, one of them, and the loads are read
+    * again.
     */
   private def notPicked(): String =
     val order = Ordering.Tuple2(using Ordering.Int, Ordering.Double.TotalOrdering)
@@ -783,7 +865,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
 
   "a policy changed while a run is held" should "answer under the statement's own policy, never a mix" in {
     val sql = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
-    // Every handle of a statement, its fragments' and its rerun's included, carries the policies
+    // Every handle of a statement, its stage tasks' and its rerun's included, carries the policies
     // the statement started with; a statement that starts after the change reads the new ones.
     val reference = alice("one", sql)
     reference.map(_.split(",")(0)) shouldBe List("0", "1", "2", "3", "4")
@@ -795,7 +877,10 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     try
       given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
       val answer                              = scala.concurrent.Future(alice("split", sql))
-      Thread.sleep(1000)
+      // The policy changes once the statement started, never before: a fixed sleep let a loaded
+      // machine start it after the change, under the new policy. The frozen worker holds the run
+      // until CONT, so the change lands before it ends.
+      awaitActive("split", sql)
       policy = idOf(
         stack.post(
           "/api/role/row-policy/create",
@@ -814,16 +899,16 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       val got = scala.concurrent.Await.result(answer, 120.seconds)
       // The premise first (M17.3), so a wrong guess of the pick reads as one, not as a wrong
       // answer. The frozen node is a worker, never the router's pick (notPicked): the hold falls on
-      // a fragment of the run, after the statement started, not on its schema probe.
+      // a stage task of the run, after the statement started, not on its schema probe.
       val row = awaitNewRow("split", sql, before)
       coordinatorOf(row) should not be frozenNode
-      runMode(row) shouldBe "split_scan"
+      runMode(row) shouldBe "engine"
       reason(row) shouldBe None
       // The frozen node took a task of the run: the run held is this one.
-      taskNodes(row) should contain(frozenNode)
+      stageNodes(row) should contain(frozenNode)
       // Every handle signs the statement's start set (decision 20), so the move ends no run: the
-      // frozen worker holds the run 1.5 s, well inside its lease, and it completes; the answer is
-      // the start set's, and a statement past its first byte is never rerun.
+      // frozen worker holds the run a few seconds at most, well inside its lease, and it completes;
+      // the answer is the start set's, and a statement past its first byte is never rerun.
       got shouldBe reference
       alice("one", sql).map(_.split(",")(0)) shouldBe List("0", "1", "2")
     finally
@@ -831,7 +916,7 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       if policy.nonEmpty then stack.post("/api/role/row-policy/delete", obj("id" -> s(policy)))
   }
 
-  "a node killed while it runs a fragment" should "never cost the caller a wrong answer or an error" in {
+  "a node killed while it runs a stage task" should "never cost the caller a wrong answer or an error" in {
     val sql        = "SELECT g, count(*), sum(d) FROM facts GROUP BY g ORDER BY g"
     val reference  = alice("one", sql)
     val victimNode = notPicked()
@@ -840,33 +925,56 @@ class SplitExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     signal(victim, "STOP") shouldBe 0
     given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
     val answer                              = scala.concurrent.Future(alice("split", sql))
-    Thread.sleep(1000)
-    signal(victim, "KILL") shouldBe 0
+    // The kill lands once the statement is picked, never before: a fixed second alone does not
+    // order them on a loaded machine (at a load average of 36 a run's coordinator was the victim).
+    // The second after the pick lets the run hand the victim its task.
+    val picked =
+      try awaitActive("split", sql)
+      finally
+        Thread.sleep(1000)
+        signal(victim, "KILL") shouldBe 0
+    // The premise first, so a wrong guess of the pick reads as one: the victim is a worker, never
+    // the router's pick (notPicked).
+    picked should not be victimNode
     scala.concurrent.Await.result(answer, 120.seconds) shouldBe reference
     val row = awaitNewRow("split", sql, before)
-    // The victim is a worker, never the router's pick (notPicked): its fragment fails and the run
-    // reruns on one node, the coordinator.
-    coordinatorOf(row) should not be victimNode
-    runMode(row) shouldBe "split_scan_rerun"
-    reason(row) shouldBe Some("task_failed")
-    taskNodes(row) should contain(victimNode)
+    // Its task fails, or a producer's send to it does, and the run reruns on one node, the
+    // coordinator.
+    coordinatorOf(row) shouldBe picked
+    runMode(row) shouldBe "engine_rerun"
+    List(Some("task_failed"), Some("exchange_send_failed")) should contain(reason(row))
+    stageNodes(row) should contain(victimNode)
   }
 
-object SplitExecutionE2ESpec:
+object EngineExecutionE2ESpec:
 
-  /** `quack-on-demand` keys forcing the split: no size or time threshold, small tables under 4 KiB,
-    * a fragment per byte (so one per node and per file), a 200-row partial cap, no cool-down, a
-    * planning bound no laptop misses; the health probe every 30 s, so a frozen node stays routable.
+  /** `quack-on-demand` keys forcing the split: no size or time threshold; a default rate of a
+    * million seconds per GiB, so the data's few MiB predict minutes on one node and every
+    * distributed plan wins whatever its stage overhead (the data is under the 64 MiB a run must
+    * read to teach a rate, so no shape learns a faster one); a gain of 1; small tables under 4 KiB
+    * and nothing broadcast past 4 KiB, so joins exchange both sides by key; 64 KiB per hash
+    * partition; no cool-down; the health probe every 30 s, so a frozen node stays routable.
+    * `planTimeoutMs` and `gateTimeoutMs` are 30 s, which machine load does not reach (the product's
+    * defaults are 500 ms and 50 ms; at a load average between 5 and 46 the gate's 50 ms read of the
+    * catalog's sizes ran out up to eleven times a run): no test here is about a timeout
+    * (`SplitDeciderSpec` and `EngineRunnerSpec` test those), and the writer, the opens and the
+    * closes `planTimeoutMs` also bounds (`max(planTimeoutMs, 10 s)`) outlast the few seconds a
+    * frozen-node case holds a worker.
     */
-  val SplitHocon: String =
+  val EngineHocon: String =
     """split {
       |  minBytes = 0
       |  minSeconds = 0
+      |  defaultSecPerGib = 1000000
+      |  minGain = 1
       |  smallTableBytes = 4096
-      |  bytesPerFragment = 1
-      |  maxPartialRows = 200
       |  cooldownMin = 0
-      |  planTimeoutMs = 10000
+      |  planTimeoutMs = 30000
+      |  gateTimeoutMs = 30000
+      |}
+      |engine {
+      |  broadcastMaxBytes = 4096
+      |  targetPartitionBytes = 65536
       |}
       |healthCheckIntervalSec = 30""".stripMargin
 
@@ -883,9 +991,7 @@ object SplitExecutionE2ESpec:
     */
   val WriterCommits = 40
 
-  /** Rows in order of a collated key under a LIMIT, which the planner admits and the writer refuses
-    * (`schema`: the key's type does not survive its name), so the statement runs on one node.
-    */
+  /** Rows in order of a collated key under a LIMIT. */
   val CollatedKeyRows: String =
     "SELECT (CASE WHEN k % 3 = 0 THEN upper(label) ELSE label END) COLLATE nocase AS key, k " +
       "FROM facts WHERE k % 100 = 1 ORDER BY key, k LIMIT 50"
@@ -903,6 +1009,15 @@ object SplitExecutionE2ESpec:
     cell.toDoubleOption.isDefined &&
     (cell.exists(c => c == 'E' || c == 'e') || point >= 0 && cell.length - point - 1 > DecimalScale)
 
+  /** The rows of `bulk` for `k` in [from, to): 90 days, 500 labels, 4 categories, and a pad of 64
+    * hexadecimal characters that compresses poorly, so the files hold far more bytes per row than
+    * the partial aggregates send.
+    */
+  def bulkRows(from: Long, to: Long): String =
+    "SELECT k, ((k % 997) * 1.25)::DECIMAL(12,2), DATE '2026-01-01' + (k % 90)::INTEGER, " +
+      "'l' || (k % 500), 'c' || (k % 4), md5(k::VARCHAR) || md5((k + 1)::VARCHAR) " +
+      s"FROM range($from, $to) t(k)"
+
   /** The rows of `facts` for `k` in [from, to). */
   def factsRows(from: Long, to: Long): String =
     "SELECT k, (k % 5)::INTEGER, (k % 8)::INTEGER, (k % 1000) * 0.5 - 100.25, " +
@@ -910,17 +1025,85 @@ object SplitExecutionE2ESpec:
       "CASE WHEN k % 11 = 0 THEN NULL ELSE (k % 13)::INTEGER END, " +
       s"TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_seconds(k) FROM range($from, $to) t(k)"
 
+  /** Rows of `facts` ordered by an ENUM computed from four of its columns: the stage reading them
+    * would send the ENUM to the final stage's sort, which the exchange cannot carry, so the
+    * decision keeps the statement on one node (`exchange_type`). `ENUM('b', 'a')` orders `b` first,
+    * unlike its text.
+    */
+  val EnumRows: String =
+    "SELECT CAST(e AS VARCHAR) AS label, k FROM (SELECT (CASE WHEN label < 'l3' AND v > 0 " +
+      "AND d > 10 AND ts > TIMESTAMPTZ '2026-01-01 00:00:00+00' THEN 'a' ELSE 'b' END)::" +
+      "ENUM('b', 'a') AS e, k FROM facts WHERE k % 1000 = 3) ORDER BY e, k"
+
   final case class Case(name: String, sql: String, ordered: Boolean)
 
-  /** The split-scan correctness corpus: every aggregate plan D's combine re-aggregates (count,
-    * count(*), sum, min, max, avg, bool_and, bool_or; a distinct count is the shuffle's, plan B
-    * answers `shuffle_unavailable`), with and without GROUP BY, HAVING, ORDER BY, LIMIT and
-    * expressions over aggregates, groups on the cut column (concatenated), rows concatenated (in
-    * order only under a LIMIT: an ORDER BY over rows with none is plan B's `distributed_sort`),
-    * each small-table join shape plan B admits (inner, left with the big table on the left, right
-    * with it on the right, which the binder makes a left join, a semi-join), NULLs in a column and
-    * in the cut, a TIMESTAMPTZ cut, DECIMAL and DATE groups. `facts` holds an inlined row and
-    * delete files.
+  /** Plan E's group-by shapes over `bulk`, 200,000 rows per task on three nodes: DuckDB has no
+    * count of their groups (an expression, a text column), so the planner assumes each task's
+    * partial sends at most `CostModel.AssumedGroups` (100,000) rows, and the engine splits them.
+    */
+  val LargeGroups: List[Case] = List(
+    Case(
+      "a group by an expression",
+      "SELECT k % 7 AS m, count(*), sum(d) FROM bulk GROUP BY k % 7",
+      ordered = false
+    ),
+    Case("text groups", "SELECT label, count(*) FROM bulk GROUP BY label", ordered = false),
+    Case(
+      "DECIMAL groups",
+      "SELECT cat, sum(d), count(*) FROM bulk GROUP BY cat",
+      ordered = false
+    ),
+    Case(
+      "groups by month",
+      "SELECT date_trunc('month', day) AS m, count(*), sum(d) FROM bulk " +
+        "GROUP BY date_trunc('month', day)",
+      ordered = false
+    )
+  )
+
+  /** Plan E's group-by shapes over `facts` and `events`, at most 10,000 rows per task on three
+    * nodes: fewer than `CostModel.AssumedGroups`, so each task's partial is priced at the rows it
+    * reads, and the planner keeps them on one node (one_node_cheaper).
+    */
+  val SmallGroups: List[Case] = List(
+    Case(
+      "a group by an expression",
+      "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7",
+      ordered = false
+    ),
+    Case("text groups", "SELECT label, count(*) FROM facts GROUP BY label", ordered = false),
+    Case(
+      "DECIMAL groups",
+      "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
+      ordered = false
+    )
+  )
+
+  /** Plan E's shapes the engine's planner keeps on one node, on three nodes, as one_node_cheaper,
+    * from a gap of plan 2's cost model: a cut whose every file holds NULLs reads every file in the
+    * task of the NULL range, so cutting saves nothing.
+    */
+  val CostGaps: List[Case] = List(
+    Case(
+      "a nullable cut",
+      "SELECT c IS NULL AS missing, count(*), sum(v) FROM nulls GROUP BY c IS NULL",
+      ordered = false
+    ),
+    Case(
+      "a nullable cut filtered",
+      "SELECT count(*), sum(v) FROM nulls WHERE c IS NULL OR c > 10",
+      ordered = true
+    )
+  )
+
+  /** The correctness corpus plan E split, every case of which the engine splits too (plan E's other
+    * shapes are its group-by shapes, which the engine splits over a large table, [[LargeGroups]],
+    * and keeps on one node over a small one, [[SmallGroups]], and [[CostGaps]]): every decomposable
+    * aggregate (count, count(*), sum, min, max, avg, bool_and, bool_or), with and without GROUP BY,
+    * HAVING, ORDER BY, LIMIT and expressions over aggregates, groups on the sort column, rows in
+    * order under a LIMIT and rows as they come, each join shape with the small `dim` (inner, left,
+    * right with the small table on the left, a semi-join), NULLs in a column, a TIMESTAMPTZ sort
+    * column, DATE groups. `facts` holds an inlined row and delete files.
     */
   val Corpus: List[Case] = List(
     Case("a count", "SELECT count(*) FROM facts", ordered = true),
@@ -929,11 +1112,6 @@ object SplitExecutionE2ESpec:
       "SELECT sum(v), min(d), max(day), avg(v), count(n), bool_and(v > -200), bool_or(n IS NULL) " +
         "FROM facts",
       ordered = true
-    ),
-    Case(
-      "a group by an expression",
-      "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7",
-      ordered = false
     ),
     Case(
       "HAVING and ORDER BY",
@@ -980,21 +1158,6 @@ object SplitExecutionE2ESpec:
       ordered = true
     ),
     Case("a TIMESTAMPTZ cut", "SELECT min(ts), max(ts), count(*) FROM events", ordered = true),
-    Case(
-      "DECIMAL groups",
-      "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
-      ordered = false
-    ),
-    Case(
-      "a nullable cut",
-      "SELECT c IS NULL AS missing, count(*), sum(v) FROM nulls GROUP BY c IS NULL",
-      ordered = false
-    ),
-    Case(
-      "a nullable cut filtered",
-      "SELECT count(*), sum(v) FROM nulls WHERE c IS NULL OR c > 10",
-      ordered = true
-    ),
     Case(
       "DATE groups in order",
       "SELECT day, count(*) FROM facts GROUP BY day ORDER BY day",
