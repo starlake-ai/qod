@@ -49,6 +49,12 @@
 
 ### Fixed
 
+- **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
+  and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
+  Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for
+  each other (fleet claims, upserts two replicas race, the lockout counter) could fail with a
+  serialization error, failing the request or the reconcile pass. Every control-plane pool and
+  every connection it opens to read or write rows now pins READ COMMITTED.
 - **A stopping manager waits for its running statements again** (#413). The drain's deadline was
   set when the manager booted, so a manager up longer than `QOD_DRAIN_TIMEOUT_SEC` (60 s), the
   usual case at a rolling update, cut its running FlightSQL statements off at once on SIGTERM. It
