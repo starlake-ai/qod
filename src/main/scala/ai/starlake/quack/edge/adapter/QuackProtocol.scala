@@ -56,31 +56,13 @@ trait QuackTransport:
     */
   def bounded(within: FiniteDuration): QuackTransport = this
 
-  /** One POST of `head` followed by `blob` from `from`, as [[post]] sends a body: a relayed batch
-    * goes as its message head and a slice of the FETCH answer it came in, never joined into a new
-    * array (plan E, decision 28). A transport may also end the request when its caller is cancelled
-    * ([[QuackProtocol.JdkHttpTransport]] does), which [[post]] never does; only a plan E link
-    * ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`) calls it.
+  /** One POST of `body`, as [[post]] sends it, which a transport may also end when its caller is
+    * cancelled ([[QuackProtocol.JdkHttpTransport]] does), where [[post]] never does. Only a plan E
+    * link ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`) calls it.
     */
-  def send(uri: URI, head: Array[Byte], blob: Array[Byte], from: Int): IO[Array[Byte]] =
-    IO.defer(post(uri, QuackTransport.joined(head, blob, from)))
+  def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer(post(uri, body))
 
 object QuackTransport:
-
-  /** The one contract of a request in two parts: `0 <= from <= blob.length`, and `from ==
-    * blob.length` sends `head` alone. Anything else is an `IllegalArgumentException`.
-    */
-  def checkRange(blob: Array[Byte], from: Int): Unit =
-    require(
-      from >= 0 && from <= blob.length,
-      s"a request's blob offset $from is outside 0..${blob.length}"
-    )
-
-  /** `head` followed by `blob` from `from` as one array (the one join rule, [[checkRange]]). */
-  def joined(head: Array[Byte], blob: Array[Byte], from: Int): Array[Byte] =
-    checkRange(blob, from)
-    if from == blob.length then head
-    else head ++ java.util.Arrays.copyOfRange(blob, from, blob.length)
 
   /** `make`'s transport, built at the first request any of its transports (bounded ones included)
     * runs, and once: a JDK `HttpClient` starts its selector thread when built, so a transport
@@ -94,8 +76,8 @@ object QuackTransport:
     def post(uri: URI, body: Array[Byte]): IO[Array[Byte]]       = IO.defer(of().post(uri, body))
     override def bounded(within: FiniteDuration): QuackTransport =
       new Deferred(() => of().bounded(within))
-    override def send(uri: URI, head: Array[Byte], blob: Array[Byte], from: Int): IO[Array[Byte]] =
-      IO.defer(of().send(uri, head, blob, from))
+    override def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      IO.defer(of().send(uri, body))
 
 /** Owns Quack connection lifecycle over an injectable [[QuackTransport]] and produces a lazy
   * chained `ArrowReader` for callers.
@@ -315,25 +297,16 @@ object QuackProtocol:
       answered(uri, resp)
     }
 
-    /** The two parts as one body, never joined into a new array (the JDK's publisher copies each
-      * into 16 KiB buffers when the request starts, which the relay budget's step covers, decision
-      * 28), and the exchange cancelled with its caller (the JDK aborts it and closes its
-      * connection), so a kill or a cancel never waits for a FETCH in flight (plan E, decision 10).
+    /** The exchange cancelled with its caller (the JDK aborts it and closes its connection), so a
+      * kill or a cancel never waits for a FETCH in flight (plan E, decision 10).
       */
-    override def send(uri: URI, head: Array[Byte], blob: Array[Byte], from: Int): IO[Array[Byte]] =
-      IO.defer {
-        QuackTransport.checkRange(blob, from)
-        val body = HttpRequest.BodyPublishers.concat(
-          HttpRequest.BodyPublishers.ofByteArray(head),
-          HttpRequest.BodyPublishers.ofByteArray(blob, from, blob.length - from)
-        )
-        sendBody(uri, body)
-      }
-
-    private def sendBody(uri: URI, body: HttpRequest.BodyPublisher): IO[Array[Byte]] =
+    override def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
       IO.async[HttpResponse[Array[Byte]]] { cb =>
         IO {
-          val cf = http.sendAsync(request(uri, body), HttpResponse.BodyHandlers.ofByteArray())
+          val cf = http.sendAsync(
+            request(uri, HttpRequest.BodyPublishers.ofByteArray(body)),
+            HttpResponse.BodyHandlers.ofByteArray()
+          )
           cf.whenComplete { (resp, e) =>
             if e == null then cb(Right(resp))
             else

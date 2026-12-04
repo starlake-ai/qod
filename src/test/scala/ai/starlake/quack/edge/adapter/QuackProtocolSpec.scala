@@ -567,7 +567,7 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
       val b     = t.bounded(1.second)
       val uri   = URI.create("http://127.0.0.1:1/quack")
       val post  = t.post(uri, Array[Byte](0))
-      val send  = b.send(uri, Array[Byte](0), Array[Byte](2, 3), 1)
+      val send  = b.send(uri, Array[Byte](0, 3))
       built.get shouldBe 0
       post.unsafeRunSync().toList shouldBe List[Byte](1)
       send.unsafeRunSync().toList shouldBe List[Byte](1)
