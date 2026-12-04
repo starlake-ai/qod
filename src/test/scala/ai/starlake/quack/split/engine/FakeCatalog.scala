@@ -7,7 +7,7 @@ import ai.starlake.quack.split.*
   * ranges in its files, as a table written in key order does; every other column holds, in every
   * file, the whole range of its values, so no cut on it reads less than everything.
   */
-final class FakeCatalog(tables: List[FakeCatalog.Table]) extends SplitCatalogReads:
+final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalogReads:
   import FakeCatalog.*
 
   private val byId = tables.zipWithIndex.map((t, i) => (i + 1).toLong -> t).toMap

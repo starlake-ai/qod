@@ -6,14 +6,20 @@ import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 final case class EnginePlan(graph: StageGraph, predictedSec: Double)
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
-  * not be measured) and the plan, or why there is none: a refusal code of the facts,
-  * `facts_unreadable` (an answer that could not be read, or facts that break the format's
-  * invariants), `plan_too_deep` (operators or column lineage deeper than [[PlanFacts.MaxDepth]]),
-  * `nodes_busy`, `unknown_size`, `multi_catalog`, `delim_join`, `no_plan`, `too_many_stages`,
-  * `invalid_graph` (a graph breaking the format's rules or not running the facts whole) or
-  * `one_node_cheaper`. Each is a refusal: the statement stays on one node.
+  * not be measured), the bytes its gets read after pruning (None likewise), and the plan, or why
+  * there is none: a refusal code of the facts, `facts_unreadable` (an answer that could not be
+  * read, or facts that break the format's invariants), `plan_too_deep` (operators or column lineage
+  * deeper than [[PlanFacts.MaxDepth]]), `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or
+  * a join past [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`,
+  * `multi_catalog`, `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking
+  * the format's rules or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the
+  * statement stays on one node.
   */
-final case class EnginePlanning(oneNodeSec: Option[Double], outcome: Either[String, EnginePlan])
+final case class EnginePlanning(
+    oneNodeSec: Option[Double],
+    outcome: Either[String, EnginePlan],
+    bytesRead: Option[Long] = None
+)
 
 /** The distributed SELECT engine's planner (design: distributed SELECT engine, "Planner"). */
 object EnginePlanner:
@@ -37,8 +43,9 @@ object EnginePlanner:
       case Right(FactsAnswer.Refused(code))    => EnginePlanning(None, Left(code))
       case Right(FactsAnswer.Described(facts)) =>
         PlanFacts.check(facts) match
-          case Some(PlanFacts.TooDeep) => EnginePlanning(None, Left(PlanFacts.TooDeep))
-          case Some(_)                 => EnginePlanning(None, Left("facts_unreadable"))
+          case Some(PlanFacts.TooDeep)           => EnginePlanning(None, Left(PlanFacts.TooDeep))
+          case Some(_)                           => EnginePlanning(None, Left("facts_unreadable"))
+          case None if PlanFacts.tooLarge(facts) => EnginePlanning(None, Left(PlanFacts.TooLarge))
           case None => planChecked(facts, catalog, catalogAlias, snapshot, nodes, settings, cost)
 
   private def planChecked(
@@ -63,7 +70,7 @@ object EnginePlanner:
             val predicted = search.total(best)
             judge(facts, graph, predicted, oneNode, settings)
           }
-          EnginePlanning(Some(oneNode), outcome)
+          EnginePlanning(Some(oneNode), outcome, Some(leaves.bytesRead))
 
   /** What follows assembly, in this order: too many stages, a graph that does not run the facts
     * whole or breaks the graph's own rules, a plan no cheaper than one node.

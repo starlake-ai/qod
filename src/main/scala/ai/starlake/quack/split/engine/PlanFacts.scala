@@ -164,12 +164,57 @@ object PlanFacts:
     */
   val TooDeep = "plan_too_deep"
 
-  /** The answer in `text` (the facts call's one VARCHAR value), or why it cannot be read: text that
-    * nests past [[MaxNesting]] is not parsed.
+  /** The most conditions one join may hold: the planner's time grows with the square of a join's
+    * conditions (2,000 take 0.9 s, 4,000 take 3.8 s), so facts past it are refused before planning.
+    */
+  val MaxJoinConditions = 256
+
+  /** The most UTF-8 bytes the facts' text may take: 16 MiB, the FlightSQL edge's default message
+    * limit (`PROXY_MAX_INBOUND_MESSAGE_BYTES`). The text grows with the statement and the views it
+    * reads; past this it is not parsed.
+    */
+  val MaxTextBytes: Int = 16 * 1024 * 1024
+
+  /** The refusal of facts whose text is past [[MaxTextBytes]] or that hold a join past
+    * [[MaxJoinConditions]].
+    */
+  val TooLarge = "facts_too_large"
+
+  /** Whether a join of `f` holds more than [[MaxJoinConditions]] conditions. */
+  def tooLarge(f: PlanFacts): Boolean =
+    f.operators.exists(o => conditionsOf(o.body).sizeCompare(MaxJoinConditions) > 0)
+
+  /** The answer in `text` (the facts call's one VARCHAR value), or why it cannot be read. Text past
+    * [[MaxTextBytes]] is not parsed and reads as the refusal [[TooLarge]]; text that nests past
+    * [[MaxNesting]] is not parsed either.
     */
   def read(text: String): Either[String, FactsAnswer] =
-    if nestsTooDeep(text) then Left(s"the facts nest deeper than $MaxNesting levels")
+    if utf8Exceeds(text, MaxTextBytes) then Right(FactsAnswer.Refused(TooLarge))
+    else if nestsTooDeep(text) then Left(s"the facts nest deeper than $MaxNesting levels")
     else io.circe.parser.parse(text).left.map(_.getMessage).flatMap(read)
+
+  /** Whether `text` takes more than `limit` bytes in UTF-8, counted without encoding it and stopped
+    * once past: a character below U+0080 takes 1 byte, below U+0800 2, a surrogate pair 4, any
+    * other 3 (a lone surrogate, which no decoded UTF-8 holds, included).
+    */
+  private[engine] def utf8Exceeds(text: String, limit: Int): Boolean =
+    if text.length > limit then true
+    else if text.length.toLong * 3 <= limit then false
+    else
+      var bytes = 0L
+      var i     = 0
+      while bytes <= limit && i < text.length do
+        val c = text.charAt(i)
+        if c < 0x80 then bytes += 1
+        else if c < 0x800 then bytes += 2
+        else if Character.isHighSurrogate(c) && i + 1 < text.length &&
+          Character.isLowSurrogate(text.charAt(i + 1))
+        then
+          bytes += 4
+          i += 1
+        else bytes += 3
+        i += 1
+      bytes > limit
 
   /** The answer in `json`, or why it cannot be read: a version other than 2, a member missing or of
     * the wrong type, an operator type outside the closed list, or facts that break the format's
