@@ -581,16 +581,27 @@ void SessionScan(ClientContext &context, TableFunctionInput &input, DataChunk &o
 //! The refusal of qod_authz_stats() to every principal but the system's (decision 26).
 constexpr const char *kStatsRefused = "QoD: function qod_authz_stats is superuser-only";
 
+//! qod_authz_stats()'s registration: the node's authorization and its exchange, whose holdings it reports.
+struct StatsTableInfo : public AuthzTableInfo {
+	StatsTableInfo(std::shared_ptr<NodeAuthz> authz_p, std::shared_ptr<ExchangeNode> exchange_p)
+	    : AuthzTableInfo(std::move(authz_p)), exchange(std::move(exchange_p)) {
+	}
+	std::shared_ptr<ExchangeNode> exchange;
+};
+
 struct StatsBindData : public TableFunctionData {
-	explicit StatsBindData(std::shared_ptr<NodeAuthz> authz_p) : authz(std::move(authz_p)) {
+	StatsBindData(std::shared_ptr<NodeAuthz> authz_p, std::shared_ptr<ExchangeNode> exchange_p)
+	    : authz(std::move(authz_p)), exchange(std::move(exchange_p)) {
 	}
 	std::shared_ptr<NodeAuthz> authz;
+	std::shared_ptr<ExchangeNode> exchange;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<StatsBindData>(authz);
+		return make_uniq<StatsBindData>(authz, exchange);
 	}
 	bool Equals(const FunctionData &other) const override {
-		return authz == other.Cast<StatsBindData>().authz;
+		auto &that = other.Cast<StatsBindData>();
+		return authz == that.authz && exchange == that.exchange;
 	}
 };
 
@@ -604,7 +615,8 @@ struct StatsScanState : public GlobalTableFunctionState {
 //! needed, and a superuser has no business with another tenant's traffic counts).
 unique_ptr<FunctionData> StatsBind(ClientContext &context, TableFunctionBindInput &input,
                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto authz = input.info->Cast<AuthzTableInfo>().authz;
+	auto &info = input.info->Cast<StatsTableInfo>();
+	auto authz = info.authz;
 	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
 	Installed installed;
 	if (!IsQuackSession(context) || !session || !session->Snapshot(authz->Now(), installed) ||
@@ -615,16 +627,20 @@ unique_ptr<FunctionData> StatsBind(ClientContext &context, TableFunctionBindInpu
 		return_types.push_back(LogicalType::BIGINT);
 		names.emplace_back(column);
 	}
-	return make_uniq<StatsBindData>(std::move(authz));
+	return make_uniq<StatsBindData>(std::move(authz), info.exchange);
 }
 
 //! Read when the statement runs, not at bind: a prepared statement executed again reads them again.
 unique_ptr<GlobalTableFunctionState> StatsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto state = make_uniq<StatsScanState>();
-	auto &authz = *input.bind_data->Cast<StatsBindData>().authz;
+	auto &bound = input.bind_data->Cast<StatsBindData>();
+	auto &authz = *bound.authz;
 	AuthzStatsSizes sizes;
 	sizes.verdict_cache_size = static_cast<int64_t>(authz.Decider().Cache().Size());
 	sizes.credential_sets_size = static_cast<int64_t>(authz.Credentials().CachedSets());
+	auto held = bound.exchange->Store().Holding();
+	sizes.exchange_runs = held.runs;
+	sizes.exchange_partitions = held.partitions;
 	state->values = AuthzStatsValues(authz.Stats(), sizes);
 	return std::move(state);
 }
@@ -1295,8 +1311,13 @@ std::shared_ptr<ExchangeNode> RegisterNodeAuthz(DatabaseInstance &db, std::share
 	session.function_info = make_shared_ptr<AuthzTableInfo>(authz);
 	loader.RegisterFunction(session);
 
+	// The distributed engine's exchange over this database's exchange store, which qod_authz_stats reports on.
+	auto clock = [authz]() { return authz->Now(); };
+	auto exchange =
+	    std::make_shared<ExchangeNode>(authz->NodeId(), authz->NodeKey(), clock, std::make_shared<ExchangeStore>(db));
+
 	TableFunction stats("qod_authz_stats", vector<LogicalType>(), StatsScan, StatsBind, StatsInit);
-	stats.function_info = make_shared_ptr<AuthzTableInfo>(authz);
+	stats.function_info = make_shared_ptr<StatsTableInfo>(authz, exchange);
 	loader.RegisterFunction(stats);
 
 	TableFunction split_write("qod_split_write", {LogicalType::VARCHAR}, SplitWriteScan, SplitWriteBind,
@@ -1304,10 +1325,7 @@ std::shared_ptr<ExchangeNode> RegisterNodeAuthz(DatabaseInstance &db, std::share
 	split_write.function_info = make_shared_ptr<AuthzTableInfo>(authz);
 	loader.RegisterFunction(split_write);
 
-	// The distributed engine's task relations and exchange calls, over this database's exchange store.
-	auto clock = [authz]() { return authz->Now(); };
-	auto exchange =
-	    std::make_shared<ExchangeNode>(authz->NodeId(), authz->NodeKey(), clock, std::make_shared<ExchangeStore>(db));
+	// The distributed engine's task relations and exchange calls.
 	RegisterStageFunctions(loader, authz, exchange);
 	RegisterPlanWrite(loader, authz);
 

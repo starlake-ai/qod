@@ -127,6 +127,15 @@ public:
 	//! nobody.
 	bool Claim(const std::string &run, const Principal &principal);
 
+	//! What the store holds for runs now, which qod_authz_stats() reports: a run counts while it is registered,
+	//! claimed or holds rows (a closed run's id, kept only to refuse it, does not count), a partition while it
+	//! holds a collection.
+	struct Held {
+		int64_t runs = 0;
+		int64_t partitions = 0;
+	};
+	Held Holding() const;
+
 	//! The buffer manager every collection of the store allocates from.
 	duckdb::BufferManager &Buffers() const {
 		return buffers_;
