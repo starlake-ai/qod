@@ -115,7 +115,7 @@ As a superuser, on manager 0 (`sudo docker exec -it qod-manager qod login --url
 http://127.0.0.1:20900`, user `admin`):
 
 ```bash
-qod tenant create <tenant>
+qod tenant create <tenant> --display-name <tenant>
 qod database create --tenant <tenant> --name <suffix> --kind ducklake \
   --data-path <data_path> \
   --object-store s3_access_key_id=<read-only key id> \
@@ -140,7 +140,9 @@ qod user create --tenant <tenant> --username <bench admin> --kind admin
 ```
 
 Eight nodes, as the decisions the benchmark checks were planned for eight: pass 1 refuses a pool
-of another size. Then sign in as that
+of another size. `pool create` waits for the nodes and can time out on the client while the eight
+start: the pool is created all the same, so check `qod pool list` (`pending` 0, eight healthy nodes)
+rather than creating it again. Then sign in as that
 tenant admin (`qod login --url http://127.0.0.1:20900 --tenant <tenant> --username <bench admin>`)
 and mint the token the benchmark uses for REST and Flight SQL: `qod auth pat create --name
 engine-benchmark`. It is shown once.
