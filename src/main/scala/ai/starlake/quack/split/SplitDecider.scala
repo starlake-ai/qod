@@ -287,7 +287,8 @@ final class SplitDecider(
     }
 
   /** The facts call on the coordinator, then the planner on its facts, under one deadline:
-    * `QOD_SPLIT_PLAN_TIMEOUT_MS` for both together.
+    * `QOD_SPLIT_PLAN_TIMEOUT_MS` for both together, timed into `qod_split_decide_duration_ms`; a
+    * failure to record the time keeps the decision.
     */
   private def plan(
       r: SplitRequest,
@@ -316,7 +317,19 @@ final class SplitDecider(
     val onError: Throwable => SplitDecision = e =>
       failureLog("planning", e)
       oneNode(PlanFailed)
-    bounded[SplitDecision](planned, within, onError, oneNode(Timeout))
+    for
+      start <- IO.monotonic
+      d     <- bounded[SplitDecision](planned, within, onError, oneNode(Timeout))
+      end   <- IO.monotonic
+      _     <- IO(
+        instruments.decideDuration(
+          r.poolKey.tenant,
+          r.poolKey.pool,
+          if d.decision == SplitDecision.Split then SplitDecision.Split else SplitDecision.OneNode,
+          (end - start).toNanos / 1e6
+        )
+      ).handleError(e => failureLog("count", e))
+    yield d
 
   /** The planner at the catalog's current snapshot, read after the facts call, on the idle nodes
     * and the pool's cost model. The planner recurses over the facts, so it runs inside

@@ -9,14 +9,18 @@ import java.util.concurrent.ConcurrentHashMap
   * sent at, each task's bytes over its duration, counting only a task that sent at least
   * [[ExchangeRates.MinBytes]] (a smaller one measures its statement's start, not the network);
   * [[CostModel.DefaultExchangeBytesPerSec]] until a pool has one. Per replica and in memory: a
-  * restart, or another replica, starts from the default. The stage overhead stays fixed.
+  * restart, or another replica, starts from the default. The stage overhead stays fixed. With
+  * `learning` off (`QOD_SPLIT_LEARN=false`) every pool stays at the default.
   */
-final class ExchangeRates(default: Double = CostModel.DefaultExchangeBytesPerSec):
+final class ExchangeRates(
+    default: Double = CostModel.DefaultExchangeBytesPerSec,
+    learning: Boolean = true
+):
   private val seen = new ConcurrentHashMap[PoolKey, Vector[Double]]()
 
   /** A producer task of `pool` sent `bytes` in `ms` milliseconds. */
   def learn(pool: PoolKey, bytes: Long, ms: Long): Unit =
-    if bytes >= ExchangeRates.MinBytes && ms > 0 then
+    if learning && bytes >= ExchangeRates.MinBytes && ms > 0 then
       val rate = bytes * 1000.0 / ms
       seen.merge(pool, Vector(rate), (old, add) => (old ++ add).takeRight(ExchangeRates.Kept)): Unit
 

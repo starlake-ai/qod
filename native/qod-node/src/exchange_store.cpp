@@ -264,6 +264,27 @@ bool ExchangeStore::IsClosed(const std::string &run) const {
 	return closed_.count(run) != 0;
 }
 
+ExchangeStore::Held ExchangeStore::Holding() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	std::set<std::string> runs;
+	for (auto &run : runs_) {
+		runs.insert(run.first);
+	}
+	for (auto &owner : owners_) {
+		runs.insert(owner.first);
+	}
+	for (auto &partition : partitions_) {
+		runs.insert(std::get<0>(partition.first));
+	}
+	for (auto &sent : senders_) {
+		runs.insert(std::get<0>(sent.first));
+	}
+	Held held;
+	held.runs = static_cast<int64_t>(runs.size());
+	held.partitions = static_cast<int64_t>(partitions_.size());
+	return held;
+}
+
 bool ExchangeStore::Claim(const std::string &run, const Principal &principal) {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if (closed_.count(run) != 0) {

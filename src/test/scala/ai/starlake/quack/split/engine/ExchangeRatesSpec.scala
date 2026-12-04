@@ -43,3 +43,9 @@ class ExchangeRatesSpec extends AnyFlatSpec with Matchers:
     (1 to 32).foreach(_ => r.learn(A, 100 * MiB, 1000L))
     r.of(A) shouldBe 100.0 * MiB
   }
+
+  it should "stay at the default when learning is off" in {
+    val r = new ExchangeRates(learning = false)
+    r.learn(A, 640 * MiB, 1000L)
+    r.of(A) shouldBe CostModel.DefaultExchangeBytesPerSec
+  }

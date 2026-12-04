@@ -670,14 +670,18 @@ Micrometer's Caffeine meters (`cache_size`, `cache_gets_total{result=hit|miss}`,
 (`CacheMetrics`); these are per replica, so sum them across replicas. Each node answers
 `system.main.qod_authz_stats()` (one row of BIGINT columns since node start: `plan_cache_hits`,
 `plan_cache_misses`, `decide_calls`, `decide_unavailable`, `decide_refused`, `local_refusals`,
-`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`; system
+`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`,
+`row_policy_refusals`, then `exchange_runs` and `exchange_partitions`, the distributed runs and
+exchange partitions the node's exchange store holds as of the read, 0 once every run it took part in
+is closed or expired (`ExchangeStore::Holding`); system
 principal only, a superuser gets `QoD: function qod_authz_stats is superuser-only` and a tenant user
 the parse screen's `QoD: table function qod_authz_stats is not available to non-superusers`). Every
 replica's health probe reads it after the canary (`NodeAuthzStats`; a failed read keeps the node
 healthy and logs at DEBUG), but only the HA leader exports `qod_node_authz_<counter>_total{tenant,
 pool, node}` (the seven counters plus `verdict_cache_evictions`, from deltas, a lower value counting
-as a node restart) and the gauges `qod_node_authz_verdict_cache_size` /
-`qod_node_authz_credential_sets_size` (`MetricsBindings`, `isLeader`; a single manager always
+as a node restart) and the gauges `qod_node_authz_verdict_cache_size`,
+`qod_node_authz_credential_sets_size`, `qod_node_exchange_runs` and `qod_node_exchange_partitions`
+(`NodeAuthzStats.SizeGauges`, `MetricsBindings`, `isLeader`; a single manager always
 leads), on Prometheus scrapes only, after a node's first healthy probe tick. `screen_calls` includes
 the manager's own statements (preludes, the probe's reads). `QOD_AUTHZ_HANDLE_CONTEXTS_MAX`
 (`quack-on-demand.nodeAuthz.handleContextsMax`, default 200000, boot refuses below 1000) bounds the
@@ -1061,7 +1065,10 @@ of a split pool may wait, those that never distribute included, so it stays smal
 `QOD_SPLIT_PLAN_TIMEOUT_MS` (`split.planTimeoutMs`, default 500) bounds the facts call and the
 planner together, for statements past the gate only. Past either the statement runs on one node
 (`timeout`) and its shape does not cool (owner ruling): its next statement is decided again, so a
-shape whose decisions always time out pays up to the bounds on every statement. A DuckLake cut
+shape whose decisions always time out pays up to the bounds on every statement.
+`qod_split_decide_duration_ms{tenant, pool, outcome}` (`split` or `one_node`, buckets 1 ms to 60 s)
+times the facts call and the planner together, for statements past the gate only (nothing for one the
+gate decided), so the bound can be set from what statements take. A DuckLake cut
 column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMESTAMP WITH TIME ZONE` for
 DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
 
@@ -1069,7 +1076,11 @@ DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMES
 node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange moves each node's bytes
 at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
 64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Rates are kept per
-replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. Groups DuckDB
+replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
+is the median of its last 20 measured runs that read at least 64 MiB (`ShapeStats`, per replica, loaded
+from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
+`QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
+from history: every decision then reads the configured rate and 256 MiB/s. Groups DuckDB
 does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
 DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
 column), and over any table when the key is an aggregate's result. An estimate of at least half the
@@ -1138,14 +1149,62 @@ compute time (`computeMs`, every task's duration, a rerun's included), which met
 console's history line reads it (`ui/src/history/splitLine.ts`). Meters, per tenant and pool:
 `qod_engine_runs_total{outcome=completed|rerun|failed}`, `qod_engine_stages`,
 `qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
+`qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition that carried at least
+one 4 MiB flow-control window: its bytes over the task's time, a lower bound of the stream's rate),
 `qod_engine_writer_refusals_total{code}` (`EngineInstruments`), beside `qod_split_decisions_total`,
 `qod_split_fallback_total{reason}` (the decider's reasons, `timeout` for either decision bound among
-them, and the run's, `run_timeout` included) and `qod_split_gain` (`SplitInstruments`). **For a principal
+them, and the run's, `run_timeout` included), `qod_split_gain` and `qod_split_decide_duration_ms`
+(`SplitInstruments`). **For a principal
 holding column or row policies** (neither a superuser nor the system principal,
-`EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages` and no
-`qod_engine_tasks_total`, because the planner measures tables before any row predicate applies, so the
-stages and tasks follow rows the policies hide, and `/metrics` answers anyone; the run mode and the
+`EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages`, no
+`qod_engine_tasks_total` and no `qod_engine_stream_bytes_per_sec`, because the planner measures
+tables before any row predicate applies, so the stages, the tasks and their streams follow rows the
+policies hide, and `/metrics` answers anyone; the run mode and the
 compute time stay, for metering, and the console's line names the mode alone.
+
+**Tests.** `EngineTpchE2ESpec` (workflow `engine e2e`, Linux; `QOD_ENGINE_TPCH_E2E=1` runs it
+elsewhere) loads TPC-H at SF1 into DuckLake (`QOD_ENGINE_TPCH_SF` changes the scale), splits each of
+the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`) and
+compares it with one node's answer, for a user under a row policy and a mask too, then cuts every
+stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
+run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
+nodes' `exchange_runs` and `exchange_partitions` return to 0. `EngineDifferentialSpec` (qod-node.yml's
+Linux leg) is the differential test, a gate before `distributed` is released.
+`TpchLakePlanSpec` plans recorded DuckLake TPC-H facts and catalogs without nodes, on idle pools,
+under the product's settings and the forcing ones, and pins each answer with the planner's predicted
+times (`one_node_sec`, `split_sec`, `gain`): `TpchLake`'s layout at SF1 on four nodes
+(`src/test/resources/engine/tpch-lake`, checked against a fresh recording by `TpchLakeRecordingSpec`)
+and a user's SF1000 catalog in two schemas, `by_key` and `by_date` (`lineitem` and `orders` sorted by
+their key or by their date), on the benchmark's eight nodes (`TpchLakePlans.BenchmarkNodes`) and on
+four for comparison (`src/test/resources/engine/tpch-sf1000`, checked by `TpchSf1000RecordingSpec`
+against the `pg_dump` file `QOD_SF1000_DUMP` names, restored into a fresh database whose data path is
+moved to a missing folder, so no byte of data is read; the recording holds no path). On eight nodes
+at SF1000 the product's settings distribute every TPC-H query but q14 in `by_date`
+(`one_node_cheaper`: its month lies in 12 date-sorted files, so one node reads little, and a cut by
+date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q05,
+q08, q09 and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
+(`EngineBenchmark`, opt-in), one CSV line per measured run: both times (one node's empty when not
+compared), run mode and reason, stages, tasks, bytes read, and over the statement's runs the decision
+time and the streams between nodes with their mean rate, read from `/metrics` before and after
+(`qod_split_decide_duration_ms` and `qod_engine_stream_bytes_per_sec`, `_sum` and `_count`); it prints
+each table's data files, each stream rate beside what one 4 MiB window allows per round trip, the
+`plan_drift` count and the decisions' bases. Local mode (`EngineBenchmarkSpec`, `QOD_BENCH_ENGINE=1`):
+a manager in-process over TPC-H in `TpchLake`'s layout at `QOD_BENCH_SF`, a split pool against a
+one-node pool at emulated round trips; under the forcing settings it fails a TPC-H query not
+distributed, under the product's a statement one node answers under `QOD_SPLIT_MIN_SECONDS` whose
+split median exceeds one node's by more than 10 % and 25 ms. Remote mode (`EngineBenchmarkRemoteSpec`,
+`engine-benchmark.sh remote`; `QOD_BENCH_URL`, one manager's REST address, and `QOD_BENCH_TOKEN`, a
+tenant admin's personal access token): one pool of a running manager, each statement distributed, then
+on one node with the pool's split off (`pool/setSplit`, turned back on whatever happens), each one-node
+run held to `QOD_BENCH_ONE_NODE_BOUND_SEC` and killed past it, its statement then `not compared`, never
+a pass; every compared answer must equal one node's, and `QOD_BENCH_EXPECT` judges the decisions
+(`pinned`: the SF1000 pins of `QOD_BENCH_SCHEMA` on eight nodes, on a pool of eight, and no learned
+rate; `distribute`; `report`: none).
+`EngineBenchmarkFleetSpec` (`QOD_BENCH_FLEET=1`) runs the remote mode on one machine: an SF 0.1 catalog
+in both schemas on a local S3-compatible store (`weed`), dumped, restored and registered by a
+superuser, served by a fleet pool of two `qod fleet join` nodes. The SF1000 runbook on cloud machines
+is `scripts/dev/engine-benchmark.md`. Times depend on the host's load: the script records the machine
+and its load average beside the CSV.
 
 ### HA mode (opt-in, Kubernetes or fleet)
 

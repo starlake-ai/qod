@@ -311,6 +311,22 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/row-policy-integration.log"
           ! grep -Eq '\*\*\* (CANCELED|ABORTED) \*\*\*' "$RUNNER_TEMP/row-policy-integration.log"
 
+      # The distributed engine's differential test, a gate before it ships: queries generated from a
+      # seed, planned by the manager's planner and composed by this build's stage_sql_diff_test, each
+      # compared with the query's own answer. A tpch extension that does not load fails it.
+      - name: Differential test of the distributed engine
+        if: matrix.platform == 'linux-x86_64'
+        env:
+          SBT_OPTS: '-Xss8M -Xmx4G'
+          QOD_NODE_REQUIRE_TPCH: '1'
+        run: |
+          set -euo pipefail
+          export QOD_NODE_BIN="$PWD/native/qod-node/build/qod-node"
+          sbt -no-colors 'set Compile / resourceGenerators := Seq.empty' \
+            'testOnly ai.starlake.quack.split.engine.EngineDifferentialSpec' \
+            2>&1 | tee "$RUNNER_TEMP/engine-differential.log"
+          ! grep -Eq '!!! CANCELED !!!|\*\*\* ABORTED \*\*\*' "$RUNNER_TEMP/engine-differential.log"
+
   windows:
     name: ${{ matrix.platform }}
     needs: pin

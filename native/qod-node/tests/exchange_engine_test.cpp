@@ -4,8 +4,8 @@
 // task's send to its own node through the credential check, every refusal of a stream, each sender of a partition
 // held to its own count, a partition that takes nothing once read, a run held by its first principal, closed runs,
 // expiry, a prepared send bound again under another directive's receivers, a send to another node on a node with no
-// exchange transport, and how often a sending thread streams (over a transport that records each stream). Built
-// with -DQOD_NODE_TESTS=ON.
+// exchange transport, how often a sending thread streams (over a transport that records each stream), and what
+// qod_authz_stats() says the node holds for runs, nothing once every run is closed. Built with -DQOD_NODE_TESTS=ON.
 
 #include "exchange_codec.hpp"
 #include "exchange_tokens.hpp"
@@ -124,6 +124,16 @@ std::string Open(const std::string &text) {
 
 std::string Close(const std::string &run) {
 	return "SELECT * FROM system.main.qod_exchange_close(" + Quoted(run) + ")";
+}
+
+//! What qod_authz_stats() says the node holds for distributed runs, "<runs> <partitions>", as the system principal
+//! reads it on `con`.
+std::string Held(duckdb::Connection &con) {
+	auto held = Run(con, "SELECT exchange_runs, exchange_partitions FROM system.main.qod_authz_stats()");
+	if (!held.error.empty()) {
+		return held.error;
+	}
+	return held.rows.size() == 1 ? held.rows[0][0] + " " + held.rows[0][1] : "no row";
 }
 
 //! The expected hash() of each key in `path`: lines "<UBIGINT>\t<SQL expression>", '#' lines and blank ones left out.
@@ -298,6 +308,7 @@ int main(int argc, char **argv) {
 	ExpectRefused(superuser, Open(open_text), "QoD: function qod_exchange_open is internal", "a superuser's open");
 	ExpectRefused(superuser, Close(kRun), "QoD: function qod_exchange_close is internal", "a superuser's close");
 	Install(system, HandleOn("system", false, true), "the system principal");
+	Expect(Held(system) == "0 0", "a node that took part in no run holds none: " + Held(system));
 	{
 		auto prepared = system.Prepare(Open(open_text));
 		Expect(!prepared->HasError(), "an open prepares");
@@ -306,6 +317,7 @@ int main(int argc, char **argv) {
 	auto opened = ExpectOk(system, Open(open_text), "the system principal's open");
 	Expect(opened.rows.size() == 1 && opened.rows[0][0] == kRun && opened.rows[0][1] == "2",
 	       "an open answers its run and how many exchanges it has open");
+	Expect(Held(system) == "1 0", "an open run is held, with no partition yet: " + Held(system));
 	ExpectOk(system, Open(open_text), "the same open again");
 	ExpectRefused(system, Open(OpenText(kRun, now_ms + 120000, {{1, {0}, {kNodeA}}})),
 	              "QoD: exchange open refused: QoD: exchange 1 of this run is open with other partitions or senders",
@@ -325,6 +337,7 @@ int main(int argc, char **argv) {
 	auto sent = ExpectOk(user, Send(kRun, 1, 2, 1000), "a send to its own node");
 	Expect(sent.rows.size() == 2 && sent.rows[0][2] == "500" && sent.rows[1][2] == "500",
 	       "the send answers each partition's rows");
+	Expect(Held(system) == "1 2", "the run holds the two partitions its send filled: " + Held(system));
 	auto send_failed = std::string(qod::kExchangeSendFailed) + ": " + kNodeA + ": QoD: exchange credential refused: ";
 	Install(user,
 	        Producer(kRun, 1, 2, {Target(kNodeA, {0, 1}, CredentialText(kRun, 1, {0, 1}, kNodeA, qod_test::kKey))}),
@@ -584,6 +597,14 @@ int main(int argc, char **argv) {
 	       "closed runs are forgotten once their time passed");
 	Install(system, HandleOn("system", false, true), "the system principal an hour later");
 	ExpectOk(system, Open(OpenText(kRun, now_ms + 60000, {{1, {0, 1}, {kNodeA}}})), "a forgotten run's id opens again");
+
+	// ---- what the node holds once every run it took part in is closed: nothing, the runs a task only claimed (a
+	// run never opened here, a send to another node) and plan 3's runs with no receivers included.
+	Expect(Held(system) != "0 0", "the node still holds runs before the closes: " + Held(system));
+	for (auto &run : {kRun, kOtherRun, kLateRun, kPlainRun, kPreparedRun, kFlushRun, kSendersRun}) {
+		ExpectOk(system, Close(run), "the close of every run");
+	}
+	Expect(Held(system) == "0 0", "nothing is held once every run is closed: " + Held(system));
 
 	if (failures != 0) {
 		std::cerr << failures << " failure(s)" << std::endl;
