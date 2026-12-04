@@ -1140,6 +1140,17 @@ final case class StatementSearchResponse(
     nextAfter: Option[String] = None
 )
 
+/** How one distributed statement ran (`GET /api/history/statements/{id}/run`, `GET
+  * /api/profile/statements/{id}/run`): its run mode, whether its shape was kept (false for a
+  * principal holding column or row policies, whose run keeps none), and its profile
+  * ([[ai.starlake.quack.split.engine.RunProfile]], format v1) when one was recorded.
+  */
+final case class StatementRunResponse(
+    runMode: String,
+    shapeShown: Boolean,
+    profile: Option[io.circe.Json]
+)
+
 // ----- Usage and accounting ------------------------------------------------
 
 final case class UsageDayEntry(
@@ -2182,6 +2193,7 @@ object Dtos:
   given Codec[StatementTaskEntry]       = deriveCodec
   given Codec[StatementHistoryRowEntry] = deriveCodec
   given Codec[StatementSearchResponse]  = deriveCodec
+  given Codec[StatementRunResponse]     = deriveCodec
 
   // Usage and accounting
   // computeMs is the admin usage's (decision 25): absent, never null, where it is not filled.

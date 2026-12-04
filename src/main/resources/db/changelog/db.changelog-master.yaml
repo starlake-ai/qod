@@ -135,3 +135,5 @@ databaseChangeLog:
       file: db/changelog/0064-stmt-history-split.yaml
   - include:
       file: db/changelog/0065-split-runs.yaml
+  - include:
+      file: db/changelog/0066-stmt-history-run-profile.yaml

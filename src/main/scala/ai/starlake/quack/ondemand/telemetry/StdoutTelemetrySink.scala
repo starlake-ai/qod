@@ -103,10 +103,14 @@ final class StdoutTelemetrySink(
       catch case NonFatal(_) => dropHook(1)
     }
 
+  /** A statement line carries no run profile: it is the console's (up to 256 KiB, cut bounds
+    * included), not an audit fact.
+    */
   private def redact(e: StatementEvent): StatementEvent =
     e.copy(
       sql = AdminSqlParser.redactLiterals(e.sql),
-      error = e.error.map(scrubError(_, e.sql))
+      error = e.error.map(scrubError(_, e.sql)),
+      runProfile = None
     )
 
   private def redact(e: AuditEvent): AuditEvent =

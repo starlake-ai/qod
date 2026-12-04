@@ -267,7 +267,11 @@ final class FlightSqlRouter(
         splitReason = if completedRun then ran.flatMap(_.reason) else split.map(_.reason),
         pipelineBreaker = split.exists(_.pipelineBreaker),
         tasks = ran.filter(_.shapeShown).fold(List.empty[StatementTask])(_.record.tasks),
-        computeMs = ran.map(r => r.record.computeMs + (if completedRun then 0L else durationMs))
+        computeMs = ran.map(r => r.record.computeMs + (if completedRun then 0L else durationMs)),
+        runProfile = ran
+          .filter(_.shapeShown)
+          .flatMap(_.record.profile)
+          .map(ai.starlake.quack.split.engine.RunProfile.json(_))
       )
     )
     if status == "denied" then

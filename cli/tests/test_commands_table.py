@@ -685,6 +685,14 @@ CASES = [
         "GET", "/api/profile/statements", {"limit": "10"}, None,
     ),
     (
+        ["profile", "statement-run", "42"],
+        "GET", "/api/profile/statements/42/run", {}, None,
+    ),
+    (
+        ["history", "run", "42"],
+        "GET", "/api/history/statements/42/run", {}, None,
+    ),
+    (
         ["profile", "pools"],
         "GET", "/api/profile/pools", {}, None,
     ),

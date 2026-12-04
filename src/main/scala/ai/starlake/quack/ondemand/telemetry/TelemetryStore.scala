@@ -139,7 +139,13 @@ final case class StatementEvent(
     /** A distributed run's compute time, its tasks' durations summed (a rerun's included), which
       * metering counts in place of `durationMs`; None for a statement that ran on one node.
       */
-    computeMs: Option[Long] = None
+    computeMs: Option[Long] = None,
+    /** A distributed run's profile for the console's diagram, as JSON
+      * ([[ai.starlake.quack.split.engine.RunProfile]]); None for a statement that ran on one node,
+      * a run that started no task and a policy holder's run. Written with the row; read back only
+      * by [[TelemetryStore.statementById]], never by [[TelemetryStore.searchStatements]].
+      */
+    runProfile: Option[String] = None
 )
 
 /** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot.
@@ -307,6 +313,9 @@ trait TelemetryStore:
 
   /** Delete statement rows with ts < olderThan; returns the number of rows deleted. */
   def purgeStatements(olderThan: Instant): Int
+
+  /** One statement row by id, with its run profile; None when no row has that id. */
+  def statementById(id: Long): Option[StatementRow] = None
 
   /** The latest measured one-node runs, for the shape statistics' boot load: per tenant, tenant-db,
     * pool and shape at most `perShape`, at most `limit` in all, the newest kept, answered oldest

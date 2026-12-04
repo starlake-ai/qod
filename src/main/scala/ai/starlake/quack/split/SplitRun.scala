@@ -16,8 +16,14 @@ object SplitRun:
     random.nextBytes(bytes)
     HexFormat.of().formatHex(bytes)
 
-/** What statement history keeps of a run: its stage count (history's `fragments`) and its tasks. */
-final case class SplitRecord(fragments: Int, tasks: List[StatementTask]):
+/** What statement history keeps of a run: its stage count (history's `fragments`), its tasks and,
+  * when its shape is shown, its profile for the console (history's `run_profile`).
+  */
+final case class SplitRecord(
+    fragments: Int,
+    tasks: List[StatementTask],
+    profile: Option[ai.starlake.quack.split.engine.RunProfile] = None
+):
   def computeMs: Long = tasks.map(_.durationMs).sum
 
 /** How a run ended. `Answered`: the final stage's answer, whose `close` also closes the run's
