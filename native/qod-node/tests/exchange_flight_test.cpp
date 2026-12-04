@@ -529,6 +529,55 @@ std::string RawLarge(const Child &receiver, const std::string &credential, int64
 	return status.ok() ? "" : status.message();
 }
 
+//! A stream under `credential` for partition 0 whose one batch is malformed as `kind` says ("length": the batch
+//! counts 1000 rows, its columns 100; "offsets": a string column's offsets point past its data), then its row count;
+//! the server's answer. Arrow's own client writes such a batch as it is: nothing on the sending side validates it.
+std::string RawMalformed(const Child &receiver, const std::string &credential, const std::string &kind) {
+	auto location = flight::Location::ForGrpcTcp("127.0.0.1", receiver.port).ValueOrDie();
+	auto client = flight::FlightClient::Connect(location).ValueOrDie();
+	auto schema = arrow::schema({arrow::field("c0", arrow::int64()), arrow::field("c1", arrow::utf8())});
+	auto put = client->DoPut(Admitted(credential), flight::FlightDescriptor::Command(StreamCmd(0)), schema);
+	if (!put.ok()) {
+		return put.status().message();
+	}
+	std::shared_ptr<arrow::RecordBatch> batch;
+	int64_t rows = 0;
+	if (kind == "length") {
+		arrow::Int64Builder numbers;
+		arrow::StringBuilder texts;
+		for (int64_t i = 0; i < 100; i++) {
+			(void)numbers.Append(i);
+			(void)texts.Append("w");
+		}
+		rows = 1000;
+		batch = arrow::RecordBatch::Make(schema, rows, {numbers.Finish().ValueOrDie(), texts.Finish().ValueOrDie()});
+	} else {
+		arrow::Int64Builder numbers;
+		(void)numbers.Append(0);
+		(void)numbers.Append(1);
+		const int32_t offsets[] = {0, 5, 1 << 20};
+		auto texts = std::make_shared<arrow::StringArray>(
+		    2, arrow::Buffer::FromString(std::string(reinterpret_cast<const char *>(offsets), sizeof(offsets))),
+		    arrow::Buffer::FromString("hello"));
+		rows = 2;
+		batch = arrow::RecordBatch::Make(schema, rows, {numbers.Finish().ValueOrDie(), texts});
+	}
+	auto status = put->writer->WriteRecordBatch(*batch);
+	if (status.ok()) {
+		status = put->writer->WriteMetadata(arrow::Buffer::FromString("{\"rows\":" + std::to_string(rows) + "}"));
+	}
+	if (status.ok()) {
+		status = put->writer->DoneWriting();
+	}
+	std::shared_ptr<arrow::Buffer> ack;
+	(void)put->reader->ReadMetadata(&ack);
+	auto closed = put->writer->Close();
+	if (!closed.ok()) {
+		return closed.message();
+	}
+	return status.ok() ? "" : status.message();
+}
+
 // ---- a DoPut written by hand over HTTP/2 (the exchange has no TLS), to see what a receiver takes ----------
 
 //! One HTTP/2 frame: its 9-byte header, then the payload.
@@ -903,6 +952,14 @@ int TestMain() {
 	ExpectRaw(RawStream(b, raw, StreamCmd(1), 1, "100"),
 	          "QoD: exchange stream refused: its descriptor names another partition than its headers",
 	          "a descriptor naming another partition than the headers");
+	// An admitted sender's malformed batch is refused before any of it is read into DuckDB.
+	Open(b, run2, {{12, {0}, {a.id}}, {13, {0}, {a.id}}});
+	ExpectRaw(RawMalformed(b, Credential(b, a.id, {run2, 12, {0}}), "length"),
+	          "QoD: exchange stream refused: a malformed batch: ", "a batch longer than its columns");
+	ExpectIncomplete(b, run2, 12, 0, {{a.id, 1000}}, "a partition whose only batch was longer than its columns");
+	ExpectRaw(RawMalformed(b, Credential(b, a.id, {run2, 13, {0}}), "offsets"),
+	          "QoD: exchange stream refused: a malformed batch: ", "a batch whose offsets point past its data");
+	ExpectIncomplete(b, run2, 13, 0, {{a.id, 2}}, "a partition whose only batch had offsets past its data");
 	// The partition is read only once the whole stream below arrived: a partition read takes no more rows.
 	ExpectRaw(RawStream(b, raw, StreamCmd(0), 2, "200"), "", "a raw stream with its row count");
 	Install(b, "u", ConsumerHandle(b, run2, 7, 0, {{a.id, 200}}), "a consumer of the whole raw stream");

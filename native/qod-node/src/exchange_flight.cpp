@@ -204,7 +204,14 @@ private:
 		duckdb::ColumnDataCollection rows(node_->Store().Buffers(), rows_reader.Types());
 		int64_t counted = -1;
 		while (true) {
-			auto chunk = Check(reader.Next());
+			// A stream cut short ends the reader; a message it cannot decode fails it (Arrow's IPC reader checks a
+			// message's layout against the batch it declares). What it leaves, ValidateFull checks below: DuckDB's
+			// Arrow scan trusts every length and offset it is handed.
+			auto next = reader.Next();
+			if (!next.ok()) {
+				Refuse("a malformed batch: " + Message(next.status()));
+			}
+			auto chunk = Check(std::move(next));
 			if (!chunk.data && !chunk.app_metadata) {
 				break;
 			}
@@ -214,6 +221,10 @@ private:
 			if (chunk.data) {
 				if (chunk.app_metadata) {
 					Refuse("a batch carries metadata");
+				}
+				auto valid = chunk.data->ValidateFull();
+				if (!valid.ok()) {
+					Refuse("a malformed batch: " + Message(valid));
 				}
 				ArrowArray array;
 				array.release = nullptr;

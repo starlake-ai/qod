@@ -16,9 +16,11 @@
 // A refusal there ends the call, so a peer without a valid credential gets no further than the stream's flow
 // control window, kExchangeStreamWindowBytes of unread bytes, which a refused stream never reopens. The handler
 // then reads the descriptor, which arrives with the first message, and refuses a stream whose descriptor names
-// another partition than its headers. It appends the rows only when the count arrived and matches, in one step,
-// while the run is still open and the partition unread: a stream cut short, refused or past its run's expiry
-// appends nothing, and the consumer reading that partition gets exchange_incomplete (a consumer of a run closed
+// another partition than its headers, and validates each batch whole (lengths, offsets, buffers: Arrow's IPC reader
+// and RecordBatch::ValidateFull) before DuckDB reads it, refusing the stream at a malformed one ("a malformed batch:
+// <Arrow's reason>"), as DuckDB's Arrow scan trusts what it is handed. It appends the rows only when the count
+// arrived and matches, in one step, while the run is still open and the partition unread: a stream cut short,
+// refused or past its run's expiry appends nothing, and the consumer reading that partition gets exchange_incomplete (a consumer of a run closed
 // or expired on its node is refused when it binds).
 // Refusals travel as the stream's error status, "QoD: ..." text, never quoting the credential.
 //
