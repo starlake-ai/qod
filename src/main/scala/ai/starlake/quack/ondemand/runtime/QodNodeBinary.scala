@@ -17,13 +17,14 @@ import scala.util.{Try, Using}
   * `QOD_NODE_BIN` set on the manager wins: a local build, or on Windows the static `qod-node.exe`
   * the launchers download (too large to bundle). Otherwise the binary bundled for this platform
   * (build.sbt copies `native/qod-node/binaries/<platform>/qod-node` to `/qod-node/<platform>/`;
-  * Linux and macOS) is installed as `<root>/<sha12>/bin/qod-node`, `<sha12>` naming its content so
-  * managers of different builds never replace each other's binary under a running node. It links
-  * libduckdb dynamically through the relative rpath `../lib`, and `<root>/<sha12>/lib` links to the
-  * directory of the libduckdb this manager loaded (with none, as in an image that installs
-  * libduckdb in /usr/local/lib, the loader path decides). `root` is `qod-node/` beside that `lib/`
-  * (the launchers' DuckDB cache), else a fresh private directory under the temp root, removed on
-  * exit.
+  * Linux and macOS; CI builds them and git tracks none, so a jar built from a checkout bundles only
+  * what was staged or fetched there) is installed as `<root>/<sha12>/bin/qod-node`, `<sha12>`
+  * naming its content so managers of different builds never replace each other's binary under a
+  * running node. It links libduckdb dynamically through the relative rpath `../lib`, and
+  * `<root>/<sha12>/lib` links to the directory of the libduckdb this manager loaded (with none, as
+  * in an image that installs libduckdb in /usr/local/lib, the loader path decides). `root` is
+  * `qod-node/` beside that `lib/` (the launchers' DuckDB cache), else a fresh private directory
+  * under the temp root, removed on exit.
   *
   * Either way the binary must answer `--build-info` with this build's node protocol and DuckDB
   * release, which also proves it starts here: a shared build resolves libduckdb before its main
@@ -85,10 +86,12 @@ object QodNodeBinary extends LazyLogging:
           case Some(bytes) => install(bytes, libDuckDbDir, tempRoot)
           case None        =>
             Left(
-              s"no qod-node is bundled for ${platform.getOrElse("this platform")}: this build " +
-                "bundles it for Linux and macOS (x86_64 and aarch64). Set " +
-                s"$EnvVar to a qod-node executable built against DuckDB $expectedDuckdb (the " +
-                "Windows launchers download qod-node.exe and set it)."
+              s"no qod-node is bundled for ${platform.getOrElse("this platform")} in this jar. " +
+                s"Either set $EnvVar to a qod-node executable built against DuckDB " +
+                s"$expectedDuckdb (a cmake build of native/qod-node; the Windows launchers " +
+                "download qod-node.exe and set it), or, on Linux and macOS, use a jar that " +
+                "bundles CI's binaries: a release or snapshot jar, or one built from a checkout " +
+                "after scripts/dev/fetch-qod-node-binaries.sh."
             )
     located.flatMap(check(_, buildInfo))
 

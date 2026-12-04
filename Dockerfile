@@ -73,7 +73,10 @@ esac
 unzip -Z1 /quack-on-demand.jar | grep -qx "$keep" \
   || { echo "the DuckDB JDBC in the jar has no $keep" >&2; exit 1; }
 drop="$(unzip -Z1 /quack-on-demand.jar | grep '^libduckdb_java\.so_' | grep -vx "$keep" || true)"
-if [ -n "$drop" ]; then
+# The jar's qod-node of every platform goes too: the image runs /opt/qod-node through QOD_NODE_BIN
+# (the runtime stage below), so QodNodeBinary never reads them.
+drop="$drop $(unzip -Z1 /quack-on-demand.jar | grep '^qod-node/' || true)"
+if [ -n "${drop# }" ]; then
   # shellcheck disable=SC2086  # one entry name per word
   zip -dq /quack-on-demand.jar $drop
 fi
@@ -83,12 +86,24 @@ EOF
 # =========================================================================
 #  Stage 2 - The qod wheel from this checkout (never a PyPI release that may
 #  lag it): `qod fleet join` for the worker role and `qod healthcheck`. Pure
-#  Python plus the bundled qod-node binaries, so the builder's interpreter
-#  version does not matter.
+#  Python plus the qod-node binaries staged in cli/src/qod_cli/qod-node (CI's:
+#  git tracks none), so the builder's interpreter version does not matter.
+#  A missing binary for the target fails here, before the long jar build ends.
 # =========================================================================
 FROM python:3.11-slim-bookworm AS wheel
+ARG TARGETARCH
 COPY cli/ /src/cli/
-RUN pip wheel --no-deps --wheel-dir /wheels /src/cli
+RUN <<EOF
+set -eu
+case "${TARGETARCH:-amd64}" in
+  amd64) plat=linux-x86_64 ;;
+  arm64) plat=linux-aarch64 ;;
+  *)     echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;;
+esac
+test -f "/src/cli/src/qod_cli/qod-node/$plat/qod-node" \
+  || { echo "no qod-node for $plat under cli/src/qod_cli/qod-node: stage CI's before building (scripts/release/stage-qod-node-binaries.sh in a workflow, scripts/dev/fetch-qod-node-binaries.sh in a checkout)" >&2; exit 1; }
+pip wheel --no-deps --wheel-dir /wheels /src/cli
+EOF
 
 # =========================================================================
 #  Stage 3 - Runtime: ONE image for every role (deploy/docker/qod-entrypoint.sh)
@@ -195,7 +210,7 @@ rm -rf "$bundle"/*/
 # A fleet worker's node serves the distributed engine's exchange beside its port: qod fleet join refuses a
 # qod-node that does not.
 /opt/qod-node/bin/qod-node --build-info | grep -q ';exchange=true' \
-  || { echo "the bundled qod-node does not serve the exchange: run scripts/release/refresh-qod-node-binaries.sh" >&2; exit 1; }
+  || { echo "the bundled qod-node does not serve the exchange: stage CI's binaries of this commit (scripts/dev/fetch-qod-node-binaries.sh)" >&2; exit 1; }
 /opt/qod/bin/qod --help >/dev/null
 EOF
 

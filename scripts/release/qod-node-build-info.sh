@@ -8,15 +8,17 @@
 # exchange says whether the binary serves the distributed engine's Flight exchange (built with
 # QOD_NODE_EXCHANGE): every Linux and macOS binary must, the Windows one cannot.
 #
-# native/qod-node/binaries/VERSION is stamped for the whole set, so it cannot tell a binary left
-# over from an earlier DuckDB from a fresh one; the marker can. The manager runs the same check at
-# boot by running the binary (QodNodeBinary.check); this one reads the files without running them,
-# so it works for every platform on any host.
+# CI builds the binaries (qod-node.yml) and git tracks none, so the marker is what ties a binary to the
+# checkout that bundles it. The manager runs the same check at boot by running the binary
+# (QodNodeBinary.check); this one reads the files without running them, so it works for every
+# platform on any host.
 #
-# Sourced by refresh-qod-node-binaries.sh and release-lib.sh (verify_qod_node_binaries). Needs only
-# grep and sed; expects the repo root as the current directory.
+# Sourced by release-lib.sh (verify_qod_node_binaries, which stage-qod-node-binaries.sh runs), by
+# scripts/run-jar.sh's host build and by the macOS legs of qod-node.yml. Needs grep and sed, and python3
+# for the macOS minimum; expects the repo root as the current directory.
 
-# The platforms the manager jar bundles a qod-node for (build.sbt). Windows is a release asset.
+# The platforms the manager jar and the qod wheel bundle a qod-node for (build.sbt). Windows is a
+# release asset.
 QOD_NODE_UNIX_PLATFORMS=(linux-x86_64 linux-aarch64 osx-x86_64 osx-aarch64)
 
 # The node protocol the sources compile in (QodNodeBinarySpec pins QodNodeBinary.Protocol to it).
@@ -57,8 +59,70 @@ qod_node_check_marker() {
     return 1
   fi
   if [[ "${BASH_REMATCH[1]}" != "$protocol" || "${BASH_REMATCH[2]}" != "$duckdb" ]]; then
-    echo "$file is built for node protocol ${BASH_REMATCH[1]} and DuckDB ${BASH_REMATCH[2]}; the pin is protocol $protocol, DuckDB $duckdb. Run scripts/release/refresh-qod-node-binaries.sh." >&2
+    echo "$file is built for node protocol ${BASH_REMATCH[1]} and DuckDB ${BASH_REMATCH[2]}; the pin is protocol $protocol, DuckDB $duckdb: it is not this checkout's build (get this commit's from CI with scripts/dev/fetch-qod-node-binaries.sh, or build it with cmake)." >&2
     return 1
   fi
   echo "${BASH_REMATCH[3]}"
+}
+
+# The oldest macOS a qod-node runs on: the official libduckdb's own minimum, the deployment target
+# native/qod-node/CMakeLists.txt and cmake/build-arrow-flight.sh build qod-node, Arrow and OpenSSL for.
+# Once native/cmake/macos-deployment-target.cmake (starlake-ai/qod#404, on main) reaches this branch, read
+# the target with scripts/release/macos-floor.sh's macos_floor instead of this constant.
+QOD_NODE_MACOS_TARGET=11.0
+
+# qod_node_macos_floor_check <file> - silent when no slice of the Mach-O <file> needs a macOS newer than
+# QOD_NODE_MACOS_TARGET, else says why on stderr and returns 1. It reads the load commands itself
+# (LC_BUILD_VERSION's minos for macOS, LC_VERSION_MIN_MACOSX's version) rather than with otool, which
+# only macOS has, so it binds on the Linux runners that stage the binaries too.
+qod_node_macos_floor_check() {
+  python3 -I - "$1" "$QOD_NODE_MACOS_TARGET" <<'PY'
+import struct, sys
+
+path, target = sys.argv[1], sys.argv[2]
+data = open(path, "rb").read()
+
+
+def slices():
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):  # universal: big-endian fat header
+        wide = data[3] == 0xBF
+        count = struct.unpack_from(">I", data, 4)[0]
+        for i in range(count):
+            if wide:
+                offset = struct.unpack_from(">Q", data, 8 + i * 32 + 8)[0]
+            else:
+                offset = struct.unpack_from(">I", data, 8 + i * 20 + 8)[0]
+            yield offset
+    else:
+        yield 0
+
+
+def minimums(at):
+    magic = struct.unpack_from("<I", data, at)[0]
+    if magic not in (0xFEEDFACE, 0xFEEDFACF):
+        return
+    ncmds = struct.unpack_from("<I", data, at + 16)[0]
+    cursor = at + (32 if magic == 0xFEEDFACF else 28)
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, cursor)
+        if cmd == 0x32 and struct.unpack_from("<I", data, cursor + 8)[0] == 1:  # LC_BUILD_VERSION, macOS
+            yield struct.unpack_from("<I", data, cursor + 12)[0]
+        elif cmd == 0x24:  # LC_VERSION_MIN_MACOSX
+            yield struct.unpack_from("<I", data, cursor + 8)[0]
+        cursor += size
+
+
+try:
+    found = [v for at in slices() for v in minimums(at)]
+except (struct.error, OSError):
+    found = []
+if not found:
+    sys.exit(f"{path} names no macOS minimum version: not a macOS Mach-O binary?")
+newest = max(found)
+text = f"{newest >> 16}.{(newest >> 8) & 0xFF}" + (f".{newest & 0xFF}" if newest & 0xFF else "")
+limit = tuple(int(p) for p in target.split(".")) + (0, 0)
+if (newest >> 16, (newest >> 8) & 0xFF, newest & 0xFF) > limit[:3]:
+    sys.exit(f"{path} needs macOS {text}; qod-node must run on macOS {target}: build it for that deployment "
+             f"target (native/qod-node/CMakeLists.txt, native/qod-node/cmake/build-arrow-flight.sh).")
+PY
 }

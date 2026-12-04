@@ -11,11 +11,12 @@
 # The fixtures are those of a full local run, so the live specs run rather than cancel: Postgres
 # (service, under both SL_TEST_PG_* and the manager's QOD_PG_*), the pinned DuckDB release (its
 # CLI, libduckdb in DUCKDB_CACHE_DIR, and the extensions a node cannot install itself, autoinstall
-# being off on nodes), the vendored qod-node in the {bin,lib} layout a manager installs, the
+# being off on nodes), this commit's qod-node in the {bin,lib} layout a manager installs (built by
+# qod-node.yml in this run and staged like a release's: git tracks no qod-node binary), the
 # Iceberg REST fixture, the duckdb-quack submodule, opa and uv (PowerShell is on the runner).
 # Every cancelled test is listed in the summary with its reason. Expected there: the Windows-only
 # and root-only cases, the opt-in ones (QOD_AUTHZ_LATENCY, QOD_BENCH_*, QOD_E2E_SMOKE),
-# OldProtocolNodeSpec while the vendored qod-node speaks the current protocol, and the fixtures not
+# OldProtocolNodeSpec, as the staged qod-node speaks the current protocol, and the fixtures not
 # provisioned yet: an object store (QOD_S3_*, QOD_DEMO_WEED_BIN) and MySQL (SL_TEST_MYSQL_*, which
 # also needs a DuckDB mysql extension).
 name: nightly
@@ -35,8 +36,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # This commit's qod-node, built and tested on its six platforms; the scala job stages its Linux and
+  # macOS binaries.
+  qod-node:
+    uses: ./.github/workflows/qod-node.yml
+
   scala:
     name: sbt test
+    needs: qod-node
     # Forks get the file too; only this repository runs it on a schedule.
     if: github.event_name != 'schedule' || github.repository == 'starlake-ai/qod'
     runs-on: ubuntu-latest
@@ -133,14 +140,24 @@ jobs:
           done
           ls -l "$home/lib"
 
-      # The vendored binary's only rpath is ../lib, so it runs from a {bin,lib} layout next to the
+      # This run's qod-node binaries, staged where the jar's build reads them (QodNodeBinarySpec
+      # installs the bundled one, OldProtocolNodeSpec reads the staged one).
+      - name: Download this run's qod-node binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: qod-node-{linux,osx}-*
+          path: ${{ runner.temp }}/qod-node-artifacts
+
+      - name: Stage the qod-node binaries
+        run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node-artifacts"
+
+      # The shipped binary's only rpath is ../lib, so it runs from a {bin,lib} layout next to the
       # pinned libduckdb, the way QodNodeBinary installs it. --build-info checks the libduckdb it
       # loaded.
-      - name: Install the vendored qod-node
+      - name: Install the staged qod-node
         run: |
           set -euo pipefail
           src=native/qod-node/binaries/linux-x86_64
-          echo "$(cat "$src/qod-node.sha256")  $src/qod-node" | sha256sum -c -
           root="$RUNNER_TEMP/qod-node"
           mkdir -p "$root/bin"
           install -m 0755 "$src/qod-node" "$root/bin/qod-node"

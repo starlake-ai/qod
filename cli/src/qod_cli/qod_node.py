@@ -2,8 +2,10 @@
 
 `qod fleet join` runs its node through the bundled spawn script, which starts qod-node. This package
 bundles qod-node for Linux and macOS (x86_64, aarch64) beside that script: the binaries the manager
-jar carries (scripts/release/refresh-qod-node-binaries.sh copies them here, and
-tests/test_qod_node_bundle.py fails until it has). Each links libduckdb dynamically and finds it
+jar carries, which CI builds and git does not track. The workflows place them here before building
+the wheel (scripts/release/stage-qod-node-binaries.sh), and scripts/dev/fetch-qod-node-binaries.sh
+does the same in a checkout; pyproject.toml lists them as artifacts, so the wheel takes them although
+git ignores them. Each links libduckdb dynamically and finds it
 through its relative rpath, ../lib, so it is installed as <cache>/qod-node/<sha12>/bin/qod-node
 beside a `lib` link to the pinned libduckdb the CLI provisions; <sha12> names the content, so a
 running node's binary is never replaced.
@@ -69,8 +71,10 @@ def install(cache_dir: Path, lib_dir: Path, os_name: str = sys.platform, arch: s
     src = bundled(plat) if plat else None
     if src is None:
         raise RuntimeError(
-            f"this qod bundles no qod-node for {plat or os_name}: it has them for Linux and macOS "
-            "(x86_64, aarch64). Pass --qod-node-bin with a qod-node built for this machine."
+            f"this qod bundles no qod-node for {plat or os_name}: a released qod has them for Linux "
+            "and macOS (x86_64, aarch64), and one installed from a checkout has them once "
+            "scripts/dev/fetch-qod-node-binaries.sh has run there. Pass --qod-node-bin with a "
+            "qod-node built for this machine."
         )
     data = src.read_bytes()
     digest = hashlib.sha256(data).hexdigest()

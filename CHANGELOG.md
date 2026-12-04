@@ -25,6 +25,12 @@
 
 ### Breaking
 
+- **Git no longer holds the qod-node binaries.** CI builds them for every release, snapshot and
+  image, so released jars, wheels and images still bundle them. A jar, qod wheel or image built from
+  a checkout bundles them only after `scripts/dev/fetch-qod-node-binaries.sh` (which downloads the
+  ones CI built for that commit) or, for the host's platform alone, `QOD_VERSION=BUILD
+  ./scripts/run-jar.sh`; without either, its manager boots only with `QOD_NODE_BIN` and says so.
+  `scripts/release/refresh-qod-node-binaries.sh` is gone.
 - **Row policies take PostgreSQL's syntax and are named.** `CREATE ROW POLICY <name> ON
   <table> [FOR ALL | SELECT] TO <role> USING (...)` creates one; `ALTER ROW POLICY <name> ON <table>`
   changes its role or predicate or (`RENAME TO`) its name; `DROP ROW POLICY <name> ON <table>` drops

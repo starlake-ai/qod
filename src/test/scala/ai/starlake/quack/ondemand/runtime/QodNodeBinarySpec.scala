@@ -13,8 +13,9 @@ import scala.compiletime.uninitialized
 import scala.jdk.CollectionConverters.*
 
 /** Which qod-node a local node runs, and that it starts here ([[QodNodeBinary]]). Stand-in binaries
-  * are shell scripts printing a build marker; the last case installs the vendored binary of this
-  * platform for real and runs it through its relative rpath.
+  * are shell scripts printing a build marker; the last case installs the bundled binary of this
+  * platform (CI's, staged or fetched before the build: git tracks none) for real and runs it
+  * through its relative rpath.
   */
 class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEach:
 
@@ -138,10 +139,11 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
     left.left.toOption.get should (include("does not start here") and include("libduckdb"))
   }
 
-  "with no QOD_NODE_BIN" should "name QOD_NODE_BIN when nothing is bundled for the platform" in {
+  "with no QOD_NODE_BIN" should "name both ways to a qod-node when nothing is bundled" in {
     val left =
-      QodNodeBinary.resolve(Map.empty, Some("windows-x86_64"), None, bundled = _ => None)
-    left.left.toOption.get should (include("windows-x86_64") and include(QodNodeBinary.EnvVar))
+      QodNodeBinary.resolve(Map.empty, Some("osx-aarch64"), None, bundled = _ => None)
+    left.left.toOption.get should (include("osx-aarch64") and include(QodNodeBinary.EnvVar) and
+      include("scripts/dev/fetch-qod-node-binaries.sh"))
   }
 
   it should "install the bundled binary beside the libduckdb cache, linked to its lib" in {
@@ -186,10 +188,13 @@ class QodNodeBinarySpec extends AnyFlatSpec with Matchers with BeforeAndAfterEac
       .map(d => Paths.get(d, abi, "lib"))
       .filter(dir => Files.isRegularFile(dir.resolve(System.mapLibraryName("duckdb"))))
 
-  "the vendored qod-node of this platform" should "install and start through its relative rpath" in {
+  "the bundled qod-node of this platform" should "install and start through its relative rpath" in {
     val platform = QuackNativeSupport.platform()
     val bytes    = platform.flatMap(QodNodeBinary.bundledBytes)
-    assume(bytes.nonEmpty, s"no qod-node is vendored for ${platform.getOrElse("this platform")}")
+    assume(
+      bytes.nonEmpty,
+      s"no qod-node is bundled for ${platform.getOrElse("this platform")} (stage or fetch CI's)"
+    )
     val realLib = provisionedLibDir
     assume(realLib.nonEmpty, "no provisioned libduckdb (DUCKDB_CACHE_DIR)")
     // A cache of this test's own, its lib/ a link to the real one, so nothing is written there.

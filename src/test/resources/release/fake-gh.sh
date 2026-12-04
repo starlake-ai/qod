@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+#
+# A stand-in for the GitHub CLI, for ReleaseGateScriptsSpec's runs of
+# scripts/dev/fetch-qod-node-binaries.sh. It answers the three calls the script makes from files under
+# $FAKE_GH_ANSWERS:
+#
+#   gh run list --workflow=<w> ...       runs-<w>: lines "<created at> <run id> <commit>", which is
+#                                        what the script's --jq prints
+#   gh api .../actions/runs/<id>/...     artifacts-<id>: one kept artifact name per line
+#   gh run download <id> ... -D <dir>    copies download-<id>/ into <dir>
+set -euo pipefail
+answers="${FAKE_GH_ANSWERS:?}"
+case "$1 $2" in
+  "run list")
+    cat "$answers/runs-${3#--workflow=}" 2>/dev/null || true
+    ;;
+  "api "*)
+    id="$(sed -E 's#.*/runs/([0-9]+)/artifacts.*#\1#' <<<"$2")"
+    cat "$answers/artifacts-$id" 2>/dev/null || true
+    ;;
+  "run download")
+    id="$3"
+    shift 3
+    dest=""
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "-D" ]]; then dest="$2"; fi
+      shift
+    done
+    cp -R "$answers/download-$id/." "$dest/"
+    ;;
+  *)
+    echo "fake gh: unexpected call: gh $*" >&2
+    exit 1
+    ;;
+esac

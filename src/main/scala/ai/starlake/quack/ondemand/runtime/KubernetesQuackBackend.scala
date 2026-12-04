@@ -201,7 +201,7 @@ final class KubernetesQuackBackend(
     portEnv.setName("QOD_NODE_PORT")
     portEnv.setValue(quackPort.toString)
     envs.add(portEnv)
-    // The node image's qod-node (the vendored Linux build) serves the distributed engine's exchange.
+    // The node image's qod-node (CI's Linux build) serves the distributed engine's exchange.
     val exchangeEnv = new EnvVar()
     exchangeEnv.setName(ExchangePort.EnvVar)
     exchangeEnv.setValue(ExchangePort.of(quackPort).toString)

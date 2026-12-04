@@ -25,7 +25,7 @@ endif()
 #                     libraries the official duckdb.exe is built from. Windows, where the release
 #                     duckdb.dll does not export the internal C++ symbols qod-node uses.
 option(QOD_NODE_DUCKDB_STATIC "Link the official DuckDB release static libraries" OFF)
-option(QOD_NODE_RELATIVE_RPATH "Find libduckdb only in ../lib next to the binary (vendored builds)" OFF)
+option(QOD_NODE_RELATIVE_RPATH "Find libduckdb only in ../lib next to the binary (the builds that ship)" OFF)
 option(QOD_NODE_TESTS "Build the tests (ctest)" OFF)
 # The distributed engine's Flight exchange (Linux and macOS): links Arrow C++ with Flight, static, as
 # cmake/build-arrow-flight.sh installs it under QOD_NODE_ARROW_HOME. Without it the node reports
@@ -302,7 +302,7 @@ endif()
 if(NOT QOD_NODE_DUCKDB_STATIC)
   # libduckdb is found in ../lib next to the binary: the manager installs a bundled qod-node as
   # <dir>/bin/qod-node with <dir>/lib linking to the libduckdb it loaded (QodNodeBinary.scala).
-  # A development build also finds the libduckdb it was linked from, first; a vendored build
+  # A development build also finds the libduckdb it was linked from, first; a build that ships
   # (QOD_NODE_RELATIVE_RPATH=ON) carries nothing of the machine that built it.
   if(APPLE)
     set(QOD_NODE_LIB_RPATH "@executable_path/../lib")

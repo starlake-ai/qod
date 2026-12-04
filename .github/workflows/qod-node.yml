@@ -11,20 +11,28 @@ name: qod-node
 #     splitting, the serve statement, and the process tests with the release CLI as quack client): on
 #     macOS with the exchange; on Linux without it on the runner (the path a build without the exchange
 #     takes), then the exchange tests with it inside the container;
-#     the vendored build (QOD_NODE_RELATIVE_RPATH: libduckdb only in ../lib; QOD_NODE_STRIP: no unreached
+#     the shipped build (QOD_NODE_RELATIVE_RPATH: libduckdb only in ../lib; QOD_NODE_STRIP: no unreached
 #     code, local symbol or debug information; on macOS, checked to run on macOS 11.0) then runs the process
 #     tests again from a {bin,lib} layout like the one the manager installs, and is the artifact
-#     scripts/release/refresh-qod-node-binaries.sh vendors under native/qod-node/binaries/.
+#     the jar, the qod wheel and both images bundle. Git tracks no qod-node binary: every workflow
+#     that builds one of those calls this workflow in its own run and stages that run's artifacts
+#     (scripts/release/stage-qod-node-binaries.sh, which checks each marker and the glibc floor).
 #   - Windows links the release static libraries (the release duckdb.dll does not export the
 #     internal C++ symbols the planner hooks use), runs ctest, then a smoke of qod-node.exe through
 #     the real spawn-quack-node.ps1 (tests/windows_spawn_smoke.ps1). Its artifact is the release
 #     asset the launchers download: too large to bundle in the jar.
 #
-# The DuckDB version is read from project/Versions.scala, like the quackwire workflow. release.yml
-# and snapshot.yml call this workflow (workflow_call) for the Windows assets they publish.
+# The DuckDB version is read from project/Versions.scala, like the quackwire workflow. release.yml,
+# snapshot.yml, quack-node-snapshot.yml, one-image.yml and nightly.yml call this workflow
+# (workflow_call) for the binaries they bundle and the Windows assets they publish (the callers
+# upload them: this workflow only reads the repository). A push to main runs it through snapshot.yml,
+# so its own push trigger leaves main out; on a branch it runs where its paths change
+# (scripts/dev/fetch-qod-node-binaries.sh takes the artifacts of such a run, or of the newest run
+# whose commit has the same paths).
 
 on:
   push:
+    branches-ignore: [main]
     paths:
       - 'native/qod-node/**'
       - 'scripts/spawn-quack-node.ps1'
@@ -52,6 +60,9 @@ on:
 concurrency:
   group: qod-node-${{ github.workflow }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
 
@@ -208,7 +219,7 @@ jobs:
       # On Linux the shipped binary is built in a manylinux_2_28 container, not on the runner: it links
       # the glibc it is built against, and the runner's would refuse to start on older distributions
       # (scripts/release/glibc-floor.sh). The tests above and below stay on the runner.
-      - name: Build the vendored binary (relative rpath only)
+      - name: Build the shipped binary (relative rpath only)
         run: |
           set -euo pipefail
           build='cmake -S native/qod-node -B native/qod-node/build-release -DCMAKE_BUILD_TYPE=Release \
@@ -223,17 +234,15 @@ jobs:
             glibc_floor_check native/qod-node/build-release/qod-node
           else
             bash -euc "$build"
-            # The oldest macOS it runs on: 11.0, the target of CMakeLists.txt and of the Arrow build. Once
-            # scripts/release/macos-floor.sh (the fix on main) reaches this branch, call its macos_floor_check.
-            minos="$(otool -l native/qod-node/build-release/qod-node | awk '$1 == "minos" { print $2; exit }')"
-            if [[ "$minos" != 11.0 ]]; then
-              echo "::error::the vendored qod-node needs macOS ${minos:-<unknown>}, not 11.0"; exit 1
-            fi
           fi
           source scripts/release/qod-node-build-info.sh
           qod_node_check_marker native/qod-node/build-release/qod-node true
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # The oldest macOS it runs on (QOD_NODE_MACOS_TARGET), which the stage script checks again.
+            qod_node_macos_floor_check native/qod-node/build-release/qod-node
+          fi
 
-      - name: Test the vendored binary from a {bin,lib} layout
+      - name: Test the shipped binary from a {bin,lib} layout
         run: |
           set -euo pipefail
           export DUCKDB_CLI="$DUCKDB_HOME/bin/duckdb"
@@ -242,7 +251,7 @@ jobs:
           cp native/qod-node/build-release/qod-node "$layout/bin/qod-node"
           # Without lib/ it must not start: it carries no path of this machine.
           if "$layout/bin/qod-node" --build-info > /dev/null 2>&1; then
-            echo "::error::the vendored binary started with no lib/ next to it"; exit 1
+            echo "::error::the shipped binary started with no lib/ next to it"; exit 1
           fi
           ln -s "$DUCKDB_HOME/lib" "$layout/lib"
           "$layout/bin/qod-node" --build-info
@@ -365,37 +374,3 @@ jobs:
           name: qod-node-${{ matrix.platform }}
           path: native/qod-node/build/Release/qod-node.exe
           if-no-files-found: error
-
-  # The rolling `snapshot` pre-release (QOD_VERSION=latest-snapshot) carries the Windows qod-node.exe
-  # of main, under the release asset names. Only for a push to main: a release takes its own from
-  # its tag (release.yml calls this workflow).
-  snapshot-assets:
-    needs: windows
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: qod-node-windows-*
-          path: qod-node
-      - name: Upload to the snapshot pre-release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          assets=()
-          for arch in x86_64 aarch64; do
-            exe="qod-node-windows-$arch.exe"
-            cp "qod-node/qod-node-windows-$arch/qod-node.exe" "$exe"
-            shasum -a 256 "$exe" > "$exe.sha256"
-            assets+=("$exe" "$exe.sha256")
-          done
-          if ! gh release view snapshot >/dev/null 2>&1; then
-            gh release create snapshot --prerelease --title "snapshot" \
-              --notes "Rolling snapshot of main. Assets are overwritten on every push to main; see the VERSION asset for the exact version, commit, and build time. Consumed by QOD_VERSION=latest-snapshot."
-          fi
-          gh release upload snapshot --clobber "${assets[@]}"
