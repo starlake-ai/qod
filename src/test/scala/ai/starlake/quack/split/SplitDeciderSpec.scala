@@ -24,7 +24,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
-import io.micrometer.core.instrument.Meter
+import io.micrometer.core.instrument.{DistributionSummary, Meter}
 import io.micrometer.core.instrument.config.MeterFilter
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.scalatest.flatspec.AnyFlatSpec
@@ -179,6 +179,13 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       registry
         .counter(SplitInstruments.Fallbacks, "tenant", "acme", "pool", "bi", "reason", reason)
         .count()
+    def durations(outcome: String): DistributionSummary =
+      registry
+        .get(SplitInstruments.DecideDuration)
+        .tags("tenant", "acme", "pool", "bi", "outcome", outcome)
+        .summary()
+    def noDurationRecorded: Boolean =
+      registry.find(SplitInstruments.DecideDuration).summaries().isEmpty
 
   private def request(
       kind: StatementKind = StatementKind.Select,
@@ -571,6 +578,36 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     h.stats.coolingDown(Key, "s1") shouldBe false
     h.decide() shouldBe Some(oneNode("timeout"))
     h.planningCalls.get() shouldBe 2
+  }
+
+  it should "time the facts call and the planner of each decision past the gate, by outcome" in {
+    val split = new Harness(plannerDelayMs = 40L)
+    split.decide().map(_.decision) shouldBe Some(SplitDecision.Split)
+    split.durations("split").count() shouldBe 1L
+    split.durations("split").max() should be >= 40.0
+    val cheaper = new Harness(outcome = Left("one_node_cheaper"))
+    cheaper.decide().map(_.reason) shouldBe Some("one_node_cheaper")
+    cheaper.durations("one_node").count() shouldBe 1L
+    val late = new Harness(cfg = SplitConfig(planTimeoutMs = 100), answer = IO.never)
+    late.decide() shouldBe Some(oneNode("timeout"))
+    late.durations("one_node").max() should be >= 100.0
+  }
+
+  it should "time nothing the gate decided" in {
+    val small = new Harness(catalog = new FakeCatalog(sizes = Map(("main", "t") -> 1L)))
+    small.decide() shouldBe Some(oneNode("not_worth_it"))
+    small.noDurationRecorded shouldBe true
+    val write = new Harness()
+    write.decide(request(txOpen = true)) shouldBe Some(oneNode("not_a_lone_select"))
+    write.noDurationRecorded shouldBe true
+  }
+
+  it should "bucket the decision time up to a minute, QOD_SPLIT_PLAN_TIMEOUT_MS' default among the bounds" in {
+    val h = new Harness()
+    h.decide()
+    val bounds = h.durations("split").takeSnapshot().histogramCounts().map(_.bucket()).toList
+    bounds should contain allOf (500.0, 60000.0)
+    bounds shouldBe bounds.sorted
   }
 
   it should "pass the gate on cached sizes without the catalog's permit while a planning run holds it" in {

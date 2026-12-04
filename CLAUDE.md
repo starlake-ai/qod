@@ -1065,7 +1065,10 @@ of a split pool may wait, those that never distribute included, so it stays smal
 `QOD_SPLIT_PLAN_TIMEOUT_MS` (`split.planTimeoutMs`, default 500) bounds the facts call and the
 planner together, for statements past the gate only. Past either the statement runs on one node
 (`timeout`) and its shape does not cool (owner ruling): its next statement is decided again, so a
-shape whose decisions always time out pays up to the bounds on every statement. A DuckLake cut
+shape whose decisions always time out pays up to the bounds on every statement.
+`qod_split_decide_duration_ms{tenant, pool, outcome}` (`split` or `one_node`, buckets 1 ms to 60 s)
+times the facts call and the planner together, for statements past the gate only (nothing for one the
+gate decided), so the bound can be set from what statements take. A DuckLake cut
 column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMESTAMP WITH TIME ZONE` for
 DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
 
@@ -1146,13 +1149,17 @@ compute time (`computeMs`, every task's duration, a rerun's included), which met
 console's history line reads it (`ui/src/history/splitLine.ts`). Meters, per tenant and pool:
 `qod_engine_runs_total{outcome=completed|rerun|failed}`, `qod_engine_stages`,
 `qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
+`qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition that carried at least
+one 4 MiB flow-control window: its bytes over the task's time, a lower bound of the stream's rate),
 `qod_engine_writer_refusals_total{code}` (`EngineInstruments`), beside `qod_split_decisions_total`,
 `qod_split_fallback_total{reason}` (the decider's reasons, `timeout` for either decision bound among
-them, and the run's, `run_timeout` included) and `qod_split_gain` (`SplitInstruments`). **For a principal
+them, and the run's, `run_timeout` included), `qod_split_gain` and `qod_split_decide_duration_ms`
+(`SplitInstruments`). **For a principal
 holding column or row policies** (neither a superuser nor the system principal,
-`EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages` and no
-`qod_engine_tasks_total`, because the planner measures tables before any row predicate applies, so the
-stages and tasks follow rows the policies hide, and `/metrics` answers anyone; the run mode and the
+`EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages`, no
+`qod_engine_tasks_total` and no `qod_engine_stream_bytes_per_sec`, because the planner measures
+tables before any row predicate applies, so the stages, the tasks and their streams follow rows the
+policies hide, and `/metrics` answers anyone; the run mode and the
 compute time stay, for metering, and the console's line names the mode alone.
 
 ### HA mode (opt-in, Kubernetes or fleet)

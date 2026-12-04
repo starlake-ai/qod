@@ -6,13 +6,16 @@ import io.micrometer.core.instrument.{DistributionSummary, MeterRegistry}
   * history"): `qod_engine_runs_total{outcome}` for each run whose writer answered (`completed`: its
   * final stage answered; `rerun`: it ended before the answer's first byte and the statement ran on
   * one node; `failed`: it ended without an answer and the statement did not run again, a kill or a
-  * token revocation), `qod_engine_stages` (the run's stage count) and
-  * `qod_engine_tasks_total{outcome}` (`ok`, `failed`, `refused`, `cancelled`), both left out for a
-  * principal holding column or row policies
-  * ([[ai.starlake.quack.split.engine.EngineRun.shapeShown]]), `qod_engine_exchange_bytes` (the
-  * bytes a run's producers sent) and `qod_engine_writer_refusals_total{code}`, the writer's
-  * refusals by code ([[ai.starlake.quack.split.engine.PlanWrite.Codes]], anything else recorded as
-  * `other`). Every label set stays bounded. These are operators' meters: no principal reads them.
+  * token revocation), `qod_engine_stages` (the run's stage count),
+  * `qod_engine_tasks_total{outcome}` (`ok`, `failed`, `refused`, `cancelled`) and
+  * `qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition past one
+  * flow-control window, [[EngineInstruments.StreamFloorBytes]]: its bytes over the task's whole
+  * time, so a lower bound of the stream's own rate), the three left out for a principal holding
+  * column or row policies ([[ai.starlake.quack.split.engine.EngineRun.shapeShown]]),
+  * `qod_engine_exchange_bytes` (the bytes a run's producers sent) and
+  * `qod_engine_writer_refusals_total{code}`, the writer's refusals by code
+  * ([[ai.starlake.quack.split.engine.PlanWrite.Codes]], anything else recorded as `other`). Every
+  * label set stays bounded. These are operators' meters: no principal reads them.
   */
 final class EngineInstruments(registry: MeterRegistry):
 
@@ -28,6 +31,11 @@ final class EngineInstruments(registry: MeterRegistry):
       .increment()
     stages.foreach(n => summary(EngineInstruments.Stages, tenant, pool).record(n.toDouble))
     summary(EngineInstruments.ExchangeBytes, tenant, pool).record(exchangeBytes.toDouble)
+
+  /** A producer task's stream of `bytes` to one partition, the task lasting `ms`. */
+  def stream(tenant: String, pool: String, bytes: Long, ms: Long): Unit =
+    if bytes >= EngineInstruments.StreamFloorBytes && ms > 0 then
+      summary(EngineInstruments.StreamRate, tenant, pool).record(bytes * 1000.0 / ms)
 
   def task(tenant: String, pool: String, outcome: String): Unit =
     registry
@@ -50,6 +58,12 @@ object EngineInstruments:
   val Tasks          = "qod_engine_tasks_total"
   val ExchangeBytes  = "qod_engine_exchange_bytes"
   val WriterRefusals = "qod_engine_writer_refusals_total"
+  val StreamRate     = "qod_engine_stream_bytes_per_sec"
+
+  /** A stream's flow-control window (plan 4: 4 MiB, fixed): a smaller stream is sent in one window,
+    * which no round trip slows, so its rate says nothing of the network.
+    */
+  val StreamFloorBytes: Long = 4L << 20
 
   val Completed = "completed"
   val Rerun     = "rerun"
