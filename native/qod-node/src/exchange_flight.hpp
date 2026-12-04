@@ -57,7 +57,8 @@ public:
 	virtual ~ExchangeServer() = default;
 	//! The port it listens on (the one asked, or the one the system chose for 0).
 	virtual int Port() const = 0;
-	//! Stops serving; streams in flight end with an error.
+	//! Stops serving: takes no new stream, lets the streams in flight run for a grace of a few seconds, then has
+	//! gRPC cancel them, so each ends with an error and appends nothing (a stalled sender cannot hold the node).
 	virtual void Shutdown() = 0;
 };
 
@@ -66,7 +67,11 @@ public:
 std::unique_ptr<ExchangeServer> StartExchangeServer(duckdb::DatabaseInstance &db, std::shared_ptr<ExchangeNode> node,
                                                     const std::string &host, int port);
 
-//! The transport to other nodes' exchange servers.
+//! The transport to other nodes' exchange servers. A send ends at its credential's expiry (the run's) at the
+//! latest, at least a few seconds after it starts, and as soon as its statement is cancelled or passes DuckDB's own
+//! deadline, wherever its call blocks (writing into a full window or waiting for the answer): an interrupt then
+//! throws duckdb::InterruptException. Both sides keep their connections alive with pings, so a peer that vanished
+//! fails its streams within a minute.
 std::shared_ptr<ExchangeTransport> MakeFlightTransport();
 
 } // namespace qod

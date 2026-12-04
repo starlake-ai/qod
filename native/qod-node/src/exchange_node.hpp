@@ -32,8 +32,9 @@ class ExchangeTransport {
 public:
 	virtual ~ExchangeTransport() = default;
 	//! Sends every row of `rows` into `partition` of the node at `address` (host:port) as one stream under
-	//! `credential`, and returns once that node acknowledged all of them; throws std::runtime_error naming why
-	//! otherwise (never the credential). `context` gives the client properties the rows are written with.
+	//! `credential`, and returns once that node acknowledged all of them; throws duckdb::InterruptException when
+	//! `context`'s statement is cancelled, std::runtime_error naming why otherwise (never the credential).
+	//! `context` gives the client properties the rows are written with.
 	virtual void Send(duckdb::ClientContext &context, const std::string &address, const std::string &credential,
 	                  int64_t partition, duckdb::ColumnDataCollection &rows) = 0;
 };

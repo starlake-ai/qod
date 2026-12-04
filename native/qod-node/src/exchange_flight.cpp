@@ -1,5 +1,6 @@
 #include "exchange_flight.hpp"
 
+#include "crypto.hpp"
 #include "exchange_codec.hpp"
 #include "json.hpp"
 #include "json_writer.hpp"
@@ -15,11 +16,17 @@
 #include <arrow/flight/server_middleware.h>
 #include <arrow/record_batch.h>
 #include <grpc/impl/channel_arg_names.h>
+#include <grpcpp/client_context.h>
 #include <grpcpp/server_builder.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace qod {
 
@@ -36,6 +43,26 @@ constexpr const char *kAdmissionKey = "qod-exchange-admission";
 //! What a sender leaves of the bound for FlightData's own framing (its field tags and lengths), which Arrow's
 //! write limit does not count.
 constexpr int64_t kFlightDataFramingBytes = 1024;
+
+//! How long a stopping server lets its calls run before gRPC cancels them: a handler blocked reading a stalled
+//! sender's stream would otherwise hold the node at exit.
+constexpr auto kShutdownGrace = std::chrono::seconds(3);
+
+//! Keepalive, on both sides of every exchange connection: a ping after 30 s without a frame, the connection closed
+//! (its streams failed) when no answer comes within 20 s, so a peer that vanished (a host down, a black-holed
+//! route) ends its streams within a minute instead of at the run's expiry. Pings only while calls are open, and
+//! no limit on pings without data, since a stalled stream sends none. A server takes a client's ping every 10 s
+//! without data (gRPC's default, 5 minutes, would count the client's pings as strikes and close the connection).
+constexpr int kKeepaliveTimeMs = 30000;
+constexpr int kKeepaliveTimeoutMs = 20000;
+constexpr int kMinPingIntervalMs = 10000;
+
+//! How often a send looks for its statement's cancel or deadline while a call blocks.
+constexpr auto kCancelPoll = std::chrono::milliseconds(50);
+
+//! The least time a send is given whatever its credential says, so a credential already past its expiry still
+//! reads the receiver's own refusal rather than a deadline.
+constexpr int64_t kMinSendTimeoutMs = 5000;
 
 //! The text of a failed status, without what Arrow and gRPC append after it.
 std::string Message(const arrow::Status &status) {
@@ -272,7 +299,10 @@ public:
 		std::lock_guard<std::mutex> lock(mutex_);
 		if (!stopped_) {
 			stopped_ = true;
-			(void)receiver_->Shutdown();
+			// Past the grace gRPC cancels the calls still running, so a handler blocked on a stalled sender
+			// returns and Wait does too.
+			auto deadline = std::chrono::system_clock::now() + kShutdownGrace;
+			(void)receiver_->Shutdown(&deadline);
 			(void)receiver_->Wait();
 		}
 	}
@@ -281,6 +311,87 @@ private:
 	std::unique_ptr<Receiver> receiver_;
 	std::mutex mutex_;
 	bool stopped_ = false;
+};
+
+//! When `credential` expires: its payload's `expires`, read without checking its MAC (the receiver checks it), or
+//! -1 when it does not read as a credential.
+int64_t CredentialExpiry(const std::string &credential) {
+	try {
+		auto dot = credential.find('.');
+		if (dot == std::string::npos) {
+			return -1;
+		}
+		auto json = ParseJson(FromBase64Url(credential.substr(0, dot)));
+		return json.kind == JsonValue::Kind::OBJECT ? json.Get("expires", JsonValue::Kind::INTEGER).integer : -1;
+	} catch (std::exception &) {
+		return -1;
+	}
+}
+
+//! Whether `context`'s statement was cancelled or passed DuckDB's own deadline.
+bool Interrupted(const duckdb::ClientContext &context) {
+	try {
+		context.BlockingInterruptCheck();
+		return false;
+	} catch (duckdb::InterruptException &) {
+		return true;
+	}
+}
+
+//! Where gRPC's constructor of a client call's context, on this thread, leaves it (CallCapture). Arrow's DoPut
+//! exposes no cancel, and only ClientContext::TryCancel ends a call blocked writing (flow control) or reading.
+thread_local std::atomic<grpc::ClientContext *> *starting_call = nullptr;
+
+class CallCapture : public grpc::ClientContext::GlobalCallbacks {
+public:
+	void DefaultConstructor(grpc::ClientContext *context) override {
+		if (starting_call) {
+			grpc::ClientContext *none = nullptr;
+			starting_call->compare_exchange_strong(none, context);
+		}
+	}
+	void Destructor(grpc::ClientContext *) override {
+	}
+
+	//! Registers the capture once per process (gRPC takes one set of global callbacks).
+	static void Install() {
+		static std::once_flag once;
+		std::call_once(once, [] { grpc::ClientContext::SetGlobalCallbacks(new CallCapture()); });
+	}
+};
+
+//! Cancels `call` once `context`'s statement is cancelled or passes its deadline, polling every kCancelPoll from a
+//! thread of its own, until destroyed. It must be destroyed before the call's context is.
+class CancelWatch {
+public:
+	CancelWatch(const duckdb::ClientContext &context, grpc::ClientContext *call)
+	    : thread_([this, &context, call] { Run(context, call); }) {
+	}
+	~CancelWatch() {
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			done_ = true;
+		}
+		wake_.notify_all();
+		thread_.join();
+	}
+
+private:
+	void Run(const duckdb::ClientContext &context, grpc::ClientContext *call) {
+		std::unique_lock<std::mutex> lock(mutex_);
+		while (!done_) {
+			if (call && Interrupted(context)) {
+				call->TryCancel();
+				return;
+			}
+			wake_.wait_for(lock, kCancelPoll);
+		}
+	}
+
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	bool done_ = false;
+	std::thread thread_;
 };
 
 class FlightTransport : public ExchangeTransport {
@@ -298,11 +409,34 @@ public:
 		flight::FlightCallOptions call;
 		call.headers.emplace_back(kExchangeCredentialHeader, credential);
 		call.headers.emplace_back(kExchangePartitionHeader, std::to_string(partition));
-		auto put = Check(client->DoPut(call, descriptor, schema));
-		// A failed write means the receiver ended the stream: its own status says why.
+		// The stream ends by the credential's expiry (the run's) at the latest, whatever the receiver does.
+		auto expires = CredentialExpiry(credential);
+		auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+		               std::chrono::system_clock::now().time_since_epoch())
+		               .count();
+		auto left = expires < 0 ? kMaxExchangeLifetimeMs : expires - now;
+		call.timeout = std::chrono::milliseconds(std::max(left, kMinSendTimeoutMs));
+		std::atomic<grpc::ClientContext *> started {nullptr};
+		CallCapture::Install();
+		starting_call = &started;
+		auto opened = client->DoPut(call, descriptor, schema);
+		starting_call = nullptr;
+		auto put = Check(std::move(opened));
+		// A cancel ends the call wherever it blocks; destroyed before `put`, which holds the call's context.
+		CancelWatch watch(context, started.load());
+		// The text a failure reads as: an interrupt when the statement was cancelled, the receiver's own status
+		// otherwise (a failed write means the receiver ended the stream).
+		auto failed = [&](const arrow::Status &status) {
+			context.BlockingInterruptCheck();
+			auto detail = flight::FlightStatusDetail::UnwrapStatus(status);
+			if (detail && detail->code() == flight::FlightStatusCode::TimedOut) {
+				return std::runtime_error("the stream did not finish before its credential expired");
+			}
+			return std::runtime_error(Message(status));
+		};
 		auto fail = [&](const arrow::Status &status) {
 			auto closed = put.writer->Close();
-			throw std::runtime_error(Message(closed.ok() ? status : closed));
+			throw failed(closed.ok() ? status : closed);
 		};
 		duckdb::ColumnDataScanState scan;
 		rows.InitializeScan(scan);
@@ -344,9 +478,11 @@ public:
 		std::shared_ptr<arrow::Buffer> ack;
 		auto read = put.reader->ReadMetadata(&ack);
 		auto closed = put.writer->Close();
-		Check(closed);
-		Check(read);
+		if (!closed.ok() || !read.ok()) {
+			throw failed(closed.ok() ? read : closed);
+		}
 		if (!ack || ack->ToString() != RowCount(counted)) {
+			context.BlockingInterruptCheck();
 			throw std::runtime_error("the receiver did not acknowledge the stream's rows");
 		}
 	}
@@ -383,6 +519,10 @@ private:
 		auto location = Check(flight::Location::ForGrpcTcp(address.substr(0, colon), std::stoi(address.substr(colon + 1))));
 		auto options = flight::FlightClientOptions::Defaults();
 		options.write_size_limit_bytes = kMaxExchangeMessageBytes - kFlightDataFramingBytes;
+		options.generic_options.emplace_back(GRPC_ARG_KEEPALIVE_TIME_MS, kKeepaliveTimeMs);
+		options.generic_options.emplace_back(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, kKeepaliveTimeoutMs);
+		options.generic_options.emplace_back(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 0);
+		options.generic_options.emplace_back(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
 		std::shared_ptr<flight::FlightClient> client = Check(flight::FlightClient::Connect(location, options));
 		clients_.emplace(address, client);
 		return client;
@@ -412,6 +552,11 @@ std::unique_ptr<ExchangeServer> StartExchangeServer(duckdb::DatabaseInstance &db
 			builder->AddChannelArgument(GRPC_ARG_HTTP2_BDP_PROBE, 0);
 			builder->AddChannelArgument(GRPC_ARG_HTTP2_STREAM_LOOKAHEAD_BYTES,
 			                            static_cast<int>(kExchangeStreamWindowBytes));
+			// A sender that vanished ends its streams (kKeepaliveTimeMs), and a live sender's pings are taken.
+			builder->AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, kKeepaliveTimeMs);
+			builder->AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, kKeepaliveTimeoutMs);
+			builder->AddChannelArgument(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
+			builder->AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, kMinPingIntervalMs);
 		};
 		Check(receiver->Init(options));
 	} catch (std::runtime_error &error) {

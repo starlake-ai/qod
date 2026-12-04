@@ -27,15 +27,18 @@
 #include <arrow/array/builder_primitive.h>
 #include <arrow/buffer.h>
 #include <arrow/flight/client.h>
+#include <arrow/flight/server.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
 
 #include <arpa/inet.h>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <string>
@@ -578,6 +581,119 @@ std::string RawMalformed(const Child &receiver, const std::string &credential, c
 	return status.ok() ? "" : status.message();
 }
 
+// ---- peers that hold a stream: a send must still end, and a node must still stop -----------------------
+
+//! A Flight server that takes every DoPut and holds it until released (or 60 s): it reads none of its messages,
+//! or, with `read_all`, every message and then never answers.
+class Wedged : public flight::FlightServerBase {
+public:
+	explicit Wedged(bool read_all) : read_all_(read_all) {
+	}
+	arrow::Status DoPut(const flight::ServerCallContext &, std::unique_ptr<flight::FlightMessageReader> reader,
+	                    std::unique_ptr<flight::FlightMetadataWriter>) override {
+		while (read_all_) {
+			auto chunk = reader->Next();
+			if (!chunk.ok() || (!chunk->data && !chunk->app_metadata)) {
+				break;
+			}
+		}
+		std::unique_lock<std::mutex> lock(mutex_);
+		released_.wait_for(lock, std::chrono::seconds(60), [&] { return release_; });
+		return arrow::Status::OK();
+	}
+	void Release() {
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			release_ = true;
+		}
+		released_.notify_all();
+	}
+	std::string Address() const {
+		return "127.0.0.1:" + std::to_string(port());
+	}
+
+private:
+	bool read_all_;
+	std::mutex mutex_;
+	std::condition_variable released_;
+	bool release_ = false;
+};
+
+//! What a send to a wedged peer met: its error ("interrupted" for a DuckDB interrupt) and the seconds it took.
+struct WedgedSend {
+	std::string error;
+	double seconds = 0;
+	bool ended = false;
+};
+
+//! Sends `sql`'s rows to a Wedged server under a credential expiring in `lifetime_ms`, interrupting the sending
+//! connection after `interrupt_ms` (never when negative). The send runs on a thread of its own: past 20 s the server
+//! is released, which ends it, and `ended` is false.
+WedgedSend SendToWedged(bool read_all, int64_t lifetime_ms, int64_t interrupt_ms, const std::string &sql) {
+	Wedged server(read_all);
+	WedgedSend outcome;
+	if (!server.Init(flight::FlightServerOptions(flight::Location::ForGrpcTcp("127.0.0.1", 0).ValueOrDie())).ok()) {
+		outcome.error = "the wedged server did not start";
+		return outcome;
+	}
+	LocalRows local;
+	auto rows = local.Rows(sql);
+	qod::ExchangeCredential credential;
+	credential.node = "quack--acme--db--bi--9";
+	credential.sender = "quack--acme--db--bi--1";
+	credential.run = "77777777777777777777777777777777";
+	credential.exchange = 1;
+	credential.partitions = {0};
+	credential.expires = RealNow() + lifetime_ms;
+	auto text = qod::SignExchangeCredential(credential, std::string(32, '\x99'));
+	std::mutex mutex;
+	std::condition_variable done;
+	bool finished = false;
+	auto started = std::chrono::steady_clock::now();
+	std::thread sender([&] {
+		std::string error;
+		try {
+			qod::MakeFlightTransport()->Send(*local.con.context, server.Address(), text, 0, *rows);
+		} catch (duckdb::InterruptException &) {
+			error = "interrupted";
+		} catch (std::exception &failure) {
+			error = failure.what();
+		}
+		std::lock_guard<std::mutex> lock(mutex);
+		outcome.error = error.empty() ? "sent" : error;
+		outcome.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+		finished = true;
+		done.notify_all();
+	});
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		if (interrupt_ms >= 0 && !done.wait_for(lock, std::chrono::milliseconds(interrupt_ms), [&] { return finished; })) {
+			local.con.Interrupt();
+		}
+		outcome.ended = done.wait_for(lock, std::chrono::seconds(20), [&] { return finished; });
+	}
+	server.Release();
+	sender.join();
+	auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(2);
+	(void)server.Shutdown(&deadline);
+	(void)server.Wait();
+	return outcome;
+}
+
+//! Whether process `pid` exits within `seconds` (it is killed otherwise).
+bool ExitsWithin(pid_t pid, double seconds) {
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (waitpid(pid, nullptr, WNOHANG) == pid) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, nullptr, 0);
+	return false;
+}
+
 // ---- a DoPut written by hand over HTTP/2 (the exchange has no TLS), to see what a receiver takes ----------
 
 //! One HTTP/2 frame: its 9-byte header, then the payload.
@@ -1034,6 +1150,61 @@ int TestMain() {
 	d.Start(-1);
 	Install(d, "u", ProducerHandle(d, run, 1, 3, {To(a, d, run, 1, {0, 1, 2})}), "a producer on a node without exchange");
 	Refused(d, "u", Send(run, 1, 3, 0, 10), qod::kNoExchange, "a send from a node without the exchange");
+
+	// ---- a send to a peer that holds its stream ends: on a cancel, whether it blocks writing (the peer reads
+	// nothing) or waiting for the answer (it read everything and never answers), and at its credential's expiry.
+	const std::string wide_rows = "SELECT i::BIGINT AS c0, repeat('x', 40000) AS c1 FROM range(2000) t(i)";
+	const std::string few_rows = "SELECT i::BIGINT AS c0, 'w' AS c1 FROM range(10) t(i)";
+	auto unread = SendToWedged(false, 300000, 500, wide_rows);
+	Expect(unread.ended && unread.error == "interrupted" && unread.seconds < 5,
+	       "a send blocked writing to a peer that reads nothing ends on a cancel (" + unread.error + " after " +
+	           std::to_string(unread.seconds) + " s)");
+	auto unanswered = SendToWedged(true, 300000, 500, few_rows);
+	Expect(unanswered.ended && unanswered.error == "interrupted" && unanswered.seconds < 5,
+	       "a send waiting for a peer that never answers ends on a cancel (" + unanswered.error + " after " +
+	           std::to_string(unanswered.seconds) + " s)");
+	auto expiring = SendToWedged(false, 1000, -1, wide_rows);
+	Expect(expiring.ended && expiring.error == "the stream did not finish before its credential expired" &&
+	           expiring.seconds < 15,
+	       "a send blocked writing to a peer that reads nothing ends at its credential's expiry (" + expiring.error +
+	           " after " + std::to_string(expiring.seconds) + " s)");
+
+	std::cerr << "sends to wedged peers ended after " << unread.seconds << " s, " << unanswered.seconds << " s and "
+	          << expiring.seconds << " s" << std::endl;
+
+	// ---- a node stops while an admitted stream's sender stalls: the server gives its calls a grace, then ends them.
+	Child e {"quack--acme--db--bi--5", std::string(32, '\x55')};
+	e.Start(0);
+	const std::string run5 = "66666666666666666666666666666666";
+	Open(e, run5, {{1, {0}, {a.id}}});
+	{
+		auto client = flight::FlightClient::Connect(flight::Location::ForGrpcTcp("127.0.0.1", e.port).ValueOrDie())
+		                  .ValueOrDie();
+		auto schema = arrow::schema({arrow::field("c0", arrow::int64())});
+		auto put = client->DoPut(Admitted(Credential(e, a.id, {run5, 1, {0}})),
+		                         flight::FlightDescriptor::Command(StreamCmd(0)), schema);
+		Expect(put.ok(), "a stalling stream starts");
+		if (put.ok()) {
+			arrow::Int64Builder builder;
+			(void)builder.Append(1);
+			(void)put->writer->WriteRecordBatch(*arrow::RecordBatch::Make(schema, 1, {builder.Finish().ValueOrDie()}));
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		}
+		auto stopping = std::chrono::steady_clock::now();
+		fputs("QUIT\n", e.in);
+		fflush(e.in);
+		auto stopped = ExitsWithin(e.pid, 15);
+		auto took = std::chrono::duration<double>(std::chrono::steady_clock::now() - stopping).count();
+		Expect(stopped, "a node stops while an admitted stream's sender stalls (killed after " + std::to_string(took) +
+		                    " s)");
+		std::cerr << "a node with a stalled stream stopped after " << took << " s" << std::endl;
+		fclose(e.in);
+		fclose(e.out);
+		e.pid = -1;
+		if (put.ok()) {
+			(void)put->writer->Close();
+		}
+	}
 
 	a.Quit();
 	b.Quit();
