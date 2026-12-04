@@ -19,6 +19,16 @@
 set -euo pipefail
 
 prefix="${1:?usage: build-arrow-flight.sh <prefix>}"
+# The compiler flags below are split on spaces, so a prefix holding whitespace would break them.
+case "$prefix" in
+  /*) absolute="$prefix" ;;
+  *) absolute="$PWD/$prefix" ;;
+esac
+if [[ "$absolute" =~ [[:space:]] ]]; then
+  echo "build-arrow-flight: the prefix '$absolute' holds whitespace, which the compiler flags cannot carry:" \
+    "choose a folder whose path has none" >&2
+  exit 1
+fi
 ARROW_VERSION=26.0.1
 ARROW_SHA256=1dd1b6701d9de58a4ed82b107539682f46ef6b9e22747e18e03204125c05a987
 OPENSSL_VERSION=3.5.10
@@ -109,7 +119,11 @@ upb_message_lib upb_mini_table_lib upb_hash_lib upb_base_lib upb_mem_lib" MARKER
 # only from the imported OpenSSL targets, as a system folder, and Apple's clang searches /usr/local/include ahead
 # of every system folder named on the command line: on an Intel Mac with Homebrew's OpenSSL there, gRPC compiled
 # against that OpenSSL's headers (engines on) and needed ENGINE_ symbols this OpenSSL does not have. A -I folder
-# comes ahead of /usr/local/include, CPATH and every system folder.
+# comes ahead of /usr/local/include, CPATH and every system folder. It wins only because CMake, detecting the
+# compiler with CMAKE_<LANG>_FLAGS, records this folder as an implicit include folder and so drops the imported
+# OpenSSL targets' -isystem duplicate (clang would otherwise drop the -I and keep the folder at the system
+# position, behind /usr/local/include): the folder must not be passed through a target too, and the flag must
+# stay in CMAKE_<LANG>_FLAGS.
 openssl_include="-I$prefix/openssl/include"
 # macOS: a newer SDK declares pipe2 for a later macOS than the one this build targets, and the bundled c-ares
 # would call it; it falls back to pipe when told the platform lacks it.
@@ -192,9 +206,13 @@ fi
 # the link of qod-node would say so otherwise. nm prints an undefined symbol with no address, a defined one with
 # one; macOS names carry a leading underscore.
 symbols_of() {
-  local which="$1"
+  local which="$1" listing
   shift
-  { nm -g "$@" 2> /dev/null || true; } | awk -v which="$which" -v strip="$([[ "$(uname -s)" == Darwin ]] && echo 1)" '
+  listing="$(nm -g "$@")" || {
+    echo "build-arrow-flight: nm failed on $*: cannot check the libraries against OpenSSL" >&2
+    return 1
+  }
+  printf '%s\n' "$listing" | awk -v which="$which" -v strip="$([[ "$(uname -s)" == Darwin ]] && echo 1)" '
     function bare(s) { if (strip && substr(s, 1, 1) == "_") s = substr(s, 2); return s }
     which == "undefined" && NF == 2 && $1 == "U" { print bare($2) }
     which == "defined" && NF == 3 { print bare($3) }' | LC_ALL=C sort -u
@@ -202,14 +220,15 @@ symbols_of() {
 openssl_defined="$(symbols_of defined "$prefix/openssl/lib/libssl.a" "$prefix/openssl/lib/libcrypto.a")"
 arrow_defined="$(symbols_of defined "$prefix"/lib/*.a)"
 arrow_undefined="$(symbols_of undefined "$prefix"/lib/*.a)"
-for set in openssl_defined arrow_defined arrow_undefined; do
-  [[ -n "${!set}" ]] || {
-    echo "build-arrow-flight: nm listed no symbols for $set: cannot check the libraries against OpenSSL" >&2
+for name in openssl_defined arrow_defined arrow_undefined; do
+  [[ -n "${!name}" ]] || {
+    echo "build-arrow-flight: nm listed no symbols for $name: cannot check the libraries against OpenSSL" >&2
     exit 1
   }
 done
-openssl_names='^(ASN1|BIO|BN|CMS|COMP|CONF|CRYPTO|CT|CTLOG|DH|DSA|DTLS|EC|ECDH|ECDSA|ENGINE|ERR|EVP|HMAC|OBJ|OCSP'
-openssl_names+='|OPENSSL|OSSL|PEM|PKCS[0-9]+|RAND|RSA|SCT|SSL|TLS|UI|X509|X509V3|d2i|i2d)_'
+openssl_names='^(AES|ASN1|ASYNC|BIO|BN|BUF|CMS|COMP|CONF|CRYPTO|CT|CTLOG|DES|DH|DSA|DTLS|EC|ECDH|ECDSA|ENGINE|ERR'
+openssl_names+='|EVP|HMAC|MD5|OBJ|OCSP|OPENSSL|OSSL|PEM|PKCS[0-9]+|RAND|RSA|SCT|SHA1|SHA224|SHA256|SHA384|SHA512'
+openssl_names+='|SMIME|SSL|TLS|TS|UI|X509|X509V3|d2i|i2d|i2o|o2i)_'
 missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$arrow_undefined") \
   <(printf '%s\n%s\n' "$openssl_defined" "$arrow_defined" | LC_ALL=C sort -u) | grep -E "$openssl_names" || true)"
 if [[ -n "$missing" ]]; then
