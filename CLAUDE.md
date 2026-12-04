@@ -670,14 +670,18 @@ Micrometer's Caffeine meters (`cache_size`, `cache_gets_total{result=hit|miss}`,
 (`CacheMetrics`); these are per replica, so sum them across replicas. Each node answers
 `system.main.qod_authz_stats()` (one row of BIGINT columns since node start: `plan_cache_hits`,
 `plan_cache_misses`, `decide_calls`, `decide_unavailable`, `decide_refused`, `local_refusals`,
-`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`; system
+`screen_calls`, `verdict_cache_size`, `verdict_cache_evictions`, `credential_sets_size`,
+`row_policy_refusals`, then `exchange_runs` and `exchange_partitions`, the distributed runs and
+exchange partitions the node's exchange store holds as of the read, 0 once every run it took part in
+is closed or expired (`ExchangeStore::Holding`); system
 principal only, a superuser gets `QoD: function qod_authz_stats is superuser-only` and a tenant user
 the parse screen's `QoD: table function qod_authz_stats is not available to non-superusers`). Every
 replica's health probe reads it after the canary (`NodeAuthzStats`; a failed read keeps the node
 healthy and logs at DEBUG), but only the HA leader exports `qod_node_authz_<counter>_total{tenant,
 pool, node}` (the seven counters plus `verdict_cache_evictions`, from deltas, a lower value counting
-as a node restart) and the gauges `qod_node_authz_verdict_cache_size` /
-`qod_node_authz_credential_sets_size` (`MetricsBindings`, `isLeader`; a single manager always
+as a node restart) and the gauges `qod_node_authz_verdict_cache_size`,
+`qod_node_authz_credential_sets_size`, `qod_node_exchange_runs` and `qod_node_exchange_partitions`
+(`NodeAuthzStats.SizeGauges`, `MetricsBindings`, `isLeader`; a single manager always
 leads), on Prometheus scrapes only, after a node's first healthy probe tick. `screen_calls` includes
 the manager's own statements (preludes, the probe's reads). `QOD_AUTHZ_HANDLE_CONTEXTS_MAX`
 (`quack-on-demand.nodeAuthz.handleContextsMax`, default 200000, boot refuses below 1000) bounds the
