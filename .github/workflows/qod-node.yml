@@ -89,8 +89,10 @@ jobs:
     name: ${{ matrix.platform }}
     needs: pin
     runs-on: ${{ matrix.runner }}
-    # A cold Arrow build (no cache) takes most of it.
-    timeout-minutes: 90
+    # A cold Arrow build (no cache) takes about 66 minutes on linux-x86_64, and the tests and the
+    # shipped build follow it. The Arrow cache is saved right after its build, so only the first run
+    # of a new build script pays it.
+    timeout-minutes: 180
     env:
       DUCKDB_VERSION: ${{ needs.pin.outputs.duckdb }}
       DUCKDB_PLATFORM: ${{ matrix.duckdb_platform }}
@@ -149,9 +151,11 @@ jobs:
       - name: Locate Arrow with Flight
         run: echo "ARROW_HOME=$RUNNER_TEMP/arrow-flight" >> "$GITHUB_ENV"
 
+      # Restore and save are separate steps: actions/cache saves only when the whole job succeeds, so
+      # a later failure or timeout would throw away a cold build and every run would be cold again.
       - name: Restore Arrow with Flight
         id: arrow
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.ARROW_HOME }}
           key: arrow-flight-${{ matrix.platform }}-${{ matrix.manylinux_image || matrix.runner }}-${{ hashFiles('native/qod-node/cmake/build-arrow-flight.sh') }}
@@ -169,6 +173,13 @@ jobs:
           else
             native/qod-node/cmake/build-arrow-flight.sh "$ARROW_HOME"
           fi
+
+      - name: Save Arrow with Flight
+        if: steps.arrow.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.ARROW_HOME }}
+          key: ${{ steps.arrow.outputs.cache-primary-key }}
 
       - name: Build and test (development build)
         run: |
