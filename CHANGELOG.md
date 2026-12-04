@@ -49,6 +49,12 @@
 
 ### Fixed
 
+- **A kill no longer commits the write it stops.** A client's write (stamped by default,
+  `QOD_STAMP_WRITES`), a table restore and an undrop commit when their result is read. A kill that
+  landed after the node had answered, while that result was still open (`POST
+  /api/statement/kill`, or the kill that revoking a personal access token runs), closed the result,
+  and the close sent the COMMIT: the statement was reported killed while the write landed. The
+  kill now drops the COMMIT, so the write rolls back with its connection.
 - **The Helm chart's NetworkPolicies let the manager reach its node pods** (#419). With
   `networkPolicy.enabled`, both policies opened TCP 21900-22500, the local backend's node ports,
   while node pods listen on 8080, so no pool became ready. They now open `quackNode.port` (new,
