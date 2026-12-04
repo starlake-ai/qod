@@ -52,14 +52,20 @@ final case class QueryResult(
 
 object QueryResults:
 
+  /** Disarms `answer` when it is a stamped write's reader, so that its close sends no COMMIT and
+    * the write rolls back with its connection. Nothing for any other answer.
+    */
+  def disarm(answer: Any): Unit =
+    answer match
+      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.disarm()
+      case _                                               => ()
+
   /** Releases `qr` without letting it take effect: a stamped write's reader is disarmed before the
     * close, so the connection goes without its COMMIT and the write rolls back. For a caller that
     * told its client the statement failed (a timeout) and must not let it land afterwards.
     */
   def abandon(qr: QueryResult): Unit =
-    qr.rows match
-      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.disarm()
-      case _                                               => ()
+    disarm(qr.rows)
     qr.close()
 
 /** Transport-neutral sibling of [[QueryResult]] returned by [[FlightSqlRouter.executeWith]]:
@@ -2203,7 +2209,8 @@ final class FlightSqlRouter(
       excerptWithheld: Boolean,
       recordOutcome: (String, Long, String, Option[String]) => Unit,
       // Takes the close of the answer the retry node built, as the first try's `handedOut.set`
-      // does, so a cancel dropping that answer on its way out of the router closes it.
+      // does, so a cancel dropping that answer on its way out of the router closes it. Its caller
+      // never had the answer, so a stamped write's is disarmed first: no COMMIT.
       handOut: (() => Unit) => Unit
   ): IO[Either[RouterFailure, Routed[A]]] =
     supervisor.snapshot(poolKey) match
@@ -2241,7 +2248,7 @@ final class FlightSqlRouter(
                       // Pin the session on the retry node: a BEGIN that retried onto node B
                       // must have its COMMIT land there too, not be re-routed by load.
                       sessions.onStatement(connectionId, kind, nodeId)
-                      handOut(closeAndDeregister)
+                      handOut { () => QueryResults.disarm(reader); closeAndDeregister() }
                       Right(Routed(reader, closeAndDeregister, nodeId, latency))
                     case NodeOutcome.Transient(m, _, notSent) =>
                       stmtId.foreach(registry.deregister)

@@ -873,16 +873,25 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     inFlight(s) shouldBe 0
   }
 
-  it should "close a statement's answer on the retry node when it is cancelled on its way out of the router" in {
+  it should "close a stamped write's answer on the retry node, sending no COMMIT, when it is cancelled on its way out of the router" in {
     val closes  = new AtomicInteger(0)
+    val commits = new AtomicInteger(0)
     val calls   = new AtomicInteger(0)
     val entered = new CountDownLatch(1)
     val gate    = new CountDownLatch(1)
     val s       = setup(new StubDecisions(None), EngineRunning.Off, nodes = 2)
+    // A stamped write's answer as the client builds it: its close COMMITs unless it was disarmed.
+    val armed             = new AtomicBoolean(true)
+    val answer            = new CommitOnClose { def disarm(): Unit = armed.set(false) }
+    val close: () => Unit = () => {
+      closes.incrementAndGet()
+      if armed.getAndSet(false) then commits.incrementAndGet()
+      ()
+    }
     // The first node fails before sending; the retry node answers at the end of a masked region,
     // as a real node call does (the client's hand-over, the load tracker's bookkeeping), so the
     // cancel requested meanwhile is seen only once the router holds the answer.
-    val send: FlightSqlRouter.NodeSend[String] = (_, _, _, _, _) =>
+    val send: FlightSqlRouter.NodeSend[CommitOnClose] = (_, _, _, _, _) =>
       if calls.getAndIncrement() == 0 then
         IO.pure(NodeOutcome.Transient("no connection", 1L, notSent = true))
       else
@@ -890,7 +899,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
           IO {
             entered.countDown()
             gate.await(5, TimeUnit.SECONDS)
-          } *> IO.pure(NodeOutcome.Ok("answer", 5L, () => { closes.incrementAndGet(); () }))
+          } *> IO.pure(NodeOutcome.Ok(answer, 5L, close))
         )
     val fiber = s.router
       .executeWith(
@@ -910,6 +919,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     rest.timeout(5.seconds).unsafeRunSync()
     calls.get shouldBe 2
     closes.get shouldBe 1
+    commits.get shouldBe 0
     s.router.registry.list() shouldBe empty
   }
 }
