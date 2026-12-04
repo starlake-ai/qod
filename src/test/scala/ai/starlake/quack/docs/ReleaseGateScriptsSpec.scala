@@ -473,11 +473,13 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     Seq("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
 
   /** A clone with the scripts the fetch runs, one commit, and a stand-in `gh` (fake-gh.sh, on PATH
-    * as `gh`) answering from files in the returned directory: `runs-<workflow>` (lines `<created
-    * at> <run id> <commit>`, as the script's --jq prints them), `artifacts-<run id>` (one kept
-    * artifact name per line) and `download-<run id>/` (what downloading the run yields).
+    * as `gh`) answering from files in the returned directory: `runs-<workflow>.json` (the runs as
+    * gh's --json gives them, which the fake passes through the script's own --jq with jq),
+    * `artifacts-<run id>` (one kept artifact name per line) and `download-<run id>/` (what
+    * downloading the run yields). Cancelled without jq on PATH.
     */
   private def fetchClone(): (Path, Path) =
+    assume(Process(Seq("bash", "-c", "command -v jq")).! == 0, "jq is not on PATH")
     val root = stageTree()
     Files.createDirectories(root.resolve("scripts/dev"))
     Files.copy(
@@ -504,18 +506,25 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
   private def headOf(root: Path): String =
     Process(Seq("git", "rev-parse", "HEAD"), root.toFile).!!.trim
 
-  /** Run `id` of `sha` in `workflow`, kept with the artifacts of `kept` (all four by default). */
+  /** Run `id` of `sha` in `workflow`, triggered by `event`, kept with the artifacts of `kept` (all
+    * four by default).
+    */
   private def ciRun(
       answers: Path,
       workflow: String,
       id: Int,
       sha: String,
       createdAt: String,
-      kept: Seq[String] = NodePlatforms
+      kept: Seq[String] = NodePlatforms,
+      event: String = "push"
   ): Unit =
-    val runs  = answers.resolve(s"runs-$workflow")
-    val prior = if Files.exists(runs) then Files.readString(runs) else ""
-    Files.writeString(runs, prior + s"$createdAt $id $sha\n")
+    val runs  = answers.resolve(s"runs-$workflow.json")
+    val prior =
+      if Files.exists(runs) then Files.readString(runs).trim.stripPrefix("[").stripSuffix("]")
+      else ""
+    val entry =
+      s"""{"createdAt":"$createdAt","databaseId":$id,"headSha":"$sha","event":"$event"}"""
+    Files.writeString(runs, "[" + (if prior.isEmpty then entry else s"$prior,$entry") + "]\n")
     Files.writeString(answers.resolve(s"artifacts-$id"), kept.map(p => s"qod-node-$p\n").mkString)
     nodeBinaries(
       answers.resolve(s"download-$id"),
@@ -553,6 +562,29 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     val (code, out) = fetch(root, answers)
     withClue(out)(code shouldBe 0)
     out should include("downloading qod-node from CI run 31")
+  }
+
+  // A pull_request run builds refs/pull/N/merge, not the commit it names, and a fork's runs the fork's
+  // own workflow files: its binaries are never installed.
+  it should "skip the pull_request and pull_request_target runs" in {
+    val (root, answers) = fetchClone()
+    val older           = headOf(root)
+    val head            = commit(root, "README.md", "not a qod-node input\n")
+    ciRun(answers, "qod-node.yml", 51, older, "2026-12-01T10:00:00Z")
+    ciRun(answers, "qod-node.yml", 52, head, "2026-12-02T10:00:00Z", event = "pull_request")
+    ciRun(answers, "snapshot.yml", 53, head, "2026-12-03T10:00:00Z", event = "pull_request_target")
+    val (code, out) = fetch(root, answers)
+    withClue(out)(code shouldBe 0)
+    out should include("downloading qod-node from CI run 51")
+  }
+
+  it should "refuse when only pull_request runs built HEAD" in {
+    val (root, answers) = fetchClone()
+    ciRun(answers, "qod-node.yml", 61, headOf(root), "2026-12-02T10:00:00Z", event = "pull_request")
+    val (code, out) = fetch(root, answers)
+    code shouldBe 1
+    out should include("no kept CI run built qod-node for HEAD")
+    Files.exists(root.resolve("native/qod-node/binaries")) shouldBe false
   }
 
   it should "refuse, naming both ways out, when no run built HEAD's qod-node inputs" in {

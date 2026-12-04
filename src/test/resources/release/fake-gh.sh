@@ -4,15 +4,21 @@
 # scripts/dev/fetch-qod-node-binaries.sh. It answers the three calls the script makes from files under
 # $FAKE_GH_ANSWERS:
 #
-#   gh run list --workflow=<w> ...       runs-<w>: lines "<created at> <run id> <commit>", which is
-#                                        what the script's --jq prints
+#   gh run list --workflow=<w> ...       runs-<w>.json: the runs as gh's --json gives them (an array of
+#                                        objects), through the call's own --jq filter, run by jq
 #   gh api .../actions/runs/<id>/...     artifacts-<id>: one kept artifact name per line
 #   gh run download <id> ... -D <dir>    copies download-<id>/ into <dir>
 set -euo pipefail
 answers="${FAKE_GH_ANSWERS:?}"
 case "$1 $2" in
   "run list")
-    cat "$answers/runs-${3#--workflow=}" 2>/dev/null || true
+    runs="$answers/runs-${3#--workflow=}.json"
+    filter="."
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "--jq" ]]; then filter="$2"; fi
+      shift
+    done
+    if [[ -f "$runs" ]]; then jq -r "$filter" "$runs"; fi
     ;;
   "api "*)
     id="$(sed -E 's#.*/runs/([0-9]+)/artifacts.*#\1#' <<<"$2")"

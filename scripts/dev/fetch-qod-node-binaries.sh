@@ -7,7 +7,9 @@
 # The run is QOD_NODE_CI_RUN when set. Else a successful run of HEAD by one of the workflows that build
 # qod-node for their own commit (qod-node.yml, and those that call it: WORKFLOWS); else the newest such
 # run whose commit has the qod-node inputs of HEAD (QOD_NODE_INPUTS: the paths qod-node.yml builds on).
-# Either way all four artifacts must still be kept. Needs gh, signed in, for the repository gh
+# Either way all four artifacts must still be kept. A pull_request or pull_request_target run is never
+# taken: it builds refs/pull/<n>/merge, not the commit it names, and a fork's runs the fork's own
+# workflow files. QOD_NODE_CI_RUN is taken as named: name only a run you trust. Needs gh, signed in, for the repository gh
 # resolves (GH_REPO, or `gh repo set-default`), and the run's commit in this clone.
 #
 # A checkout whose qod-node inputs no kept run has built (a branch that changes them, before CI ran
@@ -57,10 +59,12 @@ kept() {
 head_sha="$(git rev-parse HEAD)"
 run="${QOD_NODE_CI_RUN:-}"
 if [[ -z "$run" ]]; then
-  # "<created at> <run id> <commit>", newest first.
+  # "<created at> <run id> <commit>", newest first, pull request runs left out.
   runs="$(for wf in "${WORKFLOWS[@]}"; do
             gh run list --workflow="$wf" --status=success --limit=100 \
-              --json databaseId,headSha,createdAt --jq '.[] | "\(.createdAt) \(.databaseId) \(.headSha)"' \
+              --json databaseId,headSha,createdAt,event \
+              --jq '.[] | select(.event != "pull_request" and .event != "pull_request_target")
+                    | "\(.createdAt) \(.databaseId) \(.headSha)"' \
               || echo "WARN: cannot list the runs of $wf" >&2
           done | sort -r)"
   while read -r _ id sha; do
