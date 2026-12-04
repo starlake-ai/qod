@@ -296,16 +296,23 @@ public:
 		return true;
 	}
 
-	//! The plan a facts call answers with (AnswerInstead): pre_optimize leaves it alone, since it reads
-	//! nothing and the statement it replaced was already decided.
+	//! The plan a facts call answers with (AnswerInstead): pre_optimize leaves it alone once (TakeAnswer),
+	//! since it reads nothing and the statement it replaced was already decided.
 	void RecordAnswer(const LogicalOperator *answer) {
 		std::lock_guard<std::mutex> guard(lock_);
 		answer_ = answer;
 	}
 
-	bool IsAnswer(const LogicalOperator *plan) {
+	//! Whether `plan` is the answer RecordAnswer recorded, which the first match consumes. Only a childless
+	//! LogicalColumnDataGet, which reads nothing, passes: a plan that took the freed answer's address, or an
+	//! answer an extension gave children, is checked like any other.
+	bool TakeAnswer(const LogicalOperator *plan) {
 		std::lock_guard<std::mutex> guard(lock_);
-		return plan && plan == answer_;
+		if (!plan || plan != answer_) {
+			return false;
+		}
+		answer_ = nullptr;
+		return plan->type == LogicalOperatorType::LOGICAL_CHUNK_GET && plan->children.empty();
 	}
 
 	//! A stage task's statement runs under its directive's clock (StageClock), from its start to its end: every
@@ -381,6 +388,9 @@ public:
 	RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared_statement,
 	                                  PreparedStatementMode mode) override {
 		std::lock_guard<std::mutex> guard(lock_);
+		// The statement is planned: its answer, if it had one, is freed with its logical plan, and a prepare
+		// runs no QueryBegin that would forget it.
+		answer_ = nullptr;
 		auto privileged = installed_ && (current_.principal.superuser || current_.principal.system);
 		// A verdict for this session, still valid: not one left by another principal, policy version or
 		// context, nor one that expired.
@@ -1193,7 +1203,7 @@ void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &pl
 		return;
 	}
 	auto session = context.registered_state->Get<SessionState>(SessionState::kKey);
-	if (session && session->IsAnswer(plan.get())) {
+	if (session && session->TakeAnswer(plan.get())) {
 		return;
 	}
 	Enforce(context, *static_cast<GateOptimizerInfo &>(*input.info).gate, *plan);
