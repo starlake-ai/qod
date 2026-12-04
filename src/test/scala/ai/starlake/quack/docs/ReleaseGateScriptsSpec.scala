@@ -199,9 +199,10 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
   private def nodeMarker(
       protocol: String = "1",
       duckdb: String = "v2.0.0",
-      source: String = "d54cbbe3df"
+      source: String = "d54cbbe3df",
+      exchange: String = "true"
   ) =
-    s"qod-node-build-info:protocol=$protocol;duckdb=$duckdb;duckdb_source=$source"
+    s"qod-node-build-info:protocol=$protocol;duckdb=$duckdb;duckdb_source=$source;exchange=$exchange"
 
   /** A checkout holding what `verify_qod_node_binaries` reads: the pin (CMakeLists protocol,
     * Versions.duckdb), the four vendored binaries with their sidecars, and VERSION.
@@ -263,6 +264,20 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       verifyNodes(nodeTree(markers = Map("linux-aarch64" -> Some(nodeMarker(duckdb = "v1.5.6")))))
     code shouldBe 1
     out should include("DuckDB v1.5.6")
+  }
+
+  it should "refuse a marker without the exchange field" in {
+    val (code, out) = verifyNodes(
+      nodeTree(markers =
+        Map(
+          "linux-aarch64" -> Some(
+            "qod-node-build-info:protocol=1;duckdb=v2.0.0;duckdb_source=d54cbbe3df"
+          )
+        )
+      )
+    )
+    code shouldBe 1
+    out should include("linux-aarch64/qod-node has no qod-node build marker")
   }
 
   it should "refuse a set built against different DuckDB sources" in {

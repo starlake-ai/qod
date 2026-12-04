@@ -102,9 +102,11 @@ new_node_dirs shared
 
 # --- build marker ---------------------------------------------------------------------------------
 marker="$("$node_bin" --build-info)"
-if [[ ! "$marker" =~ ^qod-node-build-info:protocol=12\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+$ ]]; then
+if [[ ! "$marker" =~ ^qod-node-build-info:protocol=12\;duckdb=v[0-9]+\.[0-9]+\.[0-9]+\;duckdb_source=[0-9a-f]+\;exchange=(true|false)$ ]]; then
   fail "unexpected build marker: $marker"
 fi
+# Whether this build serves the distributed engine's exchange (QOD_NODE_EXCHANGE).
+exchange_built="${BASH_REMATCH[1]:-false}"
 
 # --- usage errors ---------------------------------------------------------------------------------
 "$node_bin" > "$work/usage.out" 2>&1
@@ -114,6 +116,24 @@ grep -q -- '--port is required' "$work/usage.out" || fail "no arguments: missing
 
 "$node_bin" --port 70000 > /dev/null 2>&1
 [[ $? -eq 2 ]] || fail "--port 70000 must be refused"
+
+"$node_bin" --port "$(port)" --exchange-port 70000 > /dev/null 2>&1
+[[ $? -eq 2 ]] || fail "--exchange-port 70000 must be refused"
+if [[ "$exchange_built" == false ]]; then
+  "$node_bin" --port "$(port)" --exchange-port "$(port)" > "$work/no-exchange.out" 2>&1
+  status=$?
+  [[ $status -eq 2 ]] || fail "--exchange-port on a build without the exchange: exit $status, expected 2"
+  grep -q -- '--exchange-port: this build does not serve the exchange (exchange=false)' "$work/no-exchange.out" ||
+    fail "--exchange-port on a build without the exchange: $(head -1 "$work/no-exchange.out")"
+else
+  same_port="$(port)"
+  "$node_bin" --port "$same_port" --exchange-port "$same_port" --secrets-dir "$work/x" \
+    --secret-directory "$work/secret-dir" --node-id "$node_id" "${node_dirs[@]}" > "$work/same-port.out" 2>&1
+  status=$?
+  [[ $status -eq 2 ]] || fail "--exchange-port equal to --port: exit $status, expected 2"
+  grep -q -- '--exchange-port must differ from --port' "$work/same-port.out" ||
+    fail "--exchange-port equal to --port: $(head -1 "$work/same-port.out")"
+fi
 
 "$node_bin" --port "$(port)" --secrets-dir "$work/x" --secret-directory "$work/secret-dir" "${node_dirs[@]}" > "$work/no-id.out" 2>&1
 status=$?

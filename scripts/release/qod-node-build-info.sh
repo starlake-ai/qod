@@ -3,7 +3,10 @@
 # Reads and checks the build marker compiled into a qod-node binary (kBuildInfo in
 # native/qod-node/src/build_info.cpp, values supplied by native/qod-node/CMakeLists.txt):
 #
-#   qod-node-build-info:protocol=1;duckdb=v2.0.0;duckdb_source=<id>
+#   qod-node-build-info:protocol=1;duckdb=v2.0.0;duckdb_source=<id>;exchange=<true|false>
+#
+# exchange says whether the binary serves the distributed engine's Flight exchange (built with
+# QOD_NODE_EXCHANGE): every Linux and macOS binary must, the Windows one cannot.
 #
 # native/qod-node/binaries/VERSION is stamped for the whole set, so it cannot tell a binary left
 # over from an earlier DuckDB from a fresh one; the marker can. The manager runs the same check at
@@ -35,17 +38,22 @@ qod_node_build_marker() {
   LC_ALL=C grep -a -o 'qod-node-build-info:[ -~]*' "$1" 2>/dev/null | head -n1
 }
 
-# qod_node_check_marker <file> - prints the binary's DuckDB source id when its marker matches the
-# pin (node protocol, DuckDB release), else says why on stderr and returns 1.
+# qod_node_check_marker <file> [<exchange>] - prints the binary's DuckDB source id when its marker
+# matches the pin (node protocol, DuckDB release) and, given <exchange> (true or false), says it serves
+# the exchange or not; else says why on stderr and returns 1.
 qod_node_check_marker() {
-  local file="$1" protocol duckdb marker
+  local file="$1" exchange="${2:-}" protocol duckdb marker
   protocol="$(qod_node_pin_protocol)"
   duckdb="$(qod_node_pin_duckdb)"
   [[ -n "$protocol" && -n "$duckdb" ]] \
     || { echo "cannot read the qod-node pin (QOD_NODE_PROTOCOL in native/qod-node/CMakeLists.txt, Versions.duckdb in project/Versions.scala)" >&2; return 1; }
   marker="$(qod_node_build_marker "$file")"
-  if [[ ! "$marker" =~ ^qod-node-build-info:protocol=([0-9]+)\;duckdb=(v[0-9.]+)\;duckdb_source=([0-9a-f]+)$ ]]; then
+  if [[ ! "$marker" =~ ^qod-node-build-info:protocol=([0-9]+)\;duckdb=(v[0-9.]+)\;duckdb_source=([0-9a-f]+)\;exchange=(true|false)$ ]]; then
     echo "$file has no qod-node build marker" >&2
+    return 1
+  fi
+  if [[ -n "$exchange" && "${BASH_REMATCH[4]}" != "$exchange" ]]; then
+    echo "$file says exchange=${BASH_REMATCH[4]}; its platform's qod-node says exchange=$exchange (Linux and macOS: built with -DQOD_NODE_EXCHANGE=ON, see native/qod-node/cmake/build-arrow-flight.sh; Windows: without)." >&2
     return 1
   fi
   if [[ "${BASH_REMATCH[1]}" != "$protocol" || "${BASH_REMATCH[2]}" != "$duckdb" ]]; then
