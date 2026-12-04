@@ -3,6 +3,7 @@
 #include "exchange_codec.hpp"
 #include "node_hooks.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/column/column_data_scan_states.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -238,8 +239,15 @@ void Deliver(ClientContext &context, const SendBindData &data, idx_t e, int64_t 
 		if (!transport) {
 			throw InvalidInputException(kNoExchange);
 		}
+		// A cancel (or DuckDB's own statement deadline) stays an interrupt, never a failed send, which a run reruns;
+		// a DuckDB exception's what() is its JSON, so its raw message goes after the prefix.
 		try {
 			transport->Send(context, target.address, target.credential, partition, rows);
+		} catch (InterruptException &) {
+			throw;
+		} catch (Exception &error) {
+			throw IOException(std::string(kExchangeSendFailed) + ": " + target.node + ": " +
+			                  ErrorData(error).RawMessage());
 		} catch (std::exception &error) {
 			throw IOException(std::string(kExchangeSendFailed) + ": " + target.node + ": " + error.what());
 		}

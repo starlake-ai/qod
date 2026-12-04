@@ -15,6 +15,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -160,6 +161,16 @@ public:
 private:
 	std::mutex mutex_;
 	std::map<int64_t, std::vector<int64_t>> streams_;
+};
+
+//! Fails every stream with the exception `Throw` makes.
+class ThrowingTransport : public qod::ExchangeTransport {
+public:
+	std::function<void()> Throw;
+	void Send(duckdb::ClientContext &, const std::string &, const std::string &, int64_t,
+	          duckdb::ColumnDataCollection &) override {
+		Throw();
+	}
 };
 
 //! Rows of `sql` through ArrowRowWriter and ArrowRowReader: whether every value comes back as it went.
@@ -511,6 +522,33 @@ int main(int argc, char **argv) {
 	                    std::to_string(streams.size()) + " partitions streamed" +
 	                    (streams.empty() ? std::string() : ", partition 0 " + std::to_string(streams[0].size()) +
 	                                                           " times"));
+
+	// ---- a transport's failure: a cancel stays a cancel (an InterruptException, never a failed send, which plan 5
+	// would rerun), and a DuckDB exception reads as its own message after the prefix, not as its JSON.
+	auto throwing = std::make_shared<ThrowingTransport>();
+	exchange.SetTransport(throwing);
+	Install(user, Producer(kFlushRun, 1, 2, {Target(kOtherNode, {0, 1}, unchecked)}), "a producer whose send fails");
+	throwing->Throw = [] { throw duckdb::InterruptException(); };
+	{
+		auto cancelled = user.Query(Send(kFlushRun, 1, 2, 10));
+		Expect(cancelled->HasError() && cancelled->GetErrorType() == duckdb::ExceptionType::INTERRUPT &&
+		           cancelled->GetError().find(qod::kExchangeSendFailed) == std::string::npos,
+		       "a send the transport interrupted is an interrupt: " +
+		           (cancelled->HasError() ? cancelled->GetError() : std::string("no error")));
+	}
+	throwing->Throw = [] { throw duckdb::IOException("the peer went away"); };
+	{
+		auto failed = user.Query(Send(kFlushRun, 1, 2, 10));
+		auto text = failed->HasError() ? failed->GetError() : std::string("no error");
+		Expect(text.find(std::string(qod::kExchangeSendFailed) + ": " + kOtherNode + ": the peer went away") !=
+		               std::string::npos &&
+		           text.find('{') == std::string::npos,
+		       "a DuckDB exception of the transport reads as its message: " + text);
+	}
+	throwing->Throw = [] { throw std::runtime_error("a plain failure"); };
+	ExpectRefused(user, Send(kFlushRun, 1, 2, 10),
+	              std::string(qod::kExchangeSendFailed) + ": " + kOtherNode + ": a plain failure",
+	              "a std::exception of the transport reads as its what()");
 	exchange.SetTransport(nullptr);
 
 	// ---- expiry drops the run and its rows, and keeps it closed; a run plan 3's tests fill without `to` is left
