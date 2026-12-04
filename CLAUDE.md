@@ -1162,6 +1162,50 @@ tables before any row predicate applies, so the stages, the tasks and their stre
 policies hide, and `/metrics` answers anyone; the run mode and the
 compute time stay, for metering, and the console's line names the mode alone.
 
+**Tests.** `EngineTpchE2ESpec` (workflow `engine e2e`, Linux; `QOD_ENGINE_TPCH_E2E=1` runs it
+elsewhere) loads TPC-H at SF1 into DuckLake (`QOD_ENGINE_TPCH_SF` changes the scale), splits each of
+the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`) and
+compares it with one node's answer, for a user under a row policy and a mask too, then cuts every
+stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
+run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
+nodes' `exchange_runs` and `exchange_partitions` return to 0. `EngineDifferentialSpec` (qod-node.yml's
+Linux leg) is the differential test, a gate before `distributed` is released.
+`TpchLakePlanSpec` plans recorded DuckLake TPC-H facts and catalogs without nodes, on idle pools,
+under the product's settings and the forcing ones, and pins each answer with the planner's predicted
+times (`one_node_sec`, `split_sec`, `gain`): `TpchLake`'s layout at SF1 on four nodes
+(`src/test/resources/engine/tpch-lake`, checked against a fresh recording by `TpchLakeRecordingSpec`)
+and a user's SF1000 catalog in two schemas, `by_key` and `by_date` (`lineitem` and `orders` sorted by
+their key or by their date), on the benchmark's eight nodes (`TpchLakePlans.BenchmarkNodes`) and on
+four for comparison (`src/test/resources/engine/tpch-sf1000`, checked by `TpchSf1000RecordingSpec`
+against the `pg_dump` file `QOD_SF1000_DUMP` names, restored into a fresh database whose data path is
+moved to a missing folder, so no byte of data is read; the recording holds no path). On eight nodes
+at SF1000 the product's settings distribute every TPC-H query but q14 in `by_date`
+(`one_node_cheaper`: its month lies in 12 date-sorted files, so one node reads little, and a cut by
+date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q05,
+q08, q09 and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
+(`EngineBenchmark`, opt-in), one CSV line per measured run: both times (one node's empty when not
+compared), run mode and reason, stages, tasks, bytes read, and over the statement's runs the decision
+time and the streams between nodes with their mean rate, read from `/metrics` before and after
+(`qod_split_decide_duration_ms` and `qod_engine_stream_bytes_per_sec`, `_sum` and `_count`); it prints
+each table's data files, each stream rate beside what one 4 MiB window allows per round trip, the
+`plan_drift` count and the decisions' bases. Local mode (`EngineBenchmarkSpec`, `QOD_BENCH_ENGINE=1`):
+a manager in-process over TPC-H in `TpchLake`'s layout at `QOD_BENCH_SF`, a split pool against a
+one-node pool at emulated round trips; under the forcing settings it fails a TPC-H query not
+distributed, under the product's a statement one node answers under `QOD_SPLIT_MIN_SECONDS` whose
+split median exceeds one node's by more than 10 % and 25 ms. Remote mode (`EngineBenchmarkRemoteSpec`,
+`engine-benchmark.sh remote`; `QOD_BENCH_URL`, one manager's REST address, and `QOD_BENCH_TOKEN`, a
+tenant admin's personal access token): one pool of a running manager, each statement distributed, then
+on one node with the pool's split off (`pool/setSplit`, turned back on whatever happens), each one-node
+run held to `QOD_BENCH_ONE_NODE_BOUND_SEC` and killed past it, its statement then `not compared`, never
+a pass; every compared answer must equal one node's, and `QOD_BENCH_EXPECT` judges the decisions
+(`pinned`: the SF1000 pins of `QOD_BENCH_SCHEMA` on eight nodes, on a pool of eight, and no learned
+rate; `distribute`; `report`: none).
+`EngineBenchmarkFleetSpec` (`QOD_BENCH_FLEET=1`) runs the remote mode on one machine: an SF 0.1 catalog
+in both schemas on a local S3-compatible store (`weed`), dumped, restored and registered by a
+superuser, served by a fleet pool of two `qod fleet join` nodes. The SF1000 runbook on cloud machines
+is `scripts/dev/engine-benchmark.md`. Times depend on the host's load: the script records the machine
+and its load average beside the CSV.
+
 ### HA mode (opt-in, Kubernetes or fleet)
 
 `QOD_HA_ENABLED=true` (helm: `replicaCount > 1`) runs N active-active managers.
