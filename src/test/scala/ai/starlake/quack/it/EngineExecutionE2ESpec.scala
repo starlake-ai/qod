@@ -171,7 +171,7 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
     readerRole = idOf(
       stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_reader")))
     )
-    List("facts", "dim", "tiny", "inl", "events", "nulls").foreach(grant(readerRole, _))
+    List("facts", "dim", "tiny", "inl", "events", "nulls", "bulk").foreach(grant(readerRole, _))
     val carolRole = idOf(
       stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_carol")))
     )
@@ -225,7 +225,8 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
   /** The tables, each big one sorted on its cut column and loaded as several files with disjoint
     * ranges of it: `facts` (six files of 5,000 rows, one inlined row, delete files), `events` (a
     * TIMESTAMPTZ cut, four files), `nulls` (a nullable cut, two files), `moved` (renamed after its
-    * load); the small `dim` (16 rows, no id 7) and `tiny` (20 rows); `inl` (three inlined rows).
+    * load), `bulk` (six files of 100,000 rows, see [[LargeGroups]]); the small `dim` (16 rows, no
+    * id 7) and `tiny` (20 rows); `inl` (three inlined rows).
     */
   private def provisionData(): Unit =
     List("split", "one").foreach(awaitPool)
@@ -270,6 +271,15 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
       )
     }
     admin("one", s"ALTER TABLE $c.moved_first RENAME TO moved")
+    admin(
+      "one",
+      s"CREATE TABLE $c.bulk (k BIGINT, d DECIMAL(12,2), day DATE, label VARCHAR, cat VARCHAR, " +
+        "pad VARCHAR)"
+    )
+    admin("one", s"ALTER TABLE $c.bulk SET SORTED BY (k)")
+    (0 until 6).foreach(i =>
+      admin("one", s"INSERT INTO $c.bulk ${bulkRows(i * 100000L, (i + 1) * 100000L)}")
+    )
     admin(
       "one",
       s"CREATE TABLE $c.dim AS SELECT i::INTEGER AS id, 'n' || i AS name, " +
@@ -662,18 +672,27 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
 
   // ---------- groups DuckDB cannot count ----------
 
-  it should "run on one node the groups the planner prices as large as their rows" in {
-    // DuckDB estimates as many groups as rows for a key it has no statistics of (an expression, a
-    // text column): each partial is then priced as wide as the rows it reads, and on three nodes the
-    // planner finds no plan cheaper than one node (one_node_cheaper).
-    for sql <- List(GroupByExpression, "SELECT label, count(*) FROM facts GROUP BY label") do
-      withClue(sql) {
-        val (answer, row) = recorded("split", sql)(alice("split", sql))
-        same(answer, alice("one", sql), ordered = false)
+  it should "split the groups DuckDB cannot count once each task reads more rows than the assumed groups" in
+    LargeGroups.foreach { c =>
+      withClue(c.name) {
+        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
+        same(answer, alice("one", c.sql), c.ordered)
+        runMode(row) shouldBe "engine"
+        reason(row) shouldBe None
+        stages(row).getOrElse(fail("no stage count")) should be >= 2
+        stageNodes(row).distinct.size should be >= 2
+      }
+    }
+
+  it should "run on one node the groups DuckDB cannot count over fewer rows per task than the assumed groups" in
+    SmallGroups.foreach { c =>
+      withClue(c.name) {
+        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
+        same(answer, alice("one", c.sql), c.ordered)
         runMode(row) shouldBe "one_node"
         reason(row) shouldBe Some("one_node_cheaper")
       }
-  }
+    }
 
   it should "run on one node, as one_node_cheaper, the shapes of plan E the cost model prices there" in
     CostGaps.foreach { c =>
@@ -990,6 +1009,15 @@ object EngineExecutionE2ESpec:
     cell.toDoubleOption.isDefined &&
     (cell.exists(c => c == 'E' || c == 'e') || point >= 0 && cell.length - point - 1 > DecimalScale)
 
+  /** The rows of `bulk` for `k` in [from, to): 90 days, 500 labels, 4 categories, and a pad of 64
+    * hexadecimal characters that compresses poorly, so the files hold far more bytes per row than
+    * the partial aggregates send.
+    */
+  def bulkRows(from: Long, to: Long): String =
+    "SELECT k, ((k % 997) * 1.25)::DECIMAL(12,2), DATE '2026-01-01' + (k % 90)::INTEGER, " +
+      "'l' || (k % 500), 'c' || (k % 4), md5(k::VARCHAR) || md5((k + 1)::VARCHAR) " +
+      s"FROM range($from, $to) t(k)"
+
   /** The rows of `facts` for `k` in [from, to). */
   def factsRows(from: Long, to: Long): String =
     "SELECT k, (k % 5)::INTEGER, (k % 8)::INTEGER, (k % 1000) * 0.5 - 100.25, " +
@@ -1007,25 +1035,55 @@ object EngineExecutionE2ESpec:
       "AND d > 10 AND ts > TIMESTAMPTZ '2026-01-01 00:00:00+00' THEN 'a' ELSE 'b' END)::" +
       "ENUM('b', 'a') AS e, k FROM facts WHERE k % 1000 = 3) ORDER BY e, k"
 
-  /** A group by an expression, which plan E split and the engine's planner keeps on one node on
-    * three nodes (one_node_cheaper).
-    */
-  val GroupByExpression: String = "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7"
-
   final case class Case(name: String, sql: String, ordered: Boolean)
 
-  /** Plan E's shapes the engine's planner keeps on one node, on three nodes, as one_node_cheaper,
-    * from two gaps of plan 2's cost model: a group DuckDB has no count of (a text column, an
-    * expression) is priced as many groups as rows, so its partial aggregate moves as much as its
-    * rows would; and a cut whose every file holds NULLs reads every file in the task of the NULL
-    * range, so cutting saves nothing.
+  /** Plan E's group-by shapes over `bulk`, 200,000 rows per task on three nodes: DuckDB has no
+    * count of their groups (an expression, a text column), so the planner assumes each task's
+    * partial sends at most `CostModel.AssumedGroups` (100,000) rows, and the engine splits them.
     */
-  val CostGaps: List[Case] = List(
+  val LargeGroups: List[Case] = List(
+    Case(
+      "a group by an expression",
+      "SELECT k % 7 AS m, count(*), sum(d) FROM bulk GROUP BY k % 7",
+      ordered = false
+    ),
+    Case("text groups", "SELECT label, count(*) FROM bulk GROUP BY label", ordered = false),
+    Case(
+      "DECIMAL groups",
+      "SELECT cat, sum(d), count(*) FROM bulk GROUP BY cat",
+      ordered = false
+    ),
+    Case(
+      "groups by month",
+      "SELECT date_trunc('month', day) AS m, count(*), sum(d) FROM bulk " +
+        "GROUP BY date_trunc('month', day)",
+      ordered = false
+    )
+  )
+
+  /** Plan E's group-by shapes over `facts` and `events`, at most 10,000 rows per task on three
+    * nodes: fewer than `CostModel.AssumedGroups`, so each task's partial is priced at the rows it
+    * reads, and the planner keeps them on one node (one_node_cheaper).
+    */
+  val SmallGroups: List[Case] = List(
+    Case(
+      "a group by an expression",
+      "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7",
+      ordered = false
+    ),
+    Case("text groups", "SELECT label, count(*) FROM facts GROUP BY label", ordered = false),
     Case(
       "DECIMAL groups",
       "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
       ordered = false
-    ),
+    )
+  )
+
+  /** Plan E's shapes the engine's planner keeps on one node, on three nodes, as one_node_cheaper,
+    * from a gap of plan 2's cost model: a cut whose every file holds NULLs reads every file in the
+    * task of the NULL range, so cutting saves nothing.
+    */
+  val CostGaps: List[Case] = List(
     Case(
       "a nullable cut",
       "SELECT c IS NULL AS missing, count(*), sum(v) FROM nulls GROUP BY c IS NULL",
@@ -1038,13 +1096,14 @@ object EngineExecutionE2ESpec:
     )
   )
 
-  /** The correctness corpus plan E split, every case of which the engine splits too (the rest of
-    * plan E's shapes are [[GroupByExpression]] and [[CostGaps]], which it keeps on one node): every
-    * decomposable aggregate (count, count(*), sum, min, max, avg, bool_and, bool_or), with and
-    * without GROUP BY, HAVING, ORDER BY, LIMIT and expressions over aggregates, groups on the sort
-    * column, rows in order under a LIMIT and rows as they come, each join shape with the small
-    * `dim` (inner, left, right with the small table on the left, a semi-join), NULLs in a column, a
-    * TIMESTAMPTZ sort column, DATE groups. `facts` holds an inlined row and delete files.
+  /** The correctness corpus plan E split, every case of which the engine splits too (plan E's other
+    * shapes are its group-by shapes, which the engine splits over a large table, [[LargeGroups]],
+    * and keeps on one node over a small one, [[SmallGroups]], and [[CostGaps]]): every decomposable
+    * aggregate (count, count(*), sum, min, max, avg, bool_and, bool_or), with and without GROUP BY,
+    * HAVING, ORDER BY, LIMIT and expressions over aggregates, groups on the sort column, rows in
+    * order under a LIMIT and rows as they come, each join shape with the small `dim` (inner, left,
+    * right with the small table on the left, a semi-join), NULLs in a column, a TIMESTAMPTZ sort
+    * column, DATE groups. `facts` holds an inlined row and delete files.
     */
   val Corpus: List[Case] = List(
     Case("a count", "SELECT count(*) FROM facts", ordered = true),

@@ -308,6 +308,39 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       PlanFacts.utf8Exceeds(c * 1000, bytes) shouldBe false
       PlanFacts.utf8Exceeds(c * 1000, bytes - 1) shouldBe true
 
+  // ---- groups DuckDB has no count of ----
+
+  it should "read an aggregate's groups as unknown from half its input rows, rounded down" in:
+    CostModel.AssumedGroups shouldBe 100000
+    CostModel.groupsUnknown(15000, 30001) shouldBe true
+    CostModel.groupsUnknown(14999, 30001) shouldBe false
+    CostModel.groupsUnknown(8000, 8000) shouldBe true
+    CostModel.groupsUnknown(5, 30001) shouldBe false
+
+  it should "price unknown groups at most CostModel.AssumedGroups per task, known ones as estimated" in:
+    // Four tasks over 2,000,000 rows: 500,000 each.
+    CostModel.partialRows(1000000, 2000000, 4) shouldBe 4 * CostModel.AssumedGroups
+    CostModel.partialRows(999999, 2000000, 4) shouldBe 2000000
+    CostModel.partialRows(50, 2000000, 4) shouldBe 200
+    // Fewer rows per task than the assumed groups: each task sends its own rows.
+    CostModel.partialRows(40000, 80000, 4) shouldBe 80000
+
+  it should "gather the final of an aggregate whose groups DuckDB does not know" in:
+    // Unknown, the 8 partials are priced at 100,000 rows each, which one task finishes; known at
+    // just under half the input, they are priced at all of it, hashed over 8 tasks.
+    def modes(estimate: Long): List[(OpMode, Int)] =
+      val b   = new FactsBuilder
+      val big = b.get("big", BigCols, BigRows)
+      val sum =
+        b.aggregate(big, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), estimate)
+      plan(b.build(b.projection(sum, sum.cols))).outcome.fold(
+        r => fail(s"not planned: $r"),
+        p => runs(p.graph, sum.op).map((_, mode, tasks) => (mode, tasks))
+      )
+    modes(BigRows / 2) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
+    modes(BigRows) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 1))
+    modes(BigRows / 2 - 1) shouldBe List((OpMode.Partial, 8), (OpMode.Final, 8))
+
   it should "report the bytes its gets read after pruning beside the one-node time" in:
     val b   = new FactsBuilder
     val big = b.get("big", BigCols, BigRows)
