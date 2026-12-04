@@ -29,8 +29,9 @@ import org.scalatest.matchers.should.Matchers
   * case, `400 reserved_name` on create and update, for every caller. Since no node attaches such a
   * catalog (node protocol 13), a stored database alias blocks its database until an update moves
   * it; the row keeps taking updates that leave it alone, and a manifest import keeps it with one
-  * ERROR line, so a backup always restores. The federated sources' REST side is in
-  * [[FederatedSourceHandlersSpec]].
+  * ERROR line, so a backup always restores. A stored federated source alias does not block its
+  * database (every node skips its ATTACH): boot reports it among its problems. The federated
+  * sources' REST side is in [[FederatedSourceHandlersSpec]].
   */
 class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValues:
 
@@ -282,6 +283,63 @@ class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValu
     sup.startupProblems() shouldBe Nil
     sup.reconcile().unsafeRunSync()
     backend.discoverExisting().unsafeRunSync().map(_.poolKey) shouldBe List(key)
+  }
+
+  "a stored federated source alias that starts with __qod_" should "be reported among the boot problems, its database left running" in {
+    val store   = new InMemoryControlPlaneStore()
+    val backend = new StubQuackBackend()
+    val aliases = new java.util.concurrent.atomic.AtomicReference[List[(String, String)]](Nil)
+    val sup     = new PoolSupervisor(
+      backend,
+      new NodeLoadTracker,
+      store,
+      federatedSourceAliases = () => aliases.get()
+    )
+    val stored = ConfigManifest(
+      ConfigManifest.ApiVersion,
+      ConfigManifest.Kind,
+      java.time.Instant.EPOCH,
+      ExportedFrom("test", "test"),
+      tenants = List(
+        ManifestTenant(
+          name = "acme",
+          tenantDbs = List(
+            ManifestTenantDb(
+              name = "acme_lake",
+              kind = "duckdb-file",
+              dataPath = "/nonexistent/ddb/acme_lake.duckdb",
+              metastore = fileMeta
+            )
+          ),
+          pools = List(ManifestPool("bi", "acme_lake", ManifestRoleDistribution(0, 0, 1)))
+        )
+      )
+    )
+    ManifestImporter.apply(
+      stored,
+      store,
+      requireEncryption = false,
+      tenantFilesRoot = None
+    ) shouldBe
+      Right(())
+    sup.restore()
+    val id = sup.findTenantDb("acme", "acme_lake").value.id
+    aliases.set(List(id -> "fedok", id -> "__QOD_Fed"))
+
+    val key = PoolKey("acme", "acme_lake", "bi")
+    sup.reconcile().unsafeRunSync()
+    backend.discoverExisting().unsafeRunSync().map(_.poolKey) shouldBe List(key)
+    sup.poolBlockReason(key) shouldBe None
+    val problems = sup.startupProblems()
+    problems.map(p => (p.tenant, p.database, p.kind, p.pools)) shouldBe
+      List(("acme", "acme_lake", PoolSupervisor.StartupProblem.Kind.Federation, List("bi")))
+    problems.head.reason should include("__QOD_Fed")
+    problems.head.reason should include(DuckDbCatalogs.ReservedPrefix)
+    problems.head.reason should not include "fedok"
+    problems.head.fixes.head should include("create it again under an alias")
+    // The source recreated under another alias: nothing to report.
+    aliases.set(List(id -> "fedok", id -> "fed"))
+    sup.startupProblems() shouldBe Nil
   }
 
   // ---------- manifest import ----------

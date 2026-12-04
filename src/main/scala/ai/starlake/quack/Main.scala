@@ -873,6 +873,12 @@ object Main extends IOApp with LazyLogging:
       dbAdmin,
       federationBlobOf,
       federatedTenantDbIds = () => manifestFedStore.map(s => s.tenantDbIdsWithSources()),
+      federatedSourceAliases = () =>
+        manifestFedStore.toList.flatMap(s =>
+          s.tenantDbIdsWithSources()
+            .toList
+            .flatMap(id => s.listEnabledSources(id).map(id -> _.alias))
+        ),
       onTenantDbDeleted = catalogReaders.evict,
       onTenantDbChanged = catalogReaders.evict,
       onPoolTeardown = key => { placementDirectory.clear(key); localityTracker.clear(key) },
