@@ -93,13 +93,16 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
     stats.coolingDown(Key, "s") shouldBe false
   }
 
-  "ended" should "cool a shape down on a failure, the cap or a writer refusal, never on a refusal of the caller" in {
+  "ended" should "cool a shape down on a failure, a writer refusal, a failed exchange or a run past its time limit, never on a refusal of the caller or a call past its bound" in {
     for reason <- List(
-        SplitRun.TaskFailed,
-        SplitRun.TooManyGroups,
+        engine.EngineReasons.TaskFailed,
         SplitDecider.PlanRefused,
         SplitDecider.PlanFailed,
-        SplitDecider.Timeout
+        engine.EngineReasons.ExchangeIncomplete,
+        engine.EngineReasons.ExchangeSendFailed,
+        engine.EngineReasons.ExchangeOpen,
+        engine.EngineReasons.ExchangeType,
+        engine.EngineReasons.RunTimeout
       )
     do
       val stats = fresh
@@ -110,8 +113,10 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
       now += 1
       withClue(reason)(stats.coolingDown(Key, "s") shouldBe false)
     for reason <- List(
-        SplitRun.TaskRefused,
-        SplitRun.TimeTravelRefused,
+        SplitDecider.Timeout,
+        engine.EngineReasons.TaskRefused,
+        engine.EngineReasons.NoExchange,
+        engine.EngineReasons.PlanDrift,
         SplitDecider.NodesBusy,
         SplitDecider.CallerBusy
       )
@@ -123,9 +128,9 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
 
   it should "do nothing for a statement with no shape, or with no cool-down configured" in {
     val stats = fresh
-    new SplitFeedback(stats, Cfg, () => now).ended(Key, None, SplitRun.TaskFailed)
+    new SplitFeedback(stats, Cfg, () => now).ended(Key, None, engine.EngineReasons.TaskFailed)
     new SplitFeedback(stats, Cfg.copy(cooldownMin = 0), () => now)
-      .ended(Key, Some("s"), SplitRun.TaskFailed)
+      .ended(Key, Some("s"), engine.EngineReasons.TaskFailed)
     stats.coolingDown(Key, "s") shouldBe false
   }
 

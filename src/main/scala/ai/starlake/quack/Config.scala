@@ -1319,8 +1319,8 @@ final case class SplitConfig(
   )
   require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
 
-/** Tuning of the distributed SELECT engine's planner (design: distributed SELECT engine,
-  * "Planner"). Read by the planner only; the engine runs no plan before plan 5 wires it.
+/** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
+  * "Run"): the planner's bounds and the run's time limit.
   */
 final case class EngineConfig(
     @field @ConfigField(
@@ -1342,12 +1342,31 @@ final case class EngineConfig(
       envVar = "QOD_ENGINE_TARGET_PARTITION_BYTES",
       description = "Bytes a hash exchange aims to put in each partition."
     )
-    targetPartitionBytes: Long = 536870912L
+    targetPartitionBytes: Long = 536870912L,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_RUN_TIMEOUT_SEC",
+      description =
+        "Longest a distributed run may take, 1 to 86400 seconds: past it before its answer's " +
+          "first byte the statement runs on one node, after it the statement fails. Every " +
+          "exchange text the run signs expires then."
+    )
+    runTimeoutSec: Int = 3600
 ):
   require(maxStages >= 2, "engine: maxStages must be >= 2")
   require(maxWorkers >= 2 && maxWorkers <= 256, "engine: maxWorkers must be in 2..256")
   require(broadcastMaxBytes >= 0, "engine: broadcastMaxBytes must be >= 0")
   require(targetPartitionBytes >= 1, "engine: targetPartitionBytes must be >= 1")
+  require(
+    runTimeoutSec >= 1 && runTimeoutSec <= EngineConfig.MaxRunTimeoutSec,
+    s"engine: runTimeoutSec must be in 1..${EngineConfig.MaxRunTimeoutSec}"
+  )
+
+object EngineConfig:
+
+  /** The longest run timeout: a run's exchange texts expire at its start plus the timeout, and a
+    * node refuses one that expires more than 24 hours ahead (the exchange texts' format 1).
+    */
+  val MaxRunTimeoutSec: Int = 24 * 3600
 
 /** Idle-pool hibernation: the leader suspends a running pool once it has served no statements for
   * its idle window; the FlightSQL edge wakes it on the next statement. Participation is per-pool

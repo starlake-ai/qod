@@ -33,7 +33,9 @@ final case class CostModel(
 
 object CostModel:
 
-  /** What one node sends or receives per second before plan 5 learns the pool's own. */
+  /** What one node sends or receives per second until the pool's producer tasks teach its own
+    * ([[ExchangeRates]]).
+    */
   val DefaultExchangeBytesPerSec: Double = 256.0 * 1024 * 1024
 
   /** The fixed cost of a stage: its statements bound and started on every node. */

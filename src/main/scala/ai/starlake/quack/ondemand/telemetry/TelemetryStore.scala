@@ -60,13 +60,17 @@ final case class AuditRow(id: Long, event: AuditEvent)
 // Statement history models
 // ---------------------------------------------------------------------------
 
-/** One task of a distributed run (plan E), as statement history keeps it: the node, the mode
-  * (`fragment` or `combine`), the duration and how it ended (`ok`, `failed`, `refused`,
-  * `cancelled`). Never the task's SQL or error.
+/** One task of a distributed run, as statement history keeps it: the node, the mode (`stage`, a
+  * producer task of a stage, or `final`, the final stage the caller reads), the duration and how it
+  * ended (`ok`, `failed`, `refused`, `cancelled`). Never the task's SQL or error.
   */
 final case class StatementTask(node: String, mode: String, durationMs: Long, status: String)
 
 object StatementTask:
+  // The modes of a distributed run's tasks: an engine run's (a producer task of a stage, the final
+  // stage the caller reads) and plan E's (a fragment, the combine).
+  val Stage    = "stage"
+  val Final    = "final"
   val Fragment = "fragment"
   val Combine  = "combine"
 
@@ -113,21 +117,27 @@ final case class StatementEvent(
       * the admin dialect claims, a text past the fingerprint's bound, and rows before 0064.
       */
     shape: Option[String] = None,
-    /** How it ran: `one_node`, the only mode until plan E runs fragments. */
+    /** How it ran: `one_node`, `engine` (a distributed run that answered, or was killed) or
+      * `engine_rerun` (a distributed run that ended before its first byte, the statement then run
+      * on one node).
+      */
     runMode: String = "one_node",
-    /** Fragments of a distributed run; None for a run on one node. */
+    /** The stage count of a distributed run (the column predates the engine); None for a run on one
+      * node.
+      */
     fragments: Option[Int] = None,
     /** The bytes the split decision measured it reads after pruning, when it measured them. */
     bytesRead: Option[Long] = None,
-    /** The split decision's reason (`would_split` for a split decision until plan E runs it), on a
-      * statement of a pool whose `split` is on.
+    /** The split decision's reason (`would_split` for a statement the decision split that ran on
+      * one node all the same), or why a run ended without its answer, on a statement of a pool
+      * whose `split` is on.
       */
     splitReason: Option[String] = None,
     /** True when the split decision found an aggregate, an ORDER BY or a window: the only runs
       * whose latency teaches a rate ([[ai.starlake.quack.split.ShapeStats]]).
       */
     pipelineBreaker: Boolean = false,
-    /** A distributed run's tasks (plan E); empty for a statement that ran on one node. */
+    /** A distributed run's tasks; empty for a statement that ran on one node. */
     tasks: List[StatementTask] = Nil,
     /** A distributed run's compute time, its tasks' durations summed (a rerun's included), which
       * metering counts in place of `durationMs`; None for a statement that ran on one node.

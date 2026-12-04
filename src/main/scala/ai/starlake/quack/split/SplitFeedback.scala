@@ -9,9 +9,10 @@ import ai.starlake.quack.model.PoolKey
   * shape's own rate as it stood before the run or, for a shape without one, the sum of the
   * fragments' durations. Under `QOD_SPLIT_MIN_GAIN`, or with a baseline under
   * `QOD_SPLIT_MIN_SECONDS`, the shape runs on one node for `QOD_SPLIT_COOLDOWN_MIN`. A run that
-  * failed, hit the partial-row cap (no shuffle before plan G, decision 5) or whose spec the writer
-  * refused cools the shape down too; a refusal of the caller (a task or the time-travel check) and
-  * busy nodes or caller do not.
+  * failed or whose spec the writer refused cools the shape down too; a refusal of the caller (a
+  * task or the time-travel check), busy nodes or caller, and a call past its bound (`timeout`,
+  * owner ruling: load, not the shape) do not; a run past `QOD_ENGINE_RUN_TIMEOUT_SEC`
+  * (`run_timeout`) does.
   */
 final class SplitFeedback(
     stats: ShapeStats,
@@ -59,11 +60,19 @@ final class SplitFeedback(
 
 object SplitFeedback:
 
-  /** The reasons that cool a shape down: failures, the cap (until plan G), the writer's refusal. */
+  /** The reasons that cool a shape down: failures, the writer's refusal, an exchange that failed. A
+    * refused task (`task_refused`) is not one: it says something about the caller, not the shape.
+    * Nor is `timeout` (owner ruling): a call past its bound says the host is loaded, so the shape's
+    * next statement is decided again. A run past its time limit (`run_timeout`) is one: its next
+    * run would spend that time again before its rerun.
+    */
   val CoolingReasons: Set[String] = Set(
-    SplitRun.TaskFailed,
-    SplitRun.TooManyGroups,
+    engine.EngineReasons.TaskFailed,
     SplitDecider.PlanRefused,
     SplitDecider.PlanFailed,
-    SplitDecider.Timeout
+    engine.EngineReasons.ExchangeIncomplete,
+    engine.EngineReasons.ExchangeSendFailed,
+    engine.EngineReasons.ExchangeOpen,
+    engine.EngineReasons.ExchangeType,
+    engine.EngineReasons.RunTimeout
   )
