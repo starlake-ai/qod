@@ -16,14 +16,16 @@ final case class MintedHandle(text: String, nonce: String, expiresAt: Long)
 
 /** What the manager sends a handle for (node protocol 12), as the handle's `task` carries it: an
   * ordinary statement; the planning call of a distributed query, which qod-node answers with its
-  * analysis of the statement instead of running it (native/qod-node/src/split_plan.hpp); or the
-  * facts call of the distributed engine, which qod-node answers with the statement's plan facts v2
-  * (native/qod-node/src/plan_facts.hpp), once the statement was decided like any other.
+  * analysis of the statement instead of running it (native/qod-node/src/split_plan.hpp); the facts
+  * call of the distributed engine, which qod-node answers with the statement's plan facts v2
+  * (native/qod-node/src/plan_facts.hpp), once the statement was decided like any other; or a stage
+  * task of a distributed run, whose handle carries its [[StageDirective]] as `stage`.
   */
 enum NodeTask(val wire: String):
   case Statement extends NodeTask("")
   case Plan      extends NodeTask("plan")
   case Facts     extends NodeTask("facts")
+  case Stage     extends NodeTask("stage")
 
 object NodeTask:
   def fromWire(wire: String): Option[NodeTask] = NodeTask.values.find(_.wire == wire)
@@ -179,7 +181,8 @@ object NodeHandles:
     * (`FlightSqlRouter.usePath`, the target of the pool's USE prelude; empty when the router sends
     * none) and the pool's read-only catalogs `readOnly` ([[ReadOnlyCatalogs]], decision 24: the
     * node refuses every principal's write into them), written sorted. Refuses
-    * [[NodePrincipal.Unbound]]: there is no one to vouch for.
+    * [[NodePrincipal.Unbound]]: there is no one to vouch for. `stage` is a stage task's directive,
+    * given exactly when `task` is [[NodeTask.Stage]] and kept to [[StageDirective.check]].
     */
   def mint(
       secret: String,
@@ -198,9 +201,14 @@ object NodeHandles:
       columnPolicies: List[NodeColumnPolicy] = Nil,
       preparedPolicies: Option[NodePolicySnapshot] = None,
       policyBundle: String = "",
-      task: NodeTask = NodeTask.Statement
+      task: NodeTask = NodeTask.Statement,
+      stage: Option[StageDirective] = None
   ): MintedHandle =
     require(principal.id.nonEmpty, "no principal is bound to this statement")
+    require((task == NodeTask.Stage) == stage.isDefined, "a stage task, and only one, has a stage")
+    stage
+      .flatMap(StageDirective.check)
+      .foreach(rule => throw IllegalArgumentException(s"bad stage directive: $rule"))
     require(policyVersion >= 0L, "a policy version is never negative")
     require(ContextDigestPattern.matches(ctx), "ctx must be 64 lowercase hex digits")
     require(CredsPattern.matches(creds), "creds must be empty or 64 lowercase hex digits")
@@ -246,6 +254,7 @@ object NodeHandles:
         "nonce"          -> Json.fromString(nonce),
         "exp"            -> Json.fromLong(exp)
       )
+      .deepMerge(Json.fromFields(stage.map(d => "stage" -> d.json)))
       .noSpaces
       .getBytes(StandardCharsets.UTF_8)
     require(payload.length <= MaxPayloadBytes, "node policy handle exceeds the payload byte budget")
@@ -363,6 +372,13 @@ object NodeHandles:
               _        <- Either.cond(CredsPattern.matches(creds), (), "malformed handle payload")
               taskWire <- field[String](c, "task")
               task     <- NodeTask.fromWire(taskWire).toRight("malformed handle payload")
+              _        <- Either.cond(
+                c.downField("stage")
+                  .focus
+                  .fold(task != NodeTask.Stage)(s => task == NodeTask.Stage && s.isObject),
+                (),
+                "malformed handle payload"
+              )
               readOnly <- field[List[String]](c, "readOnly")
               _        <- Either.cond(wellFormedReadOnly(readOnly), (), "malformed handle payload")
               bundle   <- field[String](c, "policyBundle")

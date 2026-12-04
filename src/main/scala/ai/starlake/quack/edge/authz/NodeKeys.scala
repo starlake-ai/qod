@@ -76,8 +76,9 @@ final class NodeKeys(
   /** A fresh handle for one statement of `principal` on `node`: the node's tenant's current policy
     * version, the digest of the principal's session context and of its S3 credentials, and the
     * pool's read-only catalogs (none for the system principal: the manager's own statements).
-    * `task` [[NodeTask.Plan]] asks the node for the planning call's analysis instead of the rows,
-    * [[NodeTask.Facts]] for the statement's plan facts.
+    * `task` [[NodeTask.Facts]] asks the node for the statement's plan facts instead of its rows. A
+    * principal holding a stage directive ([[NodePrincipal.forStage]]) gets a stage task's handle,
+    * whatever `task` says.
     */
   def handle(
       node: RunningNode,
@@ -113,7 +114,8 @@ final class NodeKeys(
       readOnly = if principal.system then Set.empty else readOnlyCatalogs.of(node.poolKey),
       nowMs = clock(),
       policyBundle = bundle,
-      task = task
+      task = if principal.stage.isDefined then NodeTask.Stage else task,
+      stage = principal.stage
     )
     if bundle.nonEmpty then policyBundles.authorize(m)
     // The statement's own record of its nonces: what its "authorization unavailable" marker is
