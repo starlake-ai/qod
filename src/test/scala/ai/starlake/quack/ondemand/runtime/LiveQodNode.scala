@@ -137,6 +137,8 @@ object LiveQodNode:
     * not. Callers `assume(QodNodeTestBinary.path.nonEmpty, ...)` first. `home`, when given, is the
     * node's HOME (a [[LiveExtensionCache.seed]]ed one shares the run's extension downloads). `bin`,
     * when given, is the executable to start instead of [[QodNodeTestBinary]] (an earlier build).
+    * `exchangePort`, when given, is the port the node serves the distributed engine's exchange on
+    * (`--exchange-port`, a build with `exchange=true` only: [[LiveQodNode.servesExchange]]).
     */
   def start(
       dir: Path,
@@ -146,7 +148,8 @@ object LiveQodNode:
       port: Int = freePort(),
       token: String = "tok-live-qod-node",
       home: Option[Path] = None,
-      bin: Option[Path] = None
+      bin: Option[Path] = None,
+      exchangePort: Option[Int] = None
   ): LiveQodNode =
     val exe = bin
       .orElse(QodNodeTestBinary.path)
@@ -168,27 +171,30 @@ object LiveQodNode:
     val spillDir = Files.createDirectories(dir.resolve(s"spill-$port"))
     val nodeDir  = Files.createDirectories(dir.resolve(s"node-$port"))
     Files.writeString(nodeDir.resolve("spill.path"), spillDir.toString)
-    val builder = new java.lang.ProcessBuilder(
-      exe.toString,
-      "--port",
-      port.toString,
-      "--bind",
-      "127.0.0.1",
-      "--secrets-dir",
-      secrets.toString,
-      "--secrets-ephemeral",
-      "--secret-directory",
-      dir.resolve(s"secret-dir-$port").toString,
-      "--node-id",
-      nodeId,
-      "--spill-dir",
-      spillDir.toString,
-      "--node-dir",
-      nodeDir.toString,
-      "--parent-pid",
-      ProcessHandle.current().pid().toString,
-      "--init",
-      "-"
+    val exchange = exchangePort.toList.flatMap(p => List("--exchange-port", p.toString))
+    val builder  = new java.lang.ProcessBuilder(
+      (List(
+        exe.toString,
+        "--port",
+        port.toString,
+        "--bind",
+        "127.0.0.1",
+        "--secrets-dir",
+        secrets.toString,
+        "--secrets-ephemeral",
+        "--secret-directory",
+        dir.resolve(s"secret-dir-$port").toString,
+        "--node-id",
+        nodeId,
+        "--spill-dir",
+        spillDir.toString,
+        "--node-dir",
+        nodeDir.toString,
+        "--parent-pid",
+        ProcessHandle.current().pid().toString,
+        "--init",
+        "-"
+      ) ++ exchange)*
     ).directory(dir.toFile)
       .redirectErrorStream(true)
       .redirectOutput(logFile.toFile)
@@ -212,6 +218,12 @@ object LiveQodNode:
       live.stop()
       throw new IllegalStateException(s"qod-node did not start:\n${live.log}")
     live
+
+  /** Whether the qod-node specs start ([[QodNodeTestBinary]]) serves the exchange: its build marker
+    * says `exchange=true`. Specs that start nodes with `exchangePort` cancel without it.
+    */
+  lazy val servesExchange: Boolean =
+    QodNodeTestBinary.path.exists(QodNodeBinary.servesExchange(_))
 
   /** Every row of an Ok response (closed), each cell as Arrow's object. */
   def rows(resp: QuackResponse): List[List[Any]] = resp match
