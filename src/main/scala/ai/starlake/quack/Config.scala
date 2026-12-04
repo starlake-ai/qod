@@ -1290,7 +1290,14 @@ final case class SplitConfig(
           "ms; past it, the statement runs on one node. Every lone SELECT of a split pool may " +
           "wait it, those that never distribute included, so it stays small."
     )
-    gateTimeoutMs: Int = 50
+    gateTimeoutMs: Int = 50,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_LEARN",
+      description =
+        "Whether decisions learn from measured runs and statement history: false keeps every " +
+          "rate at QOD_SPLIT_DEFAULT_SEC_PER_GIB and every exchange at the default throughput."
+    )
+    learn: Boolean = true
 ):
   require(minBytes >= 0, "split: minBytes must be >= 0")
   require(minSeconds >= 0, "split: minSeconds must be >= 0")

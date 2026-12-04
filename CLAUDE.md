@@ -1073,7 +1073,11 @@ DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMES
 node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange moves each node's bytes
 at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
 64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Rates are kept per
-replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. Groups DuckDB
+replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
+is the median of its last 20 measured runs that read at least 64 MiB (`ShapeStats`, per replica, loaded
+from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
+`QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
+from history: every decision then reads the configured rate and 256 MiB/s. Groups DuckDB
 does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
 DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
 column), and over any table when the key is an aggregate's result. An estimate of at least half the
