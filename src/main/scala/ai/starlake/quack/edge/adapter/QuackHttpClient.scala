@@ -80,10 +80,11 @@ open class QuackHttpClient(
   def queryWithoutHandle(endpoint: String, token: String, sql: String): IO[QuackResponse] =
     queryNative(endpoint, token, sql, None, within = None)
 
-  /** The split planning call: each `setup` statement (the pool's USE) as its own PREPARE after a
-    * fresh handle from its minter, its result dropped, then `sql` after a handle from `authorize`
-    * (a `plan` task's), every request bounded by `within`, as [[queryWithin]]. A setup statement
-    * that fails ends the call before `sql` is sent, with its own error.
+  /** The engine's facts call and the manager's own statements: each `setup` statement (the pool's
+    * USE) as its own PREPARE after a fresh handle from its minter, its result dropped, then `sql`
+    * after a handle from `authorize` (a `facts` task's, or the system principal's), every request
+    * bounded by `within`, as [[queryWithin]]. A setup statement that fails ends the call before
+    * `sql` is sent, with its own error.
     */
   def queryPlan(
       endpoint: String,
