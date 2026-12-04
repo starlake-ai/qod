@@ -154,6 +154,24 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     val (plain, plainAvg) = averaged(orderBy = false)
     runs(plain, plainAvg.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
 
+  it should "never split max(x, n) or min(x, n) into partial and final" in:
+    // Both answer the n largest or smallest as a list: a max or min of the partial lists keeps one
+    // task's list. Their n is an argument as qod-node describes a constant, over no column.
+    def extremes(withN: Boolean): (StageGraph, Node) =
+      val b     = new FactsBuilder
+      val big   = b.get("big", BigCols, BigRows)
+      val v     = big.cols(2)
+      val args  = FactKey.Col(v, None) :: (if withN then List(FactKey.Expr(Nil, "BIGINT")) else Nil)
+      val t     = if withN then b.typeOf(v) + "[]" else b.typeOf(v)
+      val calls = List("max", "min").map(f => (f, args, t, false))
+      val agg   = b.aggregateOf(big, List(big.cols(1)), calls, 1000)
+      (graph(b.build(b.projection(agg, agg.cols))), agg)
+    val (g, agg) = extremes(withN = true)
+    runs(g, agg.op).map(_._2) shouldBe List(OpMode.Whole)
+    // Control: the one-argument overloads split.
+    val (plain, plainAgg) = extremes(withN = false)
+    runs(plain, plainAgg.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
+
   it should "aggregate whole where its input is cut on its group key" in:
     val b   = new FactsBuilder
     val big = b.get("big", BigCols, BigRows)

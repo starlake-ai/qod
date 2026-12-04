@@ -463,7 +463,7 @@ final class Search(
     val edges      = groups.collect { case GroupKey(out, FactKey.Col(col, None)) => col -> out }
     val inputKeys  = keysOf(groups.map(_.key))
     val outputKeys = groups.map(g => ExchangeKey(g.column, typeOf(g.column)))
-    val decomposes = calls.forall(a => Decomposable(a.function) && !a.distinct && !a.orderBy)
+    val decomposes = calls.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
     def within(p: Placement): Boolean        = covers(p, plainInput)
     def split(a: Alt, tasks: Int): List[Alt] =
       val partialBytes         = math.min(rows(c), rows(op) * tasks) * width(op.output)
@@ -697,6 +697,18 @@ object Search:
   /** Aggregates that split into a partial per task and a final over the partials. */
   val Decomposable: Set[String] =
     Set("sum", "count", "count_star", "min", "max", "avg", "any_value", "bool_and", "bool_or")
+
+  /** Whether `call` is the overload of a [[Decomposable]] aggregate that the final half merges, by
+    * its arguments: `count_star` none, `count` at most one, the others exactly one. DuckDB 2.0.1
+    * also registers `min(arg, n)` and `max(arg, n)`, which answer the n smallest or largest as a
+    * list: a min or max of the partial lists keeps one task's list. qod-node's writer also requires
+    * a `min` or `max` typed as its argument (stage_sql.cpp's Decomposable).
+    */
+  def decomposable(call: AggregateCall): Boolean =
+    call.function match
+      case "count_star" => call.args.isEmpty
+      case "count"      => call.args.size <= 1
+      case f            => Decomposable(f) && call.args.size == 1
 
   /** `a + b` for a row count and an offset, at most Long.MaxValue (qod-node writes each in
     * 0..Long.MaxValue, so their sum can pass it).

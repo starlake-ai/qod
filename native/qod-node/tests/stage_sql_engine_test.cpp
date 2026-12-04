@@ -418,6 +418,26 @@ int main() {
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {500, 800})); },
 	    false);
 
+	// A FILTER stays in the partial half, so each task folds only the rows it keeps, and the final merges the
+	// partials as usual: a task keeping none of a group's rows answers NULL (a count 0), which the final skips.
+	Composes(
+	    node, "split aggregates with a FILTER",
+	    "SELECT g, sum(v) FILTER (WHERE k % 3 = 0) AS s, count(n) FILTER (WHERE k > 100) AS cn, count(*) FILTER "
+	    "(WHERE k < 250) AS c, count(*) FILTER (WHERE k > 5000) AS none, min(k) FILTER (WHERE k > 50) AS mn, max(n) "
+	    "FILTER (WHERE k < 250) AS mx, avg(d) FILTER (WHERE k % 2 = 0) AS a, bool_or(k > 990) FILTER (WHERE k % 5 = 0) "
+	    "AS b, bool_and(k > 3) FILTER (WHERE k > 600) AS ba, any_value(g) FILTER (WHERE k > 10) AS x, sum(v) FILTER "
+	    "(WHERE k > 5000) AS nothing FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    true);
+	// A DISTINCT or an ORDER BY that cannot change an aggregate's value is dropped by DuckDB's own rewriter (the
+	// facts run it): the call splits as the plain one.
+	Composes(
+	    node, "split aggregates whose DISTINCT or ORDER BY DuckDB drops",
+	    "SELECT g, min(DISTINCT v) AS mn, max(n ORDER BY k DESC) AS mx, bool_and(DISTINCT k > 3) AS b, "
+	    "any_value(DISTINCT g) AS x FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    true);
+
 	// A top-n and a limit split: each task keeps limit + offset rows, the final applies the offset.
 	Composes(
 	    node, "a top-n split", "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 7 OFFSET 2",
@@ -661,6 +681,32 @@ int main() {
 	    node, "an aggregate that does not split", "SELECT string_agg(g, ',') AS s FROM t",
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
 	    "QoD: unrenderable: a split aggregate string_agg");
+	// max(x, n) and min(x, n) answer the n largest or smallest as a list: a max or min of the partial lists keeps one
+	// task's list, so only the one-argument overloads split.
+	Refused(
+	    node, "max(x, n) and min(x, n)", "SELECT g, max(v, 3) AS m, min(v, 2) AS n FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    "QoD: unrenderable: a split aggregate max");
+	Refused(
+	    node, "min(x, n)", "SELECT g, min(v, 2) AS n FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    "QoD: unrenderable: a split aggregate min");
+	// A DISTINCT or an ORDER BY that DuckDB keeps (it changes the value) is not split.
+	for (auto &c : std::vector<std::vector<std::string>> {
+	         {"sum(DISTINCT v)", "SELECT g, sum(DISTINCT v) AS s FROM t GROUP BY g ORDER BY g", "sum"},
+	         {"avg(DISTINCT k)", "SELECT g, avg(DISTINCT k) AS a FROM t GROUP BY g ORDER BY g", "avg"},
+	         {"sum(d ORDER BY k)", "SELECT g, sum(d ORDER BY k) AS s FROM t GROUP BY g ORDER BY g", "sum"}}) {
+		Refused(
+		    node, c[0], c[1],
+		    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+		    "QoD: unrenderable: a split aggregate " + c[2]);
+	}
+	// EXPORT_STATE answers the aggregate's state, which no final half merges: DuckDB's exporter does not render the
+	// call (a min or max, typed otherwise than its argument, is refused before it).
+	Refused(
+	    node, "an aggregate's exported state", "SELECT g, any_value(n) EXPORT_STATE AS x FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    "QoD: unrenderable");
 	Refused(
 	    node, "a partial window", "SELECT k, row_number() OVER (ORDER BY k) AS rn FROM t",
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("window")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },

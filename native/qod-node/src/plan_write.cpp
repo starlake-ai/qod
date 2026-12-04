@@ -173,8 +173,10 @@ std::vector<StageTask> Write(ClientContext &context, const std::string &text) {
 		}
 		Refuse("bad spec", "clock");
 	}
-	// A failed re-plan (a table dropped or altered since the facts call) is drift. DuckDB's own error would carry a
-	// position that ProcessError applies to this call's text, quoting the spec, so it is never passed on.
+	// A failed re-plan (a table dropped or altered since the facts call) is drift; so is a DuckLake table whose
+	// columns at the snapshot are not the re-planned table's (RenderStages), which the hash cannot show. DuckDB's own
+	// error would carry a position that ProcessError applies to this call's text, quoting the spec, so it is never
+	// passed on.
 	std::optional<FactsPlan> facts;
 	FactsIds ids;
 	JsonValue described;

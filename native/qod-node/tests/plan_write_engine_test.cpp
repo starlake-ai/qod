@@ -1,7 +1,8 @@
 // Engine tests for qod_plan_write (plan_write.hpp): the manager's facts call answers a statement's facts, a stage
 // graph is written over their ids, the system principal's writer call answers every task's statement, and the
 // tasks, run as the caller under their directives, answer what the statement answers. Also who may call it, and
-// its refusals: plan_drift (another hash, statement, clock or mask), a bad spec or graph, a caller's time travel.
+// its refusals: plan_drift (another hash, statement, clock or mask, or a DuckLake table whose columns at the pin are
+// not the re-planned table's), a bad spec or graph, a caller's time travel.
 // DuckLake cases (a snapshot pin) need the ducklake extension: skipped when it does not load, a failure under
 // QOD_NODE_REQUIRE_DUCKLAKE=1. Built with -DQOD_NODE_TESTS=ON.
 
@@ -341,6 +342,66 @@ int main() {
 		auto unpinned_spec = lake_spec;
 		unpinned_spec.snapshot = "null";
 		Drifts(system, unpinned_spec, "QoD: bad spec: snapshot", "a DuckLake read with no snapshot");
+
+		// A DuckLake read is rendered by position (`AS r0(column0, ...)`) from the table the writer binds now, and
+		// run at the pin. DDL after the facts call that keeps the hash but moves a column is drift: the table at the
+		// pin must hold the bound table's columns, in order, by name and type. Each case: the statement composes
+		// with no DDL in between, then the DDL, then the writer refuses.
+		auto latest = std::string("SELECT max(snapshot_id) FROM ducklake_snapshots('lake')");
+		auto moved = [&](const std::string &table, const std::string &read, const std::string &cut,
+		                 const std::vector<std::string> &ddl, const std::string &what) {
+			ExpectOk(setup,
+			         "CREATE TABLE lake.main." + table + " AS SELECT i::BIGINT AS k, (i % 3)::BIGINT AS a, "
+			         "(100 + i % 3)::BIGINT AS b FROM range(100) r(i)",
+			         what + ": the table");
+			auto pin = ExpectOk(setup, latest, what + ": its snapshot");
+			auto moved_sql = "SELECT " + read + ", count(*) AS c FROM lake.main." + table + " GROUP BY " + read +
+			                 " ORDER BY " + read;
+			auto moved_facts = FactsCall(user, moved_sql, what + ": the facts call");
+			auto moved_spec = SpecFor(moved_sql, moved_facts, SplitGraph(moved_facts, cut, "50"));
+			moved_spec.snapshot = pin.rows.empty() ? "null" : pin.rows[0][0];
+			auto moved_answer = Compose(system, user, moved_spec, what + ": no DDL in between");
+			auto at_pin = ExpectOk(setup,
+			                       "SELECT " + read + ", count(*) AS c FROM lake.main." + table + " AT (VERSION => " +
+			                           moved_spec.snapshot + ") GROUP BY " + read + " ORDER BY " + read,
+			                       what + ": the statement at the pin");
+			Expect(at_pin.rows.size() == 3 && SameRows(moved_answer.rows, at_pin.rows, true),
+			       what + ": with no DDL in between the tasks answer the statement at the pin");
+			for (auto &statement : ddl) {
+				ExpectOk(setup, statement, what + ": " + statement);
+			}
+			moved_spec.run = NextRun();
+			Drifts(system, moved_spec, "QoD: plan_drift", what);
+		};
+		auto renamed = [](const std::string &table, const std::string &from, const std::string &to) {
+			return "ALTER TABLE lake.main." + table + " RENAME COLUMN " + from + " TO " + to;
+		};
+		moved("swapped", "a", "k",
+		      {renamed("swapped", "a", "tmp"), renamed("swapped", "b", "a"), renamed("swapped", "tmp", "b")},
+		      "two columns that swapped names");
+		moved("narrowed", "b", "k", {"ALTER TABLE lake.main.narrowed DROP COLUMN a"},
+		      "a column the statement does not read dropped");
+		moved("recreated", "a", "k",
+		      {"DROP TABLE lake.main.recreated",
+		       "CREATE TABLE lake.main.recreated AS SELECT i::BIGINT AS k, (200 + i % 3)::BIGINT AS b, "
+		       "(300 + i % 3)::BIGINT AS a FROM range(100) r(i)"},
+		      "the table recreated with its columns in another order");
+		// The cut column is held by the same check: its name moved to another column of its type.
+		moved("cut_moved", "a", "k",
+		      {renamed("cut_moved", "k", "tmp"), renamed("cut_moved", "b", "k"), renamed("cut_moved", "tmp", "b")},
+		      "the cut column's name moved to another column");
+		// A table that did not exist at the pin: its read at the pin does not bind, which is drift too.
+		{
+			auto before = ExpectOk(setup, latest, "a snapshot before");
+			ExpectOk(setup,
+			         "CREATE TABLE lake.main.late AS SELECT i::BIGINT AS k, (i % 3)::BIGINT AS a FROM range(100) r(i)",
+			         "a table created after it");
+			auto late_sql = std::string("SELECT a, count(*) AS c FROM lake.main.late GROUP BY a ORDER BY a");
+			auto late = FactsCall(user, late_sql, "a table created after the pin");
+			auto late_spec = SpecFor(late_sql, late, SplitGraph(late, "k", "50"));
+			late_spec.snapshot = before.rows.empty() ? "null" : before.rows[0][0];
+			Drifts(system, late_spec, "QoD: plan_drift", "a table created after the pin");
+		}
 		ExpectOk(setup, "DETACH lake", "DuckLake detach");
 		std::filesystem::remove_all(dir);
 	} else {

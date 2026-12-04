@@ -668,6 +668,34 @@ private:
 		return parser.ParseExpressionList(text);
 	}
 
+	//! The exporter names a table's columns by position (`AS r0(column0, ...)`, one alias per column of the table the
+	//! re-plan bound now), and the task reads the table at the pin. The facts' hash carries names and types but no
+	//! position, so DDL since the facts call can keep it and still move a column: a rename, a dropped column, the
+	//! table dropped and created again in another order. The table at the pin, `table` as the task names it, must
+	//! answer the bound table's columns: as many, and at each position the same name (compared exactly, stricter than
+	//! DuckDB's binding) and type. The aliases, the cut column's among them, then read what binding by name at the pin
+	//! reads. Else, or when the table at the pin does not bind (it did not exist then), `plan_drift`.
+	void CheckPinnedColumns(LogicalGet &get, BaseTableRef &table) {
+		auto probe = table.Copy();
+		probe->alias = Identifier();
+		probe->column_name_alias.clear();
+		Bound pinned;
+		try {
+			pinned = BindSql(context_, "SELECT * FROM " + probe->ToString() + " LIMIT 0");
+		} catch (StageRefusal &) {
+			throw StageRefusal("plan_drift", "");
+		}
+		if (pinned.names.size() != get.names.size() || pinned.types.size() != get.returned_types.size()) {
+			throw StageRefusal("plan_drift", "");
+		}
+		for (idx_t i = 0; i < get.names.size(); i++) {
+			if (pinned.names[i].GetIdentifierName() != get.names[i].GetIdentifierName() ||
+			    pinned.types[i] != get.returned_types[i]) {
+				throw StageRefusal("plan_drift", "");
+			}
+		}
+	}
+
 	//! The get alone, its table pinned to the snapshot and, for a cut, read over the task's range only.
 	LogicalPlanSQLExportRelation Leaf(LogicalGet &get, const StageRead &read) {
 		reached_reads_.insert(read.op);
@@ -682,7 +710,8 @@ private:
 		// and measures them at it): unpinned, each task would read the table as it is when the task runs. The
 		// catalog's type is the facts' `kind` of the get. Any other catalog's table has no snapshot to pin.
 		auto entry = get.GetTable();
-		if (entry && entry->ParentCatalog().GetCatalogType() == "ducklake") {
+		auto ducklake = entry && entry->ParentCatalog().GetCatalogType() == "ducklake";
+		if (ducklake) {
 			if (!snapshot_) {
 				throw StageRefusal("bad spec", "snapshot");
 			}
@@ -693,6 +722,9 @@ private:
 		if (found && snapshot_) {
 			auto pin = ParseExpression(std::to_string(*snapshot_));
 			table->at_clause = make_uniq<AtClause>(Identifier("VERSION"), std::move(pin[0]));
+		}
+		if (ducklake && pinned_reads_.insert(read.op).second) {
+			CheckPinnedColumns(get, *table);
 		}
 		if (!read.cut) {
 			return relation;
@@ -775,10 +807,25 @@ private:
 		}
 	}
 
-	static bool Decomposable(const std::string &name) {
-		static const std::set<std::string> names {"sum",     "count",     "count_star", "min",    "max",
-		                                          "avg",     "any_value", "bool_and",   "bool_or"};
-		return names.count(name) != 0;
+	//! Whether `call` is the overload of its name that the final half merges (Search.decomposable): count_star with
+	//! no argument, count with at most one, sum, min, max, avg, any_value, bool_and and bool_or with exactly one, and
+	//! min and max typed as their argument. DuckDB 2.0.1 also registers min(arg, n) and max(arg, n), which answer the n
+	//! smallest or largest as a list: a min or max of the partial lists keeps one task's list. A min or max DuckDB
+	//! binds through a collation is arg_min or arg_max by name, and is not split.
+	static bool Decomposable(const BoundAggregateExpression &call) {
+		static const std::set<std::string> unary {"sum", "min", "max", "avg", "any_value", "bool_and", "bool_or"};
+		auto name = call.Function().GetName().GetIdentifierName();
+		auto &children = call.GetChildren();
+		if (name == "count_star") {
+			return children.empty();
+		}
+		if (name == "count") {
+			return children.size() <= 1;
+		}
+		if (!unary.count(name) || children.size() != 1) {
+			return false;
+		}
+		return (name != "min" && name != "max") || call.GetReturnType() == children[0]->GetReturnType();
 	}
 
 	//! The column a key reads, unwrapped from a cast (plan facts' KeyColumn); null for any other expression.
@@ -813,7 +860,7 @@ private:
 		for (auto &expression : aggregate.expressions) {
 			auto &call = expression->Cast<BoundAggregateExpression>();
 			auto name = call.Function().GetName().GetIdentifierName();
-			if (!Decomposable(name) || (call.IsDistinct() && name != "count") || call.GetOrderBys()) {
+			if (!Decomposable(call) || (call.IsDistinct() && name != "count") || call.GetOrderBys()) {
 				throw StageRefusal("unrenderable", "a split aggregate " + name);
 			}
 			distinct = distinct || call.IsDistinct();
@@ -1110,6 +1157,8 @@ private:
 	//! What the stage's first task reached of its reads (by get) and inputs (by operator and slot).
 	std::set<int64_t> reached_reads_;
 	std::set<std::pair<int64_t, int64_t>> reached_inputs_;
+	//! The DuckLake reads (by get) whose columns at the pin were checked (CheckPinnedColumns).
+	std::set<int64_t> pinned_reads_;
 };
 
 } // namespace
