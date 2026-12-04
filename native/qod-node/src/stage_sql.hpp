@@ -113,8 +113,9 @@ struct StageGraph {
 StageGraph ReadStageGraph(const JsonValue &graph);
 
 //! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph, bad spec (a DuckLake read with no
-//! snapshot) or caller_time_travel; the detail names an operator type, an expression class, an exporter issue or a
-//! member, never the statement's text.
+//! snapshot), caller_time_travel or plan_drift (a DuckLake table whose columns at the snapshot are not the bound
+//! table's, with no detail); the detail names an operator type, an expression class, an exporter issue or a member,
+//! never the statement's text.
 class StageRefusal : public std::runtime_error {
 public:
 	StageRefusal(const std::string &code, const std::string &detail)
@@ -137,7 +138,9 @@ struct StageTask {
 //! Every task's statement, stage by stage in graph order, each bound and checked. `facts` is the plan
 //! DescribePlanFacts described into `ids`; `snapshot` pins every table read; with none a DuckLake table's read is
 //! refused `bad spec: snapshot` (each task would read its own current snapshot) and any other catalog's table is read
-//! as the session reads it. Refuses `bad stage graph` first for an exchange key's or a cut's type that DuckDB does
+//! as the session reads it. A DuckLake table is read by position at the snapshot, so it is refused `plan_drift` unless
+//! the table at the snapshot binds and holds the bound table's columns in order, each of the same name (compared
+//! exactly) and type. Refuses `bad stage graph` first for an exchange key's or a cut's type that DuckDB does
 //! not read as exactly one type (no second column, default, generated expression or collation); both are written into
 //! the task statements, which carry the parsed type's own text, never the graph's (`TIMESTAMPTZ` reads, and is
 //! written `TIMESTAMP WITH TIME ZONE`). Then, over the plan, for what the graph alone cannot show: a final stage not
