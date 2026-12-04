@@ -2556,7 +2556,8 @@ The join token is as sensitive as the control-plane Postgres password: whoever h
 server and receive the credentials of every pool scheduled onto it. Keep unit files root-only, rotate
 on suspicion (every heartbeat carries the token, so after a rotation restart each `qod fleet join` with the new value; one left on the old token goes unreachable, then dead), and check `qod fleet servers` for names you
 did not install. Managers and servers must share a private network: the manager-to-node hop is
-plain HTTP.
+plain HTTP. Servers must also reach each other on each node's port and the port above it (the node's
+exchange port), so open both between servers in every firewall.
 
 **Approving servers.** `QOD_FLEET_AUTO_APPROVE` on the manager lists the networks (CIDRs,
 comma-separated) whose servers are approved as they join; the default `0.0.0.0/0,::/0` approves
