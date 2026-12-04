@@ -9,14 +9,29 @@ import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.split.engine.TpchLake
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
+import org.apache.arrow.flight.sql.FlightSqlClient
+import org.apache.arrow.flight.{
+  CallHeaders,
+  CallInfo,
+  CallStatus,
+  FlightCallHeaders,
+  FlightClient,
+  FlightClientMiddleware,
+  HeaderCallOption,
+  Location
+}
 import org.apache.arrow.memory.RootAllocator
+import org.apache.arrow.vector.FieldVector
 
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, DriverManager}
 import java.time.Instant
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
 
 /** A manager booted in-process ([[AuthzStack]]) over one DuckLake database of TPC-H in
@@ -151,7 +166,9 @@ final class EngineTpchWorld(
     }
 
   def stop(): Unit =
-    try stack.stop()
+    try
+      sessions.values.forEach(s => Try(s.client.close()))
+      stack.stop()
     finally
       relays.stop()
       allocator.close()
@@ -166,6 +183,69 @@ final class EngineTpchWorld(
   /** `sql` on `pool` as `user`: its rows, each its cells joined by commas, or the error. */
   def as(user: String, password: String)(pool: String, sql: String): Either[String, List[String]] =
     stack.flight(sql, user, password, tenant, pool)
+
+  /** A Flight SQL client's session, as a driver keeps one: one connection, the Basic credentials on
+    * its first call and the session bearer the edge answered with on every later one.
+    */
+  private final class Session(user: String, password: String, pool: String):
+    @volatile private var bearer: Option[String] = None
+    private val capture                          = new FlightClientMiddleware.Factory:
+      def onCallStarted(info: CallInfo): FlightClientMiddleware = new FlightClientMiddleware:
+        def onBeforeSendingHeaders(outgoing: CallHeaders): Unit = ()
+        def onHeadersReceived(incoming: CallHeaders): Unit      =
+          Option(incoming.get("authorization")).filter(_.startsWith("Bearer ")).foreach { b =>
+            bearer = Some(b)
+          }
+        def onCallCompleted(status: CallStatus): Unit = ()
+    val client: FlightClient = FlightClient
+      .builder(allocator, Location.forGrpcInsecure("127.0.0.1", ports.flight))
+      .intercept(capture)
+      .build()
+    val sql                      = new FlightSqlClient(client)
+    def option: HeaderCallOption =
+      val hdrs = new FlightCallHeaders()
+      hdrs.insert("tenant", tenant)
+      hdrs.insert("pool", pool)
+      hdrs.insert(
+        "authorization",
+        bearer.getOrElse(
+          "Basic " + Base64.getEncoder.encodeToString(s"$user:$password".getBytes("UTF-8"))
+        )
+      )
+      new HeaderCallOption(hdrs)
+
+  private val sessions = new ConcurrentHashMap[(String, String), Session]()
+
+  /** `sql` on `pool` as `user` over Flight SQL, in the session that user keeps on that pool, its
+    * stream read to the end: the time from the call to the last batch, the rows, and the rows
+    * themselves when `keep` (as [[as]] gives them), or the error. Nothing but `keep`'s rows is
+    * held, so an answer of millions of rows costs no heap.
+    */
+  def timed(user: String, password: String)(
+      pool: String,
+      sql: String,
+      keep: Boolean
+  ): Either[String, Timed] =
+    val session = sessions.computeIfAbsent((user, pool), _ => new Session(user, password, pool))
+    val opt     = session.option
+    val start   = System.nanoTime()
+    Try {
+      val info   = session.sql.execute(sql, opt)
+      val stream = session.sql.getStream(info.getEndpoints.get(0).getTicket, opt)
+      try
+        var rows = 0L
+        val kept = List.newBuilder[String]
+        while stream.next() do
+          val root = stream.getRoot
+          rows += root.getRowCount
+          if keep then
+            for i <- 0 until root.getRowCount do
+              kept += root.getFieldVectors.asScala
+                .map((v: FieldVector) => String.valueOf(v.getObject(i)))
+                .mkString(",")
+        Timed((System.nanoTime() - start) / 1000000L, rows, Option.when(keep)(kept.result()))
+      finally stream.close()
+    }.toEither.left.map(_.getMessage)
 
   // ---------- history ----------
 
@@ -288,6 +368,9 @@ object EngineTpchWorld:
       minNode: Int,
       maxNode: Int
   )
+
+  /** A statement's time, its rows and, when kept, the rows themselves. */
+  final case class Timed(ms: Long, rows: Long, answer: Option[List[String]])
 
   /** The user who reads every table, and the password. */
   val Reader   = "alice"
