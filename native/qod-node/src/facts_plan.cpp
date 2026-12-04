@@ -422,8 +422,19 @@ void ClockPin::Release() {
 void ClockPin::Set(const char *name, const std::string &text) {
 	auto &global = DBConfig::GetConfig(context_).user_settings;
 	ExtensionOption option;
-	if (text.empty() || !global.TryGetExtensionOption(Identifier(name), option) ||
-	    !option.setting_index.IsValid()) {
+	if (!global.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+		return;
+	}
+	// Saved before any skip, as SettingsPin does, so that a SET the statement itself runs under the pin is undone
+	// when the pin ends.
+	auto index = option.setting_index.GetIndex();
+	auto &local = ClientConfig::GetConfig(context_).user_settings;
+	Saved saved {index, local.IsSet(index), Value()};
+	if (saved.was_set) {
+		local.TryGetSetting(global, index, saved.value);
+	}
+	saved_.push_back(saved);
+	if (text.empty()) {
 		return;
 	}
 	if (option.info) {
@@ -445,13 +456,6 @@ void ClockPin::Set(const char *name, const std::string &text) {
 	    current.ToString() == value.ToString()) {
 		return;
 	}
-	auto index = option.setting_index.GetIndex();
-	auto &local = ClientConfig::GetConfig(context_).user_settings;
-	Saved saved {index, local.IsSet(index), Value()};
-	if (saved.was_set) {
-		local.TryGetSetting(global, index, saved.value);
-	}
-	saved_.push_back(saved);
 	local.SetUserSetting(index, value);
 }
 

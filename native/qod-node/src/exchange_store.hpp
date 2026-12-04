@@ -98,7 +98,9 @@ public:
 	//! Registers `run` until `expires` (ms since the epoch): each exchange of `exchanges` with the partitions
 	//! this node owns and the nodes that send to it. Opening a run again adds its new exchanges and keeps the
 	//! later expiry; an exchange opened again must name the same partitions and senders, and a closed run opens
-	//! no more, else std::invalid_argument and nothing changes. Answers how many exchanges the run has open.
+	//! no more, else std::invalid_argument and nothing changes. A run whose registration expired is refused too,
+	//! and that refusal does change the store: the run is dropped and kept closed, as Close does. Answers how many
+	//! exchanges the run has open.
 	size_t Open(const std::string &run, int64_t expires, const std::vector<ExchangeOpening> &exchanges, int64_t now);
 
 	//! Why a stream from `sender` into `partition` of `exchange` of `run` is refused at `now`; empty when the

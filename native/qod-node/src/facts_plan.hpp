@@ -52,7 +52,7 @@ FactsClock ClockOf(duckdb::ClientContext &context);
 //! session's own sets nothing the row and column policy binders would refuse as a session's override. A setting
 //! that carries an ExtensionOptionInfo (an OnSet hook SET would run) is refused with an InvalidInputException
 //! naming it, as the pin cannot do what SET does. All three are put back when the pin ends, a throw from the bind
-//! included.
+//! included, and a declared setting the pin left as it was too, so that a SET run under the pin is undone.
 //!
 //! Precondition: an active transaction when the pin is made, meant to last the pin's whole life. If that
 //! transaction ends while the pin lives, the pin does not touch it again: its start is put back only while the

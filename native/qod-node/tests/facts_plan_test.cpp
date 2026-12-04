@@ -509,6 +509,41 @@ int main() {
 	}
 	con.Query("RESET TimeZone");
 
+	// A pin whose clock the session already reads sets nothing, and still undoes a SET run under it.
+	{
+		con.Query("SET TimeZone = 'UTC'");
+		con.Query("BEGIN");
+		auto session = qod::ClockOf(*con.context);
+		{
+			qod::ClockPin pin(*con.context, session);
+			duckdb::ExtensionOption calendar;
+			auto declared = duckdb::DBConfig::GetConfig(*con.context)
+			                    .user_settings.TryGetExtensionOption(duckdb::Identifier("Calendar"), calendar);
+			Expect(declared && calendar.setting_index.IsValid() &&
+			           !duckdb::ClientConfig::GetConfig(*con.context)
+			                .user_settings.IsSet(calendar.setting_index.GetIndex()),
+			       "a skipped pin sets nothing");
+			auto set_zone = con.Query("SET TimeZone = 'Asia/Tokyo'");
+			Expect(!set_zone->HasError(), "SET TimeZone under a skipped pin: " + set_zone->GetError());
+			auto set_calendar = con.Query("SET Calendar = 'persian'");
+			Expect(!set_calendar->HasError(), "SET Calendar under a skipped pin: " + set_calendar->GetError());
+		}
+		con.Query("COMMIT");
+		auto after = con.Query("SELECT current_setting('TimeZone') || ' ' || current_setting('Calendar') AS s");
+		auto after_chunk = after->HasError() ? nullptr : after->Fetch();
+		auto after_value = after_chunk && after_chunk->size() > 0 ? after_chunk->GetValue(0, 0).ToString() : "no row";
+		Expect(after_value == "UTC gregorian", "a SET under a skipped pin is undone: " + after_value);
+		auto global = con.Query("SET GLOBAL Calendar = 'japanese'");
+		Expect(!global->HasError(), "SET GLOBAL Calendar: " + global->GetError());
+		auto follows = con.Query("SELECT current_setting('Calendar') AS s");
+		auto follows_chunk = follows->HasError() ? nullptr : follows->Fetch();
+		auto follows_value =
+		    follows_chunk && follows_chunk->size() > 0 ? follows_chunk->GetValue(0, 0).ToString() : "no row";
+		Expect(follows_value == "japanese", "a skipped pin leaves Calendar unset: " + follows_value);
+		con.Query("RESET GLOBAL Calendar");
+		con.Query("RESET TimeZone");
+	}
+
 	WithFacts(con, "SELECT 42 AS answer", [&](qod::FactsPlan &facts) {
 		Expect(facts.names.size() == 1 && facts.names[0].GetIdentifierName() == "answer", "the result's name");
 		Expect(facts.types.size() == 1 && facts.types[0].ToString() == "INTEGER", "the result's type");

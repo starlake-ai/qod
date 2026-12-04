@@ -236,6 +236,8 @@ private:
 			// Arrow scan trusts every length and offset it is handed.
 			auto next = reader.Next();
 			if (!next.ok()) {
+				// Every failed read reads "a malformed batch", a server-side cancel and a message past the size limit
+				// included, so callers match on the "QoD: exchange stream refused:" prefix, never on what follows.
 				Refuse("a malformed batch: " + Message(next.status()));
 			}
 			auto chunk = Check(std::move(next));
@@ -340,6 +342,9 @@ bool Interrupted(const duckdb::ClientContext &context) {
 
 //! Where gRPC's constructor of a client call's context, on this thread, leaves it (CallCapture). Arrow's DoPut
 //! exposes no cancel, and only ClientContext::TryCancel ends a call blocked writing (flow control) or reading.
+//! This assumes Arrow 26's DoPut constructs exactly one grpc::ClientContext, on the calling thread (in its
+//! ClientRpc), and only the first one constructed while the capture is armed is kept: re-check it at every Arrow
+//! pin bump.
 thread_local std::atomic<grpc::ClientContext *> *starting_call = nullptr;
 
 class CallCapture : public grpc::ClientContext::GlobalCallbacks {
