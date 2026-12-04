@@ -24,11 +24,12 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.split.maxSmallTables shouldBe 6
     cfg.split.maxPartialRows shouldBe 1000000L
     cfg.split.planTimeoutMs shouldBe 500
+    cfg.split.gateTimeoutMs shouldBe 50
 
   it should "honor camelCase overlays" in:
     val cfg = ConfigSource
       .string(
-        """quack-on-demand { split { enabled = false, maxFragments = 4, minSeconds = 2.5 } }"""
+        """quack-on-demand { split { enabled = false, maxFragments = 4, minSeconds = 2.5, gateTimeoutMs = 30000 } }"""
       )
       .withFallback(ConfigSource.default)
       .at("quack-on-demand")
@@ -36,6 +37,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.split.enabled shouldBe false
     cfg.split.maxFragments shouldBe 4
     cfg.split.minSeconds shouldBe 2.5
+    cfg.split.gateTimeoutMs shouldBe 30000
 
   it should "refuse values the planner cannot use" in:
     an[IllegalArgumentException] should be thrownBy SplitConfig(maxFragments = 1)
@@ -46,6 +48,9 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     an[IllegalArgumentException] should be thrownBy SplitConfig(bytesPerFragment = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(defaultSecPerGib = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(planTimeoutMs = 0)
+    an[IllegalArgumentException] should be thrownBy SplitConfig(gateTimeoutMs = 0)
+    an[IllegalArgumentException] should be thrownBy SplitConfig(gateTimeoutMs = 60001)
+    SplitConfig(gateTimeoutMs = 60000).gateTimeoutMs shouldBe 60000
     an[IllegalArgumentException] should be thrownBy SplitConfig(maxPartialRows = 0)
     an[IllegalArgumentException] should be thrownBy SplitConfig(
       maxPartialRows = 1000000000001L

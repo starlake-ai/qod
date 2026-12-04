@@ -1,12 +1,25 @@
 package ai.starlake.quack.split
 
-import ai.starlake.quack.SplitConfig
+import ai.starlake.quack.{EngineConfig, SplitConfig}
 import ai.starlake.quack.edge.adapter.PlanningAnswer
 import ai.starlake.quack.edge.authz.NodePrincipal
 import ai.starlake.quack.model.{PoolKey, RunningNode, SplitSettings, StatementKind}
 import ai.starlake.quack.observability.metrics.SplitInstruments
 import ai.starlake.quack.route.{PoolSnapshot, RoleMatcher}
-import ai.starlake.sql.IdentifierFold
+import ai.starlake.quack.split.engine.{
+  CostModel,
+  EnginePlanned,
+  EnginePlanner,
+  EnginePlanning,
+  EngineReasons,
+  EngineSettings,
+  ExchangeRates,
+  ExchangeTypes,
+  FactsAnswer,
+  OpBody,
+  PlanFacts
+}
+import ai.starlake.sql.{IdentifierFold, TooDeep}
 import cats.effect.IO
 
 import java.util.concurrent.{ConcurrentHashMap, Semaphore}
@@ -14,20 +27,20 @@ import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** One statement's distributed-query decision (spec: "Deciding: one node or several"): `one_node`
-  * with the reason it does not split, or `split` (reason `would_split` until plan E runs it) with
-  * its plan. `basis` is the rate it was judged by, for `qod_split_decisions_total`; `bytesRead` the
-  * bytes the planner measured after pruning, which history keeps and the shape learns from.
-  * `pipelineBreaker`: the planning call's analysis holds an aggregate, an ORDER BY or a window, so
-  * the node answers only once the whole run is done and its latency to the first answer is the
-  * run's duration; only such a decision teaches a rate (owner, 2026-12-02). False for every
-  * decision made before an analysis.
+  * with the reason it does not split, or `split` (reason `would_split`) with the engine's plan,
+  * which the engine runs ([[engine.EngineRunner]]). `basis` is the rate it was judged by, for
+  * `qod_split_decisions_total`; `bytesRead` the bytes the planner measured after pruning, which
+  * history keeps and the shape learns from. `pipelineBreaker`: the statement's plan facts hold an
+  * aggregate, a DISTINCT, an ORDER BY, a top-n or a window, so the node answers only once the whole
+  * run is done and its latency to the first answer is the run's duration; only such a decision
+  * teaches a rate (owner, 2026-12-02). False for every decision made before the facts.
   */
 final case class SplitDecision(
     decision: String,
     reason: String,
     basis: Option[String],
     bytesRead: Option[Long],
-    plan: Option[ScanPlan],
+    plan: Option[EnginePlanned],
     pipelineBreaker: Boolean = false
 )
 
@@ -112,56 +125,71 @@ object SplitDecisions:
 
 /** The spec's steps 2 to 4 for one statement, in order:
   *
-  *   1. The gate: a lone SELECT outside a transaction; at least 2 idle nodes that can read; a
-  *      caller running no other distributed query ([[SplitCallers]]); tables of the pool's DuckLake
-  *      catalog, sized from `ducklake_table_stats` ([[SplitCatalogAccess.cachedSizes]], else
-  *      [[SplitCatalogAccess.currentSizes]]); the largest over `QOD_SPLIT_MIN_BYTES`; and the
+  *   1. The gate: a lone SELECT outside a transaction; every node of the pool that can read serving
+  *      the exchange (`exchangeAddress`, else `no_exchange`); at least 2 idle nodes that can read;
+  *      a caller running no other distributed query ([[SplitCallers]]); tables of the pool's
+  *      DuckLake catalog, sized from `ducklake_table_stats` ([[SplitCatalogAccess.cachedSizes]],
+  *      else [[SplitCatalogAccess.currentSizes]]); the largest over `QOD_SPLIT_MIN_BYTES`; and the
   *      shortcut: the rate times the tables' whole size reaching `QOD_SPLIT_MIN_SECONDS`.
-  *   2. The planning call on the coordinator under a `plan` handle (`planning`).
-  *   3. The planner ([[SplitScanPlanner.plan]]) at the catalog's current snapshot.
-  *   4. The rule, in the spec's order: cooling down; then a refusal of the planner's; then the
-  *      predicted single-node time (bytes after pruning times the rate) against
-  *      `QOD_SPLIT_MIN_SECONDS`; then split.
+  *   2. The facts call on the coordinator under a `facts` handle (`planning`), read by
+  *      [[PlanFacts.read]]: text past [[PlanFacts.MaxTextBytes]] is `facts_too_large`, never
+  *      parsed; an answer it cannot read is `facts_unreadable` (quiet: the check compares type
+  *      names as text, so an alias can over-refuse); a refusal of the node's is its code.
+  *   3. The engine's planner ([[EnginePlanner.plan]]) at the catalog's current snapshot, on the
+  *      idle nodes, with the pool's cost model ([[ExchangeRates.model]]), inside [[TooDeep.orElse]]
+  *      (`plan_too_deep`): a catalog read that throws is `plan_failed`.
+  *   4. The rule, in the spec's order: cooling down; then a refusal of the planner's
+  *      (`invalid_graph`, a planner bug, logged at ERROR); then a column a producer stage would
+  *      send that the exchange cannot carry (`exchange_type`, [[ExchangeTypes.uncarried]]); then
+  *      the predicted single-node time against `QOD_SPLIT_MIN_SECONDS` and the predicted
+  *      distributed time against it divided by `QOD_SPLIT_MIN_GAIN` (`not_worth_it`); then split.
   *
-  * Two bounds, so the decision adds at most [[SplitDecider.GateReadBound]] plus
+  * Two bounds, so the decision adds at most `QOD_SPLIT_GATE_TIMEOUT_MS` plus
   * `QOD_SPLIT_PLAN_TIMEOUT_MS` to a statement: the gate's catalog lookup and size read get
-  * [[SplitDecider.GateReadBound]], and the planning call and the planner together get one deadline
-  * of `QOD_SPLIT_PLAN_TIMEOUT_MS`; past either the statement runs on one node (`timeout`). Every
-  * read that reaches the catalog's Postgres (a size the cache misses, the snapshot, the planner's
-  * reads) holds the catalog's permit, one per catalog, so a decision takes at most one of the
-  * reader's two connections; a size answered from the cache takes no permit. A read past its bound
-  * runs on and keeps the permit until it ends: each JDBC read waits up to the reader pool's 5 s
-  * connection timeout, then runs up to [[SplitCatalog.QueryTimeoutSec]], and the catalog's
-  * decisions that need a read meanwhile answer `planner_busy`. A failure answers one node with its
-  * step's reason (the gate's `unknown_size`, the planning call's and planner's `plan_failed`), a
-  * failure counting a decision keeps the decision, and each is logged without its message
+  * `QOD_SPLIT_GATE_TIMEOUT_MS` (50 ms by default, small because every lone SELECT whose sizes the
+  * cache does not hold waits for it, those that never distribute included), and the facts call and
+  * the planner together, only for a statement past the gate, get one deadline of
+  * `QOD_SPLIT_PLAN_TIMEOUT_MS`. Past either the statement runs on one node (`timeout`) and its
+  * shape does not cool: a timeout says the host is loaded, not that the shape is slow, so the
+  * shape's next statement is decided again, which costs it the bounds again. Every read that
+  * reaches the catalog's Postgres (a size the cache misses, the snapshot, the planner's reads)
+  * holds the catalog's permit, one per catalog, so a decision takes at most one of the reader's two
+  * connections; a size answered from the cache takes no permit. A read past its bound runs on and
+  * keeps the permit until it ends: each JDBC read waits up to the reader pool's 5 s connection
+  * timeout, then runs up to [[SplitCatalog.QueryTimeoutSec]], and the catalog's decisions that need
+  * a read meanwhile answer `planner_busy`. A failure answers one node with its step's reason (the
+  * gate's `unknown_size`, the facts call's and planner's `plan_failed`), a failure counting a
+  * decision keeps the decision, and each is logged without its message
   * ([[SplitDecider.FailureLog]]). Each decision is counted ([[SplitInstruments]]).
   */
 final class SplitDecider(
     cfg: SplitConfig,
+    engine: EngineConfig,
     settingsOf: PoolKey => Option[SplitSettings],
     catalogOf: PoolKey => Option[SplitCatalogAccess],
     planning: SplitDecider.Planning,
+    exchangeAddress: RunningNode => Option[String],
+    rates: ExchangeRates,
     stats: ShapeStats,
     callers: SplitCallers,
     instruments: SplitInstruments,
-    planner: SplitDecider.Planner = SplitScanPlanner.plan,
-    gateBound: FiniteDuration = SplitDecider.GateReadBound,
+    planner: SplitDecider.Planner = EnginePlanner.plan,
     failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.default
 ) extends SplitDecisions:
   import SplitDecider.*
   import SplitDecision.oneNode
 
-  private val within: FiniteDuration    = cfg.planTimeoutMs.millis
-  private val settings: PlannerSettings = PlannerSettings.of(cfg)
-  private val permits                   = new ConcurrentHashMap[(String, String), Semaphore]()
+  private val gateWithin: FiniteDuration = cfg.gateTimeoutMs.millis
+  private val within: FiniteDuration     = cfg.planTimeoutMs.millis
+  private val settings: EngineSettings   = EngineSettings.of(engine, cfg)
+  private val permits                    = new ConcurrentHashMap[(String, String), Semaphore]()
 
   def wants(poolKey: PoolKey): Boolean = cfg.enabled && settingsOf(poolKey).exists(_.enabled)
 
   /** None when the pool does not want it. Never fails: `wants`, the decision and its counting all
     * run inside the IO, and a failure answers one node with its step's reason (the gate's
-    * `unknown_size`, the planning call's and planner's `plan_failed`), a failure counting a
-    * decision keeps it, and each is logged without its message ([[SplitDecider.FailureLog]]).
+    * `unknown_size`, the facts call's and planner's `plan_failed`), a failure counting a decision
+    * keeps it, and each is logged without its message ([[SplitDecider.FailureLog]]).
     */
   def decide(request: SplitRequest): IO[Option[SplitDecision]] =
     IO.defer {
@@ -179,13 +207,13 @@ final class SplitDecider(
       Some(oneNode(PlanFailed))
     }
 
-  /** Plan C runs every statement on one node, a `would_split` one included. A measured `ok` run
-    * teaches its duration over its bytes after pruning only when the duration is the run's: the
-    * router's duration is the node's latency to its first answer, which follows the whole run only
-    * behind a pipeline breaker ([[SplitDecision.pipelineBreaker]]). A result that streams is
-    * answered after its first chunk, so it would teach a rate far too low: such a shape teaches
-    * nothing and keeps the pool's median or the default rate (owner, 2026-12-02). Plan E teaches a
-    * distributed run, timed to its end.
+  /** A statement that ran on one node teaches. A measured `ok` run teaches its duration over its
+    * bytes after pruning only when the duration is the run's: the router's duration is the node's
+    * latency to its first answer, which follows the whole run only behind a pipeline breaker
+    * ([[SplitDecision.pipelineBreaker]]). A result that streams is answered after its first chunk,
+    * so it would teach a rate far too low: such a shape teaches nothing and keeps the pool's median
+    * or the default rate (owner, 2026-12-02). A distributed run teaches nothing here: its feedback
+    * is [[SplitFeedback]]'s.
     */
   def learn(
       poolKey: PoolKey,
@@ -209,9 +237,10 @@ final class SplitDecider(
     val key = r.poolKey
     if r.kind != StatementKind.Select || r.txOpen || r.multiStatement then
       IO.pure(oneNode(NotALoneSelect))
+    else if !exchanges(r.snapshot, exchangeAddress) then IO.pure(oneNode(NoExchange))
     else if idleNodes(r.snapshot) < 2 then IO.pure(oneNode(NodesBusy))
     else if callers.busy(key.tenant, r.user) then IO.pure(oneNode(CallerBusy))
-    // A shape the rule judged not worth splitting a moment ago skips its planning call (plan E).
+    // A shape the rule judged not worth splitting a moment ago skips its facts call.
     else if r.shape.exists(stats.quieted(key, _)) then
       IO.pure(oneNode(NotWorthIt, Some(Remembered)))
     else
@@ -221,9 +250,11 @@ final class SplitDecider(
           val names = tablesIn(alias, r.reads)
           if names.isEmpty then IO.pure(oneNode(UnknownSize)) else gate(r, alias, names)
 
-  /** The gate's sizes and shortcut; past them, the planning call. The catalog lookup (its first
-    * call per tenant-db builds the reader's pool) and the size read run on a blocking thread within
-    * [[GateReadBound]]; a size the cache holds is read without the catalog's permit.
+  /** The gate's sizes and shortcut; past them, the facts call. The catalog lookup (its first call
+    * per tenant-db builds the reader's pool) and the size read run on a blocking thread within
+    * `QOD_SPLIT_GATE_TIMEOUT_MS`; a size the cache holds is read without the catalog's permit. A
+    * miss reads `ducklake_table_stats` in one statement; past the bound the statement runs on one
+    * node (`timeout`) and the read, run on, fills the cache for the next.
     */
   private def gate(
       r: SplitRequest,
@@ -244,7 +275,7 @@ final class SplitDecider(
     val onError: Throwable => Sized = e =>
       failureLog("gate", e)
       Left(UnknownSize)
-    bounded[Sized](read, gateBound, onError, Left(Timeout)).flatMap {
+    bounded[Sized](read, gateWithin, onError, Left(Timeout)).flatMap {
       case Left(reason)                       => IO.pure(oneNode(reason))
       case Right((_, sizes)) if sizes.isEmpty => IO.pure(oneNode(UnknownSize))
       case Right((cat, sizes))                =>
@@ -255,7 +286,7 @@ final class SplitDecider(
         else plan(r, alias, cat, rate)
     }
 
-  /** The planning call on the coordinator, then the planner on its analysis, under one deadline:
+  /** The facts call on the coordinator, then the planner on its facts, under one deadline:
     * `QOD_SPLIT_PLAN_TIMEOUT_MS` for both together.
     */
   private def plan(
@@ -266,10 +297,10 @@ final class SplitDecider(
   ): IO[SplitDecision] =
     val planned = IO
       .defer(
-        planning(r.node, r.use, r.sql, r.principal, within, e => failureLog("planning_call", e))
+        planning(r.node, r.use, r.sql, r.principal, within, e => failureLog("facts_call", e))
       )
       .handleError { e =>
-        failureLog("planning_call", e)
+        failureLog("facts_call", e)
         PlanningAnswer.Failed
       }
       .flatMap {
@@ -277,65 +308,89 @@ final class SplitDecider(
         case PlanningAnswer.Failed         => IO.pure(oneNode(PlanFailed))
         case PlanningAnswer.TimedOut       => IO.pure(oneNode(Timeout))
         case PlanningAnswer.Answered(text) =>
-          SplitAnalysis.parse(text) match
-            case Left(_)                             => IO.pure(oneNode(PlanFailed))
-            case Right(analysis) if analysis.refused => IO.pure(oneNode(analysis.refusal))
-            case Right(analysis)                     => measure(r, alias, cat, rate, analysis)
+          PlanFacts.read(text) match
+            case Left(_)                             => IO.pure(oneNode(FactsUnreadable))
+            case Right(FactsAnswer.Refused(code))    => IO.pure(oneNode(code))
+            case Right(FactsAnswer.Described(facts)) => measure(r, alias, cat, rate, facts)
       }
     val onError: Throwable => SplitDecision = e =>
       failureLog("planning", e)
       oneNode(PlanFailed)
     bounded[SplitDecision](planned, within, onError, oneNode(Timeout))
 
-  /** The planner at the catalog's current snapshot, read after the planning call. */
+  /** The planner at the catalog's current snapshot, read after the facts call, on the idle nodes
+    * and the pool's cost model. The planner recurses over the facts, so it runs inside
+    * [[TooDeep.orElse]] on the thread that recurses; a throw (a catalog read of [[engine.Leaves]])
+    * is `plan_failed`.
+    */
   private def measure(
       r: SplitRequest,
       alias: String,
       cat: SplitCatalogAccess,
       rate: Rate,
-      analysis: SplitAnalysis
+      facts: PlanFacts
   ): IO[SplitDecision] =
     val idle = idleNodes(r.snapshot)
+    val cost = rates.model(r.poolKey, rate.secPerGib)
     IO.blocking {
-      withPermit[Either[String, SplitPlanning]](r.poolKey) {
+      withPermit[Either[String, (Long, EnginePlanning)]](r.poolKey) {
         cat.currentSnapshot() match
           case None           => Left(UnknownSize)
           case Some(snapshot) =>
-            Right(planner(r.sql, analysis, cat, alias, snapshot, idle, settings))
+            val answer = Right(FactsAnswer.Described(facts))
+            Right(snapshot -> TooDeep.orElse(EnginePlanning(None, Left(PlanFacts.TooDeep))) {
+              planner(answer, cat, alias, snapshot, idle, settings, cost)
+            })
       }.getOrElse(Left(PlannerBusy))
     }.handleError { e =>
       failureLog("planner", e)
       Left(PlanFailed)
     }.map {
-      case Left(reason) => oneNode(reason)
-      case Right(p)     => rule(r, rate, p, pipelineBreaker(analysis))
+      case Left(reason)            => oneNode(reason)
+      case Right((snapshot, plan)) =>
+        rule(r, rate, facts, snapshot, idle, plan, pipelineBreaker(facts))
     }
 
   /** Step 4, in the spec's order (owner, 2026-12-02): the cool-down; then a refusal of the
-    * planner's; then the predicted single-node time (bytes after pruning times the rate) against
-    * `QOD_SPLIT_MIN_SECONDS`; then split. Each answer carries the bytes the planner measured and
+    * planner's; then a type the exchange cannot carry; then the predicted single-node time against
+    * `QOD_SPLIT_MIN_SECONDS` and the predicted distributed time against it over
+    * `QOD_SPLIT_MIN_GAIN`; then split. Each answer carries the bytes the planner measured and
     * whether the statement's first answer follows its whole run.
     */
-  private def rule(r: SplitRequest, rate: Rate, p: SplitPlanning, breaker: Boolean): SplitDecision =
-    val bytes = Option.when(p.bytesRead > 0)(p.bytesRead)
+  private def rule(
+      r: SplitRequest,
+      rate: Rate,
+      facts: PlanFacts,
+      snapshot: Long,
+      idle: Int,
+      p: EnginePlanning,
+      breaker: Boolean
+  ): SplitDecision =
+    val bytes = p.bytesRead.filter(_ > 0)
     val basis = Some(rate.basis.label)
     if r.shape.exists(stats.coolingDown(r.poolKey, _)) then
       oneNode(CoolingDown, Some(CoolingDown), bytes, breaker)
     else
       p.outcome match
-        case Left(reason) => oneNode(reason, bytesRead = bytes, pipelineBreaker = breaker)
-        case Right(_) if seconds(p.bytesRead, rate) < cfg.minSeconds =>
-          r.shape.foreach(stats.quiet(r.poolKey, _))
-          oneNode(NotWorthIt, basis, bytes, breaker)
-        case Right(scan) =>
-          SplitDecision(
-            SplitDecision.Split,
-            SplitDecision.WouldSplit,
-            basis,
-            bytes,
-            Some(scan),
-            breaker
-          )
+        case Left(reason) =>
+          if reason == InvalidGraph then failureLog.note("planner", InvalidGraph)
+          oneNode(reason, bytesRead = bytes, pipelineBreaker = breaker)
+        case Right(plan) =>
+          val oneNodeSec = p.oneNodeSec.getOrElse(0.0)
+          if ExchangeTypes.uncarried(facts, plan.graph).isDefined then
+            oneNode(ExchangeType, bytesRead = bytes, pipelineBreaker = breaker)
+          else if oneNodeSec < cfg.minSeconds || oneNodeSec < plan.predictedSec * cfg.minGain then
+            r.shape.foreach(stats.quiet(r.poolKey, _))
+            oneNode(NotWorthIt, basis, bytes, breaker)
+          else
+            SplitDecision(
+              SplitDecision.Split,
+              SplitDecision.WouldSplit,
+              basis,
+              bytes,
+              Some(EnginePlanned(facts, plan, Some(snapshot), idle)),
+              breaker
+            )
 
   /** `f` under the catalog's permit, or None when another decision holds it. */
   private def withPermit[A](key: PoolKey)(f: => A): Option[A] =
@@ -386,23 +441,37 @@ object SplitDecider:
     def apply(step: String, e: Throwable): Unit =
       try
         val key = (step, e.getClass.getName)
-        val now = clock()
-        if last.size() > FailureLog.MaxKeys then last.clear()
-        var logged = false
-        last.compute(
-          key,
-          (_, prev) =>
-            if prev == null || now - prev.longValue >= everyMs then
-              logged = true
-              java.lang.Long.valueOf(now)
-            else prev
-        )
-        if logged then
+        if due(key) then
           log.error(
             s"$subject: $step failed with ${key._2}; $consequence " +
               s"(cause not shown: it can quote the statement)\n${FailureLog.frames(e)}"
           )
       catch case NonFatal(_) => ()
+
+    /** Logs that `step` answered `what` (a fixed code, never text of the statement's), at ERROR, at
+      * most once per `everyMs` for each step and code: an answer that means a bug of the manager's
+      * (the planner's `invalid_graph`). Never throws.
+      */
+    def note(step: String, what: String): Unit =
+      try
+        if due((step, what)) then
+          log.error(s"$subject: $step answered $what, a bug of the manager's; $consequence")
+      catch case NonFatal(_) => ()
+
+    /** Whether `key` was not logged within `everyMs`, marking it logged now when so. */
+    private def due(key: (String, String)): Boolean =
+      val now = clock()
+      if last.size() > FailureLog.MaxKeys then last.clear()
+      var logged = false
+      last.compute(
+        key,
+        (_, prev) =>
+          if prev == null || now - prev.longValue >= everyMs then
+            logged = true
+            java.lang.Long.valueOf(now)
+          else prev
+      )
+      logged
 
   object FailureLog:
     val MaxKeys     = 256
@@ -417,17 +486,17 @@ object SplitDecider:
         EveryMs
       )
 
-    /** The run's (plan E). A failure the run cannot go past (a claim, the pin, the writer, a
-      * fragment, the combine) ends it: the nodes, the caller, the pin and the partial tables are
-      * given back, and before the answer's first byte the statement runs on one node. One it goes
-      * past (a drop, the unpin, a renewal, a metric or the feedback) is only logged.
+    /** The engine run's. A failure the run cannot go past (a claim, the writer, an open, a task,
+      * the final stage) ends it: the nodes, the caller and the pin are given back, the exchanges
+      * closed, and before the answer's first byte the statement runs on one node. One it goes past
+      * (a close, the unpin, a renewal, a metric or the feedback) is only logged.
       */
     lazy val run: FailureLog =
       new FailureLog(
-        org.slf4j.LoggerFactory.getLogger(classOf[SplitRunner]),
+        org.slf4j.LoggerFactory.getLogger(classOf[engine.EngineRunner]),
         () => System.currentTimeMillis(),
         EveryMs,
-        "split run",
+        "engine run",
         "a run that cannot go on gives back what it holds and, before its first byte, the statement runs on one node"
       )
 
@@ -445,8 +514,8 @@ object SplitDecider:
         depth += 1
       sb.toString.stripTrailing()
 
-  /** The planning call: the coordinator, the pool's USE, the statement, its principal, the bound
-    * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.planningCall]]).
+  /** The facts call: the coordinator, the pool's USE, the statement, its principal, the bound
+    * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.factsCall]]).
     */
   type Planning =
     (
@@ -458,15 +527,17 @@ object SplitDecider:
         Throwable => Unit
     ) => IO[PlanningAnswer]
 
-  /** [[SplitScanPlanner.plan]]'s signature. */
+  /** [[EnginePlanner.plan]]'s signature. */
   type Planner =
-    (String, SplitAnalysis, SplitCatalogReads, String, Long, Int, PlannerSettings) => SplitPlanning
-
-  /** The gate's bound on its catalog lookup and size read (spec: the gate costs under 5 ms on its
-    * cache's hit path): a miss reads `ducklake_table_stats` in one statement; past this the
-    * statement runs on one node (`timeout`) and the read, run on, fills the cache for the next.
-    */
-  val GateReadBound: FiniteDuration = 50.millis
+    (
+        Either[String, FactsAnswer],
+        SplitCatalogReads,
+        String,
+        Long,
+        Int,
+        EngineSettings,
+        CostModel
+    ) => EnginePlanning
 
   val NotALoneSelect = "not_a_lone_select"
   val NodesBusy      = "nodes_busy"
@@ -480,6 +551,14 @@ object SplitDecider:
   val Timeout        = "timeout"
   val Gate           = "gate"
 
+  /** A facts answer [[PlanFacts.read]] could not read: quiet, never logged. */
+  val FactsUnreadable = "facts_unreadable"
+
+  /** The planner's graph broke its own rules: a bug of the manager's, logged at ERROR. */
+  val InvalidGraph = "invalid_graph"
+  val NoExchange   = EngineReasons.NoExchange
+  val ExchangeType = EngineReasons.ExchangeType
+
   /** The basis of a `not_worth_it` the decider remembered from the rule ([[ShapeStats.quiet]]). */
   val Remembered   = "remembered"
   val DuckLakeKind = "ducklake"
@@ -492,11 +571,21 @@ object SplitDecider:
       roles.contains(n.role) && load.routable && load.idle
     }
 
-  /** Whether the node answers a statement of this analysis only once its whole run is done: an
-    * aggregate, an ORDER BY or a window holds back the first answer until every row is read.
+  /** Whether every node of the snapshot that may run a SELECT serves the exchange. */
+  def exchanges(snapshot: PoolSnapshot, exchangeAddress: RunningNode => Option[String]): Boolean =
+    val roles = RoleMatcher.preferred(StatementKind.Select)
+    snapshot.nodes.filter(n => roles.contains(n.role)).forall(n => exchangeAddress(n).isDefined)
+
+  /** Whether the node answers a statement of these facts only once its whole run is done: an
+    * aggregate, a DISTINCT, an ORDER BY, a top-n or a window holds back the first answer until
+    * every row is read.
     */
-  def pipelineBreaker(analysis: SplitAnalysis): Boolean =
-    analysis.aggregate != "none" || analysis.orderBy || analysis.windows != "none"
+  def pipelineBreaker(facts: PlanFacts): Boolean =
+    facts.operators.exists(_.body match
+      case _: OpBody.Aggregate | _: OpBody.Distinct | _: OpBody.Order | _: OpBody.TopN |
+          _: OpBody.Window =>
+        true
+      case _ => false)
 
   /** The `catalog.schema.table` reads in the session catalog `alias`, as (schema, table). */
   def tablesIn(alias: String, reads: Set[String]): Set[(String, String)] =

@@ -1299,9 +1299,19 @@ final case class SplitConfig(
     maxPartialRows: Long = 1000000L,
     @field @ConfigField(
       envVar = "QOD_SPLIT_PLAN_TIMEOUT_MS",
-      description = "Time allowed for the planning call; past it, the statement runs on one node."
+      description =
+        "Time allowed for the facts call and the planner together, 1 to 60000 ms, for a " +
+          "statement past the gate only; past it, the statement runs on one node."
     )
-    planTimeoutMs: Int = 500
+    planTimeoutMs: Int = 500,
+    @field @ConfigField(
+      envVar = "QOD_SPLIT_GATE_TIMEOUT_MS",
+      description =
+        "Time allowed for the gate's read of table sizes not read in the last 10 s, 1 to 60000 " +
+          "ms; past it, the statement runs on one node. Every lone SELECT of a split pool may " +
+          "wait it, those that never distribute included, so it stays small."
+    )
+    gateTimeoutMs: Int = 50
 ):
   require(minBytes >= 0, "split: minBytes must be >= 0")
   require(minSeconds >= 0, "split: minSeconds must be >= 0")
@@ -1318,6 +1328,7 @@ final case class SplitConfig(
     "split: maxPartialRows must be in 1..1000000000000"
   )
   require(planTimeoutMs >= 1 && planTimeoutMs <= 60000, "split: planTimeoutMs must be in 1..60000")
+  require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
 
 /** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
   * "Run"): the planner's bounds and the run's time limit.

@@ -20,7 +20,24 @@ import ai.starlake.quack.ondemand.telemetry.{
   StatementTask
 }
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
+import ai.starlake.quack.edge.authz.{
+  NodePrincipal,
+  StageClock,
+  StageDirective,
+  StageReceive,
+  StageSender
+}
 import ai.starlake.quack.split.*
+import ai.starlake.quack.split.engine.{
+  EnginePlan,
+  EnginePlanned,
+  EngineReasons,
+  EngineRun,
+  EngineRunRequest,
+  EngineRunning,
+  ScheduleSpec,
+  TpchStageGraphsSpec
+}
 import cats.effect.{FiberIO, IO}
 import cats.effect.unsafe.implicits.global
 import org.apache.arrow.vector.ipc.ArrowReader
@@ -35,30 +52,30 @@ import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-/** A statement the decision splits, on the router's live path (plan E): answered by the run's
-  * combine, rerun on the picked node as written, or run there with the run's reason; recorded and
+/** A statement the decision splits, on the router's live path: answered by the engine run's final
+  * stage, rerun on the picked node as written, or run there with the run's reason; recorded and
   * taught accordingly, and killable while it runs. A statement the decision is asked of holds its
   * slot on its node from the pick (decision 24).
   */
-class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
+class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
 
   private val poolKey: PoolKey = PoolKey("acme", "acme_default", "sales")
   private val Sql              = "SELECT k, sum(v) AS s FROM t GROUP BY k"
   private val Combine          = "SELECT * FROM qod_combined"
 
-  private val Plan = ScanPlan(
-    WriterSpec(Sql, Some(7L), 2, "reaggregate", Nil, Nil),
-    TableFacts(0, "lake", "main", "t", "ducklake", Nil, Nil, Nil, Nil),
-    CutChoice(
-      CatalogColumn(1, "k", "int64"),
-      SplitType.of("int64").get,
-      Nil,
-      Vector(Bound(BigDecimal(5), "5")),
-      1.0,
-      "test"
-    ),
-    Vector(1L << 30, 1L << 30),
-    0L
+  private val Plan = EnginePlanned(
+    TpchStageGraphsSpec.facts("q01"),
+    EnginePlan(ScheduleSpec.golden("q01"), 1.0),
+    Some(7L),
+    2
+  )
+
+  /** The final stage's directive: it reads the one partition of exchange 0. */
+  private val Directive = StageDirective(
+    StageClock(1761200000000000L, "UTC", "gregorian"),
+    "00112233445566778899aabbccddeeff",
+    Nil,
+    List(StageReceive(0, 0, List(StageSender("n-1", 1L))))
   )
   private val Decision = SplitDecision(
     SplitDecision.Split,
@@ -71,8 +88,8 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
   private val Record = SplitRecord(
     2,
     List(
-      StatementTask("n1", StatementTask.Fragment, 40L, StatementTask.Ok),
-      StatementTask("n2", StatementTask.Fragment, 60L, StatementTask.Failed)
+      StatementTask("n1", EngineRun.StageTask, 40L, StatementTask.Ok),
+      StatementTask("n2", EngineRun.StageTask, 60L, StatementTask.Failed)
     )
   )
 
@@ -91,22 +108,24 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     ): Unit = learned.add((shape, status, decision)): Unit
   }
 
-  /** A run that sends `Combine` and answers with it, or answers `result`. */
+  /** A run that sends `Combine` as its final stage, as the caller under [[Directive]], and answers
+    * with it, or answers `result`.
+    */
   private final class StubRunner(
-      result: SplitRunRequest => IO[SplitRunResult[Nothing]],
+      result: EngineRunRequest => IO[SplitRunResult[Nothing]],
       combines: Boolean = false
-  ) extends SplitRunning {
-    val requests = new ConcurrentLinkedQueue[SplitRunRequest]()
+  ) extends EngineRunning {
+    val requests = new ConcurrentLinkedQueue[EngineRunRequest]()
     def run[A](
-        request: SplitRunRequest,
-        combine: (RunningNode, String) => IO[NodeOutcome[A]]
+        request: EngineRunRequest,
+        finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
     ): IO[SplitRunResult[A]] =
       IO(requests.add(request)) *> {
         if combines then
-          combine(request.preferred, Combine).map {
+          finalStage(request.preferred, Combine, request.principal.forStage(Directive)).map {
             case NodeOutcome.Ok(value, latency, close) =>
               SplitRunResult.Answered(value, close, request.preferred, latency, Record)
-            case _ => SplitRunResult.Rerun(SplitRun.TaskFailed, Record)
+            case _ => SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)
           }
         else result(request)
       }
@@ -165,7 +184,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
 
   private def setup(
       decisions: SplitDecisions,
-      runner: SplitRunning,
+      runner: EngineRunning,
       nodes: Int = 1,
       answer: () => QuackResponse = () => TestArrow.okResponse(),
       guard: ai.starlake.quack.edge.policy.ProtectedWriteGuard =
@@ -210,8 +229,8 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     rows.head.event
   }
 
-  "FlightSqlRouter's split run" should
-    "answer a split statement with the run's combine, recorded as a split scan" in {
+  "FlightSqlRouter's engine run" should
+    "answer a split statement with the run's final stage, recorded as an engine run" in {
       val decisions = new StubDecisions(Some(Decision))
       val runner    = new StubRunner(_ => IO.never, combines = true)
       val s         = setup(decisions, runner)
@@ -223,7 +242,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       s.router.registry.list() shouldBe empty
       val e = onlyRow(s)
       e.status shouldBe "ok"
-      e.runMode shouldBe SplitRun.RunMode
+      e.runMode shouldBe EngineRun.RunMode
       e.fragments shouldBe Some(2)
       e.tasks shouldBe Record.tasks
       e.computeMs shouldBe Some(100L)
@@ -235,21 +254,22 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
 
   it should "rerun the statement as written on the picked node after a run that ended before its first byte" in {
     val decisions = new StubDecisions(Some(Decision))
-    val runner    = new StubRunner(_ => IO.pure(SplitRunResult.Rerun(SplitRun.TaskFailed, Record)))
-    val s         = setup(decisions, runner)
+    val runner    =
+      new StubRunner(_ => IO.pure(SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)))
+    val s = setup(decisions, runner)
     s.router.execute("run-2", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
     s.sent.asScala.toList should have size 1
     s.sent.asScala.head should include(Sql)
     s.sent.asScala.head should not include Combine
     val e = onlyRow(s)
     e.status shouldBe "ok"
-    e.runMode shouldBe SplitRun.RerunMode
-    e.splitReason shouldBe Some(SplitRun.TaskFailed)
+    e.runMode shouldBe EngineRun.RerunMode
+    e.splitReason shouldBe Some(EngineReasons.TaskFailed)
     e.fragments shouldBe Some(2)
     e.tasks shouldBe Record.tasks
     e.computeMs shouldBe Some(100L + e.durationMs)
     decisions.learned.asScala.toList.map(l => (l._2, l._3.reason)) shouldBe
-      List(("ok", SplitRun.TaskFailed))
+      List(("ok", EngineReasons.TaskFailed))
   }
 
   it should "run the statement on the picked node with the run's reason when no fragment launched" in {
@@ -265,16 +285,17 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "run on one node under the decision's own reason when no runner is wired" in {
-    val s = setup(new StubDecisions(Some(Decision)), SplitRunning.Off)
+    val s = setup(new StubDecisions(Some(Decision)), EngineRunning.Off)
     s.router.execute("run-4", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
     val e = onlyRow(s)
     e.runMode shouldBe "one_node"
     e.splitReason shouldBe Some(SplitDecision.WouldSplit)
   }
 
-  it should "hand the run the caller, the pool's USE, the statement's shape and the decision" in {
-    val runner = new StubRunner(_ => IO.pure(SplitRunResult.NotStarted(SplitDecider.NodesBusy)))
-    val s      = setup(new StubDecisions(Some(Decision)), runner)
+  it should "hand the run the caller, the pool's USE, the facts call's text, its shape and the decision" in {
+    val runner    = new StubRunner(_ => IO.pure(SplitRunResult.NotStarted(SplitDecider.NodesBusy)))
+    val decisions = new StubDecisions(Some(Decision))
+    val s         = setup(decisions, runner)
     s.router.execute("run-5", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
     val r = runner.requests.asScala.toList match
       case List(one) => one
@@ -286,8 +307,11 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     r.use shouldBe s.sup.get(poolKey).flatMap(FlightSqlRouter.usePath).map(p => s"USE $p")
     r.shape shouldBe ShapeFingerprint.of(Sql)
     r.decision shouldBe Decision
-    r.plan shouldBe Plan
-    r.guard("SELECT 1") shouldBe None
+    r.planned shouldBe Plan
+    r.sql shouldBe Sql
+    // The writer binds the run's text as the system principal, with no parse screen and no verdict
+    // (plan 3): it must be the text the decider's facts call sent as the caller.
+    decisions.asked.asScala.toList.map(_.sql) shouldBe List(r.sql)
     r.slot.nodeId shouldBe r.preferred.nodeId
     // Given back by the send that answered the statement on its node, the run having not started.
     r.slot.open shouldBe false
@@ -308,7 +332,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     s.sent.isEmpty shouldBe true
     val e = onlyRow(s)
     e.status shouldBe "permanent"
-    e.runMode shouldBe SplitRun.RunMode
+    e.runMode shouldBe EngineRun.RunMode
     val id = s.sup.snapshot(poolKey).get.nodes.head.nodeId
     s.tracker.snapshot(id).inFlight shouldBe 0
   }
@@ -323,7 +347,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
           else IO.pure(Option.empty[SplitDecision])
         }
     }
-    val s        = setup(decisions, SplitRunning.Off, nodes = 2)
+    val s        = setup(decisions, EngineRunning.Off, nodes = 2)
     val first    = s.router.execute("slot-1", "alice", poolKey, Sql).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
     while decisions.asked.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
@@ -384,7 +408,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
         override def decide(request: SplitRequest): IO[Option[SplitDecision]] =
           IO.raiseError(new RuntimeException("planning failed"))
       },
-      SplitRunning.Off
+      EngineRunning.Off
     )
     failing.router.execute("slot-3", "alice", poolKey, Sql).unsafeRunSync().toOption.get.close()
     load(failing) shouldBe ((0, 1L))
@@ -392,7 +416,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       new StubDecisions(None) {
         override def decide(request: SplitRequest): IO[Option[SplitDecision]] = IO.never
       },
-      SplitRunning.Off
+      EngineRunning.Off
     )
     hanging.router
       .execute("slot-4", "alice", poolKey, Sql)
@@ -417,7 +441,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       override protected def readSchema(): Schema    = new Schema(java.util.List.of())
     }
 
-  it should "withhold DuckDB's excerpt of the run combine from an error past its first byte, whoever the caller" in {
+  it should "withhold DuckDB's excerpt of the final stage from an error past its first byte, whoever the caller" in {
     val message =
       "Invalid Input Error: overflow\nLINE 1: SELECT * FROM qod_combined\n                      ^"
     val s = setup(
@@ -425,7 +449,8 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
       new StubRunner(_ => IO.never, combines = true),
       answer = () => QuackResponse.Ok(failingReader(message), 1L, () => ())
     )
-    // alice holds no policy: a statement of her own keeps its excerpt; the combine's text is the writer's.
+    // alice holds no policy: a statement of her own keeps its excerpt; the final stage's text,
+    // sent as her under its stage directive, is the writer's.
     val routed = s.router.execute("excerpt-1", "alice", poolKey, Sql).unsafeRunSync().toOption.get
     val thrown = intercept[QuackWireError.Permanent](routed.rows.loadNextBatch())
     thrown.getMessage shouldBe "Invalid Input Error: overflow"
@@ -453,15 +478,17 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
   List(
     (
       "a run that ended before its first byte",
-      (r: SplitRunRequest) =>
-        IO.sleep(200.millis) *> r.killed.as(SplitRunResult.Rerun(SplitRun.TooManyGroups, Record)),
-      SplitRun.RunMode,
+      (r: EngineRunRequest) =>
+        IO.sleep(200.millis) *> r.killed.as(
+          SplitRunResult.Rerun(EngineReasons.ExchangeIncomplete, Record)
+        ),
+      EngineRun.RunMode,
       Record.tasks,
-      Some(SplitRun.TooManyGroups)
+      Some(EngineReasons.ExchangeIncomplete)
     ),
     (
       "a run that never launched",
-      (r: SplitRunRequest) =>
+      (r: EngineRunRequest) =>
         IO.sleep(200.millis) *> r.killed.as(SplitRunResult.NotStarted(SplitDecider.NodesBusy)),
       "one_node",
       Nil,
@@ -507,18 +534,22 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
   it should "close a run's answer once when the statement is cancelled as the run answers, so its caller can split again" in {
     val callers = new SplitCallers
     val closes  = new AtomicInteger(0)
-    val started = cats.effect.Deferred.unsafe[IO, SplitRunRequest]
+    val started = cats.effect.Deferred.unsafe[IO, EngineRunRequest]
     val gate    = cats.effect.Deferred.unsafe[IO, Unit]
     // A run that answers whatever happens once it holds the caller: as the real one does when a
     // cancel lands during its combine. Its answer's close gives the caller back.
-    val runner = new SplitRunning {
+    val runner = new EngineRunning {
       def run[A](
-          r: SplitRunRequest,
-          combine: (RunningNode, String) => IO[NodeOutcome[A]]
+          r: EngineRunRequest,
+          finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
       ): IO[SplitRunResult[A]] =
         IO.uncancelable { _ =>
           IO(callers.acquire(r.poolKey.tenant, r.user)) *> started.complete(r) *>
-            IO.race(r.killed, gate.get) *> combine(r.preferred, Combine).map {
+            IO.race(r.killed, gate.get) *> finalStage(
+              r.preferred,
+              Combine,
+              r.principal.forStage(Directive)
+            ).map {
               case NodeOutcome.Ok(value, latency, close) =>
                 val closeAll: () => Unit = () => {
                   closes.incrementAndGet()
@@ -526,7 +557,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
                   callers.release(r.poolKey.tenant, r.user)
                 }
                 SplitRunResult.Answered(value, closeAll, r.preferred, latency, Record)
-              case _ => SplitRunResult.Rerun(SplitRun.TaskFailed, Record)
+              case _ => SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)
             }
         }
     }
@@ -569,12 +600,12 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
   it should "close, never stream, a run's answer whose statement was killed while it combined" in {
     val router = new AtomicReference[FlightSqlRouter]()
     val closes = new AtomicInteger(0)
-    val runner = new SplitRunning {
+    val runner = new EngineRunning {
       def run[A](
-          r: SplitRunRequest,
-          combine: (RunningNode, String) => IO[NodeOutcome[A]]
+          r: EngineRunRequest,
+          finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
       ): IO[SplitRunResult[A]] =
-        combine(r.preferred, Combine).flatMap {
+        finalStage(r.preferred, Combine, r.principal.forStage(Directive)).flatMap {
           case NodeOutcome.Ok(value, latency, close) =>
             IO {
               val registry = router.get.registry
@@ -582,7 +613,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
               val closeAll: () => Unit = () => { closes.incrementAndGet(); close() }
               SplitRunResult.Answered(value, closeAll, r.preferred, latency, Record)
             }
-          case _ => IO.pure(SplitRunResult.Rerun(SplitRun.TaskFailed, Record))
+          case _ => IO.pure(SplitRunResult.Rerun(EngineReasons.TaskFailed, Record))
         }
     }
     val s = setup(new StubDecisions(Some(Decision)), runner)
@@ -594,7 +625,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     val e = onlyRow(s)
     e.status shouldBe "permanent"
     e.error shouldBe Some(FlightSqlRouter.KilledReason)
-    e.runMode shouldBe SplitRun.RunMode
+    e.runMode shouldBe EngineRun.RunMode
     e.tasks shouldBe Record.tasks
     e.splitReason shouldBe None
     inFlight(s) shouldBe 0
@@ -628,7 +659,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     inFlight(s) shouldBe 0
   }
 
-  it should "hand the run the gateway's time-travel check, answering only time_travel_refused or task_refused" in {
+  it should "hand a policy holder's statement to the run as written, the node judging each of its tasks" in {
     val runner = new StubRunner(_ => IO.pure(SplitRunResult.NotStarted(SplitDecider.NodesBusy)))
     val guard  = new ai.starlake.quack.edge.policy.ProtectedWriteGuard(
       new ai.starlake.quack.edge.cls.ColumnCatalog.MapCatalog(),
@@ -654,16 +685,69 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     val r = runner.requests.asScala.toList match
       case List(one) => one
       case other     => fail(s"asked ${other.size} times")
-    r.guard("SELECT k, v FROM t AT (VERSION => 7) WHERE k < 5") shouldBe
-      Some(SplitRun.TimeTravelRefused)
-    r.guard("SELECT k, v FROM t, query('SELECT 1') WHERE k < 5") shouldBe Some(SplitRun.TaskRefused)
-    r.guard("SELECT k, v FROM t WHERE k < 5") shouldBe None
+    // No gateway check of its own: a stage task's reads at the pin are the node's to refuse
+    // (task_refused, then a rerun on one node).
+    r.sql shouldBe Sql
+    r.principal.name shouldBe "alice"
+  }
+
+  it should "keep a policy holder's run mode and compute time in history, never its stage count or tasks" in {
+    val mask = ai.starlake.quack.ondemand.state
+      .RoleColumnPolicy("cp-1", "r-1", "*", "*", "t", "v", "mask", Some("'***'"))
+    val holder = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+      ai.starlake.quack.ondemand.state
+        .RbacUser("u-1", Some(poolKey.tenant), "alice", kind = "user"),
+      Nil,
+      Nil,
+      Nil,
+      Nil,
+      List(mask)
+    )
+    val plain = holder.copy(columnPolicies = Nil)
+    def guard = new ai.starlake.quack.edge.policy.ProtectedWriteGuard(
+      new ai.starlake.quack.edge.cls.ColumnCatalog.MapCatalog(),
+      clsEnabled = true,
+      rlsEnabled = true
+    )
+    List(
+      ("answered", new StubRunner(_ => IO.never, combines = true), EngineRun.RunMode, 100L),
+      (
+        "rerun",
+        new StubRunner(_ => IO.pure(SplitRunResult.Rerun(EngineReasons.TaskFailed, Record))),
+        EngineRun.RerunMode,
+        100L
+      )
+    ).foreach { (what, runner, mode, taskMs) =>
+      withClue(what) {
+        val s      = setup(new StubDecisions(Some(Decision)), runner, guard = guard)
+        val routed = s.router
+          .execute(s"policy-$what", "alice", poolKey, Sql, effectiveSet = Some(holder))
+          .unsafeRunSync()
+        routed.toOption.get.close()
+        runner.requests.asScala.toList.map(_.shapeShown) shouldBe List(false)
+        val e = onlyRow(s)
+        e.runMode shouldBe mode
+        e.fragments shouldBe None
+        e.tasks shouldBe Nil
+        e.computeMs.getOrElse(0L) should be >= taskMs
+      }
+    }
+    val runner = new StubRunner(_ => IO.never, combines = true)
+    val s      = setup(new StubDecisions(Some(Decision)), runner, guard = guard)
+    s.router
+      .execute("policy-none", "alice", poolKey, Sql, effectiveSet = Some(plain))
+      .unsafeRunSync()
+      .toOption
+      .get
+      .close()
+    runner.requests.asScala.toList.map(_.shapeShown) shouldBe List(true)
+    onlyRow(s).fragments shouldBe Some(2)
   }
 
   // One registry entry from the decision to the call that answers (decision 11): a kill between
   // two stages finds the statement, and the next stage then sends nothing.
   List(
-    ("a run that ended before its first byte", Some(Decision), Some(SplitRun.TaskFailed)),
+    ("a run that ended before its first byte", Some(Decision), Some(EngineReasons.TaskFailed)),
     ("a run that never launched", Some(Decision), None),
     ("a decision that does not split", None, None)
   ).foreach { (what, decision, rerun) =>
@@ -731,12 +815,16 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
   it should "close a run's answer once when the statement is cancelled on its way out of the router, so its caller can split again" in {
     val callers = new SplitCallers
     val closes  = new AtomicInteger(0)
-    val runner  = new SplitRunning {
+    val runner  = new EngineRunning {
       def run[A](
-          r: SplitRunRequest,
-          combine: (RunningNode, String) => IO[NodeOutcome[A]]
+          r: EngineRunRequest,
+          finalStage: (RunningNode, String, NodePrincipal) => IO[NodeOutcome[A]]
       ): IO[SplitRunResult[A]] =
-        IO(callers.acquire(r.poolKey.tenant, r.user)) *> combine(r.preferred, Combine).map {
+        IO(callers.acquire(r.poolKey.tenant, r.user)) *> finalStage(
+          r.preferred,
+          Combine,
+          r.principal.forStage(Directive)
+        ).map {
           case NodeOutcome.Ok(value, latency, close) =>
             val closeAll: () => Unit = () => {
               closes.incrementAndGet()
@@ -744,7 +832,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
               callers.release(r.poolKey.tenant, r.user)
             }
             SplitRunResult.Answered(value, closeAll, r.preferred, latency, Record)
-          case _ => SplitRunResult.Rerun(SplitRun.TaskFailed, Record)
+          case _ => SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)
         }
     }
     val entered = new CountDownLatch(1)
@@ -769,7 +857,7 @@ class FlightSqlRouterSplitRunSpec extends AnyFlatSpec with Matchers {
     val gate    = new CountDownLatch(1)
     val s       = setup(
       new StubDecisions(None),
-      SplitRunning.Off,
+      EngineRunning.Off,
       answer = () =>
         QuackResponse.Ok(TestArrow.oneRowReader(), 5L, () => { closes.incrementAndGet(); () }),
       history = holding(entered, gate)

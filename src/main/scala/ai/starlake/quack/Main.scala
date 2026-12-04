@@ -1625,14 +1625,14 @@ object Main extends IOApp with LazyLogging:
         else ai.starlake.quack.spi.ManagerEventSink.fanout((sweepsFed :+ moduleEventBus.sink)*)
       }
 
-      // The snapshots running distributed queries read (plan E), kept from expiry.
+      // The snapshots running distributed queries read, kept from expiry.
       val splitPins =
         new ai.starlake.quack.ondemand.state.PostgresSplitPinStore(() =>
           store.jdbcDataSource.getConnection
         )
 
-      // The distributed-query decision (plan C): this replica's shape statistics, loaded from
-      // statement history while the kill switch is on, and the decider every door's statements ask.
+      // The distributed-query decision: this replica's shape statistics, loaded from statement
+      // history while the kill switch is on, and the decider every door's statements ask.
       val shapeStats = new ai.starlake.quack.split.ShapeStats()
       if mgrCfg.split.enabled && telemetryStore.enabled then
         try
@@ -1653,29 +1653,40 @@ object Main extends IOApp with LazyLogging:
       val splitCallers     = new ai.starlake.quack.split.SplitCallers
       val splitInstruments =
         new ai.starlake.quack.observability.metrics.SplitInstruments(metricsReg.composite)
-      val splitDecider = new ai.starlake.quack.split.SplitDecider(
+      // A node's exchange address (its host and the backend's exchange port), None for a node that
+      // serves no exchange: a pool holding such a node runs every statement on one node
+      // (`no_exchange`). The exchange throughput each pool's producer tasks reached, which the
+      // decision's cost model reads and the run teaches, in this replica's memory.
+      val exchangeAddress: RunningNode => Option[String] = n =>
+        backend.exchangePort(n).map(p => ai.starlake.quack.split.engine.RunNode.address(n.host, p))
+      val exchangeRates = new ai.starlake.quack.split.engine.ExchangeRates()
+      val splitDecider  = new ai.starlake.quack.split.SplitDecider(
         cfg = mgrCfg.split,
+        engine = mgrCfg.engine,
         settingsOf = sup.splitSettings,
         catalogOf = key => Some(catalogReaders.splitCatalog(key.tenant, key.tenantDb)),
-        planning = adapter.planningCall,
+        planning = adapter.factsCall,
+        exchangeAddress = exchangeAddress,
+        rates = exchangeRates,
         stats = shapeStats,
         callers = splitCallers,
         instruments = splitInstruments
       )
-      // The distributed run (plan E): fragments moved over the manager's own cancelable Quack links
-      // (HTTP/1.1 only, as the front door's) under one relay budget for the process, the writer,
-      // checks, drops and the combine as the system principal, and the snapshot pinned in the
-      // control plane while the fragments run. Every handle signs the statement's start set
-      // (decision 20), so the run makes no policy check of its own. Building it opens no
-      // connection, starts no fiber or thread and takes no slot: its HttpClient, whose selector is
-      // a thread, is built at the first request of the first run. With split off nothing here
-      // runs.
-      val splitRunner = new ai.starlake.quack.split.SplitRunner(
-        cfg = mgrCfg.split,
-        nodes = new ai.starlake.quack.edge.quack.QuackSplitNodes(
+      // The engine's run: the writer, the exchange opens and closes as the system principal, each
+      // stage task as the caller under its stage directive over the manager's own cancelable Quack
+      // links (HTTP/1.1 only, as the front door's), the final stage through the door, and the
+      // snapshot pinned in the control plane while the stages run. Every handle signs the
+      // statement's start set (decision 20), so the run makes no policy check of its own. Building
+      // it opens no connection, starts no fiber or thread and takes no slot: its HttpClient, whose
+      // selector is a thread, is built at the first request of the first run. With split off
+      // nothing here runs.
+      val splitRunner = new ai.starlake.quack.split.engine.EngineRunner(
+        split = mgrCfg.split,
+        engine = mgrCfg.engine,
+        nodes = new ai.starlake.quack.edge.quack.QuackEngineNodes(
           tracker = tracker,
           authorizer = (n, p) => adapter.authorizer(n, p),
-          systemCell = adapter.systemCell,
+          systemRows = adapter.systemRows,
           transport = ai.starlake.quack.edge.adapter.QuackTransport.deferred(
             new ai.starlake.quack.edge.adapter.QuackProtocol.JdkHttpTransport(
               java.net.http.HttpClient
@@ -1686,14 +1697,18 @@ object Main extends IOApp with LazyLogging:
           ),
           stillServes = n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n))),
           nodeLeaseSec = mgrCfg.nodeLeaseSec,
-          budget = ai.starlake.quack.edge.quack.RelayBudget.default,
+          allocator = arrowAllocator,
           failureLog = ai.starlake.quack.split.SplitDecider.FailureLog.run
         ),
+        signer = ai.starlake.quack.split.engine.ExchangeSigner.of(nodeKeys),
+        exchangeAddress = exchangeAddress,
         callers = splitCallers,
         pins = splitPins,
         feedback = new ai.starlake.quack.split.SplitFeedback(shapeStats, mgrCfg.split),
-        instruments = splitInstruments,
-        failureLog = ai.starlake.quack.split.SplitDecider.FailureLog.run
+        rates = exchangeRates,
+        instruments =
+          new ai.starlake.quack.observability.metrics.EngineInstruments(metricsReg.composite),
+        splitInstruments = splitInstruments
       )
       val fsRouter = new FlightSqlRouter(
         sup,
