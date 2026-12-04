@@ -179,6 +179,7 @@ set(QOD_NODE_CORE_SOURCES
   src/decide_client.cpp
   src/describer.cpp
   src/exchange_store.cpp
+  src/exchange_tokens.cpp
   src/facts_plan.cpp
   src/function_classes.cpp
   src/linked_function_classes.cpp
@@ -320,6 +321,8 @@ if(QOD_NODE_TESTS)
   add_test(NAME split_write_engine COMMAND split_write_engine_test)
   qod_node_test(stage_functions_engine_test)
   add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
+  qod_node_test(exchange_tokens_test)
+  add_test(NAME exchange_tokens COMMAND exchange_tokens_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-tokens-v1.txt)
   qod_node_test(stage_sql_engine_test)
   add_test(NAME stage_sql_engine COMMAND stage_sql_engine_test)
   qod_node_test(plan_write_engine_test)
