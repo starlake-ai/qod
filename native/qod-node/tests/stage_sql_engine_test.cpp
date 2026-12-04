@@ -1147,6 +1147,34 @@ int main() {
 	for (auto &c : existing) {
 		read_refused("the reader's rule \"" + c.first + "\"", c.second, "bad stage graph: " + c.first);
 	}
+	// A task's directive lists at most 256 sends and 256 reads (kMaxStageDirectiveEntries): a stage feeding 257
+	// exchanges, or reading 257, is refused here, where the writer reads the graph, never by a worker's handle.
+	auto feeding = [&](int64_t outputs) {
+		return fake([outputs](auto &s, auto &e) {
+			for (int64_t i = 1; i < outputs; i++) {
+				e.push_back({"gather", 0, {}, 1, {1}});
+				s[0].outputs.push_back(i);
+			}
+		});
+	};
+	read_refused("a stage feeding 257 exchanges", feeding(257), "bad stage graph: a stage with too many exchanges");
+	Expect(read(feeding(256)).find("too many exchanges") == std::string::npos,
+	       "a stage feeding 256 exchanges is not too many (" + read(feeding(256)) + ")");
+	// Stage 0 feeds 255 more gathers and stage 1 one more, all read by the final stage beside stage 1's own.
+	auto reading = [&](int64_t inputs) {
+		return fake_hashed([inputs](auto &s, auto &e) {
+			for (int64_t i = 0; i < inputs - 1; i++) {
+				auto from = i == inputs - 2 ? 1 : 0;
+				auto id = static_cast<int64_t>(e.size());
+				e.push_back({"gather", from, {}, 1, {2}});
+				s[static_cast<size_t>(from)].outputs.push_back(id);
+				s[2].inputs.push_back({id, 2, i + 1});
+			}
+		});
+	};
+	read_refused("a stage reading 257 exchanges", reading(257), "bad stage graph: a stage with too many exchanges");
+	Expect(read(reading(256)).find("too many exchanges") == std::string::npos,
+	       "a stage reading 256 exchanges is not too many (" + read(reading(256)) + ")");
 	// A key may repeat (a join on `a.x = b.y AND a.x = b.z` hashes a on [x, x]).
 	auto repeated = read(fake_hashed([](auto &, auto &e) { e[0].keys = {{0, "BIGINT"}, {0, "BIGINT"}}; }));
 	Expect(repeated.empty(), "an exchange key twice reads (" + repeated + ")");

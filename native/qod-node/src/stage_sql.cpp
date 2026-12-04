@@ -1,5 +1,6 @@
 #include "stage_sql.hpp"
 
+#include "handle.hpp"
 #include "split_write.hpp"
 #include "stage_functions.hpp"
 
@@ -1244,6 +1245,16 @@ StageGraph ReadStageGraph(const JsonValue &json) {
 		// qod_exchange_send answers one row per exchange and partition in one chunk, and refuses more.
 		if (fed > kMaxSendPartitions) {
 			Bad("a stage feeding too many partitions");
+		}
+		// Each task's directive lists one send per exchange its stage feeds and one read per exchange it reads (the
+		// partition it reads of each), and takes at most kMaxStageDirectiveEntries of each (handle.hpp).
+		std::set<int64_t> read;
+		for (auto &input : stage.inputs) {
+			read.insert(input.exchange);
+		}
+		if (static_cast<int64_t>(stage.outputs.size()) > kMaxStageDirectiveEntries ||
+		    static_cast<int64_t>(read.size()) > kMaxStageDirectiveEntries) {
+			Bad("a stage with too many exchanges");
 		}
 		for (auto &input : stage.inputs) {
 			if (input.exchange < 0 || input.exchange >= exchanges) {

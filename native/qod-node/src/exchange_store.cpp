@@ -34,7 +34,8 @@ shared_ptr<ColumnDataAllocator> ExchangeStore::AllocatorLocked(const Key &key) {
 	return allocator;
 }
 
-void ExchangeStore::Append(const std::string &run, int64_t exchange, int64_t partition, ColumnDataCollection &rows) {
+void ExchangeStore::Append(const std::string &run, int64_t exchange, int64_t partition, const std::string &sender,
+                           ColumnDataCollection &rows) {
 	std::lock_guard<std::mutex> lock(mutex_);
 	auto types = types_.find({run, exchange});
 	if (types == types_.end()) {
@@ -50,7 +51,9 @@ void ExchangeStore::Append(const std::string &run, int64_t exchange, int64_t par
 		auto collection = make_shared_ptr<ColumnDataCollection>(AllocatorLocked(key), rows.Types());
 		target = partitions_.emplace(key, std::move(collection)).first;
 	}
+	auto count = static_cast<int64_t>(rows.Count());
 	target->second->Combine(rows);
+	senders_[key][sender] += count;
 }
 
 int64_t ExchangeStore::Rows(const std::string &run, int64_t exchange, int64_t partition) const {
@@ -64,6 +67,31 @@ shared_ptr<ColumnDataCollection> ExchangeStore::Partition(const std::string &run
 	std::lock_guard<std::mutex> lock(mutex_);
 	auto found = partitions_.find(Key(run, exchange, partition));
 	return found == partitions_.end() ? nullptr : found->second;
+}
+
+bool ExchangeStore::Complete(const std::string &run, int64_t exchange, int64_t partition,
+                             const std::vector<StageSender> &senders) const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	std::map<std::string, int64_t> held;
+	auto found = senders_.find(Key(run, exchange, partition));
+	if (found != senders_.end()) {
+		held = found->second;
+	}
+	for (auto &sender : senders) {
+		auto rows = held.find(sender.node);
+		if ((rows == held.end() ? 0 : rows->second) != sender.rows) {
+			return false;
+		}
+		if (rows != held.end()) {
+			held.erase(rows);
+		}
+	}
+	for (auto &unlisted : held) {
+		if (unlisted.second != 0) {
+			return false;
+		}
+	}
+	return true;
 }
 
 size_t ExchangeStore::Close(const std::string &run) {
@@ -80,6 +108,10 @@ size_t ExchangeStore::Close(const std::string &run) {
 	for (auto it = allocators_.lower_bound(Key(run, INT64_MIN, INT64_MIN));
 	     it != allocators_.end() && std::get<0>(it->first) == run;) {
 		it = allocators_.erase(it);
+	}
+	for (auto it = senders_.lower_bound(Key(run, INT64_MIN, INT64_MIN));
+	     it != senders_.end() && std::get<0>(it->first) == run;) {
+		it = senders_.erase(it);
 	}
 	return dropped;
 }

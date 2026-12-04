@@ -1,5 +1,7 @@
 #include "handle.hpp"
 
+#include "exchange_tokens.hpp"
+
 #include "crypto.hpp"
 #include "json.hpp"
 #include "wire_text.hpp"
@@ -24,6 +26,108 @@ bool IsCatalogAlias(const std::string &alias) {
 		}
 	}
 	return true;
+}
+
+//! True for `<host>:<port>`: a host name or IPv4 address of [A-Za-z0-9.-], or an IPv6 address in brackets, and
+//! a port 1 to 65535.
+bool IsExchangeAddress(const std::string &address) {
+	auto colon = address.rfind(':');
+	if (colon == std::string::npos || colon == 0 || address.size() > kMaxStageAddress) {
+		return false;
+	}
+	auto host = address.substr(0, colon);
+	auto port = address.substr(colon + 1);
+	if (port.empty() || port.size() > 5 || port[0] == '0') {
+		return false;
+	}
+	for (auto c : port) {
+		if (c < '0' || c > '9') {
+			return false;
+		}
+	}
+	if (std::stol(port) > 65535) {
+		return false;
+	}
+	if (host.front() == '[') {
+		if (host.size() < 3 || host.back() != ']') {
+			return false;
+		}
+		for (size_t i = 1; i + 1 < host.size(); i++) {
+			auto c = host[i];
+			if (!(std::isxdigit(static_cast<unsigned char>(c)) || c == ':' || c == '.')) {
+				return false;
+			}
+		}
+		return true;
+	}
+	for (auto c : host) {
+		if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-')) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! A send's `to`: at most kMaxStageDirectiveEntries nodes, each named once, with an address, a credential and
+//! partitions below `partitions`; every partition owned by exactly one node, or by one or more when the
+//! exchange has a single partition.
+std::vector<StageTarget> ReadStageTargets(const JsonValue &to, int64_t partitions) {
+	auto bad = std::invalid_argument("bad stage directive: to");
+	if (to.array.empty() || static_cast<int64_t>(to.array.size()) > kMaxStageDirectiveEntries) {
+		throw bad;
+	}
+	std::vector<StageTarget> out;
+	std::set<std::string> nodes;
+	std::vector<int64_t> owners(static_cast<size_t>(partitions), 0);
+	for (auto &item : to.array) {
+		StageTarget target;
+		target.node = item.Get("node", JsonValue::Kind::STRING).string;
+		target.address = item.Get("address", JsonValue::Kind::STRING).string;
+		target.credential = item.Get("credential", JsonValue::Kind::STRING).string;
+		if (!IsExchangeNodeId(target.node) || !nodes.insert(target.node).second || !IsExchangeAddress(target.address) ||
+		    target.credential.empty() || target.credential.size() > kMaxStageCredential) {
+			throw bad;
+		}
+		auto &owned = item.Get("partitions", JsonValue::Kind::ARRAY).array;
+		if (owned.empty()) {
+			throw bad;
+		}
+		std::set<int64_t> seen;
+		for (auto &partition : owned) {
+			if (partition.kind != JsonValue::Kind::INTEGER || partition.integer < 0 ||
+			    partition.integer >= partitions || !seen.insert(partition.integer).second) {
+				throw bad;
+			}
+			owners[static_cast<size_t>(partition.integer)]++;
+			target.partitions.push_back(partition.integer);
+		}
+		out.push_back(std::move(target));
+	}
+	for (auto count : owners) {
+		if (count == 0 || (partitions > 1 && count > 1)) {
+			throw bad;
+		}
+	}
+	return out;
+}
+
+//! A read's `senders`: at most kMaxStageDirectiveEntries nodes, each named once, each with a count of at least 0.
+std::vector<StageSender> ReadStageSenders(const JsonValue &senders) {
+	auto bad = std::invalid_argument("bad stage directive: reads");
+	if (static_cast<int64_t>(senders.array.size()) > kMaxStageDirectiveEntries) {
+		throw bad;
+	}
+	std::vector<StageSender> out;
+	std::set<std::string> nodes;
+	for (auto &item : senders.array) {
+		StageSender sender {item.Get("node", JsonValue::Kind::STRING).string,
+		                    item.Get("rows", JsonValue::Kind::INTEGER).integer};
+		if (!IsExchangeNodeId(sender.node) || !nodes.insert(sender.node).second || sender.rows < 0) {
+			throw bad;
+		}
+		out.push_back(std::move(sender));
+	}
+	return out;
 }
 
 //! The `stage` member of a stage task's handle, checked: a run id of 32 lowercase hex digits, at least one
@@ -63,10 +167,13 @@ StageDirective ReadStageDirective(const JsonValue &stage) {
 	std::set<int64_t> fed;
 	for (auto &send : sends) {
 		StageSend entry {send.Get("exchange", JsonValue::Kind::INTEGER).integer,
-		                 send.Get("partitions", JsonValue::Kind::INTEGER).integer};
+		                 send.Get("partitions", JsonValue::Kind::INTEGER).integer, {}};
 		if (entry.exchange < 0 || entry.exchange > kMaxStageExchangeId || entry.partitions < 1 ||
 		    entry.partitions > kMaxStagePartitions || !fed.insert(entry.exchange).second) {
 			throw bad("sends");
+		}
+		if (auto to = send.GetOptional("to", JsonValue::Kind::ARRAY)) {
+			entry.targets = ReadStageTargets(*to, entry.partitions);
 		}
 		out.sends.push_back(entry);
 	}
@@ -74,10 +181,9 @@ StageDirective ReadStageDirective(const JsonValue &stage) {
 	for (auto &receive : reads) {
 		StageReceive entry {receive.Get("exchange", JsonValue::Kind::INTEGER).integer,
 		                    receive.Get("partition", JsonValue::Kind::INTEGER).integer,
-		                    receive.Get("rows", JsonValue::Kind::INTEGER).integer};
+		                    ReadStageSenders(receive.Get("senders", JsonValue::Kind::ARRAY))};
 		if (entry.exchange < 0 || entry.exchange > kMaxStageExchangeId || entry.partition < 0 ||
-		    entry.partition >= kMaxStagePartitions || entry.rows < 0 ||
-		    !read.insert({entry.exchange, entry.partition}).second) {
+		    entry.partition >= kMaxStagePartitions || !read.insert({entry.exchange, entry.partition}).second) {
 			throw bad("reads");
 		}
 		out.receives.push_back(entry);

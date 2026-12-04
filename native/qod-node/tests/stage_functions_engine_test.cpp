@@ -22,6 +22,8 @@ namespace {
 
 const std::string kRun = "00112233445566778899aabbccddeeff";
 const std::string kOtherRun = "ffeeddccbbaa99887766554433221100";
+//! A node other than the tests' own (qod_test::kNode, which this node's sends count under).
+const std::string kOtherNode = "quack-acme-db-bi-2";
 
 std::string Directive(const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
                       const std::vector<std::vector<int64_t>> &reads) {
@@ -51,13 +53,13 @@ void StoreUnit(duckdb::DuckDB &db) {
 	}
 	chunk.CheckCardinality(5);
 	rows.Append(chunk);
-	store.Append(kRun, 0, 1, rows);
+	store.Append(kRun, 0, 1, qod_test::kNode, rows);
 	Expect(rows.Count() == 0, "an append moves the rows");
 	Expect(store.Rows(kRun, 0, 1) == 5 && store.Rows(kRun, 0, 0) == 0 && store.Rows(kOtherRun, 0, 1) == 0,
 	       "rows are held per run, exchange and partition");
 	duckdb::ColumnDataCollection more(buffers, types);
 	more.Append(chunk);
-	store.Append(kRun, 0, 1, more);
+	store.Append(kRun, 0, 1, qod_test::kNode, more);
 	Expect(store.Rows(kRun, 0, 1) == 10, "appends to one partition add up");
 	duckdb::vector<duckdb::LogicalType> other_types {duckdb::LogicalType::VARCHAR};
 	duckdb::ColumnDataCollection other(buffers, other_types);
@@ -68,7 +70,7 @@ void StoreUnit(duckdb::DuckDB &db) {
 	other.Append(text);
 	std::string refusal;
 	try {
-		store.Append(kRun, 0, 2, other);
+		store.Append(kRun, 0, 2, qod_test::kNode, other);
 	} catch (duckdb::InvalidInputException &error) {
 		refusal = error.what();
 	} catch (std::exception &error) {
@@ -80,14 +82,66 @@ void StoreUnit(duckdb::DuckDB &db) {
 	       "got \"" + refusal + "\"");
 	duckdb::ColumnDataCollection kept(buffers, types);
 	kept.Append(chunk);
-	store.Append(kOtherRun, 3, 0, kept);
+	store.Append(kOtherRun, 3, 0, qod_test::kNode, kept);
 	Expect(store.Close(kRun) == 1 && store.Rows(kRun, 0, 1) == 0 && store.Partition(kRun, 0, 1) == nullptr,
 	       "closing a run drops its partitions");
 	Expect(store.Rows(kOtherRun, 3, 0) == 5, "closing a run leaves the others");
 	duckdb::ColumnDataCollection again(buffers, other_types);
 	again.Append(text);
-	store.Append(kRun, 0, 1, again);
+	store.Append(kRun, 0, 1, qod_test::kNode, again);
 	Expect(store.Rows(kRun, 0, 1) == 1, "a closed run's exchange takes new columns");
+}
+
+const std::string kSendersRun = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+const std::string kTwiceRun = "7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b";
+
+// The store counts each partition's rows by sender and holds each sender to its own count (Complete): one sender's
+// excess never makes up for another's shortfall, a sender's rows that arrived twice never stand in for another's
+// that never arrived, and rows from a sender the count leaves out are refused. A sender that sent nothing counts
+// as 0 rows, listed or not.
+void SenderCounts(duckdb::DuckDB &db) {
+	qod::ExchangeStore store(*db.instance);
+	auto &buffers = duckdb::BufferManager::GetBufferManager(*db.instance);
+	duckdb::vector<duckdb::LogicalType> types {duckdb::LogicalType::BIGINT};
+	auto append = [&](int64_t partition, const std::string &sender, int64_t count) {
+		duckdb::ColumnDataCollection rows(buffers, types);
+		duckdb::DataChunk chunk;
+		chunk.Initialize(duckdb::Allocator::DefaultAllocator(), types);
+		for (int64_t i = 0; i < count; i++) {
+			chunk.data[0].Append(duckdb::Value::BIGINT(i));
+		}
+		chunk.CheckCardinality(static_cast<duckdb::idx_t>(count));
+		rows.Append(chunk);
+		store.Append(kSendersRun, 0, partition, sender, rows);
+	};
+	const std::string kThirdNode = "quack-acme-db-bi-3";
+	auto complete = [&](int64_t partition, const std::vector<qod::StageSender> &senders) {
+		return store.Complete(kSendersRun, 0, partition, senders);
+	};
+	append(0, qod_test::kNode, 3);
+	append(0, kOtherNode, 2);
+	Expect(store.Rows(kSendersRun, 0, 0) == 5, "two senders' rows in one partition");
+	Expect(complete(0, {{qod_test::kNode, 3}, {kOtherNode, 2}}) &&
+	           complete(0, {{kOtherNode, 2}, {qod_test::kNode, 3}}),
+	       "each sender's rows as its own count: complete, in any order");
+	Expect(complete(0, {{qod_test::kNode, 3}, {kOtherNode, 2}, {kThirdNode, 0}}),
+	       "a sender that sent nothing, listed");
+	Expect(!complete(0, {{qod_test::kNode, 2}, {kOtherNode, 3}}),
+	       "one sender short and another in excess by as many rows: the sum is right, the partition is not");
+	Expect(!complete(0, {{qod_test::kNode, 5}}), "every row counted under one sender: refused");
+	Expect(!complete(0, {{qod_test::kNode, 3}}), "rows from a sender the count leaves out: refused");
+	Expect(!complete(0, {{qod_test::kNode, 3}, {kOtherNode, 1}, {kThirdNode, 1}}),
+	       "a listed sender none of whose rows arrived: refused");
+	append(1, qod_test::kNode, 3);
+	append(1, qod_test::kNode, 3);
+	Expect(!complete(1, {{qod_test::kNode, 3}, {kOtherNode, 3}}),
+	       "a sender's rows twice, against another's that never arrived: refused");
+	Expect(complete(1, {{qod_test::kNode, 6}}), "a sender's two sends add up");
+	Expect(complete(2, {}) && complete(2, {{qod_test::kNode, 0}}), "a partition nothing was sent to");
+	Expect(!complete(2, {{qod_test::kNode, 1}}), "a partition nothing was sent to, counted: refused");
+	store.Close(kSendersRun);
+	Expect(complete(0, {}) && !complete(0, {{qod_test::kNode, 3}, {kOtherNode, 2}}),
+	       "closing a run drops its counts");
 }
 
 //! The buffer-managed bytes of every ColumnDataCollection of the database, in memory or spilled.
@@ -504,6 +558,7 @@ void StageSettingsPinned(duckdb::DuckDB &db, duckdb::Connection &superuser) {
 int main() {
 	Node node;
 	StoreUnit(node.db);
+	SenderCounts(node.db);
 
 	duckdb::Connection user(node.db);
 	TagAsQuackSession(user);
@@ -578,6 +633,36 @@ int main() {
 	ExpectRefused(user, Input(kRun, 4, 0), "QoD: exchange_incomplete", "fewer rows directed than held");
 	Install(user, HandleFor("u-1", false, false, "stage", Directive(kRun, {}, {{4, 0, 3335}})), "a long count");
 	ExpectRefused(user, Input(kRun, 4, 0), "QoD: exchange_incomplete", "more rows directed than held");
+	// Each sender is held to its own count (plan 4). This node sent partition 0's 3334 rows: a count that moves one of
+	// them to another node keeps the sum and is refused, as is one that counts them under another node; a count
+	// listing another node with 0 rows reads them.
+	auto reading = [&](const std::vector<qod::StageSender> &senders, const std::string &what) {
+		Install(user,
+		        HandleFor("u-1", false, false, "stage", qod_test::StageDirectiveReading(kRun, {}, {{4, 0, senders}})),
+		        what);
+	};
+	reading({{qod_test::kNode, 3333}, {kOtherNode, 1}}, "one sender short, another in excess");
+	ExpectRefused(user, Input(kRun, 4, 0), "QoD: exchange_incomplete", "a right sum from the wrong senders");
+	reading({{kOtherNode, 3334}}, "every row counted under another node");
+	ExpectRefused(user, Input(kRun, 4, 0), "QoD: exchange_incomplete", "rows from a sender the directive omits");
+	reading({{qod_test::kNode, 3334}, {kOtherNode, 0}}, "another node listed with none");
+	auto counted = ExpectOk(user, Input(kRun, 4, 0), "each sender's count right");
+	Expect(counted.rows.size() == 1 && counted.rows[0][0] == "3334", "each sender's count right reads the partition");
+	// A sender whose rows arrived twice (its task ran twice) against another's that never arrived: the sum is right.
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kTwiceRun, {{12, 1}}, {})), "a producer, twice");
+	for (int time = 0; time < 2; time++) {
+		ExpectOk(user, Send(kTwiceRun, "SELECT i::BIGINT AS c0, 'd' AS c1, 0::BIGINT AS p FROM range(5) t(i)", "[12]"),
+		         "a producer's send, " + std::to_string(time + 1));
+	}
+	Install(user,
+	        HandleFor("u-1", false, false, "stage",
+	                  qod_test::StageDirectiveReading(kTwiceRun, {}, {{12, 0, {{qod_test::kNode, 5}, {kOtherNode, 5}}}})),
+	        "a consumer of a sender's rows twice");
+	ExpectRefused(user, Input(kTwiceRun, 12, 0), "QoD: exchange_incomplete", "a sender's rows twice");
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kTwiceRun, {}, {{12, 0, 10}})),
+	        "a consumer counting both sends");
+	auto both = ExpectOk(user, Input(kTwiceRun, 12, 0), "a sender's two sends, counted");
+	Expect(both.rows.size() == 1 && both.rows[0][0] == "10", "a sender's two sends read as counted");
 	Install(user, HandleFor("u-1", false, false, "stage", Directive(kRun, {}, {{9, 0, 0}})), "an empty partition");
 	auto none = ExpectOk(user, Input(kRun, 9, 0), "a partition nothing was sent to");
 	Expect(none.rows.size() == 1 && none.rows[0][0] == "0", "a partition nothing was sent to reads empty");

@@ -38,22 +38,48 @@ struct Principal {
 //!  "pool":..,"policyVersion":..,"ctx":..,"creds":..,"path":..,"readOnly":[..],"rowPolicies":[..],"columnPolicies":[..],"nonce":..,"exp":..},
 //! every member required ("ctx", "creds" and "path" since node protocol 3, "readOnly" since 5). The MAC
 //! covers the payload bytes as sent, so no canonical form has to agree between the two sides.
-//! One exchange a stage task feeds: its id in the run's stage graph and its partition count.
-struct StageSend {
-	int64_t exchange = 0;
-	int64_t partitions = 0;
-	bool operator==(const StageSend &other) const {
-		return exchange == other.exchange && partitions == other.partitions;
+//! A node an exchange's rows go to (plan 4): its node id, its exchange address (host:port), the partitions it
+//! owns and the credential the manager minted under its key for this sender.
+struct StageTarget {
+	std::string node;
+	std::string address;
+	std::vector<int64_t> partitions;
+	std::string credential;
+	bool operator==(const StageTarget &other) const {
+		return node == other.node && address == other.address && partitions == other.partitions &&
+		       credential == other.credential;
 	}
 };
 
-//! One partition a stage task reads, and the rows every producer of the exchange said it sent there.
+//! One exchange a stage task feeds: its id in the run's stage graph, its partition count and, since plan 4,
+//! the nodes its partitions go to (`to`; none: the rows stay in this node's store, plan 3's in-process
+//! exchange).
+struct StageSend {
+	int64_t exchange = 0;
+	int64_t partitions = 0;
+	std::vector<StageTarget> targets;
+	bool operator==(const StageSend &other) const {
+		return exchange == other.exchange && partitions == other.partitions && targets == other.targets;
+	}
+};
+
+//! A node that sends to a partition a stage task reads, and the rows its tasks said they sent there (plan 4).
+struct StageSender {
+	std::string node;
+	int64_t rows = 0;
+	bool operator==(const StageSender &other) const {
+		return node == other.node && rows == other.rows;
+	}
+};
+
+//! One partition a stage task reads, and the rows each sending node said it sent there: since plan 4 the reader
+//! checks each sender's rows against its own count, where plan 3 checked their sum.
 struct StageReceive {
 	int64_t exchange = 0;
 	int64_t partition = 0;
-	int64_t rows = 0;
+	std::vector<StageSender> senders;
 	bool operator==(const StageReceive &other) const {
-		return exchange == other.exchange && partition == other.partition && rows == other.rows;
+		return exchange == other.exchange && partition == other.partition && senders == other.senders;
 	}
 };
 
@@ -73,7 +99,11 @@ struct StageClock {
 //! exchange of `sends`, qod_input of each partition of `receives`, both of run `run` only, every statement
 //! under `clock`. The handle's `stage` member: {"clock": {"calendar": "<name>", "start": <micros>,
 //! "timeZone": "<name>"}, "run": "<32 lowercase hex>", "sends": [{"exchange": e, "partitions": p}...],
-//! "reads": [{"exchange": e, "partition": p, "rows": n}...]}.
+//! "reads": [{"exchange": e, "partition": p, "senders": [{"node": "<id>", "rows": n}...]}...]}: each sender a
+//! node that sends to the partition, named once, with the rows its tasks sent there; a node that sent none there
+//! listed with 0 or left out (plan 4; plan 3 had one `rows` for all senders). A send may carry `to` (plan 4):
+//! [{"node": "<id>", "address": "<host>:<port>", "partitions": [p...], "credential": "<credential>"}...], every
+//! partition owned by one target, or by one or more when the exchange has one partition (a broadcast, a gather).
 struct StageDirective {
 	std::string run;
 	StageClock clock;
@@ -94,6 +124,9 @@ constexpr int64_t kMaxStageExchangeId = 4095;
 constexpr int64_t kMaxStagePartitions = 256;
 //! The longest TimeZone or Calendar name a stage clock carries.
 constexpr size_t kMaxStageClockName = 64;
+//! The longest exchange address (host:port) and credential a stage target carries.
+constexpr size_t kMaxStageAddress = 300;
+constexpr size_t kMaxStageCredential = 64 * 1024;
 
 struct Handle {
 	std::string node;

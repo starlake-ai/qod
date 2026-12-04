@@ -65,6 +65,8 @@ struct SendBindData : public TableFunctionData {
 	//! Each exchange's partition count, from the directive (0 under a StageCheck, which never runs).
 	std::vector<int64_t> partitions;
 	vector<LogicalType> row_types;
+	//! This node's id: the sender its rows are counted under.
+	std::string sender;
 	std::shared_ptr<ExchangeStore> store;
 
 	unique_ptr<FunctionData> Copy() const override {
@@ -73,13 +75,14 @@ struct SendBindData : public TableFunctionData {
 		copy->exchanges = exchanges;
 		copy->partitions = partitions;
 		copy->row_types = row_types;
+		copy->sender = sender;
 		copy->store = store;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<SendBindData>();
 		return run == other.run && exchanges == other.exchanges && partitions == other.partitions &&
-		       row_types == other.row_types && store == other.store;
+		       row_types == other.row_types && sender == other.sender && store == other.store;
 	}
 };
 
@@ -142,6 +145,7 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 			throw InvalidInputException("QoD: qod_exchange_send feeds too many partitions at once");
 		}
 	}
+	data->sender = info.authz->NodeId();
 	data->store = info.store;
 	for (auto name : {"exchange", "partition", "rows", "bytes"}) {
 		return_types.push_back(LogicalType::BIGINT);
@@ -293,7 +297,7 @@ OperatorFinalizeResultType SendFinal(ExecutionContext &context, TableFunctionInp
 				while (chunks.Next()) {
 					bytes += static_cast<int64_t>(chunks.AllocationSize());
 				}
-				data.store->Append(data.run, data.exchanges[e], static_cast<int64_t>(p), *collection);
+				data.store->Append(data.run, data.exchanges[e], static_cast<int64_t>(p), data.sender, *collection);
 				collection.reset();
 			}
 			output.data[0].Append(Value::BIGINT(data.exchanges[e]));
@@ -313,8 +317,10 @@ struct InputBindData : public TableFunctionData {
 	std::string run;
 	int64_t exchange = 0;
 	int64_t partition = 0;
-	//! The rows the directive says the producers sent; -1 under a StageCheck, which never runs.
-	int64_t expected = -1;
+	//! Whether a directive named the partition: not under a StageCheck, which never runs.
+	bool directed = false;
+	//! The rows the directive says each sending node sent.
+	std::vector<StageSender> expected;
 	vector<LogicalType> types;
 	std::shared_ptr<ExchangeStore> store;
 
@@ -323,6 +329,7 @@ struct InputBindData : public TableFunctionData {
 		copy->run = run;
 		copy->exchange = exchange;
 		copy->partition = partition;
+		copy->directed = directed;
 		copy->expected = expected;
 		copy->types = types;
 		copy->store = store;
@@ -331,7 +338,8 @@ struct InputBindData : public TableFunctionData {
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<InputBindData>();
 		return run == other.run && exchange == other.exchange && partition == other.partition &&
-		       expected == other.expected && types == other.types && store == other.store;
+		       directed == other.directed && expected == other.expected && types == other.types &&
+		       store == other.store;
 	}
 };
 
@@ -356,10 +364,11 @@ unique_ptr<FunctionData> InputBind(ClientContext &context, TableFunctionBindInpu
 		}
 		for (auto &receive : directive.receives) {
 			if (receive.exchange == data->exchange && receive.partition == data->partition) {
-				data->expected = receive.rows;
+				data->directed = true;
+				data->expected = receive.senders;
 			}
 		}
-		if (data->expected < 0) {
+		if (!data->directed) {
 			throw PermissionException(StageFunctionRefusal(kInputFunction));
 		}
 	}
@@ -390,8 +399,7 @@ unique_ptr<GlobalTableFunctionState> InputInitGlobal(ClientContext &context, Tab
 	auto &data = input.bind_data->Cast<InputBindData>();
 	auto state = make_uniq<InputGlobalState>();
 	state->rows = data.store->Partition(data.run, data.exchange, data.partition);
-	auto held = state->rows ? static_cast<int64_t>(state->rows->Count()) : 0;
-	if (data.expected < 0 || held != data.expected) {
+	if (!data.directed || !data.store->Complete(data.run, data.exchange, data.partition, data.expected)) {
 		throw InvalidInputException(kExchangeIncomplete);
 	}
 	if (state->rows && state->rows->Types() != data.types) {

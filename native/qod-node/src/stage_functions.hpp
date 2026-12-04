@@ -9,9 +9,10 @@
 //     partition received, with the declared columns.
 // Both bind only under a stage task's handle whose directive names the run and the exchange (and, for
 // qod_input, the partition), for every principal, superusers and the system's included; caller SQL naming
-// either is refused there. qod_input refuses `exchange_incomplete` when the rows held differ from what the
-// directive says the producers sent. The writer (qod_plan_write) binds task statements for its checks under
-// a StageCheck, which admits both without a directive; neither runs there.
+// either is refused there. qod_input refuses `exchange_incomplete` unless the partition holds, from each node
+// that sent to it, exactly the rows the directive counts for that node (a node's own sends count as its own), and
+// none from another. The writer (qod_plan_write) binds task statements for its checks under a StageCheck, which
+// admits both without a directive; neither runs there.
 
 #include "authz.hpp"
 #include "exchange_store.hpp"
@@ -25,7 +26,7 @@ namespace qod {
 
 constexpr const char *kExchangeSendFunction = "qod_exchange_send";
 constexpr const char *kInputFunction = "qod_input";
-// qod_input refuses kExchangeIncomplete (exchange_store.hpp) when the rows held differ from the producers' count.
+// qod_input refuses kExchangeIncomplete (exchange_store.hpp) when the rows held from a sender differ from its count.
 
 //! The most partitions one qod_exchange_send call feeds, over all its exchanges: it answers one row per exchange and
 //! partition, in one chunk. The stage graph's reader refuses a stage that feeds more.
