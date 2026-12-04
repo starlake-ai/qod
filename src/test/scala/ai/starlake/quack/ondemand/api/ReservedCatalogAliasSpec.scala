@@ -65,7 +65,6 @@ class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValu
     List("_qod_x", "qod_x", "__qodx", "x__qod_", "__ducklake_metadata_x", "").foreach(a =>
       withClue(a)(DuckDbCatalogs.isReserved(a) shouldBe false)
     )
-    DuckDbCatalogs.isReserved(DuckDbCatalogs.Internal) shouldBe true
   }
 
   "database/create" should "refuse a reserved catalogAlias or dbName, writing nothing" in {

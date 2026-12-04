@@ -218,31 +218,6 @@ class RefusedFormsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     names(RefusedForms.showAllTables(path.get)) shouldBe names("SHOW ALL TABLES")
   }
 
-  it should "leave the nodes' internal catalog out of SHOW ALL TABLES" in {
-    val c = java.sql.DriverManager.getConnection("jdbc:duckdb:")
-    try
-      List(
-        "ATTACH ':memory:' AS acme_db",
-        "CREATE SCHEMA acme_db.tpch1",
-        "CREATE TABLE acme_db.tpch1.t (id INTEGER)",
-        "ATTACH ':memory:' AS __qod_split",
-        "CREATE TABLE __qod_split.main.p_0123_0 (k INTEGER)",
-        "CREATE VIEW __qod_split.main.w AS SELECT 1 AS k",
-        "USE acme_db.tpch1"
-      ).foreach(s => c.createStatement().execute(s))
-      def databases(sql: String): List[String] =
-        val rs  = c.createStatement().executeQuery(sql)
-        val out = List.newBuilder[String]
-        while rs.next() do out += rs.getString(1)
-        out.result()
-      databases("SHOW ALL TABLES") should contain("__qod_split")
-      val ours = databases(RefusedForms.showAllTables(path.get))
-      ours should contain("acme_db")
-      ours should not contain "__qod_split"
-      ours shouldBe databases("SHOW ALL TABLES").filterNot(_ == "__qod_split")
-    finally c.close()
-  }
-
   "the SUMMARIZE query" should "answer DuckDB's SUMMARIZE" in {
     val columns = rows(RefusedForms.describe(T)).map(r => (r(0), r(1)))
     val ours    = RefusedForms.summarizeSql(T, columns)

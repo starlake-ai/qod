@@ -725,8 +725,6 @@ final class FlightProducerImpl(
 
   private def quote(s: String): String = s.replace("'", "''")
 
-  private val Internal = ai.starlake.quack.model.DuckDbCatalogs.Internal
-
   override def getFlightInfoCatalogs(
       command: FlightSql.CommandGetCatalogs,
       context: FlightProducer.CallContext,
@@ -738,10 +736,9 @@ final class FlightProducerImpl(
       context: FlightProducer.CallContext,
       listener: FlightProducer.ServerStreamListener
   ): Unit =
-    // raw: the LIKE pattern's backslashes are SQL's, not Scala escapes.
     runStatement(
-      raw"""SELECT DISTINCT catalog_name FROM information_schema.schemata
-        |WHERE catalog_name NOT IN ('information_schema', 'pg_catalog', 'system', 'temp', 'memory', '$Internal')
+      """SELECT DISTINCT catalog_name FROM information_schema.schemata
+        |WHERE catalog_name NOT IN ('information_schema', 'pg_catalog', 'system', 'temp', 'memory')
         |  AND catalog_name NOT LIKE '\_\_ducklake\_metadata\_%' ESCAPE '\'
         |ORDER BY 1""".stripMargin,
       context,
@@ -769,9 +766,7 @@ final class FlightProducerImpl(
       // literal catalog value; literal names still match themselves.
       catalog.map(c => s"catalog_name LIKE '${quote(c)}'") ::
         schemaPattern.map(p => s"schema_name LIKE '${quote(p)}'") ::
-        Some("schema_name NOT IN ('information_schema', 'pg_catalog')") ::
-        // The nodes' internal catalog is listed to nobody (decision 14), as getStreamCatalogs.
-        Some(s"catalog_name <> '$Internal'") :: Nil
+        Some("schema_name NOT IN ('information_schema', 'pg_catalog')") :: Nil
     ).flatten.mkString(" AND ")
     runStatement(
       s"""SELECT catalog_name, schema_name AS db_schema_name
@@ -809,8 +804,7 @@ final class FlightProducerImpl(
       catalog.map(c => s"table_catalog LIKE '${quote(c)}'") ::
         schemaPattern.map(p => s"table_schema LIKE '${quote(p)}'") ::
         tablePattern.map(p => s"table_name LIKE '${quote(p)}'") ::
-        Some("table_schema NOT IN ('information_schema', 'pg_catalog')") ::
-        Some(s"table_catalog <> '$Internal'") :: Nil
+        Some("table_schema NOT IN ('information_schema', 'pg_catalog')") :: Nil
     ).flatten.mkString(" AND ")
     val listSql =
       s"""SELECT

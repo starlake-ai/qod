@@ -305,15 +305,13 @@ final class MetadataFilterRewriter(
 
   /** The Read-covering grants a filtered listing shows rows of: the wildcard catalog's and every
     * named catalog's (a federated one the pool attaches included, re-review I-a2), but never the
-    * system catalog's, temp's, a DuckLake metadata catalog's or the nodes' internal catalog's,
-    * which the node never grants (the internal one is listed to nobody, decision 14).
+    * system catalog's, temp's or a DuckLake metadata catalog's, which the node never grants.
     */
   private def listedGrants(eff: EffectiveSet): List[RolePermission] =
     eff.permissions.filter { p =>
       val catalog = p.catalogName.toLowerCase(Locale.ROOT)
       ReadCoveringVerbs.contains(p.verb.toUpperCase(Locale.ROOT)) &&
-      catalog != "system" && catalog != "temp" && !catalog.startsWith(DuckLakeMetadataPrefix) &&
-      catalog != ai.starlake.quack.model.DuckDbCatalogs.Internal
+      catalog != "system" && catalog != "temp" && !catalog.startsWith(DuckLakeMetadataPrefix)
     }
 
   /** How many filterable references the statement carries, counted as table OCCURRENCES on

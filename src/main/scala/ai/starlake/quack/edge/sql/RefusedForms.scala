@@ -257,24 +257,21 @@ private[quack] object RefusedForms:
 
   /** SHOW ALL TABLES: DuckDB's own expanded listing (pragma_queries.cpp,
     * `PragmaShowTablesExpanded`), on the catalog functions the filter narrows; `NOT internal` is
-    * what DuckDB's parenless `duckdb_tables` / `duckdb_views` views add (default_views.cpp). The
-    * nodes' internal catalog is left out (decision 14).
+    * what DuckDB's parenless `duckdb_tables` / `duckdb_views` views add (default_views.cpp).
     */
   def showAllTables(p: SessionPath): String =
-    val notInternal = s"database_name <> ${lit(ai.starlake.quack.model.DuckDbCatalogs.Internal)}"
     "SELECT t.database_name AS \"database\", t.schema_name AS \"schema\", t.table_name AS name, " +
       "list(c.column_name ORDER BY c.column_index) AS column_names, " +
       "list(c.data_type ORDER BY c.column_index) AS column_types, " +
       "first(t.temporary) AS temporary " +
       "FROM duckdb_tables() t JOIN duckdb_columns() c USING (table_oid) WHERE NOT t.internal " +
-      s"AND t.$notInternal " +
       "GROUP BY \"database\", \"schema\", name UNION ALL " +
       "SELECT v.database_name AS \"database\", v.schema_name AS \"schema\", v.view_name AS name, " +
       "list(c.column_name ORDER BY c.column_index) AS column_names, " +
       "list(c.data_type ORDER BY c.column_index) AS column_types, " +
       "first(v.temporary) AS temporary " +
       "FROM duckdb_views() v JOIN duckdb_columns() c ON (v.view_oid = c.table_oid) " +
-      s"WHERE NOT v.internal AND v.$notInternal GROUP BY \"database\", \"schema\", name ORDER BY \"database\", \"schema\", name"
+      "WHERE NOT v.internal GROUP BY \"database\", \"schema\", name ORDER BY \"database\", \"schema\", name"
 
   /** DuckDB's `LogicalType::IsNumeric`, by the type's name in `duckdb_columns().data_type`. */
   private val NumericTypes = Set(

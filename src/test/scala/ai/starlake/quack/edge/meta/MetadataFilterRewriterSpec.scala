@@ -78,36 +78,6 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       case other => fail(s"expected Rewritten, got $other")
   }
 
-  it should "never list the nodes' internal catalog, even under a grant naming it" in {
-    val e = eff(
-      tenantUser,
-      grant("__qod_split", "*", "*"),
-      grant("__QOD_SPLIT", "main", "p_x"),
-      grant("acme_tpch", "tpch1", "customer")
-    )
-    List(
-      "SELECT * FROM information_schema.tables",
-      "SELECT * FROM information_schema.schemata",
-      "SELECT * FROM information_schema.columns",
-      "SELECT * FROM information_schema.views",
-      "SELECT * FROM duckdb_tables()",
-      "SELECT * FROM duckdb_schemas()",
-      "SELECT * FROM duckdb_columns()",
-      "SELECT * FROM duckdb_views()",
-      "SHOW TABLES"
-    ).foreach { sql =>
-      go(sql, e) match
-        case Rewritten(out) =>
-          withClue(sql)(out.toLowerCase(java.util.Locale.ROOT) should not include "__qod_split")
-          out should include("acme_tpch")
-        case other => fail(s"expected Rewritten for $sql, got $other")
-    }
-    // A grant on nothing but the internal catalog lists nothing of it, and no other catalog.
-    go("SELECT * FROM duckdb_tables()", eff(tenantUser, grant("__qod_split", "*", "*"))) match
-      case Rewritten(out) => out.toUpperCase(java.util.Locale.ROOT) should include("WHERE FALSE")
-      case other          => fail(s"expected Rewritten, got $other")
-  }
-
   it should "list another catalog's grant under that catalog only, and ignore non-Read verbs" in {
     go(
       "SELECT * FROM information_schema.tables",
