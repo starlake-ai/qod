@@ -1287,7 +1287,8 @@ bool SessionSnapshot(ClientContext &context, int64_t now_ms, Installed &out) {
 	return session && session->Snapshot(now_ms, out);
 }
 
-void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, PlanDecider decider) {
+std::shared_ptr<ExchangeNode> RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz,
+                                               PlanDecider decider) {
 	ExtensionLoader loader(db, "qod_node");
 
 	TableFunction session("qod_session", {LogicalType::VARCHAR}, SessionScan, SessionBind, SessionInit);
@@ -1303,8 +1304,11 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 	split_write.function_info = make_shared_ptr<AuthzTableInfo>(authz);
 	loader.RegisterFunction(split_write);
 
-	// The distributed engine's task relations, over this database's exchange store.
-	RegisterStageFunctions(loader, authz, std::make_shared<ExchangeStore>(db));
+	// The distributed engine's task relations and exchange calls, over this database's exchange store.
+	auto clock = [authz]() { return authz->Now(); };
+	auto exchange =
+	    std::make_shared<ExchangeNode>(authz->NodeId(), authz->NodeKey(), clock, std::make_shared<ExchangeStore>(db));
+	RegisterStageFunctions(loader, authz, exchange);
 	RegisterPlanWrite(loader, authz);
 
 	ScalarFunction screen("qod_screen", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
@@ -1333,6 +1337,7 @@ void RegisterNodeAuthz(DatabaseInstance &db, std::shared_ptr<NodeAuthz> authz, P
 	optimizer.optimize_function = PostOptimize;
 	optimizer.optimizer_info = make_shared_ptr<GateOptimizerInfo>(gate);
 	OptimizerExtension::Register(DBConfig::GetConfig(db), optimizer);
+	return exchange;
 }
 
 } // namespace qod

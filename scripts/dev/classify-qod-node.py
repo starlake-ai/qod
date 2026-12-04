@@ -122,6 +122,9 @@ SUPERUSER_TABLE = {
     # qod-node's writer of a distributed run's stage tasks: the manager calls it as the system principal
     # (the node refuses every other principal, superusers too)
     "qod_plan_write",
+    # qod-node's registration and teardown of a distributed run's exchange on a receiving node: the
+    # manager calls them as the system principal (the node refuses every other principal, superusers too)
+    "qod_exchange_close", "qod_exchange_open",
 }
 
 # Whole families, superuser: DuckLake and Iceberg catalog functions (maintenance, raw catalog rows,

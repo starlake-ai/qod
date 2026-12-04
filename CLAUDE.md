@@ -206,7 +206,28 @@ bind-time settings that could change its rows held at DuckDB's defaults (`Settin
 `session_setting`, and one that reads a string under a `default_collation` is refused `collated_column`):
 only such a session binds `qod_input` and `qod_exchange_send` (`stage_functions.hpp`, over the node's
 in-process `ExchangeStore`), and `qod_plan_write(spec)`, the system principal's, renders every task's
-statement from a stage graph (`stage_sql.hpp`). No manager path sends `"stage"` yet either.
+statement from a stage graph (`stage_sql.hpp`). Each pin sets a setting only where it differs from what
+the session reads: a task on its node's own clock, on a node reading every pinned setting at its default,
+binds the principal's row and column policies, which refuse every session setting but `schema` /
+`search_path`, and any other task is refused for a policy holder, as one node refuses a session's own
+`SET`. No manager path sends `"stage"` yet either. On each node a
+run belongs to the principal of its first task there that binds either relation (`ExchangeStore::Claim`).
+A send may name its receivers (`to`: each node's id, exchange address and partitions, and a credential
+minted under that node's key, `exchange_tokens.hpp`); rows for another node go as Flight streams
+(`exchange_flight.hpp`, one DoPut per sender and partition, its row count last, admitted from the
+credential in its call headers before any message is read, each message at most 64 MiB) to that node's
+exchange port (`--exchange-port`), which takes them only for a run the manager opened there with
+`qod_exchange_open('<directive>')` (signed under that node's key) and drops them at
+`qod_exchange_close('<run>')` or the directive's expiry, after which the run takes nothing more there for
+an hour or its expiry, whichever is later (every attempt runs under a run id of its own); a stream cut
+short appends nothing, so its reader gets `exchange_incomplete` (`exchange_node.hpp`). Only Linux and
+macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
+`native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
+`exchange=false`. The exchange port is the node port plus one on every runtime (`ExchangePort`): the local
+`PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
+two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
+(fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
+apart), and the chart opens `networkPolicy.nodeExchangePort` between node pods.
 Restart every node after upgrading. What a principal may do is decided on
 the node (below).
 
@@ -735,10 +756,10 @@ conversion) admits no row through that policy rather than answering an error tha
 
 Which binary: `QodNodeBinary` (`ondemand/runtime/`) resolves it once at boot for every manager that
 starts nodes on its host (runtime local, or fleet with `QOD_FLEET_EPHEMERAL=local`) and refuses to
-boot without one. `QOD_NODE_BIN` wins (a local build; the Windows launchers' download), else the
-binary the jar bundles for its platform, installed as `<root>/<sha12>/bin/qod-node` beside a
-`<root>/<sha12>/lib` link to the libduckdb the manager loaded (a vendored build's only rpath is
-`../lib`). Either way it must answer `--build-info` with this build's node protocol
+boot without one, naming both ways to one (`QOD_NODE_BIN`, or a jar bundling CI's binaries).
+`QOD_NODE_BIN` wins (a local build; the Windows launchers' download), else the binary the jar bundles
+for its platform, installed as `<root>/<sha12>/bin/qod-node` beside a `<root>/<sha12>/lib` link to the
+libduckdb the manager loaded (the shipped build's only rpath is `../lib`). Either way it must answer `--build-info` with this build's node protocol
 (`QOD_NODE_PROTOCOL` in native/qod-node/CMakeLists.txt = `QodNodeBinary.Protocol`) and DuckDB
 release; `--build-info` also checks the libduckdb it loaded. `LocalQuackBackend` hands it to every
 spawn as `QOD_NODE_BIN`. Where no manager starts the node, the same protocol check runs elsewhere:
@@ -746,18 +767,34 @@ spawn as `QOD_NODE_BIN`. Where no manager starts the node, the same protocol che
 `qod_node.NODE_PROTOCOL`, and the node image build fails on one other than its `ARG
 QOD_NODE_PROTOCOL` (both pinned to `QOD_NODE_PROTOCOL`).
 
-Vendoring follows libquackwire: `native/qod-node/binaries/<platform>/qod-node` for linux-x86_64,
-linux-aarch64, osx-x86_64 and osx-aarch64, with `.sha256` companions and a `VERSION` stamp,
-refreshed by `scripts/release/refresh-qod-node-binaries.sh` (the host's cmake build plus the
-artifacts of a green `qod-node` CI run of HEAD; `FETCH_CI=0` for the host alone; a Linux host takes its
-own platform from CI, whose manylinux_2_28 build holds both natives to the glibc floor of
-`scripts/release/glibc-floor.sh`, also checked by the release gate), which also
-refreshes the copies the qod wheel bundles for `qod fleet join` (`cli/src/qod_cli/qod-node/`, gated
-by `cli/tests/test_qod_node_bundle.py`). `verify_qod_node_binaries` gates releases and snapshots.
+CI builds the binaries and git tracks none (libquackwire stays vendored): every workflow that builds
+the jar, the qod wheel or an image (release.yml, snapshot.yml, quack-node-snapshot.yml, nightly.yml,
+one-image.yml) calls qod-node.yml in its own run (`workflow_call`) and stages that run's Linux and
+macOS artifacts with `scripts/release/stage-qod-node-binaries.sh`. It checks all four first
+(`verify_qod_node_binaries`: this checkout's node protocol and DuckDB release, `exchange=true`, one
+DuckDB source id, and for Linux the glibc floor of `scripts/release/glibc-floor.sh`, which CI's
+manylinux_2_28 build holds) and places nothing when one is missing or fails; otherwise it installs
+them, executable, at `native/qod-node/binaries/<platform>/qod-node` (linux-x86_64, linux-aarch64,
+osx-x86_64, osx-aarch64: the jar, through build.sbt, and the node image) and
+`cli/src/qod_cli/qod-node/<platform>/qod-node` (the qod wheel and sdist, through
+`cli/pyproject.toml`'s `artifacts`, for `qod fleet join`; release.yml checks both carry all four),
+both gitignored (`cli/tests/test_qod_node_bundle.py` checks git tracks none). A push to main runs
+qod-node.yml only through snapshot.yml, the one caller whose run uploads the Windows binaries to the
+snapshot pre-release. In a checkout, `scripts/dev/fetch-qod-node-binaries.sh` downloads with `gh` the
+artifacts of a successful run of HEAD by qod-node.yml or a workflow calling it, else of the newest such
+run whose commit has HEAD's qod-node inputs (qod-node.yml's `paths`, which `ReleaseGateScriptsSpec` pins equal
+to the script's list), or of `QOD_NODE_CI_RUN`, and stages them the same way. It takes only push,
+workflow_dispatch and schedule runs, and release.yml's only on a tag push (a dispatched release builds the tag
+it is given, not the commit its run names); a `QOD_NODE_CI_RUN` naming another is refused. A branch that changes
+those inputs has binaries once qod-node.yml ran on it. `QOD_VERSION=BUILD ./scripts/run-jar.sh`
+builds and stages the host's binary alone with cmake (Arrow included). A jar built with nothing
+staged bundles no qod-node, and its manager boots only with `QOD_NODE_BIN`.
 Windows' static `qod-node.exe` is too large to bundle: release.yml publishes
-`qod-node-windows-<arch>.exe` with each release (qod-node.yml refreshes the snapshot's), and
+`qod-node-windows-<arch>.exe` with each release (snapshot.yml's `qod-node-windows-assets` job refreshes the
+snapshot's), and
 `qod start` / `qod serve` / `run-jar.ps1` download the one of the jar's release. The Kubernetes node
-image ships the vendored binary and libduckdb in `/opt/qod-node`, and no DuckDB CLI. Build and test
+image ships the staged Linux binary and libduckdb in `/opt/qod-node`, and no DuckDB CLI; the root
+image installs the wheel's at `/opt/qod-node` and drops the jar's. Build and test
 locally: `cmake -S native/qod-node -B native/qod-node/build -DQOD_NODE_TESTS=ON
 -DDUCKDB_HOME=<.duckdb/2.0.0, with include/>`, then `DUCKDB_CLI=<release duckdb> ctest --test-dir
 native/qod-node/build`; forked Scala tests use that build (build.sbt sets `QOD_NODE_BIN`).

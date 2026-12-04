@@ -8,6 +8,7 @@
 #include "json.hpp"
 
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -319,7 +320,8 @@ int main(int argc, char **argv) {
 	auto directed = qod::VerifyHandle(
 	    Sign(stage_task(",\"stage\":{" + kClock + "\"run\":\"" + kRun +
 	                    "\",\"sends\":[{\"exchange\":2,\"partitions\":8}],\"reads\":[{\"exchange\":0,"
-	                    "\"partition\":3,\"rows\":120},{\"exchange\":1,\"partition\":0,\"rows\":0}]}")),
+	                    "\"partition\":3,\"senders\":[{\"node\":\"n-1\",\"rows\":120},{\"node\":\"n-2\","
+	                    "\"rows\":0}]},{\"exchange\":1,\"partition\":0,\"senders\":[]}]}")),
 	    kKey, kNode, kNow);
 	Expect(directed.task == "stage" && directed.stage.run == kRun, "a stage task's run");
 	Expect(directed.stage.clock.start == 1761200000000000 && directed.stage.clock.time_zone == "Europe/Paris" &&
@@ -329,9 +331,10 @@ int main(int argc, char **argv) {
 	           directed.stage.sends[0].partitions == 8,
 	       "a stage task's sends");
 	Expect(directed.stage.receives.size() == 2 && directed.stage.receives[0].exchange == 0 &&
-	           directed.stage.receives[0].partition == 3 && directed.stage.receives[0].rows == 120 &&
-	           directed.stage.receives[1].rows == 0,
-	       "a stage task's reads");
+	           directed.stage.receives[0].partition == 3 &&
+	           directed.stage.receives[0].senders == std::vector<qod::StageSender> {{"n-1", 120}, {"n-2", 0}} &&
+	           directed.stage.receives[1].senders.empty(),
+	       "a stage task's reads, each sender with its own count");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task("")), kKey, kNode, kNow); }, "bad stage directive",
 	              "a stage task without a directive");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":null")), kKey, kNode, kNow); },
@@ -379,17 +382,124 @@ int main(int argc, char **argv) {
 	bad_stage(with(kRun, "[{\"exchange\":4096,\"partitions\":1}]", "[]"), "an exchange id past the bound");
 	bad_stage(with(kRun, "[{\"exchange\":0,\"partitions\":1},{\"exchange\":0,\"partitions\":2}]", "[]"),
 	          "one exchange fed twice");
-	bad_stage(with(kRun, "[]", "[{\"exchange\":0,\"partition\":256,\"rows\":1}]"), "a partition past the bound");
-	bad_stage(with(kRun, "[]", "[{\"exchange\":0,\"partition\":0,\"rows\":-1}]"), "negative rows");
+	auto read_from = [](const std::string &partition, const std::string &senders) {
+		return "[{\"exchange\":0,\"partition\":" + partition + ",\"senders\":" + senders + "}]";
+	};
+	bad_stage(with(kRun, "[]", read_from("256", "[{\"node\":\"n-1\",\"rows\":1}]")), "a partition past the bound");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"n-1\",\"rows\":-1}]")), "negative rows");
 	bad_stage(with(kRun, "[]",
-	               "[{\"exchange\":0,\"partition\":1,\"rows\":1},{\"exchange\":0,\"partition\":1,\"rows\":1}]"),
+	               "[{\"exchange\":0,\"partition\":1,\"senders\":[]},"
+	               "{\"exchange\":0,\"partition\":1,\"senders\":[]}]"),
 	          "one partition read twice");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"n-1\",\"rows\":1},{\"node\":\"n-1\",\"rows\":1}]")),
+	          "a sender named twice");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"n 1\",\"rows\":1}]")), "a sender that is no node id");
+	bad_stage(with(kRun, "[]", read_from("0", "[{\"node\":\"\",\"rows\":1}]")), "a sender with no name");
+	auto refused_reads = [&](const std::string &reads, const std::string &why, const std::string &what) {
+		ExpectRefused(
+		    [&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":" + with(kRun, "[]", reads))), kKey, kNode, kNow); },
+		    why, what);
+	};
+	refused_reads(read_from("0", "[{\"node\":\"n-1\"}]"), "\"rows\" is missing", "a sender without its count");
+	refused_reads("[{\"exchange\":0,\"partition\":0,\"rows\":1}]", "\"senders\" is missing",
+	              "a read counting its senders together (plan 3's form)");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":{" + kClock + "\"run\":\"" + kRun +
 	                                                   "\",\"sends\":[]}")),
 	                                    kKey, kNode, kNow); },
 	              "\"reads\" is missing", "a directive without reads");
 	ExpectRefused([&] { qod::VerifyHandle(Sign(stage_task(",\"stage\":[]")), kKey, kNode, kNow); }, "stage",
 	              "a directive that is no object");
+
+	// ---- a send's receivers (plan 4): every partition owned once, or by several on a one-partition exchange
+	auto target = [](const std::string &node, const std::string &address, const std::string &partitions) {
+		return "{\"address\":\"" + address + "\",\"credential\":\"c.0\",\"node\":\"" + node +
+		       "\",\"partitions\":" + partitions + "}";
+	};
+	auto sending_to = [&](int partitions, const std::string &to) {
+		return with(kRun, "[{\"exchange\":2,\"partitions\":" + std::to_string(partitions) + ",\"to\":[" + to + "]}]",
+		            "[]");
+	};
+	auto targeted = qod::VerifyHandle(
+	    Sign(stage_task(",\"stage\":" + sending_to(3, target("n-1", "10.0.0.1:21901", "[0,2]") + "," +
+	                                                      target("n-2", "[fd00::2]:21901", "[1]")))),
+	    kKey, kNode, kNow);
+	Expect(targeted.stage.sends[0].targets.size() == 2 && targeted.stage.sends[0].targets[0].node == "n-1" &&
+	           targeted.stage.sends[0].targets[0].address == "10.0.0.1:21901" &&
+	           targeted.stage.sends[0].targets[0].partitions == std::vector<int64_t>({0, 2}) &&
+	           targeted.stage.sends[0].targets[0].credential == "c.0" &&
+	           targeted.stage.sends[0].targets[1].address == "[fd00::2]:21901",
+	       "a send's receivers");
+	auto broadcast = qod::VerifyHandle(
+	    Sign(stage_task(",\"stage\":" + sending_to(1, target("n-1", "a.svc:1", "[0]") + "," +
+	                                                      target("n-2", "b.svc:65535", "[0]")))),
+	    kKey, kNode, kNow);
+	Expect(broadcast.stage.sends[0].targets.size() == 2, "a one-partition exchange goes to several nodes");
+	bad_stage(sending_to(2, ""), "an empty receiver list");
+	bad_stage(sending_to(2, target("n-1", "h:1", "[0]")), "a partition no node owns");
+	bad_stage(sending_to(2, target("n-1", "h:1", "[0,1]") + "," + target("n-2", "h:2", "[1]")),
+	          "a partition two nodes own");
+	bad_stage(sending_to(1, target("n-1", "h:1", "[0]") + "," + target("n-1", "h:2", "[0]")), "a node named twice");
+	bad_stage(sending_to(2, target("n-1", "h:1", "[0,2]")), "a partition past the exchange's");
+	bad_stage(sending_to(1, target("n 1", "h:1", "[0]")), "a node id holding a space");
+	bad_stage(sending_to(1, target("n-1", "h", "[0]")), "an address without its port");
+	bad_stage(sending_to(1, target("n-1", "h:0", "[0]")), "port 0");
+	bad_stage(sending_to(1, target("n-1", "h:65536", "[0]")), "a port past 65535");
+	bad_stage(sending_to(1, target("n-1", "h/x:1", "[0]")), "a host holding a slash");
+	bad_stage(sending_to(1, target("n-1", "[fd00::2:1", "[0]")), "an unclosed IPv6 address");
+	bad_stage(sending_to(1, "{\"address\":\"h:1\",\"credential\":\"\",\"node\":\"n-1\",\"partitions\":[0]}"),
+	          "an empty credential");
+
+	// ---- the directive's bounds, at each bound and one past it: 256 sends, 256 reads and a `to` of 256 nodes
+	// (kMaxStageDirectiveEntries), exchange 4095 (kMaxStageExchangeId), 256 partitions and partition 255
+	// (kMaxStagePartitions)
+	auto listed = [](int count, const std::function<std::string(int)> &item) {
+		std::string out = "[";
+		for (int i = 0; i < count; i++) {
+			out += (i ? "," : "") + item(i);
+		}
+		return out + "]";
+	};
+	auto sends_of = [&](int count) {
+		return listed(count, [](int i) { return "{\"exchange\":" + std::to_string(i) + ",\"partitions\":1}"; });
+	};
+	auto reads_of = [&](int count) {
+		return listed(count,
+		              [](int i) { return "{\"exchange\":" + std::to_string(i) + ",\"partition\":0,\"senders\":[]}"; });
+	};
+	auto senders_of = [&](int count) {
+		auto senders = listed(count, [](int i) {
+			return "{\"node\":\"n-" + std::to_string(i) + "\",\"rows\":" + std::to_string(i) + "}";
+		});
+		return "[{\"exchange\":0,\"partition\":0,\"senders\":" + senders + "}]";
+	};
+	auto nodes_of = [&](int count, bool one_each) {
+		auto list = listed(count, [&](int i) {
+			return target("n-" + std::to_string(i), "h:1", "[" + std::to_string(one_each ? i : 0) + "]");
+		});
+		return list.substr(1, list.size() - 2);
+	};
+	auto read_stage = [&](const std::string &stage) {
+		return qod::VerifyHandle(Sign(stage_task(",\"stage\":" + stage)), kKey, kNode, kNow).stage;
+	};
+	Expect(read_stage(with(kRun, sends_of(256), "[]")).sends.size() == 256, "256 sends");
+	bad_stage(with(kRun, sends_of(257), "[]"), "257 sends");
+	Expect(read_stage(with(kRun, "[]", reads_of(256))).receives.size() == 256, "256 reads");
+	bad_stage(with(kRun, "[]", reads_of(257)), "257 reads");
+	auto many = read_stage(with(kRun, "[]", senders_of(256)));
+	Expect(many.receives.size() == 1 && many.receives[0].senders.size() == 256 &&
+	           many.receives[0].senders[255].node == "n-255" && many.receives[0].senders[255].rows == 255,
+	       "a read from 256 senders");
+	bad_stage(with(kRun, "[]", senders_of(257)), "a read from 257 senders");
+	Expect(read_stage(sending_to(1, nodes_of(256, false))).sends[0].targets.size() == 256,
+	       "a one-partition exchange to 256 nodes");
+	bad_stage(sending_to(1, nodes_of(257, false)), "a one-partition exchange to 257 nodes");
+	Expect(read_stage(sending_to(256, nodes_of(256, true))).sends[0].targets.size() == 256,
+	       "256 partitions to 256 nodes, one each");
+	auto edge = read_stage(with(kRun, "[{\"exchange\":4095,\"partitions\":256}]",
+	                            "[{\"exchange\":4095,\"partition\":255,\"senders\":[]}]"));
+	Expect(edge.sends.size() == 1 && edge.sends[0].exchange == 4095 && edge.sends[0].partitions == 256 &&
+	           edge.receives.size() == 1 && edge.receives[0].partition == 255,
+	       "exchange 4095, 256 partitions and partition 255");
 
 	// ---- the session context digest
 	Expect(qod::VerifyHandle(Sign(PayloadWithCtx("\"" + kCtx + "\"")), kKey, kNode, kNow).ctx == kCtx,

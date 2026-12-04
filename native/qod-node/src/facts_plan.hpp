@@ -47,10 +47,12 @@ FactsClock ClockOf(duckdb::ClientContext &context);
 //! For as long as it lives, `context`'s current transaction starts at `clock.start` and its session reads
 //! `clock.time_zone` and `clock.calendar`: a statement bound under it folds every clock read to what a facts
 //! call answering `clock` folded. A zone or a calendar goes through the setting's own check, as SET does (an
-//! unknown one throws, and the pin then leaves nothing changed); an empty one, or a setting no loaded extension
-//! declares, is left as it is. A setting that carries an ExtensionOptionInfo (an OnSet hook SET would run) is
-//! refused with an InvalidInputException naming it, as the pin cannot do what SET does. All three are put back
-//! when the pin ends, a throw from the bind included.
+//! unknown one throws, and the pin then leaves nothing changed); an empty one, a setting no loaded extension
+//! declares, and one whose checked value the session already reads are left as they are, so a clock equal to the
+//! session's own sets nothing the row and column policy binders would refuse as a session's override. A setting
+//! that carries an ExtensionOptionInfo (an OnSet hook SET would run) is refused with an InvalidInputException
+//! naming it, as the pin cannot do what SET does. All three are put back when the pin ends, a throw from the bind
+//! included, and a declared setting the pin left as it was too, so that a SET run under the pin is undone.
 //!
 //! Precondition: an active transaction when the pin is made, meant to last the pin's whole life. If that
 //! transaction ends while the pin lives, the pin does not touch it again: its start is put back only while the
@@ -129,12 +131,13 @@ public:
 };
 
 //! For as long as it lives, `context`'s session reads every listed setting at its default: each one a statement's
-//! bind, plan or run reads is set for the session, and given back when the pin ends (the session's own value, or
-//! none, so that the node's GLOBAL one applies again). So a SET or a RESET of a pinned setting that a stage
-//! statement itself runs is undone when that statement ends. A setting the parser reads cannot be set in time: the
-//! pin throws when the session reads it at another value, or parses with a dialect (`current_dialect`) or a grammar
-//! extension (`active_grammar_extensions`). Throws StageSettingError, leaving nothing changed, for a setting it
-//! cannot hold.
+//! bind, plan or run reads is set for the session when the session reads another value (one it reads already is left
+//! unset, as ClockPin leaves a clock setting, so that the policy binders see no setting the session did not choose),
+//! and given back when the pin ends (the session's own value, or none, so that the node's GLOBAL one applies again).
+//! So a SET or a RESET of a pinned setting that a stage statement itself runs is undone when that statement ends. A
+//! setting the parser reads cannot be set in time: the pin throws when the session reads it at another value, or
+//! parses with a dialect (`current_dialect`) or a grammar extension (`active_grammar_extensions`). Throws
+//! StageSettingError, leaving nothing changed, for a setting it cannot hold.
 class SettingsPin {
 public:
 	explicit SettingsPin(duckdb::ClientContext &context);

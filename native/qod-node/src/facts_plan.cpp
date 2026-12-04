@@ -422,8 +422,19 @@ void ClockPin::Release() {
 void ClockPin::Set(const char *name, const std::string &text) {
 	auto &global = DBConfig::GetConfig(context_).user_settings;
 	ExtensionOption option;
-	if (text.empty() || !global.TryGetExtensionOption(Identifier(name), option) ||
-	    !option.setting_index.IsValid()) {
+	if (!global.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+		return;
+	}
+	// Saved before any skip, as SettingsPin does, so that a SET the statement itself runs under the pin is undone
+	// when the pin ends.
+	auto index = option.setting_index.GetIndex();
+	auto &local = ClientConfig::GetConfig(context_).user_settings;
+	Saved saved {index, local.IsSet(index), Value()};
+	if (saved.was_set) {
+		local.TryGetSetting(global, index, saved.value);
+	}
+	saved_.push_back(saved);
+	if (text.empty()) {
 		return;
 	}
 	if (option.info) {
@@ -437,13 +448,14 @@ void ClockPin::Set(const char *name, const std::string &text) {
 		// The setting's own check, as SET runs it: an unknown zone or calendar throws.
 		option.set_function(context_, SetScope::SESSION, value);
 	}
-	auto index = option.setting_index.GetIndex();
-	auto &local = ClientConfig::GetConfig(context_).user_settings;
-	Saved saved {index, local.IsSet(index), Value()};
-	if (saved.was_set) {
-		local.TryGetSetting(global, index, saved.value);
+	// A value the session already reads is left as it is: setting it would change nothing a statement reads, and
+	// the policy binders refuse every setting a session holds (PolicySettingsOverridden), so a principal with row
+	// or column policies could never read under a clock that is its node's own.
+	Value current;
+	if (context_.TryGetCurrentSetting(Identifier(name), current) && !current.IsNull() &&
+	    current.ToString() == value.ToString()) {
+		return;
 	}
-	saved_.push_back(saved);
 	local.SetUserSetting(index, value);
 }
 
@@ -608,8 +620,17 @@ SettingsPin::SettingsPin(ClientContext &context) : context_(context) {
 				local.TryGetSetting(config.user_settings, saved.index, saved.value);
 			}
 			saved_.push_back(saved);
-			local.SetUserSetting(saved.index, setting.boolean ? Value::BOOLEAN(std::string(setting.value) == "true")
-			                                                  : Value(setting.value));
+			auto pinned = setting.boolean ? Value::BOOLEAN(std::string(setting.value) == "true") : Value(setting.value);
+			// A value the session already reads is left as it is, ClockPin::Set's rule: setting it would change
+			// nothing a statement reads, and the policy binders refuse every setting a session holds
+			// (PolicySettingsOverridden), so a principal with row or column policies could never read in a stage
+			// task. It is saved all the same, so that a SET the statement itself runs is undone when the pin ends.
+			Value current;
+			if (context.TryGetCurrentSetting(name, current) && !current.IsNull() &&
+			    current.ToString() == pinned.ToString()) {
+				continue;
+			}
+			local.SetUserSetting(saved.index, pinned);
 		}
 	} catch (...) {
 		Restore();

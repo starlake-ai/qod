@@ -178,16 +178,19 @@ int main(int argc, char **argv) {
 	Expect(qod::RebindRequired(&stored, session, now_ms), "a statement's verdict, executed as a planning call");
 	Expect(!qod::RebindRequired(&stale, session, now_ms), "a planning call's verdict, planning again");
 	session.task = "";
-	// A stage task's verdict holds for its own directive only: another run, exchange or partition binds again.
+	// A stage task's verdict holds for its own directive only: another run, exchange, partition or count binds again.
 	auto directed = stored;
 	directed.task = "stage";
 	directed.stage.run = std::string(32, 'a');
-	directed.stage.receives.push_back({0, 1, 10});
+	directed.stage.receives.push_back({0, 1, {{"quack-acme-db-bi-2", 10}}});
 	session.task = "stage";
 	session.stage = directed.stage;
 	Expect(!qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under the same directive");
 	session.stage.receives[0].partition = 2;
 	Expect(qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under another partition");
+	session.stage = directed.stage;
+	session.stage.receives[0].senders[0].rows = 11;
+	Expect(qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under another sender's count");
 	session.stage = directed.stage;
 	session.stage.run = std::string(32, 'b');
 	Expect(qod::RebindRequired(&directed, session, now_ms), "a stage task's verdict, under another run");

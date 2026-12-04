@@ -108,8 +108,9 @@ struct StageGraph {
 //! partial half the root of the stage that sends it, its final half in a later stage reading exactly that exchange at
 //! the operator's input, nothing else reading it), each partial half sending into one exchange, gathered or hashed,
 //! every stage of more than one task running over rows its tasks split between them (a cut read or a hash input), no
-//! more exchanges than a directive's ids name (kMaxStageExchangeId + 1) and no stage feeding more partitions than one
-//! qod_exchange_send takes (kMaxSendPartitions). Throws std::invalid_argument("bad stage graph: <rule>").
+//! more exchanges than a directive's ids name (kMaxStageExchangeId + 1), no stage feeding more partitions than one
+//! qod_exchange_send takes (kMaxSendPartitions) and no stage feeding or reading more exchanges than its tasks'
+//! directives list (kMaxStageDirectiveEntries each). Throws std::invalid_argument("bad stage graph: <rule>").
 StageGraph ReadStageGraph(const JsonValue &graph);
 
 //! A writer refusal: `code` is unrenderable, stage_schema, bad stage graph, bad spec (a DuckLake read with no

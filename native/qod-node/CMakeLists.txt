@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
+# The oldest macOS the binary runs on, set before project(), where the compiler and the linker read it: the
+# official libduckdb's own minimum. cmake/build-arrow-flight.sh builds Arrow and OpenSSL for it too. A cache
+# value, so -DCMAKE_OSX_DEPLOYMENT_TARGET= overrides it. Once native/cmake/macos-deployment-target.cmake (the
+# fix on main that sets it for every native) reaches this branch, include that file here instead.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version of the binary")
 project(qod_node CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,8 +25,17 @@ endif()
 #                     libraries the official duckdb.exe is built from. Windows, where the release
 #                     duckdb.dll does not export the internal C++ symbols qod-node uses.
 option(QOD_NODE_DUCKDB_STATIC "Link the official DuckDB release static libraries" OFF)
-option(QOD_NODE_RELATIVE_RPATH "Find libduckdb only in ../lib next to the binary (vendored builds)" OFF)
+option(QOD_NODE_RELATIVE_RPATH "Find libduckdb only in ../lib next to the binary (the builds that ship)" OFF)
 option(QOD_NODE_TESTS "Build the tests (ctest)" OFF)
+# The distributed engine's Flight exchange (Linux and macOS): links Arrow C++ with Flight, static, as
+# cmake/build-arrow-flight.sh installs it under QOD_NODE_ARROW_HOME. Without it the node reports
+# exchange=false and refuses --exchange-port.
+option(QOD_NODE_EXCHANGE "Serve the Flight exchange (needs QOD_NODE_ARROW_HOME)" OFF)
+set(QOD_NODE_ARROW_HOME "" CACHE PATH "Where cmake/build-arrow-flight.sh installed Arrow with Flight")
+# A build that ships links only what the binary reaches (cmake/build-arrow-flight.sh compiles Arrow and OpenSSL
+# for that too) and leaves out local symbols and debug information, so a crash's backtrace names only exported
+# functions and libduckdb's. Linux and macOS.
+option(QOD_NODE_STRIP "Drop unreached code, local symbols and debug information (the builds that ship)" OFF)
 
 # Handle and verdict protocol generation, recorded in the build marker.
 set(QOD_NODE_PROTOCOL 12)
@@ -178,7 +192,10 @@ set(QOD_NODE_CORE_SOURCES
   src/crypto.cpp
   src/decide_client.cpp
   src/describer.cpp
+  src/exchange_codec.cpp
+  src/exchange_node.cpp
   src/exchange_store.cpp
+  src/exchange_tokens.cpp
   src/facts_plan.cpp
   src/function_classes.cpp
   src/linked_function_classes.cpp
@@ -219,9 +236,36 @@ set(QOD_NODE_CORE_SOURCES
 if(QOD_NODE_DUCKDB_STATIC)
   list(APPEND QOD_NODE_CORE_SOURCES src/static_extensions.cpp)
 endif()
+if(QOD_NODE_EXCHANGE)
+  if(WIN32)
+    message(FATAL_ERROR "QOD_NODE_EXCHANGE: Windows builds do not serve the exchange")
+  endif()
+  if(NOT QOD_NODE_ARROW_HOME)
+    message(FATAL_ERROR "QOD_NODE_EXCHANGE needs -DQOD_NODE_ARROW_HOME=<prefix of cmake/build-arrow-flight.sh>")
+  endif()
+  # Every package from the prefix, never a system one: Arrow's static config finds Arrow and OpenSSL again,
+  # the static OpenSSL installed beside it.
+  set(Arrow_DIR ${QOD_NODE_ARROW_HOME}/lib/cmake/Arrow)
+  set(ArrowFlight_DIR ${QOD_NODE_ARROW_HOME}/lib/cmake/ArrowFlight)
+  set(OPENSSL_ROOT_DIR ${QOD_NODE_ARROW_HOME}/openssl)
+  set(OPENSSL_USE_STATIC_LIBS ON)
+  find_package(ArrowFlight CONFIG REQUIRED NO_DEFAULT_PATH)
+endif()
 add_library(qod_node_core STATIC ${QOD_NODE_CORE_SOURCES})
 target_include_directories(qod_node_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(qod_node_core PUBLIC qod_node_duckdb)
+if(QOD_NODE_EXCHANGE)
+  # The exchange's Flight side in a library of its own: Arrow's headers need C++20, which its targets
+  # carry as a usage requirement, and nothing else of qod-node is built with them. PRIVATE keeps that
+  # requirement inside qod_node_flight; the static archives still reach every link (LINK_ONLY).
+  target_compile_definitions(qod_node_core PUBLIC QOD_NODE_EXCHANGE=1)
+  add_library(qod_node_flight STATIC src/exchange_flight.cpp)
+  target_link_libraries(qod_node_flight PUBLIC qod_node_core PRIVATE ArrowFlight::arrow_flight_static)
+  if(APPLE)
+    # The bundled Abseil reads the local time zone through CoreFoundation.
+    target_link_libraries(qod_node_flight PUBLIC "-framework CoreFoundation")
+  endif()
+endif()
 if(WIN32)
   # CommandLineToArgvW (utf8_args.cpp); Winsock (socket_compat.cpp).
   target_link_libraries(qod_node_core PUBLIC shell32 ws2_32)
@@ -252,10 +296,13 @@ if(QOD_EXTRA_LIBS AND NOT APPLE AND NOT WIN32)
 else()
   target_link_libraries(qod-node PRIVATE qod_node_core ${QOD_EXTRA_LIBS})
 endif()
+if(QOD_NODE_EXCHANGE)
+  target_link_libraries(qod-node PRIVATE qod_node_flight)
+endif()
 if(NOT QOD_NODE_DUCKDB_STATIC)
   # libduckdb is found in ../lib next to the binary: the manager installs a bundled qod-node as
   # <dir>/bin/qod-node with <dir>/lib linking to the libduckdb it loaded (QodNodeBinary.scala).
-  # A development build also finds the libduckdb it was linked from, first; a vendored build
+  # A development build also finds the libduckdb it was linked from, first; a build that ships
   # (QOD_NODE_RELATIVE_RPATH=ON) carries nothing of the machine that built it.
   if(APPLE)
     set(QOD_NODE_LIB_RPATH "@executable_path/../lib")
@@ -275,6 +322,24 @@ endif()
 if(UNIX AND NOT APPLE)
   # Bind every symbol at load, so a libduckdb missing one fails at start, not mid-query.
   target_link_options(qod-node PRIVATE "LINKER:-z,now")
+endif()
+if(QOD_NODE_STRIP)
+  if(WIN32)
+    message(FATAL_ERROR "QOD_NODE_STRIP: Linux and macOS builds only")
+  endif()
+  # Each function and datum in a section of its own, so the linker drops every one nothing reaches.
+  set(qod_node_stripped qod_node_core qod-node)
+  if(QOD_NODE_EXCHANGE)
+    list(APPEND qod_node_stripped qod_node_flight)
+  endif()
+  foreach(stripped IN LISTS qod_node_stripped)
+    target_compile_options(${stripped} PRIVATE -ffunction-sections -fdata-sections)
+  endforeach()
+  if(APPLE)
+    target_link_options(qod-node PRIVATE "LINKER:-dead_strip" "LINKER:-x" "LINKER:-S")
+  else()
+    target_link_options(qod-node PRIVATE "LINKER:--gc-sections" "LINKER:--strip-all")
+  endif()
 endif()
 
 # ---- tests --------------------------------------------------------------------------------------
@@ -320,6 +385,18 @@ if(QOD_NODE_TESTS)
   add_test(NAME split_write_engine COMMAND split_write_engine_test)
   qod_node_test(stage_functions_engine_test)
   add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
+  qod_node_test(exchange_tokens_test)
+  add_test(NAME exchange_tokens COMMAND exchange_tokens_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-tokens-v1.txt)
+  qod_node_test(exchange_engine_test)
+  add_test(NAME exchange_engine COMMAND exchange_engine_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-hash-v1.txt)
+  if(QOD_NODE_EXCHANGE)
+    # Several qod-node DuckDBs in child processes of the test, exchanging over Flight on loopback.
+    qod_node_test(exchange_flight_test)
+    # It also drives a raw Flight client, so it builds with Arrow's headers (C++20) itself.
+    target_link_libraries(exchange_flight_test PRIVATE qod_node_flight ArrowFlight::arrow_flight_static)
+    add_test(NAME exchange_flight COMMAND exchange_flight_test)
+    set_tests_properties(exchange_flight PROPERTIES TIMEOUT 600)
+  endif()
   qod_node_test(stage_sql_engine_test)
   add_test(NAME stage_sql_engine COMMAND stage_sql_engine_test)
   qod_node_test(plan_write_engine_test)
