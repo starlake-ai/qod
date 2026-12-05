@@ -5,6 +5,9 @@ that names the language (QOD2 is French). Here the digits are the doors a QoD st
 speaks: 0 MCP, 1 Flight SQL, 2 Quack, 3 REST data, 4 Console. The station answers with
 the doors that are open, or, when nobody answers, with Q-code static.
 
+The numbering is frozen. QRK 1 (readability 1, "unreadable") and QRT ("stop sending") are
+the two Q codes of the static, which reads as the station not being heard at all.
+
 Typer would reject `--.-` as an unknown option, so `main()` offers argv to `parse_signal`
 first. Read-only, and it never prints a credential.
 """
@@ -18,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TextIO
 
-from .config import default_profile, load_settings
+from .config import Settings, default_profile, load_settings
 from .morse_doors import Door, listen
 from .morse_snippets import MARITIME_LANGUAGES, connection_blocks, values_for
 
@@ -98,17 +101,20 @@ def _door_row(door: Door, marks: tuple[str, str]) -> str:
     mark = marks[0] if door.open else marks[1]
     if door.open:
         where = door.address
-    elif door.number == _REST_DATA:
-        where = "off (QOD_DATA_EDGE_ENABLED)"
+    elif door.off:
+        where = "off (QOD_DATA_EDGE_ENABLED)" if door.number == _REST_DATA else "off"
     else:
-        where = "off"
+        where = "no answer"
     return f"QOD{door.number}  {door.name:<11}{mark}  {where}"
 
 
-def _detail(door: Door, settings, out: TextIO) -> None:
-    if not door.open:
+def _detail(door: Door, settings: Settings, out: TextIO) -> None:
+    if door.off:
         extra = " It opens with QOD_DATA_EDGE_ENABLED=true." if door.number == _REST_DATA else ""
         out.write(f"QOD{door.number} {door.name}: off on this station.{extra}\n")
+        return
+    if not door.open:
+        out.write(f"QOD{door.number} {door.name}: no answer from {door.address}.\n")
         return
     out.write(f"QOD{door.number}  {door.name}  {door.address}\n")
     for title, code in connection_blocks(door, values_for(settings)):
@@ -138,7 +144,10 @@ def run(
 
     profile = signal.profile or os.environ.get("QOD_PROFILE") or default_profile()
     settings = load_settings(profile)
-    station = listen(settings.manager_url)
+    try:
+        station = listen(settings.manager_url)
+    except KeyboardInterrupt:
+        return 130
     if station is None:
         return _static(out, sleep)
 

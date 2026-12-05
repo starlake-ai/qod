@@ -1,3 +1,7 @@
+import subprocess
+import sys
+
+import pytest
 from typer.testing import CliRunner
 
 from qod_cli import __version__
@@ -60,3 +64,34 @@ def test_version_hint_on_a_terminal(monkeypatch):
 def test_version_plain_off_a_terminal(monkeypatch):
     monkeypatch.setattr(main_mod, "_stdout_is_tty", lambda: False)
     assert runner.invoke(app, ["--version"]).output == f"qod {__version__}\n"
+
+
+def test_morse_signal_is_absent_from_help():
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    assert "--.-" not in result.output and "QOD?" not in result.output
+
+
+MORSE = ["--.-", "---", "-.."]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [[], ["--version"], ["--json", *MORSE], ["sql", *MORSE], ["--", *MORSE], [*MORSE, "1", "2"],
+     ["--profile", *MORSE], ["--profile=p", "--json", *MORSE]],
+)
+def test_main_hands_every_other_argv_to_typer_untouched(monkeypatch, argv):
+    from qod_cli import morse
+
+    original = ["qod", *argv]
+    monkeypatch.setattr(sys, "argv", list(original))
+    monkeypatch.setattr(morse, "run", lambda signal: pytest.fail("run must not be called"))
+    seen = []
+    monkeypatch.setattr(main_mod, "app", lambda: seen.append(list(sys.argv)))
+    main_mod.main()
+    assert seen == [original]
+
+
+def test_importing_main_does_not_import_morse():
+    code = "import sys, qod_cli.main; sys.exit(1 if 'qod_cli.morse' in sys.modules else 0)"
+    assert subprocess.run([sys.executable, "-c", code], timeout=60).returncode == 0
