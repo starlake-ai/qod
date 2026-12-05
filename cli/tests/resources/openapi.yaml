@@ -9910,6 +9910,8 @@ components:
           type: string
         action:
           type: string
+        tokenSha256:
+          type: string
     FleetPoolKeyDto:
       title: FleetPoolKeyDto
       type: object

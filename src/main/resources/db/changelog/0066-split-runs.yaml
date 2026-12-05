@@ -1,6 +1,6 @@
 databaseChangeLog:
   - changeSet:
-      id: 0065-qodstate-split-pin
+      id: 0066-qodstate-split-pin
       author: quack-on-demand
       changes:
         # Distributed queries (plan E): the snapshot a running split scan reads, held as a lease on
@@ -22,7 +22,7 @@ databaseChangeLog:
               - column: { name: tenant }
               - column: { name: tenant_db }
   - changeSet:
-      id: 0065-qodstate-stmt-history-tasks
+      id: 0066-qodstate-stmt-history-tasks
       author: quack-on-demand
       changes:
         # A distributed run's tasks (plan E): each fragment's and the combine's node, mode,
@@ -35,7 +35,7 @@ databaseChangeLog:
               - column: { name: tasks,      type: JSONB }
               - column: { name: compute_ms, type: BIGINT }
   - changeSet:
-      id: 0065-qodstate-stmt-rollup-compute-ms
+      id: 0066-qodstate-stmt-rollup-compute-ms
       author: quack-on-demand
       changes:
         # Compute time beside the wall time (plan E, decision 25): engine_ms_sum stays the

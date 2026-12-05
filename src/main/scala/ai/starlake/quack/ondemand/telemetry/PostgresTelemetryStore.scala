@@ -394,7 +394,7 @@ final class PostgresTelemetryStore(
 
   override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
     withConn { c =>
-      // The partial index idx_qodstate_stmt_history_measured (0064) holds exactly these rows. The
+      // The partial index idx_qodstate_stmt_history_measured (0065) holds exactly these rows. The
       // window runs over all of them before the LIMIT (bounded by history retention); the timeout
       // keeps a slow control plane from holding the boot, whose caller then starts empty.
       val ps = c.prepareStatement(

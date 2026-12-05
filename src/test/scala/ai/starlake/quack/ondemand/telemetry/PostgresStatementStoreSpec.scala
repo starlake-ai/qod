@@ -224,7 +224,7 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
           run(None, 80L, Some(100L), 8),
           // Another database's pool of the same name keeps its own runs of the same shape.
           run(Some("a"), 90L, Some(100L), 9, tenantDb = Some("sales")),
-          // A row with no tenant-db (none is written after 0064) is never loaded.
+          // A row with no tenant-db (none is written after 0065) is never loaded.
           run(Some("c"), 100L, Some(100L), 10, tenantDb = None),
           // A streaming statement (not a pipeline breaker) never teaches a rate.
           run(Some("d"), 110L, Some(100L), 11, breaker = false)

@@ -8,7 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import java.sql.DriverManager
 import scala.util.Try
 
-/** The pins of running distributed queries in Postgres (`qodstate_split_pin`, changeset 0065). */
+/** The pins of running distributed queries in Postgres (`qodstate_split_pin`, changeset 0066). */
 class SplitPinStoreSpec extends AnyFlatSpec with Matchers:
 
   TestPostgres.dropStrayTestDatabases("qodpin")
