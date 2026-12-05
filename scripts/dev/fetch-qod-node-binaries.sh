@@ -28,8 +28,10 @@ cd "$REPO_DIR"
 # the lists equal).
 QOD_NODE_INPUTS=(
   'native/qod-node/**'
+  'native/cmake/**'
   'scripts/spawn-quack-node.ps1'
   'scripts/release/glibc-floor.sh'
+  'scripts/release/macos-floor.sh'
   'project/Versions.scala'
   '.github/workflows/qod-node.yml'
   'scripts/release/qod-node-build-info.sh'

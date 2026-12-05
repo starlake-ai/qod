@@ -64,6 +64,63 @@
   `update_row_policy` (MCP) and `qod role row-policy update` take `name` and `role_id` beside the
   predicate.
 
+### Changed
+
+- **Quick Connect: pick one of your tokens, or name the new one.** A Token select offers New token
+  and your live tokens open to the chosen database and pool (newest first, a read-only one marked
+  so). Picking one shows every tool setup with `<YOUR_TOKEN>` in place of its secret, which was
+  shown only once, when it was created. A new token is no longer named `<db> · <date>` for you:
+  Create token needs a name, and refuses one that any of your listed tokens already holds (ignoring
+  case and surrounding spaces, a revoked or expired one included until it is deleted).
+
+### Fixed
+
+- **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
+  and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
+  Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for
+  each other (fleet claims, upserts two replicas race, the lockout counter) could fail with a
+  serialization error, failing the request or the reconcile pass. Every control-plane pool and
+  every connection it opens to read or write rows now pins READ COMMITTED.
+- **A kill no longer commits the write it stops.** A client's write (stamped by default,
+  `QOD_STAMP_WRITES`), a table restore and an undrop commit when their result is read. A kill that
+  landed after the node had answered, while that result was still open (`POST
+  /api/statement/kill`, or the kill that revoking a personal access token runs), closed the result,
+  and the close sent the COMMIT: the statement was reported killed while the write landed. The
+  kill now drops the COMMIT, so the write rolls back with its connection.
+- **A stopping manager waits for its running statements again** (#413). The drain's deadline was
+  set when the manager booted, so a manager up longer than `QOD_DRAIN_TIMEOUT_SEC` (60 s), the
+  usual case at a rolling update, cut its running FlightSQL statements off at once on SIGTERM. It
+  now waits up to `QOD_DRAIN_TIMEOUT_SEC` from the signal.
+- **An HA leader that is stopping hands over leadership before it drains** (#414). It held the
+  leader lock until its whole shutdown ended, so no replica ran reconcile or the other leader
+  duties meanwhile. It now releases the lock as soon as its duties stop, and another replica takes
+  over within one HA tick (`QOD_LEADER_RETRY_SEC`, 3 s) while it finishes its own statements.
+- **The Helm chart's NetworkPolicies let the manager reach its node pods** (#419). With
+  `networkPolicy.enabled`, both policies opened TCP 21900-22500, the local backend's node ports,
+  while node pods listen on 8080, so no pool became ready. They now open `quackNode.port` (new,
+  default 8080), which the chart also passes to the manager as `QOD_K8S_QUACK_PORT`.
+  `networkPolicy.nodePortRange` is removed and refused at render, as is `env.QOD_K8S_QUACK_PORT`:
+  drop the range from your values, and set `quackNode.port` instead of the env.
+  `scripts/ci/chart-checks.sh` (workflow `helm chart`) checks the rendered ports.
+- **FlightSQL answers ENUM columns** (#420). DuckDB exports an ENUM as a dictionary-encoded Arrow
+  column, and the edge started its stream without the dictionaries, so any FlightSQL query
+  returning one failed with an internal error (a `NullPointerException` in the manager log). The
+  edge now sends ENUM values as text, at any depth (inside a LIST or a STRUCT too), and announces
+  them as `VARCHAR` in the statement's schema, since the Arrow Flight SQL JDBC driver reads no
+  dictionary and would show the indexes (`2` for `'happy'`). Such a column carries the Flight SQL
+  type name `ENUM`, which the JDBC driver shows as `TYPE_NAME` in `DatabaseMetaData.getColumns`
+  (its result-set metadata says `VARCHAR`, from the Arrow type alone). The readers that wrap a
+  node's result also answer dictionary lookups now, which the REST data edge's encoder of an ENUM
+  needed too.
+- **The macOS natives run on macOS 11.0 and later.** qod-node and libquackwire took the macOS of
+  the machine that built them: on Apple Silicon 0.15.0 to 0.16.1 required macOS 26 (most earlier
+  releases 15 or 26), on Intel macOS 15, so on an earlier macOS libquackwire could not load and the
+  manager refused to boot. Both natives now build for macOS 11.0, the minimum of the libduckdb they
+  load and of the Temurin 25 runtime the CLI provisions (`native/cmake/macos-deployment-target.cmake`),
+  and the release gate refuses a macOS binary that needs a newer one
+  (`scripts/release/macos-floor.sh`). `qod serve --demo --s3` on Apple Silicon needs macOS 13, the
+  minimum of the SeaweedFS it runs.
+
 ## 0.16.1
 
 ### Upgrading
@@ -246,6 +303,12 @@
   holds such a segment (`/` and `\` both separate segments; `%2e` reads as `.`), whether a statement
   names it or a catalog lists it: `QoD: a remote path may not hold a '.' or '..' segment`. Write
   such paths without those segments.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@sinacek](https://github.com/sinacek) (#366)
 
 ## 0.15.3
 
@@ -431,6 +494,12 @@
   (a mask whose type no longer matches its column refuses every read of it). Restart every node
   after upgrading: a node started before it describes none of these changes, so it keeps allowing
   them.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#263)
 
 ## 0.15.2
 
@@ -1520,6 +1589,13 @@
   `FROM (SELECT * FROM information_schema.tables) USING SAMPLE 10%`.
 - Tables without a row policy for the user, and users without row policies, are not affected.
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@tacchinia](https://github.com/tacchinia) (#194)
+- [@Shindora](https://github.com/Shindora) (#227)
+
 ## 0.13.1
 
 ### Upgrading
@@ -1599,6 +1675,12 @@
   database's `defaultDatabase` differed from its catalog alias. The policy rewriters now qualify
   unqualified names with the catalog and schema the node resolves them in, whatever
   `defaultDatabase` says.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#218)
 
 ## 0.13.0
 
@@ -3199,6 +3281,13 @@ In-engine authorization, Phase D: the node decides every statement alone.
   still advertise `Count`, so ADBC is unchanged; only the Prepare answer has zero fields. ODBC reads
   the same two, but this was not tested against the ODBC driver or Power BI.
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@ItsM0rty](https://github.com/ItsM0rty) (#162)
+- [@Shindora](https://github.com/Shindora) (#156)
+
 ## 0.10.1
 
 - **Fleet errors state the facts and suggest the fix.** A refused heartbeat or fleet admin call now
@@ -4108,6 +4197,12 @@ In-engine authorization, Phase D: the node decides every statement alone.
   `killFailed` and `broadcastFailed` (`true` / `false`) so `killedStatements: 0` is
   distinguishable from nothing-to-kill. Refs #86 (items 2 and 4).
 
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@Shindora](https://github.com/Shindora) (#150)
+
 ## 0.9.10
 
 - **BREAKING: the user account field `role` is now `kind` on every surface.** The
@@ -4612,6 +4707,12 @@ In-engine authorization, Phase D: the node decides every statement alone.
 - **On Windows, an interrupted `qod serve`/`qod start` runs the stop sweep**
   before exiting, instead of leaving the shared console's Ctrl-C delivery to the
   child process as the only cleanup. (#100)
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release (#105 and #109 shipped first in 0.9.3, which has no section of its own):
+
+- [@Shindora](https://github.com/Shindora) (#105, #109)
 
 ## 0.9.2
 
