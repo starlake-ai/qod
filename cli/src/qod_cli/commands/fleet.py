@@ -36,10 +36,10 @@ def join(
 
     Long-running: heartbeats the manager and runs the node it assigns until stopped
     (run it under systemd or launchd)."""
+    refuse_unsupported_host()
     if sys.platform == "win32":
         typer.echo("qod fleet join is not available on Windows yet", err=True)
         raise typer.Exit(2)
-    refuse_unsupported_host()
     try:
         labels = labels_from(label, os.environ.get("QOD_FLEET_LABELS"))
     except ValueError as e:
