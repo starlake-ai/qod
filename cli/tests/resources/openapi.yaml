@@ -9359,8 +9359,6 @@ components:
       - memory
       - podTemplateYaml
       - split
-      - splitCopartition
-      - splitShuffle
       properties:
         tenant:
           type: string
@@ -9402,10 +9400,6 @@ components:
           type: integer
           format: int32
         split:
-          type: boolean
-        splitCopartition:
-          type: boolean
-        splitShuffle:
           type: boolean
     CreateRowPolicyRequest:
       title: CreateRowPolicyRequest
@@ -11204,8 +11198,6 @@ components:
       - pending
       - initSqlTrusted
       - split
-      - splitCopartition
-      - splitShuffle
       properties:
         tenant:
           type: string
@@ -11257,10 +11249,6 @@ components:
         statusDetail:
           type: string
         split:
-          type: boolean
-        splitCopartition:
-          type: boolean
-        splitShuffle:
           type: boolean
     PreviewColumn:
       title: PreviewColumn
@@ -11937,6 +11925,7 @@ components:
       - tenant
       - tenantDb
       - pool
+      - split
       properties:
         tenant:
           type: string
@@ -11945,10 +11934,6 @@ components:
         pool:
           type: string
         split:
-          type: boolean
-        splitCopartition:
-          type: boolean
-        splitShuffle:
           type: boolean
     SetPoolTemplateRequest:
       title: SetPoolTemplateRequest

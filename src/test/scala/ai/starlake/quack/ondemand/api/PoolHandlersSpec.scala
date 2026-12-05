@@ -783,38 +783,28 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     out.left.toOption.map(_._1) shouldBe Some(StatusCode.Forbidden)
 
-  "setPoolSplit" should "turn distributed queries on and off, keeping what a request leaves out" in:
+  "setPoolSplit" should "turn distributed queries on and off" in:
     val h = freshHandlers
     h.createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)), None)(_ => SessionScope.Superuser)
       .unsafeRunSync()
     val on = h
-      .setPoolSplit(
-        SetPoolSplitRequest(
-          "acme",
-          "acme_default",
-          "sales",
-          split = Some(true),
-          splitShuffle = Some(false)
-        ),
-        None
-      )(_ => SessionScope.Superuser)
+      .setPoolSplit(SetPoolSplitRequest("acme", "acme_default", "sales", split = true), None)(_ =>
+        SessionScope.Superuser
+      )
       .unsafeRunSync()
-    on.toOption.map(r => (r.split, r.splitCopartition, r.splitShuffle)) shouldBe
-      Some((true, true, false))
+    on.toOption.map(_.split) shouldBe Some(true)
     val off = h
-      .setPoolSplit(
-        SetPoolSplitRequest("acme", "acme_default", "sales", split = Some(false)),
-        None
-      )(_ => SessionScope.Superuser)
+      .setPoolSplit(SetPoolSplitRequest("acme", "acme_default", "sales", split = false), None)(_ =>
+        SessionScope.Superuser
+      )
       .unsafeRunSync()
-    off.toOption.map(r => (r.split, r.splitCopartition, r.splitShuffle)) shouldBe
-      Some((false, true, false))
+    off.toOption.map(_.split) shouldBe Some(false)
 
   it should "answer 404 for an unknown pool" in:
     val h   = freshHandlers
     val out = h
       .setPoolSplit(
-        SetPoolSplitRequest("acme", "acme_default", "nope", split = Some(true)),
+        SetPoolSplitRequest("acme", "acme_default", "nope", split = true),
         None
       )(_ => SessionScope.Superuser)
       .unsafeRunSync()
@@ -826,23 +816,20 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     val out = h
       .setPoolSplit(
-        SetPoolSplitRequest("acme", "acme_default", "sales", split = Some(true)),
+        SetPoolSplitRequest("acme", "acme_default", "sales", split = true),
         None
       )(_ => SessionScope(superuser = false, manageableTenants = Set("other")))
       .unsafeRunSync()
     out.left.toOption.map(_._2.error) shouldBe Some("tenant_forbidden")
 
-  "createPool" should "take the split settings and show them" in:
+  "createPool" should "take the split setting and show it" in:
     val h   = freshHandlers
     val out = h
-      .createPool(
-        req(size = 1, dist = RoleDistribution(0, 1, 0))
-          .copy(split = true, splitCopartition = false),
-        None
-      )(_ => SessionScope.Superuser)
+      .createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)).copy(split = true), None)(_ =>
+        SessionScope.Superuser
+      )
       .unsafeRunSync()
-    out.toOption.map(r => (r.split, r.splitCopartition, r.splitShuffle)) shouldBe
-      Some((true, false, true))
+    out.toOption.map(_.split) shouldBe Some(true)
 
   // --- Task 8: catalog attach failures on NodeInfo ---------------------------
 

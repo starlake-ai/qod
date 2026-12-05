@@ -646,7 +646,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
     sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
     val other = PoolKey(key.tenant, key.tenantDb, "other")
-    val chosen = SplitSettings(enabled = true, copartition = true, shuffle = false)
+    val chosen = SplitSettings(enabled = true)
     sup
       .createPool(other, RoleDistribution(0, 1, 0), split = chosen)
       .unsafeRunSync()
@@ -664,20 +664,21 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
     sup.setPoolSplit(key, _.copy(enabled = true)).unsafeRunSync().map(_.split) shouldBe
       Right(SplitSettings(enabled = true))
-    sup.setPoolSplit(key, _.copy(copartition = false)).unsafeRunSync().isRight shouldBe true
-    sup.splitSettings(key) shouldBe
-      Some(SplitSettings(enabled = true, copartition = false, shuffle = true))
+    sup.setPoolSplit(key, _.copy(enabled = false)).unsafeRunSync().isRight shouldBe true
+    sup.splitSettings(key) shouldBe Some(SplitSettings(enabled = false))
 
   it should "apply an update to the stored row, which a peer replica may have changed" in:
     val (sup, _, st) = freshSupervisorWithStore()
     sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
-    val peer = SplitSettings(enabled = true, copartition = true, shuffle = false)
+    val peer = SplitSettings(enabled = true)
     // a peer replica wrote the row; this supervisor's cache is stale
     st.setPoolSplit(storedPools(st).find(_.name == key.pool).get.id, peer)
     sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
-    val expected = SplitSettings(enabled = true, copartition = false, shuffle = false)
+    // the update flips what it is given: applied to the stored row (on) it turns split off,
+    // applied to the stale cache (off) it would turn it on
+    val expected = SplitSettings(enabled = false)
     sup
-      .setPoolSplit(key, _.copy(copartition = false))
+      .setPoolSplit(key, s => s.copy(enabled = !s.enabled))
       .unsafeRunSync()
       .map(_.split) shouldBe Right(expected)
     storedPools(st).find(_.name == key.pool).map(_.split) shouldBe Some(expected)
@@ -686,7 +687,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "not be reverted by another setter writing back this replica's cached row" in:
     val (sup, _, st) = freshSupervisorWithStore()
     sup.createPool(key, RoleDistribution(0, 1, 0)).unsafeRunSync()
-    val peer = SplitSettings(enabled = true, copartition = true, shuffle = false)
+    val peer = SplitSettings(enabled = true)
     st.setPoolSplit(storedPools(st).find(_.name == key.pool).get.id, peer)
     sup.splitSettings(key) shouldBe Some(SplitSettings.Default)
     sup.setPoolAutoscale(key, Some((1, 3))).unsafeRunSync().isRight shouldBe true

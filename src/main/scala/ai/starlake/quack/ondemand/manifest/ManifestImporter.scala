@@ -1145,11 +1145,7 @@ object ManifestImporter extends LazyLogging:
               podTemplateYaml = mp.podTemplateYaml,
               minNodes = mp.minNodes,
               maxNodes = mp.maxNodes,
-              split = SplitSettings(
-                enabled = mp.split,
-                copartition = mp.splitCopartition,
-                shuffle = mp.splitShuffle
-              )
+              split = SplitSettings(enabled = mp.split)
             )
             store.upsertPool(upserted)
             // upsertPool leaves the split columns of an existing pool alone.

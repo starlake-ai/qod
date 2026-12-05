@@ -617,8 +617,6 @@ final class McpAdminTools(
       "min_nodes"               -> intProp("Autoscale floor."),
       "max_nodes"               -> intProp("Autoscale ceiling."),
       "split" -> boolProp("Let qualifying queries run on several nodes (default false)."),
-      "split_copartition" -> boolProp("Allow co-partitioned joins (default true)."),
-      "split_shuffle"     -> boolProp("Allow one shuffle between nodes (default true)."),
       tenantProp
     ),
     adminOnly = true,
@@ -648,9 +646,7 @@ final class McpAdminTools(
                 memory = str(args, "memory").getOrElse(""),
                 minNodes = int(args, "min_nodes"),
                 maxNodes = int(args, "max_nodes"),
-                split = bool(args, "split").getOrElse(false),
-                splitCopartition = bool(args, "split_copartition").getOrElse(true),
-                splitShuffle = bool(args, "split_shuffle").getOrElse(true)
+                split = bool(args, "split").getOrElse(false)
               ),
               keyOf(principal)
             )(scopeOf)
@@ -845,39 +841,28 @@ final class McpAdminTools(
 
   private val setPoolSplitTool = McpToolDef(
     name = "set_pool_split",
-    description = "Turn a pool's distributed queries on or off, and co-partitioned joins and the " +
-      "shuffle within them. A setting left out keeps its value.",
+    description = "Turn a pool's distributed queries on or off.",
     inputSchema = objectSchema(
-      required = List("database", "pool"),
+      required = List("database", "pool", "split"),
       props = "database" -> strProp("Database (tenant-db) name."),
       "pool"  -> strProp("Pool name."),
       "split" -> boolProp(
         "true lets the pool's qualifying queries run on several nodes; " +
           "false runs every statement on one node."
       ),
-      "copartition" -> boolProp(
-        "Allow co-partitioned joins (true on a new pool); left out, it keeps its value."
-      ),
-      "shuffle" -> boolProp(
-        "Allow one shuffle between nodes (true on a new pool); left out, it keeps its value."
-      ),
       tenantProp
     ),
     adminOnly = true,
     run = (principal, args) =>
-      poolTarget(principal, args) match
-        case Left(err)                       => IO.pure(Left(err))
-        case Right((tenant, database, pool)) =>
+      (for
+        target <- poolTarget(principal, args)
+        split  <- bool(args, "split").toRight("the 'split' argument is required")
+      yield (target, split)) match
+        case Left(err)                                => IO.pure(Left(err))
+        case Right(((tenant, database, pool), split)) =>
           pools
             .setPoolSplit(
-              SetPoolSplitRequest(
-                tenant,
-                database,
-                pool,
-                split = bool(args, "split"),
-                splitCopartition = bool(args, "copartition"),
-                splitShuffle = bool(args, "shuffle")
-              ),
+              SetPoolSplitRequest(tenant, database, pool, split),
               keyOf(principal)
             )(scopeOf)
             .map(res => bridge(res).map(_.asJson))

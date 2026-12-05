@@ -626,8 +626,8 @@ final class PostgresControlPlaneStore(
         |   dist_writeonly, dist_readonly, dist_dual,
         |   max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |   cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |   init_sql_trusted, split, split_copartition, split_shuffle)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   init_sql_trusted, split)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (id) DO UPDATE SET
         |  tenant_id               = EXCLUDED.tenant_id,
         |  tenant_db_id            = EXCLUDED.tenant_db_id,
@@ -677,21 +677,17 @@ final class PostgresControlPlaneStore(
         case None    => ps.setNull(19, Types.INTEGER)
       ps.setBoolean(20, p.initSqlTrusted)
       ps.setBoolean(21, p.split.enabled)
-      ps.setBoolean(22, p.split.copartition)
-      ps.setBoolean(23, p.split.shuffle)
       ps.executeUpdate()
     finally ps.close()
   }
 
   def setPoolSplit(poolId: String, split: SplitSettings): Boolean = withConn { c =>
     val ps = c.prepareStatement(
-      "UPDATE qodstate_pool SET split = ?, split_copartition = ?, split_shuffle = ? WHERE id = ?"
+      "UPDATE qodstate_pool SET split = ? WHERE id = ?"
     )
     try
       ps.setBoolean(1, split.enabled)
-      ps.setBoolean(2, split.copartition)
-      ps.setBoolean(3, split.shuffle)
-      ps.setString(4, poolId)
+      ps.setString(2, poolId)
       ps.executeUpdate() > 0
     finally ps.close()
   }
@@ -702,7 +698,7 @@ final class PostgresControlPlaneStore(
         |       dist_writeonly, dist_readonly, dist_dual,
         |       max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |       cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |       init_sql_trusted, split, split_copartition, split_shuffle
+        |       init_sql_trusted, split
         |FROM qodstate_pool WHERE tenant_db_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -742,11 +738,7 @@ final class PostgresControlPlaneStore(
       minNodes = Option(rs.getObject("min_nodes")).map(_.asInstanceOf[Number].intValue),
       maxNodes = Option(rs.getObject("max_nodes")).map(_.asInstanceOf[Number].intValue),
       initSqlTrusted = rs.getBoolean("init_sql_trusted"),
-      split = SplitSettings(
-        enabled = rs.getBoolean("split"),
-        copartition = rs.getBoolean("split_copartition"),
-        shuffle = rs.getBoolean("split_shuffle")
-      )
+      split = SplitSettings(enabled = rs.getBoolean("split"))
     )
 
   // ---------------- Pool load (autoscale demand buckets) ----------------
@@ -2229,7 +2221,7 @@ final class PostgresControlPlaneStore(
       ),
       pools = selectAll(
         c,
-        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, split_copartition, split_shuffle FROM qodstate_pool ORDER BY name",
+        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split FROM qodstate_pool ORDER BY name",
         readPool
       ),
       nodes = selectAll(
