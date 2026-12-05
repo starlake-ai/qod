@@ -200,15 +200,26 @@ final class QuackHttpAdapter(
     * once (ERROR) and is [[ProbeVerdict.Unenforced]], so it stays unhealthy and is never routed to.
     * A canary that fails for another reason leaves the verdict to `sql`. Skips all tracker
     * bookkeeping, like the send it mirrors.
+    *
+    * Each request is bounded by `within`, the configured node lease by default
+    * ([[QuackHttpClient.nodeLease]]): a node that has not answered within its own lease is not
+    * serving, so a node that accepts and never answers fails the probe by itself instead of holding
+    * the health loop on it. A probe is not a statement, whose requests are never bounded.
     */
-  def probe(node: RunningNode, sql: String = "SELECT 1"): IO[ProbeVerdict] =
+  def probe(
+      node: RunningNode,
+      sql: String = "SELECT 1",
+      within: FiniteDuration = client.nodeLease
+  ): IO[ProbeVerdict] =
     val endpoint = s"quack:${node.host}:${node.port}"
-    client.query(endpoint, node.token, sql, None, authorizer(node, NodePrincipal.System)).flatMap {
-      case QuackResponse.Ok(_, _, close) => IO(close()) *> canary(node)
-      case QuackResponse.Failed(QuackHttpClient.HandleRefused(nodeText), _) =>
-        IO.pure(ProbeVerdict.HandleRefused(nodeText))
-      case QuackResponse.Failed(err, _) => IO.pure(ProbeVerdict.Failed(err))
-    }
+    client
+      .queryWithin(endpoint, node.token, sql, authorizer(node, NodePrincipal.System), within)
+      .flatMap {
+        case QuackResponse.Ok(_, _, close) => IO(close()) *> canary(node, within)
+        case QuackResponse.Failed(QuackHttpClient.HandleRefused(nodeText), _) =>
+          IO.pure(ProbeVerdict.HandleRefused(nodeText))
+        case QuackResponse.Failed(err, _) => IO.pure(ProbeVerdict.Failed(err))
+      }
 
   /** The health loop's probe of `node`: [[probe]], then, where this manager runs its nodes with
     * local files off (`allowsLocalFiles` false, as `QuackBackend.allowsLocalFiles` says), a read of
@@ -222,23 +233,28 @@ final class QuackHttpAdapter(
     * none: a read that fails holds the node for one tick. Reconcile goes by whether the process
     * lives, so it never restarts such a node: it stays as it is until someone restarts it.
     */
-  def healthProbe(node: RunningNode, sql: String, allowsLocalFiles: Boolean): IO[ProbeVerdict] =
-    probe(node, sql).flatMap {
-      case ProbeVerdict.Ok if !allowsLocalFiles => externalAccess(node)
+  def healthProbe(
+      node: RunningNode,
+      sql: String,
+      allowsLocalFiles: Boolean,
+      within: FiniteDuration = client.nodeLease
+  ): IO[ProbeVerdict] =
+    probe(node, sql, within).flatMap {
+      case ProbeVerdict.Ok if !allowsLocalFiles => externalAccess(node, within)
       case verdict                              => IO.pure(verdict)
     }
 
   /** Node ids reported as not showing local files off: once, until a read shows them off. */
   private val localFilesNotOff = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
-  private def externalAccess(node: RunningNode): IO[ProbeVerdict] =
+  private def externalAccess(node: RunningNode, within: FiniteDuration): IO[ProbeVerdict] =
     client
-      .query(
+      .queryWithin(
         s"quack:${node.host}:${node.port}",
         node.token,
         QuackHttpAdapter.ExternalAccessSql,
-        None,
-        authorizer(node, NodePrincipal.System)
+        authorizer(node, NodePrincipal.System),
+        within
       )
       .map {
         case QuackResponse.Ok(rows, _, close) =>
@@ -293,9 +309,9 @@ final class QuackHttpAdapter(
   /** Node ids whose canary ran: reported once until they enforce again. */
   private val unenforced = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
-  private def canary(node: RunningNode): IO[ProbeVerdict] =
+  private def canary(node: RunningNode, within: FiniteDuration): IO[ProbeVerdict] =
     client
-      .queryWithoutHandle(s"quack:${node.host}:${node.port}", node.token, "SELECT 1")
+      .queryWithoutHandleWithin(s"quack:${node.host}:${node.port}", node.token, "SELECT 1", within)
       .map {
         case QuackResponse.Ok(_, _, close) =>
           close()

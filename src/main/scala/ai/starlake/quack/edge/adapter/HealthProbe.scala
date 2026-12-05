@@ -37,35 +37,14 @@ final class HealthProbe(
       IO.delay(nodes()).flatMap { ns =>
         logger.debug(s"HealthProbe tick: ${ns.size} nodes")
         ns.foldLeft(IO.unit) { (acc, n) =>
-          acc *> pingFn(n).attempt.flatMap {
-            case Right(verdict) =>
-              val ok  = verdict.healthy
-              val now = System.currentTimeMillis()
-              logger.debug(s"HealthProbe ${n.nodeId} -> healthy=$ok")
-              tracker.setProbedAt(n.nodeId, now)
-              ProbeVerdict
-                .cause(n, verdict)
-                .map(c => NodeUnhealthy.leftover(n, recordsPids).getOrElse(c)) match
-                case Some(cause) => tracker.setUnhealthy(n.nodeId, cause, now)
-                case None        => tracker.setHealthy(n.nodeId, true)
-              if ok then
-                onHealthy(n).attempt.map {
-                  case Left(t) =>
-                    logger.debug(s"HealthProbe ${n.nodeId} onHealthy threw: ${t.getMessage}")
-                  case Right(_) => ()
-                }
-              else IO.unit
-            case Left(t) =>
-              IO.delay {
-                logger.warn(s"HealthProbe ${n.nodeId} pingFn threw: ${t.getMessage}")
-                val now = System.currentTimeMillis()
-                tracker.setProbedAt(n.nodeId, now)
-                tracker.setUnhealthy(
-                  n.nodeId,
-                  NodeUnhealthy.leftover(n, recordsPids).getOrElse(NodeUnhealthy.ProbeError),
-                  now
+          acc *> pingFn(n).attempt.flatMap { result =>
+            IO.delay(nodes().exists(_.sameProcessAs(n))).flatMap {
+              case true  => record(n, result)
+              case false =>
+                IO.delay(
+                  logger.debug(s"HealthProbe ${n.nodeId}: dropped a result of a past placement")
                 )
-              }
+            }
           }
         } *> IO.delay(afterTick(ns.iterator.map(_.nodeId).toSet)).attempt.map {
           case Left(t)  => logger.warn(s"HealthProbe afterTick threw: ${t.getMessage}")
@@ -73,3 +52,34 @@ final class HealthProbe(
         }
       } *> IO.sleep(interval)
     tick.foreverM.void.start
+
+  private def record(n: RunningNode, result: Either[Throwable, ProbeVerdict]): IO[Unit] =
+    result match
+      case Right(verdict) =>
+        val ok  = verdict.healthy
+        val now = System.currentTimeMillis()
+        logger.debug(s"HealthProbe ${n.nodeId} -> healthy=$ok")
+        tracker.setProbedAt(n.nodeId, now)
+        ProbeVerdict
+          .cause(n, verdict)
+          .map(c => NodeUnhealthy.leftover(n, recordsPids).getOrElse(c)) match
+          case Some(cause) => tracker.setUnhealthy(n.nodeId, cause, now)
+          case None        => tracker.setHealthy(n.nodeId, true)
+        if ok then
+          onHealthy(n).attempt.map {
+            case Left(t) =>
+              logger.debug(s"HealthProbe ${n.nodeId} onHealthy threw: ${t.getMessage}")
+            case Right(_) => ()
+          }
+        else IO.unit
+      case Left(t) =>
+        IO.delay {
+          logger.warn(s"HealthProbe ${n.nodeId} pingFn threw: ${t.getMessage}")
+          val now = System.currentTimeMillis()
+          tracker.setProbedAt(n.nodeId, now)
+          tracker.setUnhealthy(
+            n.nodeId,
+            NodeUnhealthy.leftover(n, recordsPids).getOrElse(NodeUnhealthy.ProbeError),
+            now
+          )
+        }

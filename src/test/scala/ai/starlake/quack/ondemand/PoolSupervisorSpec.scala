@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
+import ai.starlake.quack.route.NodeUnhealthy
 import ai.starlake.quack.model.{Names, NodePlacement, NodeSpec, PoolCohort, PoolKey, Role, RoleDistribution, RunningNode, Tenant, TenantDb, TenantDbKind}
 import ai.starlake.quack.ondemand.branch.BranchNames
 import ai.starlake.quack.ondemand.fleet.MissingSlots
@@ -2985,6 +2986,47 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     store.setNodeQuarantined(nodeId, false)
     sup.restore()
     tracker.snapshot(nodeId).quarantined shouldBe false
+
+  it should "reset the tracker entry of a node a peer moved, and keep its operator quarantine" in:
+    val store   = new InMemoryControlPlaneStore()
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(fakeBackend(), tracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .unsafeRunSync()
+    val poolKey = PoolKey("acme", "acme_default", "sales")
+    sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val node = sup.get(poolKey).get.nodes.head
+    store.setNodeQuarantined(node.nodeId, true)
+    tracker.setUnhealthy(node.nodeId, NodeUnhealthy.unreachable("127.0.0.1", 1), 1L)
+    tracker.setProbedAt(node.nodeId, 2L)
+    tracker.snapshot(node.nodeId).healthy shouldBe false
+
+    store.upsertNode(node.copy(host = "10.0.0.9", port = node.port + 1), sup.poolId(poolKey).get)
+    sup.restore()
+
+    val after = tracker.snapshot(node.nodeId)
+    after.healthy shouldBe true
+    after.unhealthy shouldBe None
+    after.lastProbeAtMs shouldBe None
+    after.quarantined shouldBe true
+
+  it should "keep the tracker entry of a node whose placement did not change" in:
+    val store   = new InMemoryControlPlaneStore()
+    val tracker = new NodeLoadTracker
+    val sup     = new PoolSupervisor(fakeBackend(), tracker, store)
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .unsafeRunSync()
+    val poolKey = PoolKey("acme", "acme_default", "sales")
+    sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    val node = sup.get(poolKey).get.nodes.head
+    tracker.setProbedAt(node.nodeId, 2L)
+    store.upsertNode(node.copy(lastSeen = Some(Instant.EPOCH), maxConcurrent = 7), sup.poolId(poolKey).get)
+    sup.restore()
+    tracker.snapshot(node.nodeId).lastProbeAtMs shouldBe Some(2L)
 
   // ---------- membership: cross-tenant edges are rejected ----------
 

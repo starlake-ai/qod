@@ -86,6 +86,19 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       }
     override def queryWithoutHandle(endpoint: String, token: String, sql: String) =
       IO { canaries += 1; canary() }
+    override def queryWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        authorize: () => String,
+        within: FiniteDuration
+    ): IO[QuackResponse] = query(endpoint, token, sql, None, authorize)
+    override def queryWithoutHandleWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        within: FiniteDuration
+    ) = queryWithoutHandle(endpoint, token, sql)
 
   "QuackHttpAdapter" should "delegate to client, track load on success" in:
     val client  = new FakeClient(Map("quack:127.0.0.1:0" -> (() => TestArrow.okResponse(42L))))
@@ -713,6 +726,19 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
           1
         )
       }
+    override def queryWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        authorize: () => String,
+        within: FiniteDuration
+    ): IO[QuackResponse] = query(endpoint, token, sql, None, authorize)
+    override def queryWithoutHandleWithin(
+        endpoint: String,
+        token: String,
+        sql: String,
+        within: FiniteDuration
+    ) = queryWithoutHandle(endpoint, token, sql)
 
   private def answering(value: String): () => QuackResponse =
     () => QuackResponse.Ok(TestArrow.readerFor(s"SELECT '$value'"), 1L, () => ())
@@ -825,6 +851,13 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
           calls.incrementAndGet()
           QuackResponse.Failed(QuackError.Transient("connection refused"), 1)
         }
+      override def queryWithin(
+          endpoint: String,
+          token: String,
+          sql: String,
+          authorize: () => String,
+          within: FiniteDuration
+      ): IO[QuackResponse] = query(endpoint, token, sql, None, authorize)
     new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
       .healthProbe(node("n"), "SELECT 1", allowsLocalFiles = false)
       .unsafeRunSync() should matchPattern { case ProbeVerdict.Failed(_) => }

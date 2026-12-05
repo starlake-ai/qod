@@ -1137,6 +1137,7 @@ final class PoolSupervisor(
           }
           attempt
       )
+    val movedNodes = scala.collection.mutable.ListBuffer.empty[RunningNode]
     snap.pools.foreach { p =>
       val opt = for
         td <- tenantDbs.get(p.tenantDbId)
@@ -1146,7 +1147,10 @@ final class PoolSupervisor(
         val key = PoolKey(t.id, td.name, p.name)
         poolIdByKey.put(key, p.id)
         val nodesHere = snap.nodes.filter(_.poolKey == key)
-        val merged    = effectiveMetastoreFor(td)
+        val heldHere  =
+          pools.get(key).fold(Map.empty[String, RunningNode])(_.nodes.map(n => n.nodeId -> n).toMap)
+        movedNodes ++= nodesHere.filter(n => heldHere.get(n.nodeId).exists(!_.sameProcessAs(n)))
+        val merged = effectiveMetastoreFor(td)
         // On resolution failure, fall back to this supervisor's PREVIOUS in-memory blob for this
         // pool (a warm restore()/NOTIFY replay), else "" (a cold restore() with nothing to fall
         // back on - see the failure-path test in PoolSupervisorSpec).
@@ -1185,6 +1189,10 @@ final class PoolSupervisor(
     // Seed operator quarantine flags so a restarted manager or NOTIFY-woken replica keeps refusing
     // to route to quarantined nodes.
     val quarantinedIds = store.listQuarantinedNodeIds()
+    // A node a peer restarted under the same id (another host, port or process) is a new node as
+    // far as health goes: it counts as not yet probed, as the respawn the leader's reconcile makes
+    // does (tracker.remove), and the quarantine seeded just below stays.
+    movedNodes.foreach(n => tracker.remove(n.nodeId))
     pools.values.flatMap(_.nodes).foreach { n =>
       tracker.setQuarantined(n.nodeId, quarantinedIds.contains(n.nodeId))
     }

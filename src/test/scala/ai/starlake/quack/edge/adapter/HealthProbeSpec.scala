@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.adapter
 
+import ai.starlake.quack.edge.authz.NodeKeys
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -176,3 +177,55 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
     Thread.sleep(100)
     fiber.cancel.unsafeRunSync()
     tracker.snapshot("pod").unhealthy.map(_.code) shouldBe Some("unreachable")
+
+  it should "drop the late result of a node's previous placement" in:
+    val tracker          = new NodeLoadTracker
+    val before           = node("moved").copy(port = 23902)
+    val after            = before.copy(host = "10.0.0.9", port = 23903)
+    val oldAnswer        = scala.concurrent.Promise[ProbeVerdict]()
+    @volatile var listed = List(before)
+    val probe            = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = _ => IO.fromFuture(IO.pure(oldAnswer.future)),
+      interval = 1.hour,
+      afterTick = _ => ()
+    )
+    val fiber = probe.start(() => listed).unsafeRunSync()
+    Thread.sleep(100)
+    // The node moves while the probe of its old address is out; restore resets its entry.
+    listed = List(after)
+    tracker.remove("moved")
+    oldAnswer.success(ProbeVerdict.Failed(QuackError.Transient("timed out", notSent = true)))
+    Thread.sleep(150)
+    fiber.cancel.unsafeRunSync()
+    tracker.snapshot("moved") shouldBe ai.starlake.quack.route.NodeLoad.empty
+
+  it should "go on to the next node when a node accepts the probe and never answers" in:
+    val silent  = SilentNode()
+    val tracker = new NodeLoadTracker
+    val adapter = new QuackHttpAdapter(
+      new QuackHttpClient(TestArrow.sharedAllocator, nodeLeaseSec = 1),
+      tracker,
+      NodeKeys.ephemeral()
+    )
+    try
+      val probe = new HealthProbe(
+        tracker = tracker,
+        recordsPids = false,
+        pingFn = n =>
+          if n.nodeId == "hung" then adapter.healthProbe(n, "SELECT 1", allowsLocalFiles = true)
+          else IO.pure(ProbeVerdict.Ok),
+        interval = 1.hour,
+        afterTick = _ => ()
+      )
+      val hung  = node("hung").copy(port = silent.port)
+      val fiber = probe.start(() => List(hung, node("ok"))).unsafeRunSync()
+      val until = System.nanoTime() + 15.seconds.toNanos
+      while tracker.snapshot("ok").lastProbeAtMs.isEmpty && System.nanoTime() < until do
+        Thread.sleep(50)
+      // Not awaited: on a probe nothing bounds, the cancel waits for the node that never answers.
+      fiber.cancel.unsafeRunAndForget()
+      tracker.snapshot("ok").lastProbeAtMs shouldBe defined
+      tracker.snapshot("hung").healthy shouldBe false
+    finally silent.close()

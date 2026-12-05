@@ -55,6 +55,14 @@
 
 ### Fixed
 
+- **A follower reports a node a peer moved healthy as soon as the leader does.** After the leader
+  restarted the nodes of a dead fleet server on other servers, a follower kept their old health and
+  probed them one after the other, each ping to a dead address waiting for the kernel's connect
+  retries, so the nodes stayed unhealthy there for minutes. A restore now resets the health of a
+  node a peer restarted under the same id (an operator quarantine stays), the health probe drops
+  the late answer of an address a node left, and each request of the probe is bounded by the node
+  lease (`QOD_QUACK_NODE_LEASE_SEC`, 30 s by default): a node that has not answered within it is
+  not serving.
 - **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
   and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
   Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for
