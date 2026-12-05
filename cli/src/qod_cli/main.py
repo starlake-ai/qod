@@ -1,3 +1,4 @@
+import os
 import sys
 from dataclasses import dataclass
 
@@ -188,7 +189,17 @@ def main() -> None:
 
     signal = morse.parse_signal(sys.argv[1:])
     if signal is not None:
-        raise SystemExit(morse.run(signal))
+        # The signal runs before Click, so it lacks Click's guard against a
+        # closed pipe: do the same here (silent, exit code 1).
+        try:
+            code = morse.run(signal)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            # Python's "Note on SIGPIPE": point stdout at devnull so the
+            # interpreter's final flush does not report the error again.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            raise SystemExit(1) from None
+        raise SystemExit(code)
     app()
 
 

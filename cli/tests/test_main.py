@@ -95,3 +95,34 @@ def test_main_hands_every_other_argv_to_typer_untouched(monkeypatch, argv):
 def test_importing_main_does_not_import_morse():
     code = "import sys, qod_cli.main; sys.exit(1 if 'qod_cli.morse' in sys.modules else 0)"
     assert subprocess.run([sys.executable, "-c", code], timeout=60).returncode == 0
+
+
+def test_morse_signal_with_a_closed_pipe_exits_silently(tmp_path):
+    # The morse signal runs before Click, so main() itself must treat a reader
+    # that left (EPIPE) like Click does: no message on stderr, exit code 1.
+    import os
+
+    read_fd, write_fd = os.pipe()
+    env = {
+        **os.environ,
+        "QOD_CONFIG_FILE": str(tmp_path / "config.toml"),
+        "QOD_MANAGER_URL": "http://127.0.0.1:1",
+        "PYTHONIOENCODING": "cp1252",
+    }
+    code = (
+        "import sys, time; from qod_cli.main import main; "
+        "sys.argv = ['qod', '--.-', '---', '-..', '6']; "
+        "time.sleep(1); main()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=write_fd,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    os.close(write_fd)
+    os.close(read_fd)
+    _, err = proc.communicate(timeout=60)
+    assert b"BrokenPipeError" not in err
+    assert err == b""
+    assert proc.returncode == 1
