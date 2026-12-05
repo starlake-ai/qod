@@ -1784,6 +1784,11 @@ object Main extends IOApp with LazyLogging:
             java.net.http.HttpClient
               .newBuilder()
               .version(java.net.http.HttpClient.Version.HTTP_1_1)
+              .connectTimeout(
+                java.time.Duration.ofNanos(
+                  ai.starlake.quack.edge.adapter.QuackProtocol.NodeConnectTimeout.toNanos
+                )
+              )
               .build()
           )
           val door = new ai.starlake.quack.edge.quack.QuackFrontDoor(

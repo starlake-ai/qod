@@ -740,6 +740,47 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
       finally allocator.close()
     }
 
+    it("fails a statement sent to an address that never completes the handshake as not sent") {
+      // The address of a server that died: a listener whose accept queue is full drops the SYNs, so
+      // the connect neither completes nor is refused. The statement's requests are never bounded,
+      // so only the client's connect bound ends it; the router then retries it on another node.
+      val server    = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress)
+      val port      = server.getLocalPort
+      val fillers   = ArrayBuffer.empty[java.net.Socket]
+      val allocator = new RootAllocator()
+      try
+        var full = false
+        while !full do
+          val filler = new java.net.Socket()
+          try
+            filler.connect(new java.net.InetSocketAddress(server.getInetAddress, port), 300)
+            fillers += filler
+          catch
+            case _: java.net.SocketTimeoutException =>
+              filler.close()
+              full = true
+        val client = new QuackHttpClient(allocator)
+        val start  = System.nanoTime()
+        // The wait is bounded here so that a client with no connect bound fails the spec
+        // instead of hanging it.
+        val out = scala.concurrent.Await.result(
+          client
+            .query(s"quack:127.0.0.1:$port", token, "SELECT 1", None, () => "handle")
+            .unsafeToFuture(),
+          30.seconds
+        )
+        (System.nanoTime() - start).nanos should be < 10.seconds
+        out match
+          case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
+            msg shouldBe QuackProtocol.CannotConnect
+            notSent shouldBe true
+          case other => fail(s"expected Failed(Transient), got $other")
+      finally
+        fillers.foreach(_.close())
+        server.close()
+        allocator.close()
+    }
+
     it("sends no handle at all for the canary") {
       val transport = ScriptedTransport(_ => IO(prepareOk))
       val allocator = new RootAllocator()

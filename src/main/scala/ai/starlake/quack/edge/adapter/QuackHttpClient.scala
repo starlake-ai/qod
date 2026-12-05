@@ -403,7 +403,12 @@ open class QuackHttpClient(
       case Some(factory) => factory(allocator)
       case None          =>
         new QuackProtocol(
-          new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient()),
+          new QuackProtocol.JdkHttpTransport(
+            java.net.http.HttpClient
+              .newBuilder()
+              .connectTimeout(java.time.Duration.ofNanos(QuackProtocol.NodeConnectTimeout.toNanos))
+              .build()
+          ),
           allocator,
           nodeLeaseSec
         )

@@ -55,6 +55,11 @@
 
 ### Fixed
 
+- **A statement routed to a dead server's address fails over within 5 s.** A connect to a node had no
+  bound, so a statement sent to the address of a server that died waited for the kernel's connect
+  retries (about 75 to 140 s) before it failed as not sent and the router retried it on another
+  node. A connect now fails after 5 s (`QuackProtocol.NodeConnectTimeout`), on the manager's node
+  client and on the native front door's.
 - **A follower reports a node a peer moved healthy as soon as the leader does.** After the leader
   restarted the nodes of a dead fleet server on other servers, a follower kept their old health and
   probed them one after the other, each ping to a dead address waiting for the kernel's connect

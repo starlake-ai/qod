@@ -172,6 +172,13 @@ object QuackProtocol:
   /** Default node lease (Quack v3 `heartbeat_timeout_seconds`), config `nodeLeaseSec`. */
   val DefaultNodeLeaseSec: Int = 30
 
+  /** How long a connect to a node may take before it fails as [[CannotConnect]]. A statement's
+    * requests are never bounded and the JDK client has no connect bound of its own, so a statement
+    * routed to the address of a server that died would wait for the kernel's SYN retries (about 75
+    * to 140 seconds) before the router could retry it on another node.
+    */
+  val NodeConnectTimeout: FiniteDuration = 5.seconds
+
   /** A refused or timed-out connect, as clients read it: no address, which only the log carries. */
   val CannotConnect = "cannot connect to the Quack node"
 
