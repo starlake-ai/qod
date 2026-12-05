@@ -32,10 +32,12 @@
 #include <arrow/type.h>
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -786,13 +788,16 @@ struct HandPuts {
 	int64_t resident_before = 0;  //!< the receiver's resident memory before the first stream, in bytes
 	int64_t resident_peak = 0;    //!< the most of it seen while the streams ran
 	bool goaway = false;          //!< whether the receiver sent GOAWAY
+	std::string end;              //!< why they stopped: all ended, 20 s passed, a failed send or receive, GOAWAY
+	int64_t milliseconds = 0;     //!< how long they ran
 };
 
 //! `streams` DoPuts over one connection, `at_once` open at a time, whose headers carry `credential` (none when
 //! empty) and partition 0 and whose first message's gRPC length prefix announces 1 GiB, of which each sends as
 //! much as the receiver's flow control allows (answering SETTINGS and PING as a peer does), until the receiver
 //! ended every stream, closed the connection or 20 s passed; it samples the receiver's resident memory as it
-//! goes. Flight's own client could not: it sends no message before it holds all of it.
+//! goes, and says why it stopped, with the GOAWAY's error code and text when the receiver sent one. Flight's own
+//! client could not: it sends no message before it holds all of it.
 HandPuts PutsAnnouncing1GiB(const Child &receiver, const std::string &credential, int streams, int at_once) {
 	HandPuts puts;
 	puts.resident_before = ResidentBytes(receiver.pid);
@@ -824,40 +829,18 @@ HandPuts PutsAnnouncing1GiB(const Child &receiver, const std::string &credential
 	std::map<uint32_t, std::string> headers;
 	uint32_t next = 1;
 	int opened = 0;
-	bool closed = !SendAll(fd, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + Frame(0x4, 0, 0, ""));
+	bool closed = false;
+	auto transmit = [&](const std::string &bytes) {
+		if (!closed && !SendAll(fd, bytes)) {
+			puts.end = std::string("a send failed: ") + std::strerror(errno);
+			closed = true;
+		}
+	};
+	int64_t goaway_code = -1;
+	std::string goaway_text;
 	std::string in;
-	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-	while (!closed && !puts.goaway && (opened < streams || !window.empty()) &&
-	       std::chrono::steady_clock::now() < deadline) {
-		while (!closed && opened < streams && static_cast<int>(window.size()) < at_once) {
-			closed = !SendAll(fd, Frame(0x1, 0x4, next, block));
-			window[next] = initial;
-			sent[next] = 0;
-			next += 2;
-			opened++;
-		}
-		for (auto &[id, w] : window) {
-			while (!closed && w > 0 && connection_window > 0 && sent[id] < message) {
-				auto n = std::min<int64_t>({16384, w, connection_window, message - sent[id]});
-				auto payload = sent[id] == 0 ? prefix + zeros.substr(0, static_cast<size_t>(n - 5))
-				                             : zeros.substr(0, static_cast<size_t>(n));
-				closed = !SendAll(fd, Frame(0x0, 0, id, payload));
-				sent[id] += n;
-				puts.most_sent = std::max(puts.most_sent, sent[id]);
-				w -= n;
-				connection_window -= n;
-			}
-		}
-		puts.resident_peak = std::max(puts.resident_peak, ResidentBytes(receiver.pid));
-		pollfd ready {fd, POLLIN, 0};
-		if (!closed && ::poll(&ready, 1, 20) > 0) {
-			char buffer[65536];
-			auto got = ::recv(fd, buffer, sizeof(buffer), 0);
-			closed = got <= 0;
-			if (!closed) {
-				in.append(buffer, static_cast<size_t>(got));
-			}
-		}
+	// The frames read so far; `answer` acknowledges SETTINGS and PING, which only a live connection does.
+	auto take = [&](bool answer) {
 		while (in.size() >= 9 && in.size() >= 9 + BigEndian(in, 0, 3)) {
 			auto length = BigEndian(in, 0, 3);
 			auto type = static_cast<uint8_t>(in[3]);
@@ -877,9 +860,13 @@ HandPuts PutsAnnouncing1GiB(const Child &receiver, const std::string &credential
 						puts.smallest_window = puts.windows_set++ == 0 ? value : std::min(puts.smallest_window, value);
 					}
 				}
-				SendAll(fd, Frame(0x4, 0x1, 0, ""));
+				if (answer) {
+					transmit(Frame(0x4, 0x1, 0, ""));
+				}
 			} else if (type == 0x6 && !(flags & 0x1)) {
-				SendAll(fd, Frame(0x6, 0x1, 0, payload));
+				if (answer) {
+					transmit(Frame(0x6, 0x1, 0, payload));
+				}
 			} else if (type == 0x8 && payload.size() == 4) {
 				int64_t increment = BigEndian(payload, 0, 4) & 0x7fffffff;
 				if (stream == 0) {
@@ -899,8 +886,80 @@ HandPuts PutsAnnouncing1GiB(const Child &receiver, const std::string &credential
 				puts.ended++;
 			} else if (type == 0x7) {
 				puts.goaway = true;
+				if (payload.size() >= 8) {
+					goaway_code = BigEndian(payload, 4, 4);
+					goaway_text = payload.substr(8, 300);
+				}
 			}
 		}
+	};
+	auto started = std::chrono::steady_clock::now();
+	auto deadline = started + std::chrono::seconds(20);
+	transmit("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + Frame(0x4, 0, 0, ""));
+	while (!closed && !puts.goaway && (opened < streams || !window.empty()) &&
+	       std::chrono::steady_clock::now() < deadline) {
+		while (!closed && opened < streams && static_cast<int>(window.size()) < at_once) {
+			transmit(Frame(0x1, 0x4, next, block));
+			window[next] = initial;
+			sent[next] = 0;
+			next += 2;
+			opened++;
+		}
+		for (auto &[id, w] : window) {
+			while (!closed && w > 0 && connection_window > 0 && sent[id] < message) {
+				auto n = std::min<int64_t>({16384, w, connection_window, message - sent[id]});
+				auto payload = sent[id] == 0 ? prefix + zeros.substr(0, static_cast<size_t>(n - 5))
+				                             : zeros.substr(0, static_cast<size_t>(n));
+				transmit(Frame(0x0, 0, id, payload));
+				sent[id] += n;
+				puts.most_sent = std::max(puts.most_sent, sent[id]);
+				w -= n;
+				connection_window -= n;
+			}
+		}
+		puts.resident_peak = std::max(puts.resident_peak, ResidentBytes(receiver.pid));
+		pollfd ready {fd, POLLIN, 0};
+		if (!closed && ::poll(&ready, 1, 20) > 0) {
+			char buffer[65536];
+			auto got = ::recv(fd, buffer, sizeof(buffer), 0);
+			if (got > 0) {
+				in.append(buffer, static_cast<size_t>(got));
+			} else {
+				puts.end = got == 0 ? "the receiver closed the connection"
+				                    : std::string("a receive failed: ") + std::strerror(errno);
+				closed = true;
+			}
+		}
+		take(true);
+	}
+	// After a failed send, what the receiver wrote before it ended the connection (a GOAWAY and its reason among
+	// it) can still wait in this socket.
+	for (int i = 0; closed && i < 50; i++) {
+		char buffer[65536];
+		auto got = ::recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+		if (got > 0) {
+			in.append(buffer, static_cast<size_t>(got));
+		} else if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			pollfd ready {fd, POLLIN, 0};
+			::poll(&ready, 1, 20);
+		} else {
+			break;
+		}
+	}
+	take(false);
+	puts.milliseconds =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+	for (auto &c : goaway_text) {
+		c = c >= 0x20 && c < 0x7f ? c : '?';
+	}
+	auto goaway = goaway_code < 0 ? std::string("GOAWAY")
+	                              : "GOAWAY, error code " + std::to_string(goaway_code) + ": \"" + goaway_text + "\"";
+	if (!puts.end.empty()) {
+		puts.end += puts.goaway ? "; the receiver had sent " + goaway : "";
+	} else {
+		puts.end = puts.goaway                            ? "the receiver sent " + goaway
+		           : opened == streams && window.empty() ? "every stream ended"
+		                                                 : "20 s passed";
 	}
 	::close(fd);
 	return puts;
@@ -1041,7 +1100,8 @@ int TestMain() {
 	// not pinned: how much the allocator keeps varies too much from run to run and from one libc to another.
 	auto flood = PutsAnnouncing1GiB(b, "", 512, 16);
 	Expect(flood.ended == 512 && !flood.goaway, "512 streams on one connection are each ended (" +
-	                                                std::to_string(flood.ended) + ")");
+	                                                std::to_string(flood.ended) + " after " +
+	                                                std::to_string(flood.milliseconds) + " ms: " + flood.end + ")");
 	Expect(flood.windows_set > 0 && flood.smallest_window == stream_window && flood.window == stream_window,
 	       "every stream window the connection's SETTINGS set is 4 MiB (" + std::to_string(flood.smallest_window) +
 	           " to " + std::to_string(flood.window) + ")");
