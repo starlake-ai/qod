@@ -1,3 +1,4 @@
+import os
 import sys
 from dataclasses import dataclass
 
@@ -24,8 +25,13 @@ class AppCtx:
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"qod {__version__}")
+        hint = "  --.- --- -.." if _stdout_is_tty() else ""
+        typer.echo(f"qod {__version__}{hint}")
         raise typer.Exit()
+
+
+def _stdout_is_tty() -> bool:
+    return sys.stdout.isatty()
 
 
 def _stderr_is_tty() -> bool:
@@ -179,6 +185,21 @@ app.command("status")(status_cmd.status)
 
 
 def main() -> None:
+    from . import morse
+
+    signal = morse.parse_signal(sys.argv[1:])
+    if signal is not None:
+        # The signal runs before Click, so it lacks Click's guard against a
+        # closed pipe: do the same here (silent, exit code 1).
+        try:
+            code = morse.run(signal)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            # Python's "Note on SIGPIPE": point stdout at devnull so the
+            # interpreter's final flush does not report the error again.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            raise SystemExit(1) from None
+        raise SystemExit(code)
     app()
 
 

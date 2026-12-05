@@ -82,6 +82,7 @@
   waits for, have not completed) and `qod_ha_leader_term` (how many times it has won the leader
   lock since it started, 0 while it follows, 1 on a single manager; not comparable across
   replicas), so a reconcile held back after a leader change shows without INFO or WARN logging.
+- Signal received.
 
 ### Changed
 
