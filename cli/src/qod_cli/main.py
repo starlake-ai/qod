@@ -1,3 +1,4 @@
+import errno
 import os
 import sys
 from dataclasses import dataclass
@@ -184,6 +185,17 @@ app.command("setup")(setup_cmd.setup)
 app.command("status")(status_cmd.status)
 
 
+def _reader_left(e: OSError) -> bool:
+    """Whether a write failed because the reader of stdout closed its end of the pipe.
+
+    POSIX says so with EPIPE (BrokenPipeError); Windows answers EINVAL to a
+    write into a pipe whose reader is gone.
+    """
+    if isinstance(e, BrokenPipeError):
+        return True
+    return sys.platform == "win32" and e.errno == errno.EINVAL
+
+
 def main() -> None:
     from . import morse
 
@@ -194,7 +206,9 @@ def main() -> None:
         try:
             code = morse.run(signal)
             sys.stdout.flush()
-        except BrokenPipeError:
+        except OSError as e:
+            if not _reader_left(e):
+                raise
             # Python's "Note on SIGPIPE": point stdout at devnull so the
             # interpreter's final flush does not report the error again.
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
