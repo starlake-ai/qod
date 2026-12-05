@@ -154,9 +154,7 @@ final class PoolHandlers(
         pendingReason = sup.pendingReason(key),
         pendingDetail = sup.pendingDetail(key),
         initSqlTrusted = sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted),
-        split = split.enabled,
-        splitCopartition = split.copartition,
-        splitShuffle = split.shuffle
+        split = split.enabled
       )
     }
 
@@ -351,7 +349,7 @@ final class PoolHandlers(
                         podTemplateYaml = req.podTemplateYaml,
                         minNodes = req.minNodes,
                         maxNodes = req.maxNodes,
-                        split = SplitSettings(req.split, req.splitCopartition, req.splitShuffle),
+                        split = SplitSettings(enabled = req.split),
                         // -1 is the DTO's "not provided" sentinel: inherit the manager-wide
                         // hibernation default. 0 opts the pool out; positive sets its window.
                         idleTimeoutSec = Some(req.idleTimeoutSec).filter(_ >= 0),
@@ -1043,9 +1041,8 @@ final class PoolHandlers(
                     )
             }
 
-  /** Turns a pool's distributed queries on or off, and co-partitioned joins and the shuffle within
-    * them; a setting the request leaves out keeps its stored value (the update applies under the
-    * pool's lock). A tenant admin of the pool's tenant or a superuser.
+  /** Turns a pool's distributed queries on or off (the update applies under the pool's lock). A
+    * tenant admin of the pool's tenant or a superuser.
     */
   def setPoolSplit(req: SetPoolSplitRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
@@ -1063,15 +1060,7 @@ final class PoolHandlers(
       case None =>
         val key = PoolKey(req.tenant, req.tenantDb, req.pool)
         sup
-          .setPoolSplit(
-            key,
-            s =>
-              SplitSettings(
-                enabled = req.split.getOrElse(s.enabled),
-                copartition = req.splitCopartition.getOrElse(s.copartition),
-                shuffle = req.splitShuffle.getOrElse(s.shuffle)
-              )
-          )
+          .setPoolSplit(key, _.copy(enabled = req.split))
           .map {
             case Left(err: SupervisorError.NotFound) =>
               Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
@@ -1085,11 +1074,7 @@ final class PoolHandlers(
                 "ok",
                 tenant = Some(req.tenant),
                 target = Some(key.toString),
-                detail = Map(
-                  "split"            -> pool.split.enabled.toString,
-                  "splitCopartition" -> pool.split.copartition.toString,
-                  "splitShuffle"     -> pool.split.shuffle.toString
-                )
+                detail = Map("split" -> pool.split.enabled.toString)
               )
               respond(key, Map.empty, scopeOf(apiKey)) match
                 case Some(r) => Right(r)
