@@ -117,19 +117,6 @@ JsonValue PartitionsJson(const std::vector<int64_t> &partitions) {
 
 } // namespace
 
-bool IsExchangeNodeId(const std::string &id) {
-	if (id.empty() || id.size() > kMaxExchangeNodeId) {
-		return false;
-	}
-	for (auto c : id) {
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
-		      c == ':' || c == '-')) {
-			return false;
-		}
-	}
-	return true;
-}
-
 OpenDirective VerifyOpenDirective(const std::string &text, const std::string &node_key, const std::string &node_id,
                                   int64_t now_ms) {
 	auto json = ParsedObject(VerifiedPayload(text, node_key, kOpenDomain));

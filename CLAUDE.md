@@ -223,7 +223,9 @@ an hour or its expiry, whichever is later (every attempt runs under a run id of 
 short appends nothing, so its reader gets `exchange_incomplete` (`exchange_node.hpp`). Only Linux and
 macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
 `native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
-`exchange=false`. The exchange port is the node port plus one on every runtime (`ExchangePort`): the local
+`exchange=false`. Windows nodes carry no distributed engine at all (`QOD_NODE_ENGINE`, off and refused on
+Windows): no exchange store or expiry, none of its functions, and a handle naming a task is refused.
+The exchange port is the node port plus one on every runtime (`ExchangePort`): the local
 `PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
 two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
 (fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
