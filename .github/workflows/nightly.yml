@@ -191,7 +191,18 @@ jobs:
           echo "catalog never became ready"
           exit 1
 
+      # Compiled apart, with the job's 4 GB for sbt (the compiler peaks near that), so that the test
+      # run can start a fresh sbt with a smaller heap: a JVM keeps the memory it grew to, and with
+      # sbt's 4 GB beside the test JVM's 2 GB, Postgres and the fixtures, the private repository's
+      # 2-core, 7.9 GB runner swapped until it was lost (run 47517416681).
+      - name: Compile
+        run: sbt -no-colors Test/fullClasspath
+
       - name: sbt test
+        env:
+          # Nothing is left to compile here; 2 GB holds sbt's build, its incremental check and the
+          # test events.
+          SBT_OPTS: "-Xss8M -Xmx2G"
         run: |
           set -euo pipefail
           # Once a minute, `[mon]` lines in this step's own output (never in the summary's log):
@@ -208,7 +219,13 @@ jobs:
                 "disk free $(df -h --output=avail / | tail -1 | tr -d ' ')," \
                 "qod-node $(pgrep -c -x qod-node || true)," \
                 "oom kills $(sudo dmesg 2>/dev/null | grep -c -i 'killed process' || true)"
-              ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "[mon]   %6d MiB %s\n", $1 / 1024, $2}'
+              # Each process by its program's name (never its arguments), the two JVMs told apart.
+              ps -eo rss=,args= --sort=-rss | head -5 | awk '{
+                n = $2; sub(".*/", "", n)
+                if ($0 ~ /sbt\.ForkMain/) n = "java (tests)"
+                else if ($0 ~ /sbt-launch/) n = "java (sbt)"
+                printf "[mon]   %6d MiB %s\n", $1 / 1024, n
+              }'
             done ) &
           monitor=$!
           trap 'kill "$monitor" 2>/dev/null || true' EXIT
