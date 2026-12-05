@@ -25,7 +25,7 @@ object SplitPinStore:
   val LeaseSec: Int = 120
   val RenewSec: Int = 40
 
-/** The pins in `qodstate_split_pin` (changeset 0065); expiry is judged by the database's `now()`,
+/** The pins in `qodstate_split_pin` (changeset 0066); expiry is judged by the database's `now()`,
   * so every replica agrees. `connect` hands out a connection the call closes.
   */
 final class PostgresSplitPinStore(connect: () => Connection) extends SplitPinStore:

@@ -1,6 +1,6 @@
 databaseChangeLog:
   - changeSet:
-      id: 0064-qodstate-stmt-history-split
+      id: 0065-qodstate-stmt-history-split
       author: quack-on-demand
       # Changed before release: its index moved to the next changeSet, built CONCURRENTLY. A
       # development control plane that ran the earlier text, the columns and the index together,
@@ -25,7 +25,7 @@ databaseChangeLog:
               - column: { name: split_reason, type: TEXT }
               - column: { name: pipeline_breaker, type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }
   - changeSet:
-      id: 0064-qodstate-stmt-history-measured
+      id: 0065-qodstate-stmt-history-measured
       author: quack-on-demand
       # CREATE INDEX CONCURRENTLY runs in no transaction block.
       runInTransaction: false

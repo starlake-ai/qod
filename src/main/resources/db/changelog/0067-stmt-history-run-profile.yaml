@@ -1,6 +1,6 @@
 databaseChangeLog:
   - changeSet:
-      id: 0066-qodstate-stmt-history-run-profile
+      id: 0067-qodstate-stmt-history-run-profile
       author: quack-on-demand
       changes:
         # A distributed run's profile for the console's diagram (RunProfile, format v1): its stages

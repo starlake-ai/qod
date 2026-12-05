@@ -107,11 +107,11 @@ final case class StatementEvent(
       */
     patId: Option[String] = None,
     /** The pool's tenant-db (`PoolKey.tenantDb`), so that two databases' pools of one name stay
-      * apart; None on rows before 0064 and for events no pool records.
+      * apart; None on rows before 0065 and for events no pool records.
       */
     tenantDb: Option[String] = None,
     /** The statement's shape ([[ai.starlake.quack.split.ShapeFingerprint]]): None for a statement
-      * the admin dialect claims, a text past the fingerprint's bound, and rows before 0064.
+      * the admin dialect claims, a text past the fingerprint's bound, and rows before 0065.
       */
     shape: Option[String] = None,
     /** How it ran: `one_node`, `engine` (a distributed run that answered, or was killed) or

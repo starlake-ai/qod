@@ -9,7 +9,7 @@ import scala.concurrent.duration.*
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.Try
 
-/** Liquibase 0064's index of measured one-node runs (`idx_qodstate_stmt_history_measured`, which
+/** Liquibase 0065's index of measured one-node runs (`idx_qodstate_stmt_history_measured`, which
   * `ShapeStats.load` reads) is built CONCURRENTLY, in no transaction: on a control plane whose
   * statement history is large, a plain CREATE INDEX holds every statement's history insert for the
   * whole build. A build that a crash left INVALID is dropped and built again, and a control plane
@@ -22,8 +22,8 @@ class StmtHistoryIndexMigrationSpec extends AnyFlatSpec with Matchers:
   private given ExecutionContext = ExecutionContext.global
 
   private val Index   = "idx_qodstate_stmt_history_measured"
-  private val Columns = "0064-qodstate-stmt-history-split"
-  private val Built   = "0064-qodstate-stmt-history-measured"
+  private val Columns = "0065-qodstate-stmt-history-split"
+  private val Built   = "0065-qodstate-stmt-history-measured"
 
   /** What the first changeSet's earlier text, the columns and the index in one, recorded. */
   private val EarlierChecksum = "9:116304f0d5fdf2cd3e423506156267a5"
@@ -84,15 +84,15 @@ class StmtHistoryIndexMigrationSpec extends AnyFlatSpec with Matchers:
     "INSERT INTO qodstate_stmt_history (ts, username, tenant, pool, node_id, sql, status, " +
       "duration_ms) VALUES (now(), 'alice', 'acme', 'bi', 'n-1', 'SELECT 1', 'ok', 1)"
 
-  "0064" should "build the measured index while statements record their history" in
+  "0065" should "build the measured index while statements record their history" in
     withControlPlane { (url, c) =>
-      // Back to a control plane before 0064: no columns, no index, no record of either.
+      // Back to a control plane before 0065: no columns, no index, no record of either.
       exec(c)(
         s"DROP INDEX $Index",
         "ALTER TABLE qodstate_stmt_history DROP COLUMN tenant_db, DROP COLUMN shape, " +
           "DROP COLUMN run_mode, DROP COLUMN fragments, DROP COLUMN bytes_read, " +
           "DROP COLUMN split_reason, DROP COLUMN pipeline_breaker",
-        "DELETE FROM databasechangelog WHERE id LIKE '0064-%'"
+        "DELETE FROM databasechangelog WHERE id LIKE '0065-%'"
       )
       // A transaction holding a snapshot, on another table: a concurrent build waits for its end.
       val open      = connect(url)
