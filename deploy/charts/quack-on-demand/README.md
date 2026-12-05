@@ -80,7 +80,7 @@ Every release is published to GHCR as `oci://ghcr.io/starlake-ai/charts/quack-on
 | `Deployment` | The manager pod. Default `replicas: 1` (see the Resilience guide at https://starlake-ai.github.io/quack-on-demand/operating/resilience and #11). |
 | `Service` (REST) | ClusterIP on `:20900` for `/api`, `/ui`, `/metrics`, and `/data/v1` (the read-only REST data edge) when `dataEdge.enabled`. |
 | Container port `internal` | `:20901`, no Service: node pods call the manager pod directly for verdicts. Any pod that reaches it can hold its connection slots, which stops authorization for every tenant, so set `networkPolicy.enabled=true` (off by default), or in a NetworkPolicy of your own open the port to node pods alone. |
-| Node pod port `exchange` | Not a chart object: the manager gives every node pod and its Service a second port, the quack port plus one (`:8081`), where the nodes of a pool stream a distributed query's rows to each other. Each stream carries a credential the receiving node's key signs. With `networkPolicy.enabled`, only node pods of the release namespace reach it (`networkPolicy.nodeExchangePort`). |
+| Node pod port `exchange` | Not a chart object: the manager gives every node pod and its Service a second port, the quack port plus one (`:8081`), where the nodes of a pool stream a distributed query's rows to each other. Each stream carries a credential the receiving node's key signs. With `networkPolicy.enabled`, only node pods of the release namespace reach it (the `quackNode.port` plus one). |
 | `Service` (FlightSQL) | ClusterIP on `:31338` for the Arrow Flight gRPC edge. |
 | `Service` (Quack) | ClusterIP on `:9494` for the native Quack protocol front door, which a DuckDB client `ATTACH`es to (when `quack.enabled`, the default). |
 | `ServiceAccount` | Bound to the `Role` below. |
@@ -108,6 +108,8 @@ See [`values.yaml`](values.yaml) for the full list. The most-used:
 | `flightsql.tls.enabled` | `true` | Manager auto-generates a self-signed cert at boot when no Secret is mounted. |
 | `service.flightsql.type` | `ClusterIP` | Override to `LoadBalancer` / `NodePort` to expose externally. |
 | `dataEdge.enabled` | `false` | Read-only REST data edge under `/data/v1` on the manager port (`QOD_DATA_EDGE_ENABLED`), plain HTTP like the rest of that port. PATs only. Expose it by routing only the `/data/` prefix (a reverse proxy, or `ingress` paths `/data/` with `pathType: Prefix`), never the whole port; the proxy must rate-limit per client and per `Authorization` value. A NetworkPolicy cannot tell `/data/` from the admin API on the same port, so in-cluster callers reach both. |
+| `networkPolicy.enabled` | `false` | Ingress and egress policies for the manager and the node pods. Manager-to-node traffic is opened on `quackNode.port` alone. |
+| `quackNode.port` | `8080` | The port node pods and their Services listen on (`QOD_K8S_QUACK_PORT`), and the one port the NetworkPolicies open from the manager to the nodes. |
 | `ingress.enabled` | `false` | REST/UI only. The default path `/` exposes the whole manager port (admin API, console, `/mcp`, `/metrics`); for the data edge alone use path `/data/`, `pathType: Prefix`. |
 | `serviceMonitor.enabled` | `false` | Set true when you run Prometheus Operator. |
 | `metrics.sink` | `prometheus` | One of `prometheus` \| `aws` \| `azure` \| `gcp` \| `none`. |

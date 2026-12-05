@@ -1,9 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-# The oldest macOS the binary runs on, set before project(), where the compiler and the linker read it: the
-# official libduckdb's own minimum. cmake/build-arrow-flight.sh builds Arrow and OpenSSL for it too. A cache
-# value, so -DCMAKE_OSX_DEPLOYMENT_TARGET= overrides it. Once native/cmake/macos-deployment-target.cmake (the
-# fix on main that sets it for every native) reaches this branch, include that file here instead.
-set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version of the binary")
+# The minimum macOS of the binary, before project(): see the file.
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/macos-deployment-target.cmake)
 project(qod_node CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
