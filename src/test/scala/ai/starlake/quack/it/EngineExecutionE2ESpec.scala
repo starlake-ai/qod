@@ -551,16 +551,28 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
 
   // ---------- what a user is shown ----------
 
-  it should "keep run details off a user's own statements and history" in {
-    val sql = Corpus.head.sql
-    alice("split", sql)
+  it should "show a user how their own statements ran, never the admin history" in {
+    // A user's own statements carry the admin list's row shape, run fields included, and their
+    // own run opens in the drawer (owner ruling 2026-12-04, the statement run diagram).
+    val sql          = Corpus.head.sql
+    val (_, row)     = recorded("split", sql)(alice("split", sql))
     val session      = stack.login(Some(Acme), "alice", AlicePw)
     val (code, body) = stack.getStatus("/api/profile/statements", session)
     code shouldBe 200
-    body should include(sql)
-    List("runMode", "fragments", "tasks", "splitReason", "bytesRead", "computeMs").foreach { key =>
-      body should not include s"\"$key\""
-    }
+    val mine = parse(body).toOption
+      .flatMap(_.hcursor.downField("statements").as[List[Json]].toOption)
+      .getOrElse(Nil)
+      .find(_.hcursor.get[String]("id") == row.hcursor.get[String]("id"))
+      .getOrElse(fail(s"alice's statement is not in her own list: $body"))
+    runMode(mine) shouldBe "engine"
+    stages(mine).exists(_ >= 2) shouldBe true
+    tasksOf(mine) should not be empty
+    val id                 = row.hcursor.get[String]("id").getOrElse(fail(s"no id: $row"))
+    val (runCode, runBody) = stack.getStatus(s"/api/profile/statements/$id/run", session)
+    runCode shouldBe 200
+    val run = parse(runBody).getOrElse(fail(s"not JSON: $runBody"))
+    run.hcursor.get[String]("runMode") shouldBe Right("engine")
+    run.hcursor.get[Boolean]("shapeShown") shouldBe Right(true)
     stack.getStatus("/api/history/statements", session)._1 shouldBe 403
     // A user's own usage is wall time: the run's compute time is the admin usage's (decision 25).
     val (usageCode, usage) = stack.getStatus("/api/profile/usage?days=7", session)
