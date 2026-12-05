@@ -7,7 +7,7 @@
 # The run is QOD_NODE_CI_RUN when set. Else a successful run of HEAD by one of the workflows that build
 # qod-node for their own commit (qod-node.yml, and those that call it: WORKFLOWS); else the newest such
 # run whose commit has the qod-node inputs of HEAD (QOD_NODE_INPUTS: the paths qod-node.yml builds on).
-# Either way all four artifacts must still be kept, and the run was triggered by one of EVENTS, a
+# Either way all three artifacts must still be kept, and the run was triggered by one of EVENTS, a
 # release.yml run by a tag push only (a QOD_NODE_CI_RUN of another event is refused): only those
 # build the commit they name from this repository's own workflow files. A pull_request or
 # pull_request_target run builds refs/pull/<n>/merge, and a fork's runs the fork's own workflow
@@ -37,7 +37,7 @@ QOD_NODE_INPUTS=(
   'scripts/release/qod-node-build-info.sh'
 )
 WORKFLOWS=(qod-node.yml snapshot.yml one-image.yml quack-node-snapshot.yml nightly.yml release.yml)
-ARTIFACTS=(qod-node-linux-x86_64 qod-node-linux-aarch64 qod-node-osx-x86_64 qod-node-osx-aarch64)
+ARTIFACTS=(qod-node-linux-x86_64 qod-node-linux-aarch64 qod-node-osx-aarch64)
 # The events whose runs build the commit they name from this repository's own workflow files.
 EVENTS=(push workflow_dispatch schedule)
 # release.yml builds the tag it is given (qod-node.yml called with `ref: <tag>`), which is the run's

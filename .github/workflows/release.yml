@@ -320,14 +320,14 @@ jobs:
           ( cd cli && python -m build --outdir "$GITHUB_WORKSPACE/pypi-dist/qod" )
           ( cd cli/shim-qod-cli && python -m build --outdir "$GITHUB_WORKSPACE/pypi-dist/shim" )
 
-      # `qod fleet join` runs the bundled qod-node: a wheel or sdist without one of the four would
+      # `qod fleet join` runs the bundled qod-node: a wheel or sdist without one of the three would
       # publish a qod whose join fails on that platform.
-      - name: Check the qod wheel and sdist carry the four qod-node binaries
+      - name: Check the qod wheel and sdist carry the three qod-node binaries
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import glob, tarfile, zipfile
-          plats = ["linux-x86_64", "linux-aarch64", "osx-x86_64", "osx-aarch64"]
+          plats = ["linux-x86_64", "linux-aarch64", "osx-aarch64"]
           wheels, sdists = glob.glob("pypi-dist/qod/*.whl"), glob.glob("pypi-dist/qod/*.tar.gz")
           assert wheels and sdists, "no qod wheel or sdist was built"
           for whl in wheels:

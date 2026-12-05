@@ -18,9 +18,9 @@ import scala.sys.process.*
   * guard (scripts/release/check-release-pins.sh). libquackwire's VERSION stamp vouches for the
   * whole binary set, so a stale binary with a correct sidecar passed the old gate; these pin that
   * it no longer does. qod-node's binaries are CI's and untracked: stage-qod-node-binaries.sh places
-  * a run's after the same checks, and scripts/dev/fetch-qod-node-binaries.sh picks the run.
-  * The macOS stand-ins of libquackwire's cases are minimal Mach-O files that otool and vtool
-  * read; the cases that need those tools cancel off macOS, where the check skips.
+  * a run's after the same checks, and scripts/dev/fetch-qod-node-binaries.sh picks the run. The
+  * macOS stand-ins of libquackwire's cases are minimal Mach-O files that otool and vtool read; the
+  * cases that need those tools cancel off macOS, where the check skips.
   */
 class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEach:
 
@@ -230,7 +230,6 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     Seq(
       "linux-x86_64/libquackwire.so",
       "linux-aarch64/libquackwire.so",
-      "osx-x86_64/libquackwire.dylib",
       "osx-aarch64/libquackwire.dylib",
       "windows-x86_64/quackwire.dll"
     ).foreach { rel =>
@@ -426,7 +425,7 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     )
     root
 
-  private val NodePlatforms = Seq("linux-x86_64", "linux-aarch64", "osx-x86_64", "osx-aarch64")
+  private val NodePlatforms = Seq("linux-x86_64", "linux-aarch64", "osx-aarch64")
 
   /** Writes a stand-in binary per platform at `at(dir, platform)`, each with its marker; a macOS
     * one starts as a Mach-O file needing macOS 11.0, or 15.0 when `tooNew` names its platform.
@@ -465,9 +464,9 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
   }
 
   it should "refuse a missing platform" in {
-    val (code, out) = verifyNodes(nodeTree(markers = Map("osx-x86_64" -> None)))
+    val (code, out) = verifyNodes(nodeTree(markers = Map("osx-aarch64" -> None)))
     code shouldBe 1
-    out should include("missing qod-node binaries under native/qod-node/binaries: osx-x86_64")
+    out should include("missing qod-node binaries under native/qod-node/binaries: osx-aarch64")
   }
 
   it should "refuse a Linux binary needing a glibc past the floor" in {
@@ -484,10 +483,10 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
 
   it should "refuse a macOS binary that names no macOS minimum" in {
     val root = nodeTree()
-    fakeBinary(root.resolve("native/qod-node/binaries/osx-x86_64/qod-node"), Some(nodeMarker()))
+    fakeBinary(root.resolve("native/qod-node/binaries/osx-aarch64/qod-node"), Some(nodeMarker()))
     val (code, out) = verifyNodes(root)
     code shouldBe 1
-    out should include("osx-x86_64/qod-node names no macOS minimum version")
+    out should include("osx-aarch64/qod-node names no macOS minimum version")
   }
 
   it should "refuse a binary of another node protocol" in {
@@ -506,9 +505,9 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
 
   it should "refuse a binary that does not serve the exchange" in {
     val (code, out) =
-      verifyNodes(nodeTree(markers = Map("osx-x86_64" -> Some(nodeMarker(exchange = "false")))))
+      verifyNodes(nodeTree(markers = Map("osx-aarch64" -> Some(nodeMarker(exchange = "false")))))
     code shouldBe 1
-    out should include("osx-x86_64/qod-node says exchange=false")
+    out should include("osx-aarch64/qod-node says exchange=false")
   }
 
   it should "refuse a marker without the exchange field" in {
@@ -601,9 +600,9 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
 
   it should "place nothing when a macOS binary needs a macOS past 11.0" in {
     val root        = stageTree()
-    val (code, out) = stage(root, artifacts(tooNew = Set("osx-x86_64")))
+    val (code, out) = stage(root, artifacts(tooNew = Set("osx-aarch64")))
     code shouldBe 1
-    out should (include("osx-x86_64/qod-node needs macOS 15.0") and include("nothing was placed"))
+    out should (include("osx-aarch64/qod-node needs macOS 15.0") and include("nothing was placed"))
     StagedTrees.foreach(tree => Files.exists(root.resolve(tree)) shouldBe false)
   }
 
