@@ -795,14 +795,16 @@ QOD_NODE_PROTOCOL` (both pinned to `QOD_NODE_PROTOCOL`).
 CI builds the binaries and git tracks none (libquackwire stays vendored): every workflow that builds
 the jar, the qod wheel or an image (release.yml, snapshot.yml, quack-node-snapshot.yml, nightly.yml,
 one-image.yml) calls qod-node.yml in its own run (`workflow_call`) and stages that run's Linux and
-macOS artifacts with `scripts/release/stage-qod-node-binaries.sh`. It checks all four first
+macOS artifacts with `scripts/release/stage-qod-node-binaries.sh`. It checks all three first
 (`verify_qod_node_binaries`: this checkout's node protocol and DuckDB release, `exchange=true`, one
 DuckDB source id, and for Linux the glibc floor of `scripts/release/glibc-floor.sh`, which CI's
 manylinux_2_28 build holds) and places nothing when one is missing or fails; otherwise it installs
 them, executable, at `native/qod-node/binaries/<platform>/qod-node` (linux-x86_64, linux-aarch64,
-osx-x86_64, osx-aarch64: the jar, through build.sbt, and the node image) and
+osx-aarch64: the jar, through build.sbt, and the node image; Intel Macs are not supported: `qod start`
+/ `serve` / `fleet join`, `run-jar.sh` and `QuackNativeSupport.bootCheck` refuse them, and an x86_64
+Python or JVM under Rosetta, pointing to Docker or an arm64 runtime) and
 `cli/src/qod_cli/qod-node/<platform>/qod-node` (the qod wheel and sdist, through
-`cli/pyproject.toml`'s `artifacts`, for `qod fleet join`; release.yml checks both carry all four),
+`cli/pyproject.toml`'s `artifacts`, for `qod fleet join`; release.yml checks both carry all three),
 both gitignored (`cli/tests/test_qod_node_bundle.py` checks git tracks none). A push to main runs
 qod-node.yml only through snapshot.yml, the one caller whose run uploads the Windows binaries to the
 snapshot pre-release. In a checkout, `scripts/dev/fetch-qod-node-binaries.sh` downloads with `gh` the

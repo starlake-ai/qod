@@ -1,12 +1,12 @@
 """qod-node, the process every quack node runs (native/qod-node in the quack-on-demand repo).
 
 `qod fleet join` runs its node through the bundled spawn script, which starts qod-node. This package
-bundles qod-node for Linux and macOS (x86_64, aarch64) beside that script: the binaries the manager
-jar carries, which CI builds and git does not track. The workflows place them here before building
-the wheel (scripts/release/stage-qod-node-binaries.sh), and scripts/dev/fetch-qod-node-binaries.sh
-does the same in a checkout; pyproject.toml lists them as artifacts, so the wheel takes them although
-git ignores them. Each links libduckdb dynamically and finds it
-through its relative rpath, ../lib, so it is installed as <cache>/qod-node/<sha12>/bin/qod-node
+bundles qod-node for Linux (x86_64, aarch64) and Apple Silicon macOS beside that script: the
+binaries the manager jar carries, which CI builds and git does not track. The workflows place them
+here before building the wheel (scripts/release/stage-qod-node-binaries.sh), and
+scripts/dev/fetch-qod-node-binaries.sh does the same in a checkout; pyproject.toml lists them as
+artifacts, so the wheel takes them although git ignores them. Each links libduckdb dynamically and
+finds it through its relative rpath, ../lib, so it is installed as <cache>/qod-node/<sha12>/bin/qod-node
 beside a `lib` link to the pinned libduckdb the CLI provisions; <sha12> names the content, so a
 running node's binary is never replaced.
 """
@@ -23,7 +23,6 @@ _PLATFORMS = {
     ("linux", "amd64"): "linux-x86_64",
     ("linux", "aarch64"): "linux-aarch64",
     ("linux", "arm64"): "linux-aarch64",
-    ("darwin", "x86_64"): "osx-x86_64",
     ("darwin", "arm64"): "osx-aarch64",
     ("darwin", "aarch64"): "osx-aarch64",
 }
@@ -72,7 +71,7 @@ def install(cache_dir: Path, lib_dir: Path, os_name: str = sys.platform, arch: s
     if src is None:
         raise RuntimeError(
             f"this qod bundles no qod-node for {plat or os_name}: a released qod has them for Linux "
-            "and macOS (x86_64, aarch64), and one installed from a checkout has them once "
+            "(x86_64, aarch64) and Apple Silicon macOS, and one installed from a checkout has them once "
             "scripts/dev/fetch-qod-node-binaries.sh has run there. Pass --qod-node-bin with a "
             "qod-node built for this machine."
         )
