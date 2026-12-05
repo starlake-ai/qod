@@ -27,9 +27,19 @@ endif()
 option(QOD_NODE_DUCKDB_STATIC "Link the official DuckDB release static libraries" OFF)
 option(QOD_NODE_RELATIVE_RPATH "Find libduckdb only in ../lib next to the binary (the builds that ship)" OFF)
 option(QOD_NODE_TESTS "Build the tests (ctest)" OFF)
-# The distributed engine's Flight exchange (Linux and macOS): links Arrow C++ with Flight, static, as
-# cmake/build-arrow-flight.sh installs it under QOD_NODE_ARROW_HOME. Without it the node reports
-# exchange=false and refuses --exchange-port.
+# The distributed engine (Linux and macOS): the exchange store and its expiry, the stage functions
+# (qod_input, qod_exchange_open, qod_exchange_send, qod_exchange_close), the writer (qod_plan_write) and the
+# facts call. A Windows build serves no exchange, so the manager never splits a statement on a pool holding a
+# Windows node (SplitDecider.exchanges): it carries none of the engine, and refuses a handle naming a task.
+if(WIN32)
+  set(qod_node_engine_default OFF)
+else()
+  set(qod_node_engine_default ON)
+endif()
+option(QOD_NODE_ENGINE "Build the distributed engine (Linux and macOS)" ${qod_node_engine_default})
+# The distributed engine's Flight exchange (Linux and macOS, with QOD_NODE_ENGINE): links Arrow C++ with
+# Flight, static, as cmake/build-arrow-flight.sh installs it under QOD_NODE_ARROW_HOME. Without it the node
+# reports exchange=false and refuses --exchange-port.
 option(QOD_NODE_EXCHANGE "Serve the Flight exchange (needs QOD_NODE_ARROW_HOME)" OFF)
 set(QOD_NODE_ARROW_HOME "" CACHE PATH "Where cmake/build-arrow-flight.sh installed Arrow with Flight")
 # A build that ships links only what the binary reaches (cmake/build-arrow-flight.sh compiles Arrow and OpenSSL
@@ -192,11 +202,6 @@ set(QOD_NODE_CORE_SOURCES
   src/crypto.cpp
   src/decide_client.cpp
   src/describer.cpp
-  src/exchange_codec.cpp
-  src/exchange_node.cpp
-  src/exchange_store.cpp
-  src/exchange_tokens.cpp
-  src/facts_plan.cpp
   src/function_classes.cpp
   src/linked_function_classes.cpp
   src/functions_list.cpp
@@ -216,25 +221,39 @@ set(QOD_NODE_CORE_SOURCES
   src/protected_scan.cpp
   src/remote_path_guard.cpp
   src/options.cpp
-  src/plan_facts.cpp
-  src/plan_write.cpp
   src/screen_rules.cpp
   src/secrets.cpp
   src/settings_list.cpp
   src/socket_compat.cpp
   src/spill_dir.cpp
   src/sql_script.cpp
-  src/stage_functions.cpp
-  src/stage_sql.cpp
   src/utf8_args.cpp
   src/verdict.cpp
   src/wire_text.cpp)
 if(QOD_NODE_DUCKDB_STATIC)
   list(APPEND QOD_NODE_CORE_SOURCES src/static_extensions.cpp)
 endif()
+if(QOD_NODE_ENGINE)
+  if(WIN32)
+    message(FATAL_ERROR "QOD_NODE_ENGINE: Windows builds carry no distributed engine")
+  endif()
+  list(APPEND QOD_NODE_CORE_SOURCES
+    src/exchange_codec.cpp
+    src/exchange_node.cpp
+    src/exchange_store.cpp
+    src/exchange_tokens.cpp
+    src/facts_plan.cpp
+    src/plan_facts.cpp
+    src/plan_write.cpp
+    src/stage_functions.cpp
+    src/stage_sql.cpp)
+endif()
 if(QOD_NODE_EXCHANGE)
   if(WIN32)
     message(FATAL_ERROR "QOD_NODE_EXCHANGE: Windows builds do not serve the exchange")
+  endif()
+  if(NOT QOD_NODE_ENGINE)
+    message(FATAL_ERROR "QOD_NODE_EXCHANGE needs QOD_NODE_ENGINE")
   endif()
   if(NOT QOD_NODE_ARROW_HOME)
     message(FATAL_ERROR "QOD_NODE_EXCHANGE needs -DQOD_NODE_ARROW_HOME=<prefix of cmake/build-arrow-flight.sh>")
@@ -250,6 +269,9 @@ endif()
 add_library(qod_node_core STATIC ${QOD_NODE_CORE_SOURCES})
 target_include_directories(qod_node_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(qod_node_core PUBLIC qod_node_duckdb)
+if(QOD_NODE_ENGINE)
+  target_compile_definitions(qod_node_core PUBLIC QOD_NODE_ENGINE=1)
+endif()
 if(QOD_NODE_EXCHANGE)
   # The exchange's Flight side in a library of its own: Arrow's headers need C++20, which its targets
   # carry as a usage requirement, and nothing else of qod-node is built with them. PRIVATE keeps that
@@ -375,37 +397,40 @@ if(QOD_NODE_TESTS)
   add_test(NAME describer COMMAND describer_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/descriptions)
   qod_node_test(describer_extension_test)
   add_test(NAME describer_extensions COMMAND describer_extension_test)
-  qod_node_test(stage_functions_engine_test)
-  add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
-  qod_node_test(exchange_tokens_test)
-  add_test(NAME exchange_tokens COMMAND exchange_tokens_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-tokens-v1.txt)
-  qod_node_test(exchange_engine_test)
-  add_test(NAME exchange_engine COMMAND exchange_engine_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-hash-v1.txt)
-  if(QOD_NODE_EXCHANGE)
-    # Several qod-node DuckDBs in child processes of the test, exchanging over Flight on loopback.
-    qod_node_test(exchange_flight_test)
-    # It also drives a raw Flight client, so it builds with Arrow's headers (C++20) itself.
-    target_link_libraries(exchange_flight_test PRIVATE qod_node_flight ArrowFlight::arrow_flight_static)
-    add_test(NAME exchange_flight COMMAND exchange_flight_test)
-    set_tests_properties(exchange_flight PROPERTIES TIMEOUT 600)
+  if(QOD_NODE_ENGINE)
+    # The distributed engine's: none in a build without it (Windows).
+    qod_node_test(stage_functions_engine_test)
+    add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
+    qod_node_test(exchange_tokens_test)
+    add_test(NAME exchange_tokens COMMAND exchange_tokens_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-tokens-v1.txt)
+    qod_node_test(exchange_engine_test)
+    add_test(NAME exchange_engine COMMAND exchange_engine_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-hash-v1.txt)
+    if(QOD_NODE_EXCHANGE)
+      # Several qod-node DuckDBs in child processes of the test, exchanging over Flight on loopback.
+      qod_node_test(exchange_flight_test)
+      # It also drives a raw Flight client, so it builds with Arrow's headers (C++20) itself.
+      target_link_libraries(exchange_flight_test PRIVATE qod_node_flight ArrowFlight::arrow_flight_static)
+      add_test(NAME exchange_flight COMMAND exchange_flight_test)
+      set_tests_properties(exchange_flight PROPERTIES TIMEOUT 600)
+    endif()
+    qod_node_test(stage_sql_engine_test)
+    add_test(NAME stage_sql_engine COMMAND stage_sql_engine_test)
+    qod_node_test(plan_write_engine_test)
+    add_test(NAME plan_write_engine COMMAND plan_write_engine_test)
+    qod_node_test(stage_sql_tpch_test)
+    add_test(NAME stage_sql_tpch COMMAND stage_sql_tpch_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/stage-sql)
+    set_tests_properties(stage_sql_tpch PROPERTIES SKIP_RETURN_CODE 77)
+    # Driven by the manager's EngineDifferentialSpec, which writes its inputs: no test of its own here.
+    qod_node_test(stage_sql_diff_test)
+    qod_node_test(facts_plan_test)
+    add_test(NAME facts_plan COMMAND facts_plan_test)
+    qod_node_test(plan_facts_test)
+    add_test(NAME plan_facts COMMAND plan_facts_test)
+    qod_node_test(plan_facts_engine_test)
+    add_test(NAME plan_facts_engine COMMAND plan_facts_engine_test)
+    qod_node_test(plan_facts_golden_test)
+    add_test(NAME plan_facts_golden COMMAND plan_facts_golden_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/plan-facts)
   endif()
-  qod_node_test(stage_sql_engine_test)
-  add_test(NAME stage_sql_engine COMMAND stage_sql_engine_test)
-  qod_node_test(plan_write_engine_test)
-  add_test(NAME plan_write_engine COMMAND plan_write_engine_test)
-  qod_node_test(stage_sql_tpch_test)
-  add_test(NAME stage_sql_tpch COMMAND stage_sql_tpch_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/stage-sql)
-  set_tests_properties(stage_sql_tpch PROPERTIES SKIP_RETURN_CODE 77)
-  # Driven by the manager's EngineDifferentialSpec, which writes its inputs: no test of its own here.
-  qod_node_test(stage_sql_diff_test)
-  qod_node_test(facts_plan_test)
-  add_test(NAME facts_plan COMMAND facts_plan_test)
-  qod_node_test(plan_facts_test)
-  add_test(NAME plan_facts COMMAND plan_facts_test)
-  qod_node_test(plan_facts_engine_test)
-  add_test(NAME plan_facts_engine COMMAND plan_facts_engine_test)
-  qod_node_test(plan_facts_golden_test)
-  add_test(NAME plan_facts_golden COMMAND plan_facts_golden_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/plan-facts)
   qod_node_test(written_catalogs_test)
   add_test(NAME written_catalogs COMMAND written_catalogs_test)
   qod_node_test(reserved_catalog_engine_test)
@@ -463,6 +488,11 @@ if(QOD_NODE_TESTS)
     "AWS_ACCESS_KEY_ID=AKIAQODFAKETEST00000;AWS_SECRET_ACCESS_KEY=qod-fake-secret-not-a-key;AWS_SESSION_TOKEN=qod-fake-session-token;AWS_REGION=qod-fake-region-1;DUCKDB_S3_ENDPOINT=qod-fake-endpoint.invalid;DUCKDB_S3_KMS_KEY_ID=qod-fake-kms-key")
   qod_node_test(functions_list_test)
   add_test(NAME functions_list COMMAND functions_list_test)
+  if(NOT QOD_NODE_ENGINE)
+    # What a build without the distributed engine (Windows) holds and refuses.
+    qod_node_test(no_engine_test)
+    add_test(NAME no_engine COMMAND no_engine_test)
+  endif()
   qod_node_test(handle_tool)
   # Task 14's per-step timings, run by hand on a quiet machine (no add_test: timings are not tests).
   if(NOT WIN32)

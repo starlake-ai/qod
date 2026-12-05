@@ -2,8 +2,9 @@
 # serve the exchange, over TPC-H at scale factor 1 on DuckLake (EngineTpchE2ESpec: the 22 queries split
 # against one node, row and column policies, a node killed mid-stage, a stream cut, a directive that
 # expires), and the planner's TPC-H recording checked against a fresh one (TpchLakeRecordingSpec).
-# qod-node.yml, called first, builds this commit's qod-node on its six platforms and runs the engine's
-# differential test; this job runs its Linux binary from the {bin,lib} layout a manager installs.
+# qod-node.yml, called first, builds this commit's qod-node on its six platforms (the two Windows ones
+# without the engine, QOD_NODE_ENGINE=OFF) and runs the engine's differential test; this job runs its Linux
+# binary from the {bin,lib} layout a manager installs.
 #
 # On pull requests that change the engine, the node or these specs, and by hand. The specs cancel off
 # Linux and without a fixture, so the last step fails the job on any cancelled test.

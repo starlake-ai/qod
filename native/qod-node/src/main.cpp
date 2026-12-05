@@ -144,10 +144,12 @@ int Serve(const NodeOptions &options) {
 	// connection quack opens from here on.
 	auto exchange = RegisterNodeAuthz(
 	    *db.instance, std::make_shared<NodeAuthz>(options.node_id, secrets.node_key, SystemNowMs, limits));
+#ifdef QOD_NODE_ENGINE
 	// The distributed engine's receiving side: runs whose directive expired go, every second. A node that
 	// starts holds no run (the store lives in this process; the spawn scripts give each start a fresh spill
-	// folder).
+	// folder). A build without the engine (Windows) has no store, so no expiry either.
 	exchange->StartExpiry(std::chrono::seconds(1));
+#endif
 	duckdb::Connection con(db);
 
 	// Before any CREATE SECRET or ATTACH: once duckdb_secrets() has put the secret manager in use,

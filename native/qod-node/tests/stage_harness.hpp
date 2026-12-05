@@ -1,6 +1,7 @@
 // What the distributed engine's stage tests share (stage_functions_engine_test, and through stage_runs.hpp
-// stage_sql_engine_test, plan_write_engine_test and stage_sql_tpch_test): a DuckDB with qod-node's hooks whose
-// decider allows everything, connections tagged as quack sessions, and the handles a stage task runs under.
+// stage_sql_engine_test, plan_write_engine_test and stage_sql_tpch_test; no_engine_test too, on a build without
+// the engine): a DuckDB with qod-node's hooks whose decider allows everything, connections tagged as quack
+// sessions, and the handles a stage task runs under.
 #pragma once
 
 #include "authz.hpp"

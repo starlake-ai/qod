@@ -31,8 +31,7 @@ constexpr int64_t kMaxExchangeLifetimeMs = 24LL * 60 * 60 * 1000;
 //! The longest signed text either takes, and the most entries of each list.
 constexpr size_t kMaxExchangeTokenBytes = 1024 * 1024;
 constexpr size_t kMaxExchangeTokenEntries = 256;
-//! The longest node id (the manager's NodeCalls.MaxNodeIdLength).
-constexpr size_t kMaxExchangeNodeId = 255;
+// A node id the exchange takes: IsExchangeNodeId (handle.hpp), which stage directives use on every build.
 
 //! One exchange a node receives in a run: the partitions it owns and the nodes that send to it.
 struct ExchangeOpening {
@@ -62,9 +61,6 @@ struct ExchangeCredential {
 	std::vector<int64_t> partitions;
 	int64_t expires = 0;
 };
-
-//! True for a node id the exchange takes: 1 to kMaxExchangeNodeId characters of [A-Za-z0-9._:-].
-bool IsExchangeNodeId(const std::string &id);
 
 //! Verifies `text` under `node_key` for node `node_id` at `now_ms`: the MAC, the version, the node, the expiry
 //! (after now, at most kMaxExchangeLifetimeMs ahead) and every member's shape. Throws std::invalid_argument

@@ -127,6 +127,13 @@ constexpr size_t kMaxStageClockName = 64;
 //! The longest exchange address (host:port) and credential a stage target carries.
 constexpr size_t kMaxStageAddress = 300;
 constexpr size_t kMaxStageCredential = 64 * 1024;
+//! The longest node id a stage directive or the exchange names (the manager's NodeCalls.MaxNodeIdLength).
+constexpr size_t kMaxExchangeNodeId = 255;
+
+//! True for a node id a stage directive or the exchange takes: 1 to kMaxExchangeNodeId characters of
+//! [A-Za-z0-9._:-]. Here rather than in exchange_tokens.hpp: a build without the distributed engine (Windows)
+//! reads stage directives too, and refuses them only once read.
+bool IsExchangeNodeId(const std::string &id);
 
 struct Handle {
 	std::string node;

@@ -1,7 +1,5 @@
 #include "handle.hpp"
 
-#include "exchange_tokens.hpp"
-
 #include "crypto.hpp"
 #include "json.hpp"
 #include "wire_text.hpp"
@@ -192,6 +190,19 @@ StageDirective ReadStageDirective(const JsonValue &stage) {
 }
 
 } // namespace
+
+bool IsExchangeNodeId(const std::string &id) {
+	if (id.empty() || id.size() > kMaxExchangeNodeId) {
+		return false;
+	}
+	for (auto c : id) {
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		      c == ':' || c == '-')) {
+			return false;
+		}
+	}
+	return true;
+}
 
 
 Handle VerifyHandle(const std::string &text, const std::string &node_key, const std::string &node_id, int64_t now_ms) {

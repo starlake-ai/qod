@@ -18,7 +18,9 @@ name: qod-node
 #     that builds one of those calls this workflow in its own run and stages that run's artifacts
 #     (scripts/release/stage-qod-node-binaries.sh, which checks each marker and the glibc floor).
 #   - Windows links the release static libraries (the release duckdb.dll does not export the
-#     internal C++ symbols the planner hooks use), runs ctest, then a smoke of qod-node.exe through
+#     internal C++ symbols the planner hooks use) and carries no distributed engine (QOD_NODE_ENGINE=OFF:
+#     a Windows node serves no exchange, so no statement is split onto it, and neither the engine's sources
+#     nor its tests are built), runs ctest, then a smoke of qod-node.exe through
 #     the real spawn-quack-node.ps1 (tests/windows_spawn_smoke.ps1). Its artifact is the release
 #     asset the launchers download: too large to bundle in the jar.
 #
@@ -383,7 +385,8 @@ jobs:
           echo "DuckDB $version ($source_id)"
           cmake -S native/qod-node -B native/qod-node/build -A ${{ matrix.cmake_arch }} \
             -DQOD_NODE_DUCKDB_STATIC=ON -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME" \
-            -DQOD_NODE_DUCKDB_VERSION="$version" -DQOD_NODE_DUCKDB_SOURCE_ID="$source_id"
+            -DQOD_NODE_DUCKDB_VERSION="$version" -DQOD_NODE_DUCKDB_SOURCE_ID="$source_id" \
+            -DQOD_NODE_ENGINE=OFF
           cmake --build native/qod-node/build --config Release
           # The DuckLake and TPC-H composition cases skip here: this leg installs neither extension.
           ctest --test-dir native/qod-node/build -C Release --output-on-failure --timeout 300
