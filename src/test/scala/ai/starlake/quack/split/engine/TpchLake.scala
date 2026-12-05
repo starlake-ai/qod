@@ -110,8 +110,14 @@ object TpchLake:
     * node ([[CatalogPgSecret]]), never the ATTACH string, so no error can quote it.
     */
   def load(db: String, dataPath: String, sf: Double): Unit =
-    val conn = DriverManager.getConnection("jdbc:duckdb:")
+    val spill = Files.createTempDirectory("qod-tpch-load")
+    val conn  = DriverManager.getConnection("jdbc:duckdb:")
     try
+      // Bounded, as DuckDB's default is 80% of the machine: at scale factor 1, beside the test JVM,
+      // the nodes and the fixtures, that starved the nightly's 7 GB runner. Past the limit the
+      // in-memory tables spill to `spill`.
+      exec(conn, s"SET memory_limit = '$LoadMemoryLimit'")
+      exec(conn, s"SET temp_directory = ${literal(spill.toString)}")
       List("LOAD tpch", "LOAD ducklake", "LOAD postgres").foreach(exec(conn, _))
       exec(conn, CatalogPgSecret.createSql(Secret, TestPostgres.pgPass))
       val path = CatalogPgSecret.connstr(
@@ -129,7 +135,14 @@ object TpchLake:
       exec(conn, s"CALL dbgen(sf = $sf)")
       loadStatements(sf).foreach(exec(conn, _))
       exec(conn, "DETACH lake")
-    finally conn.close()
+    finally
+      conn.close()
+      scala.util.Using.resource(Files.walk(spill)) { paths =>
+        paths.sorted(java.util.Comparator.reverseOrder()).forEach(p => Files.deleteIfExists(p))
+      }
+
+  /** The memory limit of [[load]]'s in-process DuckDB. */
+  val LoadMemoryLimit = "1GB"
 
   /** Whether this machine's DuckDB can load TPC-H into DuckLake on Postgres. */
   def extensionsLoad: Boolean =
