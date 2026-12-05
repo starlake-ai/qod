@@ -194,6 +194,24 @@ jobs:
       - name: sbt test
         run: |
           set -euo pipefail
+          # Once a minute, `[mon]` lines in this step's own output (never in the summary's log):
+          # memory, swap, load, free disk, the running qod-node processes, the kernel's OOM kills and
+          # the five largest processes. The step's output streams as it runs, so a run whose runner
+          # is lost or killed still shows what it ran short of.
+          echo "[mon] runner: $(nproc) cores, $(free -m | awk '/^Mem:/ {print $2}') MiB memory, $(df -h --output=avail / | tail -1 | tr -d ' ') free disk"
+          # `set +e`: a failing probe (or `ps | head`'s broken pipe under pipefail) must not end it.
+          ( set +e; while sleep 60; do
+              echo "[mon] $(date -u +%H:%M:%S)" \
+                "$(free -m | awk '/^Mem:/ {print "mem used " $3 " avail " $7}')" \
+                "$(free -m | awk '/^Swap:/ {print "swap used " $3}') MiB," \
+                "load $(cut -d' ' -f1-3 /proc/loadavg)," \
+                "disk free $(df -h --output=avail / | tail -1 | tr -d ' ')," \
+                "qod-node $(pgrep -c -x qod-node || true)," \
+                "oom kills $(sudo dmesg 2>/dev/null | grep -c -i 'killed process' || true)"
+              ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "[mon]   %6d MiB %s\n", $1 / 1024, $2}'
+            done ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
           # -no-colors: the summary step greps plain `[info]` lines.
           sbt -no-colors test 2>&1 | tee "$RUNNER_TEMP/sbt-test.log"
 
