@@ -179,6 +179,11 @@ app.command("status")(status_cmd.status)
 
 
 def main() -> None:
+    from . import morse
+
+    signal = morse.parse_signal(sys.argv[1:])
+    if signal is not None:
+        raise SystemExit(morse.run(signal))
     app()
 
 
