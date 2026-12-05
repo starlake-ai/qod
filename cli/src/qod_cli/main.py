@@ -24,8 +24,13 @@ class AppCtx:
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"qod {__version__}")
+        hint = "  --.- --- -.." if _stdout_is_tty() else ""
+        typer.echo(f"qod {__version__}{hint}")
         raise typer.Exit()
+
+
+def _stdout_is_tty() -> bool:
+    return sys.stdout.isatty()
 
 
 def _stderr_is_tty() -> bool:

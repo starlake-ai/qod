@@ -1,6 +1,7 @@
 from typer.testing import CliRunner
 
 from qod_cli import __version__
+from qod_cli import main as main_mod
 from qod_cli.main import app
 
 runner = CliRunner()
@@ -48,3 +49,14 @@ def test_new_release_notice_is_quiet_off_a_terminal(monkeypatch):
     monkeypatch.setattr(launcher, "cached_release_hint", lambda current: called.append(1))
     runner.invoke(app, ["config", "profiles"])
     assert not called
+
+
+def test_version_hint_on_a_terminal(monkeypatch):
+    monkeypatch.setattr(main_mod, "_stdout_is_tty", lambda: True)
+    result = runner.invoke(app, ["--version"])
+    assert result.output == f"qod {__version__}  --.- --- -..\n"
+
+
+def test_version_plain_off_a_terminal(monkeypatch):
+    monkeypatch.setattr(main_mod, "_stdout_is_tty", lambda: False)
+    assert runner.invoke(app, ["--version"]).output == f"qod {__version__}\n"
