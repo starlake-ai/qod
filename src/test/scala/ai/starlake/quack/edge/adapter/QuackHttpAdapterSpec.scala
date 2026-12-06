@@ -664,18 +664,47 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       .downField("principal")
       .get[Boolean]("system") shouldBe Right(true)
 
-  it should "pass a node whose canary fails for another reason: the probe statement ran" in:
-    val client = new FakeClient(
+  it should "admit a process only once it saw its canary refused for want of a session handle" in:
+    val unavailable =
+      () => QuackResponse.Failed(QuackError.Transient("HTTP 503 from Quack node"), 1)
+    val refused = () =>
+      QuackResponse.Failed(
+        QuackError.Permanent("qod-node: this connection has no verified principal"),
+        1
+      )
+    @volatile var canary: () => QuackResponse = unavailable
+    val client                                = new FakeClient(
       Map("quack:127.0.0.1:0" -> (() => TestArrow.okResponse(1L))),
-      canary = () => QuackResponse.Failed(QuackError.Transient("HTTP 503 from Quack node"), 1)
+      canary = () => canary()
     )
-    new QuackHttpAdapter(
+    val adapter = new QuackHttpAdapter(
       client,
       new NodeLoadTracker,
       ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
-    ).probe(node("p-503")).unsafeRunSync() shouldBe
-      ProbeVerdict.Ok
-    client.canaries shouldBe 1
+    )
+    val n = node("p-503")
+    // Inconclusive on a new process: not admitted, the probe statement's success notwithstanding.
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unverified
+    canary = refused
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Ok
+    // Once seen enforcing, an inconclusive canary does not take the process out of routing.
+    canary = unavailable
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Ok
+    // The node restarted as another process is verified again.
+    val restarted = n.copy(startedAt = Instant.EPOCH.plusSeconds(60))
+    adapter.probe(restarted).unsafeRunSync() shouldBe ProbeVerdict.Unverified
+    // A node that runs the canary loses what was verified of it.
+    canary = () => TestArrow.okResponse(1L)
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unenforced
+    canary = unavailable
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unverified
+    // And a node the tick no longer lists is forgotten.
+    canary = refused
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Ok
+    adapter.retainVerified(Set.empty)
+    canary = unavailable
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unverified
+    client.canaries shouldBe 8
 
   it should "carry the node's answer when it refuses the probe's own session handle" in:
     val answer = "qod-node: session handle refused: handle MAC does not verify"

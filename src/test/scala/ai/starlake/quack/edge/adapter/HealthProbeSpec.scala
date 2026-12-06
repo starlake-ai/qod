@@ -235,10 +235,11 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
       firstCheckEvery = 20.millis
     )
     // The lookup answers for the process listed at that moment; the old process's check then
-    // waits, between its lookup and its write.
+    // waits between its second lookup, the one after its ping, and its write.
+    val lookups                        = new java.util.concurrent.atomic.AtomicInteger(0)
     val listed: RunningNode => Boolean = n =>
       val is = current.sameProcessAs(n)
-      if n.sameProcessAs(before) then
+      if n.sameProcessAs(before) && lookups.incrementAndGet() == 2 then
         lookedUp.countDown()
         resume.await(5, java.util.concurrent.TimeUnit.SECONDS)
       is
@@ -253,6 +254,125 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
     tracker.snapshot(after).routable shouldBe true
     afterChecks.get shouldBe 1
     tracker.snapshot(before).unhealthy.map(_.code) shouldBe Some("not_checked")
+
+  it should "run no onHealthy for an answer the tracker dropped" in:
+    val tracker = new NodeLoadTracker
+    val before  = node("moved").copy(port = 23906)
+    val after   =
+      before.copy(host = "10.0.0.9", port = 23907, startedAt = Instant.EPOCH.plusSeconds(60))
+    // Checked already, so only the tick, which follows a healthy answer up, asks it.
+    tracker.probed(before, 1L, None, listedAt = tracker.mark())
+    @volatile var current = before
+    val lookups           = new java.util.concurrent.atomic.AtomicInteger(0)
+    val lookedUp          = new java.util.concurrent.CountDownLatch(1)
+    val resume            = new java.util.concurrent.CountDownLatch(1)
+    val followedUp        = new java.util.concurrent.ConcurrentLinkedQueue[RunningNode]()
+    val listed: RunningNode => Boolean = n =>
+      val is = current.sameProcessAs(n)
+      if n.sameProcessAs(before) && lookups.incrementAndGet() == 2 then
+        lookedUp.countDown()
+        resume.await(5, java.util.concurrent.TimeUnit.SECONDS)
+      is
+    val probe = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = _ => IO.pure(ProbeVerdict.Ok),
+      interval = 1.hour,
+      afterTick = _ => (),
+      onHealthy = n => IO(followedUp.add(n)).void,
+      firstCheckEvery = 1.hour
+    )
+    val fiber = probe.start(() => List(current), listed).unsafeRunSync()
+    lookedUp.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    current = after
+    probe.checkOnce(after, listed).unsafeRunSync()
+    tracker.snapshot(after).routable shouldBe true
+    resume.countDown()
+    Thread.sleep(200)
+    fiber.cancel.unsafeRunSync()
+    // The old process's healthy answer was dropped, and so was its follow-up: its engine and
+    // authorization counters would have been published under the new process's node id.
+    followedUp.isEmpty shouldBe true
+    tracker.snapshot(after).routable shouldBe true
+
+  it should "send nothing for a check that waited for a slot while its node was placed again" in:
+    val tracker = new NodeLoadTracker
+    val holder  = node("holder")
+    val before  = node("queued").copy(port = 23908)
+    val after   =
+      before.copy(host = "10.0.0.9", port = 23909, startedAt = Instant.EPOCH.plusSeconds(60))
+    @volatile var listed = List(holder)
+    val holding          = new java.util.concurrent.CountDownLatch(1)
+    val gate             = scala.concurrent.Promise[ProbeVerdict]()
+    val asked            = new java.util.concurrent.ConcurrentLinkedQueue[RunningNode]()
+    val probe            = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = n =>
+        IO(asked.add(n)) *> {
+          if n.nodeId == "holder" then
+            IO(holding.countDown()) *> IO.fromFuture(IO.pure(gate.future))
+          else IO.pure(ProbeVerdict.Ok)
+        },
+      interval = 1.hour,
+      afterTick = _ => (),
+      maxConcurrent = 1,
+      firstCheckEvery = 20.millis
+    )
+    val fiber = probe.start(() => listed).unsafeRunSync()
+    // The holder takes the only slot; the queued node's check then waits for it.
+    holding.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    listed = List(holder, before)
+    Thread.sleep(100)
+    // A peer moves the queued node while its check still waits for the slot.
+    listed = List(holder, after)
+    gate.success(ProbeVerdict.Ok)
+    eventually(tracker.snapshot(after).routable)
+    fiber.cancel.unsafeRunSync()
+    asked.toArray.toList.collect { case n: RunningNode if n.sameProcessAs(before) => n } shouldBe
+      empty
+
+  it should "check a node again after its pingFn threw while building its effect" in:
+    val tracker = new NodeLoadTracker
+    val calls   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val probe   = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = _ =>
+        if calls.incrementAndGet() == 1 then throw new RuntimeException("boom")
+        else IO.pure(ProbeVerdict.Ok),
+      interval = 20.millis,
+      afterTick = _ => (),
+      firstCheckEvery = 20.millis
+    )
+    val flaky = node("flaky")
+    val fiber = probe.start(() => List(flaky)).unsafeRunSync()
+    eventually(tracker.snapshot(flaky).routable)
+    fiber.cancel.unsafeRunSync()
+    calls.get should be >= 2
+
+  it should "check a node whose enforcement it could not confirm again, until it can" in:
+    val tracker = new NodeLoadTracker
+    val answers = new java.util.concurrent.atomic.AtomicInteger(0)
+    val probe   = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = _ =>
+        IO(answers.incrementAndGet()).map(i =>
+          if i < 3 then ProbeVerdict.Unverified else ProbeVerdict.Ok
+        ),
+      interval = 1.hour,
+      afterTick = _ => (),
+      firstCheckEvery = 20.millis
+    )
+    val unsure = node("unsure")
+    val fiber  = probe.start(() => List(unsure)).unsafeRunSync()
+    eventually(answers.get >= 1)
+    tracker.snapshot(unsure).routable shouldBe false
+    // Asked again by the first-check loop, not left to the next tick an hour away.
+    eventually(tracker.snapshot(unsure).routable)
+    fiber.cancel.unsafeRunSync()
+    answers.get should be >= 3
 
   it should "keep checking other nodes while one node's follow-up never ends" in:
     // A federated re-attach that hangs, say: it holds its own node's check, nothing else.

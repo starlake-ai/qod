@@ -3058,6 +3058,29 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .isRight shouldBe true
     (System.nanoTime() - t0) should be < 5_000_000_000L
 
+  "awaitsFirstCheck" should "wait for a node awaiting its check while every checked node is full" in:
+    import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy, PoolSnapshot}
+    def at(id: String, port: Int) =
+      RunningNode(id, poolKey, Role.Dual, "127.0.0.1", port, "t", None, None, Instant.EPOCH, 1)
+    val nodes   = List(at("full", 1), at("fresh", 2))
+    val busy    = NodeLoad(inFlight = 1, ewmaMs = 0.0, lastProbeAtMs = Some(1L))
+    val waiting = NodeLoad(
+      inFlight = 0,
+      ewmaMs = 0.0,
+      healthy = false,
+      unhealthy = Some(NodeUnhealthy(NodeUnhealthy.NotChecked, "first check", 0L))
+    )
+    def waits(full: NodeLoad, fresh: NodeLoad) =
+      FlightSqlRouter.awaitsFirstCheck(
+        PoolSnapshot(poolKey, nodes, Map("full" -> full, "fresh" -> fresh)),
+        ai.starlake.quack.model.StatementKind.Select
+      )
+    waits(busy, waiting) shouldBe true
+    // A checked node with room takes it now.
+    waits(busy.copy(inFlight = 0), waiting) shouldBe false
+    // The node awaiting its check is full too: waiting for it would not help.
+    waits(busy, waiting.copy(inFlight = 1)) shouldBe false
+
   "execute on a suspended pool" should "wake the pool and run the statement" in:
     val (router, sup, _) = setupWithSupervisor()
     sup.suspendPool(poolKey, "rest").unsafeRunSync()

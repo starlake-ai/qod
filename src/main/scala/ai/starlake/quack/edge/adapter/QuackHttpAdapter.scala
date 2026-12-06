@@ -306,12 +306,30 @@ final class QuackHttpAdapter(
   /** Node ids whose canary ran: reported once until they enforce again. */
   private val unenforced = scala.collection.concurrent.TrieMap.empty[String, Unit]
 
+  /** The process of each node whose canary this manager saw refused for want of a session handle:
+    * that process enforces handles. Keyed by node id, so a node restarted as another process is
+    * verified again, and pruned by [[retainVerified]].
+    */
+  private val verified = scala.collection.concurrent.TrieMap.empty[String, RunningNode.Process]
+
+  /** Forgets the verified processes of nodes not in `live`, as the health loop's tick lists them.
+    */
+  def retainVerified(live: Set[String]): Unit = verified.filterInPlace((id, _) => live.contains(id))
+
+  /** A statement with no session handle, on a connection of its own, that every node must refuse
+    * for want of one. The first such refusal admits the node's process ([[verified]]): until then
+    * an inconclusive canary (a timeout, a 5xx, another error) is [[ProbeVerdict.Unverified]], so no
+    * process enters routing before this manager saw it enforce handles. After it, an inconclusive
+    * canary passes: the probe statement just ran after its handle, and a transient canary failure
+    * must not take a serving node out of routing.
+    */
   private def canary(node: RunningNode, within: FiniteDuration): IO[ProbeVerdict] =
     client
       .queryWithoutHandleWithin(s"quack:${node.host}:${node.port}", node.token, "SELECT 1", within)
       .map {
         case QuackResponse.Ok(_, _, close) =>
           close()
+          verified.remove(node.nodeId)
           if unenforced.putIfAbsent(node.nodeId, ()).isEmpty then
             logger.error(
               s"node ${node.nodeId} ran a statement that carried no session handle: it does not " +
@@ -321,12 +339,12 @@ final class QuackHttpAdapter(
         case QuackResponse.Failed(QuackError.Permanent(m), _)
             if m.contains(NodeHandles.NoPrincipalMarker) =>
           unenforced.remove(node.nodeId)
+          verified.put(node.nodeId, node.process)
           ProbeVerdict.Ok
         case QuackResponse.Failed(err, _) =>
-          // Inconclusive passes on purpose: the probe statement already ran after its handle, so
-          // the node serves, and a canary that fails otherwise (a 5xx, a timeout) must not flap it.
           logger.debug(s"canary on ${node.nodeId} inconclusive: $err")
-          ProbeVerdict.Ok
+          if verified.get(node.nodeId).contains(node.process) then ProbeVerdict.Ok
+          else ProbeVerdict.Unverified
       }
 
   /** `sql`, a read the health loop sends after a healthy probe, as the system principal, with no

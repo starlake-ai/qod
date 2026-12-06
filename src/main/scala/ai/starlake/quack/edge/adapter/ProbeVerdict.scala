@@ -11,9 +11,16 @@ import scala.collection.concurrent.TrieMap
 enum ProbeVerdict:
 
   /** The probe statement ran after its session handle, and the canary (a statement with none) was
-    * refused for want of one, or failed for another reason.
+    * refused for want of one, or failed for another reason on a process whose refusal this manager
+    * already saw.
     */
   case Ok
+
+  /** The probe statement ran, but the canary neither ran nor was refused for want of a handle (a
+    * timeout, a 5xx, another error), on a process whose refusal this manager has not seen yet: it
+    * is not admitted until a canary shows that it enforces session handles.
+    */
+  case Unverified
 
   /** The node refused the probe's own session handle, so the probe statement never ran: it refuses
     * every handle the manager mints for it the same way. `nodeText` is the node's answer.
@@ -50,8 +57,9 @@ object ProbeVerdict:
           else if NodeHandles.ClockRefusals.exists(nodeText.contains) then NodeUnhealthy.HandleClock
           else NodeUnhealthy.HandleRefused
         )
-      case Unenforced                            => Some(NodeUnhealthy.Unenforced)
-      case LocalFilesNotOff(reason)              => Some(NodeUnhealthy.localFilesOn(reason))
+      case Unenforced               => Some(NodeUnhealthy.Unenforced)
+      case Unverified               => Some(NodeUnhealthy.unverified(node.host, node.port))
+      case LocalFilesNotOff(reason) => Some(NodeUnhealthy.localFilesOn(reason))
       case Failed(QuackError.Transient(_, true)) =>
         Some(NodeUnhealthy.unreachable(node.host, node.port))
       case Failed(QuackError.Transient(_, _)) => Some(NodeUnhealthy.ProbeLost)

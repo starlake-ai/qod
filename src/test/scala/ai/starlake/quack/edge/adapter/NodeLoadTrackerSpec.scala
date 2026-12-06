@@ -223,8 +223,8 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     // The probe of the old process looks it up (still listed), then waits to write its answer.
     val lookedUp = t.mark()
     // Meanwhile a peer moves the node, and the new process is checked.
-    t.probed(moved, 2L, None, listedAt = t.mark())
-    t.probed(old, 3L, Some(down), listedAt = lookedUp)
+    t.probed(moved, 2L, None, listedAt = t.mark()) shouldBe true
+    t.probed(old, 3L, Some(down), listedAt = lookedUp) shouldBe false
     t.snapshot(moved).routable shouldBe true
     t.snapshot(moved).lastProbeAtMs shouldBe Some(2L)
     // An answer about the old process looked up after the new one was measured still applies: the
@@ -232,6 +232,16 @@ class NodeLoadTrackerSpec extends AnyFlatSpec with Matchers:
     t.probed(old, 4L, Some(down), listedAt = t.mark())
     t.snapshot(old).unhealthy.map(_.code) shouldBe Some("unreachable")
     t.snapshot(moved).routable shouldBe false
+
+  it should "keep a process whose enforcement is not confirmed out of routing, awaiting its check" in:
+    val t = new NodeLoadTracker
+    t.probed(old, 1L, Some(NodeUnhealthy.unverified("127.0.0.1", 1)), listedAt = t.mark())
+    t.snapshot(old).routable shouldBe false
+    t.snapshot(old).awaitsCheck shouldBe true
+    t.awaitsCheck(old) shouldBe true
+    t.probed(old, 2L, None, listedAt = t.mark())
+    t.snapshot(old).routable shouldBe true
+    t.awaitsCheck(old) shouldBe false
 
   it should "start a run of failures afresh on another process" in:
     val t = new NodeLoadTracker

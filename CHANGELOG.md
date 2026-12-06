@@ -86,7 +86,12 @@
   attach check included, is bounded by the node lease over its whole answer (a node that sent the
   start of an answer and then stalled held its check for as long as the connection stayed up), and a
   probe loop that stops is started again. An answer about a node's old process that arrives after its
-  new process was checked is dropped, so it can no longer take the node out of routing again.
+  new process was checked is dropped, so it can no longer take the node out of routing again, and it
+  publishes no engine or authorization counters under the node's id. A node process now enters
+  routing only once its manager has seen it refuse a statement that carries no session handle: an
+  inconclusive check of that (a timeout, a 5xx) used to admit a new process, and now keeps it out
+  and checks it again; once seen, such a check no longer takes the node out. A statement also waits
+  for a node's first check when every checked node is at capacity, rather than be refused.
 - **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
   and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
   Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for

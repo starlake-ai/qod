@@ -1319,6 +1319,10 @@ object Main extends IOApp with LazyLogging:
       )
     }
 
+    // Whether `n` is still the process its pool lists: an answer from a process a peer replaced
+    // under the same id is dropped. One pool's nodes, not every node of the manager.
+    val listedNow: RunningNode => Boolean =
+      n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n)))
     val healthProbe = new HealthProbe(
       tracker,
       recordsPids = backend.recordsPids,
@@ -1377,20 +1381,23 @@ object Main extends IOApp with LazyLogging:
         engineStatsTracker.retain(live)
         schemaInited.retain(live)
         nodeAuthzStats.retain(live)
+        adapter.retainVerified(live)
       },
       // Piggyback the engine-stats scrape, the Iceberg attach verifier and the node's
       // authorization counters (decision 26: after the probe and its canary, on a connection of
       // their own) on each healthy tick; all are fail-soft (HealthProbe swallows onHealthy errors,
-      // so none can flip the health flag; authzStats itself never raises and logs at DEBUG).
+      // so none can flip the health flag; authzStats itself never raises and logs at DEBUG). A
+      // sample is kept under the node's id only while the pool still lists the process it came
+      // from: a peer can restart the node elsewhere while these reads are out.
       onHealthy = n =>
-        adapter.engineStats(n).map(_.foreach(st => engineStatsTracker.update(n.nodeId, st))) *>
+        adapter
+          .engineStats(n)
+          .map(_.foreach(st => if listedNow(n) then engineStatsTracker.update(n.nodeId, st))) *>
           attachVerifier.fold(IO.unit)(_.verify(n).handleErrorWith(_ => IO.unit)) *>
-          adapter.authzStats(n).map(_.foreach(st => nodeAuthzStats.update(n.nodeId, st)))
+          adapter
+            .authzStats(n)
+            .map(_.foreach(st => if listedNow(n) then nodeAuthzStats.update(n.nodeId, st)))
     )
-    // Whether `n` is still the process its pool lists: an answer from a process a peer replaced
-    // under the same id is dropped. One pool's nodes, not every node of the manager.
-    val listedNow: RunningNode => Boolean =
-      n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n)))
 
     def runWithMetrics(
         metricsReg: MetricsRegistry,

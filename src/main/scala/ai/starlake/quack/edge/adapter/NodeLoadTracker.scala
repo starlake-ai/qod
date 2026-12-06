@@ -58,10 +58,11 @@ final class NodeLoadTracker(
     * process's health first ([[NodeLoadTracker.unmeasured]]), and the entry then describes
     * `node`'s. The health probe's write: what it measured is the truth about the process it asked.
     * Unless the other process was measured after `listedAt`: its answer is then newer than this
-    * one, which is dropped.
+    * one, which is dropped. Whether `f` applied.
     */
-  private def measured(node: RunningNode, listedAt: Long)(f: NodeLoad => NodeLoad): Unit =
+  private def measured(node: RunningNode, listedAt: Long)(f: NodeLoad => NodeLoad): Boolean =
     val process = node.process
+    var applied = false
     state.compute(
       node.nodeId,
       (_, cur) =>
@@ -72,9 +73,10 @@ final class NodeLoadTracker(
             else if cur.process.forall(_ == process) then cur.load
             else NodeLoadTracker.unmeasured(cur.load)
           val seq = writes.incrementAndGet()
+          applied = true
           Entry(f(base), seq, Some(process), measuredAt = seq)
     )
-    ()
+    applied
 
   /** Apply `f` only when the entry describes `node`'s process, or none yet: a statement's outcome
     * tells nothing about another process, so it never replaces what was measured there.
@@ -188,7 +190,8 @@ final class NodeLoadTracker(
     * `node`'s process. Another process measured after that mark is newer than the one this answer
     * is about (a peer restarted the node while this answer was out, and the new process was checked
     * meanwhile), so the answer is dropped rather than undo that check. It compares this replica's
-    * order of writes, never clocks.
+    * order of writes, never clocks. Whether the answer was recorded: a dropped one must not drive
+    * anything else either, as its process is no longer the node's.
     */
   def probed(
       node: RunningNode,
@@ -196,7 +199,7 @@ final class NodeLoadTracker(
       failure: Option[NodeUnhealthy.Cause],
       hold: Option[Option[String]] = None,
       listedAt: Long
-  ): Unit =
+  ): Boolean =
     measured(node, listedAt) { l =>
       val answered = l.copy(
         lastProbeAtMs = Some(nowMs),
@@ -286,13 +289,16 @@ final class NodeLoadTracker(
       NodeLoadTracker.notChecked(e.load, node, NodeUnhealthy.firstCheck)
     else e.load
 
-  /** Whether this replica's probe has yet to answer for the process `node` runs as: no answer
-    * recorded, or one measured on another process. What the health probe checks at once
-    * ([[HealthProbe.start]]), under either [[NodeLoadTracker.Unchecked]] mode.
+  /** Whether this replica's probe has yet to admit the process `node` runs as: no answer recorded,
+    * one measured on another process, or one that left it `not_checked` (its canary was
+    * inconclusive before this manager saw it enforce session handles,
+    * [[NodeUnhealthy.unverified]]). What the health probe checks at once ([[HealthProbe.start]]),
+    * under either [[NodeLoadTracker.Unchecked]] mode.
     */
   def awaitsCheck(node: RunningNode): Boolean =
     val e = state.get(node.nodeId)
-    e == null || e.process.exists(_ != node.process) || e.load.lastProbeAtMs.isEmpty
+    e == null || e.process.exists(_ != node.process) || e.load.lastProbeAtMs.isEmpty ||
+    e.load.awaitsCheck
 
   def snapshotAll: Map[String, NodeLoad] =
     state.asScala.iterator.map { case (k, v) => k -> v.load }.toMap

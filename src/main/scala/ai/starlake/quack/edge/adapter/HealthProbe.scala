@@ -58,15 +58,18 @@ final class HealthProbe(
     *     holds such a node out until it is checked ([[NodeLoadTracker.snapshot]]), so it waits
     *     about this long rather than a whole `interval`. No `onHealthy`: the next tick runs it.
     *
-    * An answer is recorded only while `listed` says its node still runs as the process it asked: a
-    * peer can restart the node elsewhere under the same id while the probe of the old address is
-    * out. The tracker drops it too when the new process was checked after that lookup
-    * ([[NodeLoadTracker.probed]]'s `listedAt`), so an answer that was out across the move cannot
-    * undo the new process's check. Errors from `pingFn` are caught so a single bad node doesn't
-    * kill the loop, and so are `listed`'s, `afterTick`'s and a loop's own (a failing `nodes()`):
-    * the loop logs them and goes on, and a loop that stops any other way than by cancel is started
-    * again. Cancelling the fiber cancels the checks still out, each once its current request ends.
-    * Returns the fiber so callers can cancel during shutdown.
+    * A check asks `listed` whether its node still runs as the process it asks once it holds its
+    * slot, and sends nothing when it does not: a check that waited for a slot while a peer moved
+    * the node would otherwise spend it on a dead address. An answer is recorded only while `listed`
+    * still says so: a peer can restart the node elsewhere under the same id while the probe of the
+    * old address is out. The tracker drops it too when the new process was checked after that
+    * lookup ([[NodeLoadTracker.probed]]'s `listedAt`), so an answer that was out across the move
+    * cannot undo the new process's check, and a dropped answer runs no `onHealthy`. Errors from
+    * `pingFn`, thrown or raised, are caught so a single bad node doesn't kill the loop or keep its
+    * check marked as out, and so are `listed`'s, `afterTick`'s and a loop's own (a failing
+    * `nodes()`): the loop logs them and goes on, and a loop that stops any other way than by cancel
+    * is started again. Cancelling the fiber cancels the checks still out, each once its current
+    * request ends. Returns the fiber so callers can cancel during shutdown.
     */
   def start(
       nodes: () => List[RunningNode],
@@ -125,8 +128,12 @@ final class HealthProbe(
       IO.delay(running.add(key)).flatMap {
         case false => IO.unit
         case true  =>
+          // Deferred, so a `pingFn` that throws as it builds its effect fails inside the check,
+          // which then records it and is released like any other.
           checks
-            .supervise(slots.permit.surround(check(n, listed, followUp)).guarantee(release))
+            .supervise(
+              IO.defer(slots.permit.surround(check(n, listed, followUp))).guarantee(release)
+            )
             .void
             .handleErrorWith(t =>
               release *> IO.delay(logger.warn(s"HealthProbe ${n.nodeId}: not started: $t"))
@@ -139,17 +146,25 @@ final class HealthProbe(
     check(n, listed, followUp = false)
 
   private def check(n: RunningNode, listed: RunningNode => Boolean, followUp: Boolean): IO[Unit] =
-    pingFn(n).attempt.flatMap { result =>
-      // The mark first: any other process measured after it was listed after this lookup began.
-      IO.delay(tracker.mark()).flatMap { listedAt =>
-        // A lookup that fails records the answer anyway: the tracker keeps it as measured on the
-        // process it asked, which routing never reads as another process's.
-        IO.delay(listed(n)).handleError(_ => true).flatMap {
-          case true  => record(n, result, followUp, listedAt)
-          case false =>
-            IO.delay(logger.debug(s"HealthProbe ${n.nodeId}: dropped a result of a past placement"))
+    // A lookup that fails counts as listed: the tracker keeps what it records as measured on the
+    // process it asked, which routing never reads as another process's.
+    def stillListed = IO.delay(listed(n)).handleError(_ => true)
+    stillListed.flatMap {
+      case false =>
+        IO.delay(logger.debug(s"HealthProbe ${n.nodeId}: not sent, the node was placed again"))
+      case true =>
+        IO.defer(pingFn(n)).attempt.flatMap { result =>
+          // The mark first: any other process measured after it was listed after this lookup.
+          IO.delay(tracker.mark()).flatMap { listedAt =>
+            stillListed.flatMap {
+              case true  => record(n, result, followUp, listedAt)
+              case false =>
+                IO.delay(
+                  logger.debug(s"HealthProbe ${n.nodeId}: dropped a result of a past placement")
+                )
+            }
+          }
         }
-      }
     }
 
   private def record(
@@ -173,9 +188,9 @@ final class HealthProbe(
             ProbeVerdict.localFilesHold(verdict),
             listedAt = listedAt
           )
-        } *> {
-          if ok && followUp then
-            onHealthy(n).attempt.map {
+        }.flatMap { recorded =>
+          if ok && followUp && recorded then
+            IO.defer(onHealthy(n)).attempt.map {
               case Left(t) =>
                 logger.debug(s"HealthProbe ${n.nodeId} onHealthy threw: ${t.getMessage}")
               case Right(_) => ()
@@ -191,6 +206,7 @@ final class HealthProbe(
             Some(NodeUnhealthy.leftover(n, recordsPids).getOrElse(NodeUnhealthy.ProbeError)),
             listedAt = listedAt
           )
+          ()
         }
 
 object HealthProbe:

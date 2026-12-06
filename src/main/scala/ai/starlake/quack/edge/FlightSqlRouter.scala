@@ -1905,18 +1905,23 @@ object FlightSqlRouter:
   private[edge] def oneLogLine(text: String): String =
     text.map(c => if c.isControl then '?' else c)
 
-  /** Whether no node of `snap` can take a statement of `kind` now and one that could is out of
-    * routing only until this replica's health probe checks it
-    * ([[ai.starlake.quack.route.NodeLoad.awaitsCheck]], neither draining nor quarantined): the
-    * router's wait for a first check (`resolveSnapshot`).
+  /** Whether no node of `snap` can take a statement of `kind` now, under [[Router.pick]]'s own
+    * rules (role and capacity, [[Router.eligible]]), and one that could is out of routing only
+    * until this replica's health probe checks it ([[ai.starlake.quack.route.NodeLoad.awaitsCheck]],
+    * neither draining nor quarantined): the router's wait for a first check (`resolveSnapshot`). So
+    * a statement waits when every checked node is at capacity and a node awaiting its check has
+    * room, rather than be refused at once.
     */
   private[edge] def awaitsFirstCheck(snap: PoolSnapshot, kind: StatementKind): Boolean =
-    val loads    = snap.nodes.map(n => n -> snap.loadOf(n.nodeId))
-    val routable = loads.collect { case (n, l) if l.routable => n.role }.toSet
-    def waiting  = loads.collect {
-      case (n, l) if l.awaitsCheck && !l.draining && !l.quarantined => n.role
-    }.toSet
-    RoleMatcher.fallback(kind, routable).isEmpty && RoleMatcher.fallback(kind, waiting).nonEmpty
+    val routable = snap.nodes.filter(n => snap.loadOf(n.nodeId).routable)
+    def waiting  = snap.nodes.filter { n =>
+      val l = snap.loadOf(n.nodeId)
+      l.awaitsCheck && !l.draining && !l.quarantined
+    }
+    Router.eligible(snap, kind, routable).isEmpty && {
+      val w = waiting
+      w.nonEmpty && Router.eligible(snap, kind, routable ++ w).exists(w.contains)
+    }
 
   /** `UNDROP TABLE` inside a client transaction (review M5): refused on both doors, since its
     * recovery commits on a connection of its own and the client's ROLLBACK would not undo it.
