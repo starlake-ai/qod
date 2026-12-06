@@ -801,8 +801,10 @@ DuckDB source id, and for Linux the glibc floor of `scripts/release/glibc-floor.
 manylinux_2_28 build holds) and places nothing when one is missing or fails; otherwise it installs
 them, executable, at `native/qod-node/binaries/<platform>/qod-node` (linux-x86_64, linux-aarch64,
 osx-aarch64: the jar, through build.sbt, and the node image; Intel Macs are not supported: `qod start`
-/ `serve` / `fleet join`, `run-jar.sh` and `QuackNativeSupport.bootCheck` refuse them, and an x86_64
-Python or JVM under Rosetta, pointing to Docker or an arm64 runtime) and
+/ `serve` / `fleet join`, `run-jar.sh` and `QuackNativeSupport.hostRefusal` refuse them, and an x86_64
+Python or JVM under Rosetta, pointing to Docker or an arm64 runtime; `Main.onSupportedHost` asks it
+before the demo's or the embedded control plane's Postgres starts, none being shipped for an Intel Mac,
+and `bootCheck` asks it first) and
 `cli/src/qod_cli/qod-node/<platform>/qod-node` (the qod wheel and sdist, through
 `cli/pyproject.toml`'s `artifacts`, for `qod fleet join`; release.yml checks both carry all three),
 both gitignored (`cli/tests/test_qod_node_bundle.py` checks git tracks none). A push to main runs
