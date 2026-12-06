@@ -67,9 +67,10 @@ open class QuackHttpClient(
     * ([[QuackTransport.bounded]]): one the node has not begun to answer by then fails Transient
     * (`notSent` unless `sql` had gone out), and the connection it opened is closed, its heartbeat
     * stopped and its DISCONNECT bounded too. So the call ends by itself, holding nothing, on a node
-    * that accepts and never answers. For the wake's readiness check ([[QuackHttpAdapter.answers]])
-    * and the health probe ([[QuackHttpAdapter.probe]]), neither of which is a statement: a
-    * statement's requests are never bounded, as [[query]]'s are not.
+    * that accepts and never answers. For the wake's readiness check ([[QuackHttpAdapter.answers]]),
+    * the health probe ([[QuackHttpAdapter.probe]]) and the reads the health loop sends after a
+    * healthy probe ([[QuackHttpAdapter.systemRead]]), none of which is a statement: a statement's
+    * requests are never bounded, as [[query]]'s are not.
     */
   def queryWithin(
       endpoint: String,
@@ -403,9 +404,12 @@ open class QuackHttpClient(
       case Some(factory) => factory(allocator)
       case None          =>
         new QuackProtocol(
+          // HTTP/1.1 only, as the front door's client: the JDK offers `Upgrade: h2c` on every
+          // http:// request, and its HTTP/2 reader queues inbound frames with no bound.
           new QuackProtocol.JdkHttpTransport(
             java.net.http.HttpClient
               .newBuilder()
+              .version(java.net.http.HttpClient.Version.HTTP_1_1)
               .connectTimeout(java.time.Duration.ofNanos(QuackProtocol.NodeConnectTimeout.toNanos))
               .build()
           ),

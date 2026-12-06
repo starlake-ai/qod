@@ -181,16 +181,12 @@ final class QuackHttpAdapter(
   private def bookkeep(node: RunningNode, out: NodeOutcome[?]): Unit =
     tracker.onFinish(node.nodeId, out.latency)
     out match
-      case NodeOutcome.Ok(_, _, _) => tracker.setHealthy(node.nodeId, true)
+      case NodeOutcome.Ok(_, _, _) => tracker.served(node)
       // The replica could not serve the session's policy snapshot: nothing is wrong with the node,
       // and marking it would take every node a retry reaches out of routing until the next probe.
       case NodeOutcome.Transient(m, _, notSent) if replicaOutage(m, notSent) => ()
       case NodeOutcome.Transient(m, _, notSent)                              =>
-        tracker.setUnhealthy(
-          node.nodeId,
-          ProbeVerdict.sendCause(node, m, notSent),
-          System.currentTimeMillis()
-        )
+        tracker.lost(node, ProbeVerdict.sendCause(node, m, notSent), System.currentTimeMillis())
       case NodeOutcome.Permanent(_, _) => ()
 
   /** Liveness and enforcement probe, as the system principal: [[ProbeVerdict.Ok]] iff `sql` runs
@@ -228,10 +224,12 @@ final class QuackHttpAdapter(
     *
     * Only an answer of exactly `false` shows the node off. Anything else, a failed read included,
     * is [[ProbeVerdict.LocalFilesNotOff]]: unhealthy like a node that runs the canary, reported
-    * once (ERROR), and held out of routing on the tracker, where the pool listing reads why. The
-    * hold lasts until a read shows the node off, with no threshold either way, as the probe has
-    * none: a read that fails holds the node for one tick. Reconcile goes by whether the process
-    * lives, so it never restarts such a node: it stays as it is until someone restarts it.
+    * once (ERROR), and held out of routing on the tracker, where the pool listing reads why: the
+    * health loop records the hold with the rest of the answer ([[NodeLoadTracker.probed]]), once it
+    * knows the node still runs as the process asked, so this writes nothing there. The hold lasts
+    * until a read shows the node off, with no threshold either way, as the probe has none: a read
+    * that fails holds the node for one tick. Reconcile goes by whether the process lives, so it
+    * never restarts such a node: it stays as it is until someone restarts it.
     */
   def healthProbe(
       node: RunningNode,
@@ -271,12 +269,10 @@ final class QuackHttpAdapter(
       .map {
         case Some("false") =>
           localFilesNotOff.remove(node.nodeId)
-          tracker.setLocalFilesNotOff(node.nodeId, None)
           ProbeVerdict.Ok
         case reading =>
           val reason = ProbeVerdict.localFilesNotOffReason(node.nodeId, reading)
           if localFilesNotOff.putIfAbsent(node.nodeId, ()).isEmpty then logger.error(reason)
-          tracker.setLocalFilesNotOff(node.nodeId, Some(reason))
           ProbeVerdict.LocalFilesNotOff(reason)
       }
 
@@ -332,15 +328,31 @@ final class QuackHttpAdapter(
           ProbeVerdict.Ok
       }
 
+  /** `sql`, a read the health loop sends after a healthy probe, as the system principal, with no
+    * tracker bookkeeping and each request bounded by `within` like the probe's: a node that
+    * answered the probe and then stops answering cannot hold the loop on these reads either.
+    */
+  def systemRead(
+      node: RunningNode,
+      sql: String,
+      within: FiniteDuration = client.nodeLease
+  ): IO[QuackResponse] =
+    client.queryWithin(
+      s"quack:${node.host}:${node.port}",
+      node.token,
+      sql,
+      authorizer(node, NodePrincipal.System),
+      within
+    )
+
   /** Scrape the node's DuckDB engine internals (buffer-manager memory, temp storage, spill files)
     * in one round-trip via [[EngineStats.sql]]. Same policy as [[probe]]: skips ALL tracker
-    * bookkeeping so the background scrape is invisible to the load/latency stats. None when the
-    * node fails or the result has an unexpected shape - never throws.
+    * bookkeeping so the background scrape is invisible to the load/latency stats, and bounded like
+    * it ([[systemRead]]). None when the node fails or the result has an unexpected shape - never
+    * throws.
     */
   def engineStats(node: RunningNode): IO[Option[EngineStats]] =
-    val endpoint = s"quack:${node.host}:${node.port}"
-    client
-      .query(endpoint, node.token, EngineStats.sql, None, authorizer(node, NodePrincipal.System))
+    systemRead(node, EngineStats.sql)
       .map {
         case QuackResponse.Ok(rows, _, close) =>
           val out =
@@ -356,14 +368,12 @@ final class QuackHttpAdapter(
 
   /** Read the node's authorization counters ([[NodeAuthzStats.sql]]) as the system principal, the
     * only one the node lets call `qod_authz_stats()`, on a connection of its own. Same policy as
-    * [[engineStats]]: no tracker bookkeeping. Never raises: None, logged at DEBUG, when the node
-    * fails the read, answers another shape, or the call raises. Observability only: no caller lets
-    * it change a node's health.
+    * [[engineStats]]: no tracker bookkeeping, bounded ([[systemRead]]). Never raises: None, logged
+    * at DEBUG, when the node fails the read, answers another shape, or the call raises.
+    * Observability only: no caller lets it change a node's health.
     */
   def authzStats(node: RunningNode): IO[Option[NodeAuthzStats]] =
-    val endpoint = s"quack:${node.host}:${node.port}"
-    client
-      .query(endpoint, node.token, NodeAuthzStats.sql, None, authorizer(node, NodePrincipal.System))
+    systemRead(node, NodeAuthzStats.sql)
       .map {
         case QuackResponse.Ok(rows, _, close) =>
           val out =

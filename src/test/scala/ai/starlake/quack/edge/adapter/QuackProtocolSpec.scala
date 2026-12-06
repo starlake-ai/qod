@@ -493,38 +493,24 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
     }
 
     it("ends a bounded request to an address that never completes the connect handshake") {
-      // A listener whose accept queue is full drops the SYNs that follow: the connect neither
-      // completes nor is refused, as for the address of a server that died.
-      val server  = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress)
-      val port    = server.getLocalPort
-      val fillers = scala.collection.mutable.ListBuffer.empty[java.net.Socket]
+      // The connect neither completes nor is refused, as for the address of a server that died.
+      val backlog =
+        FullBacklog.open().getOrElse(cancel("this stack does not drop SYNs on a full queue"))
       try
-        var full = false
-        while !full do
-          val filler = new java.net.Socket()
-          try
-            filler.connect(new java.net.InetSocketAddress(server.getInetAddress, port), 300)
-            fillers += filler
-          catch
-            case _: java.net.SocketTimeoutException =>
-              filler.close()
-              full = true
         val transport = new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient())
           .bounded(500.millis)
         val start = System.nanoTime()
         val err   = intercept[QuackWireError.Transient] {
           scala.concurrent.Await.result(
             transport
-              .post(URI.create(s"http://127.0.0.1:$port/quack"), Array.emptyByteArray)
+              .post(URI.create(s"http://127.0.0.1:${backlog.port}/quack"), Array.emptyByteArray)
               .unsafeToFuture(),
             10.seconds
           )
         }
         (System.nanoTime() - start).nanos should be < 4.seconds
         info(s"ended with: ${err.msg}")
-      finally
-        fillers.foreach(_.close())
-        server.close()
+      finally backlog.close()
     }
 
     it("reports a connection the node closes without answering as Transient, naming no address") {

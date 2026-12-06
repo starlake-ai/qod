@@ -49,10 +49,11 @@ trait QuackTransport:
 
   /** This transport with each request bounded by `within`: one the node has not begun to answer by
     * then fails [[QuackWireError.Transient]], whatever the node did with it. Only the wake's
-    * readiness check asks for it ([[QuackProtocol.open]]'s `within`), so that a check nobody waits
-    * for any more ends by itself on a node that never answers; a statement's own requests are never
-    * bounded, as it runs for as long as it takes. A transport with no clock of its own (a spec's
-    * stub) returns itself, unbounded.
+    * readiness check and the health loop's requests (the probe, its canary and the reads after a
+    * healthy probe) ask for it ([[QuackProtocol.open]]'s `within`), so that a check ends by itself
+    * on a node that never answers; a statement's own requests are never bounded, as it runs for as
+    * long as it takes. A transport with no clock of its own (a spec's stub) returns itself,
+    * unbounded.
     */
   def bounded(within: FiniteDuration): QuackTransport = this
 
