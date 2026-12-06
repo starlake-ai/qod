@@ -1381,22 +1381,27 @@ object Main extends IOApp with LazyLogging:
         engineStatsTracker.retain(live)
         schemaInited.retain(live)
         nodeAuthzStats.retain(live)
-        adapter.retainVerified(live)
       },
       // Piggyback the engine-stats scrape, the Iceberg attach verifier and the node's
       // authorization counters (decision 26: after the probe and its canary, on a connection of
       // their own) on each healthy tick; all are fail-soft (HealthProbe swallows onHealthy errors,
       // so none can flip the health flag; authzStats itself never raises and logs at DEBUG). A
       // sample is kept under the node's id only while the pool still lists the process it came
-      // from: a peer can restart the node elsewhere while these reads are out.
+      // from and the tracker still describes that process as the one its probe measured last, in
+      // one step with the probe's write of a new process: a peer can restart the node elsewhere
+      // while these reads are out, and the old process's late sample must not land after the new
+      // one's (its counters would read as a restart and count again).
       onHealthy = n =>
+        def publish(f: => Unit): Unit =
+          if listedNow(n) then tracker.whileMeasured(n)(f)
+          ()
         adapter
           .engineStats(n)
-          .map(_.foreach(st => if listedNow(n) then engineStatsTracker.update(n.nodeId, st))) *>
+          .map(_.foreach(st => publish(engineStatsTracker.update(n.nodeId, st)))) *>
           attachVerifier.fold(IO.unit)(_.verify(n).handleErrorWith(_ => IO.unit)) *>
           adapter
             .authzStats(n)
-            .map(_.foreach(st => if listedNow(n) then nodeAuthzStats.update(n.nodeId, st)))
+            .map(_.foreach(st => publish(nodeAuthzStats.update(n.nodeId, st))))
     )
 
     def runWithMetrics(

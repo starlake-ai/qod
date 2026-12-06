@@ -1298,6 +1298,18 @@ final class FlightSqlRouter(
             maybeRecord(nodeId = "-", durationMs = 0, status = "denied", error = Some(denial))
             Left(RouterFailure.AccessDenied(s"access denied: $denial"))
 
+    // Tx pin wins; then the soft preferredNode while it is still in the snapshot, routable,
+    // role-compatible and under capacity; else Router.pick's load-aware choice. The first-check
+    // wait reads it too: a statement Router.pick sends to its pin never waits for another node.
+    def pinIn(snap: PoolSnapshot): Option[String] =
+      s.pinnedNodeId
+        .filter(_ => s.txOpen)
+        .orElse(
+          preferredNode.filter(id =>
+            Router.softPinUsable(snap, kind, id, ignoreCapacity = softPinOverCapacity)
+          )
+        )
+
     // client scan -> protected write -> metadata filter -> rewrite scope; every
     // denial arm has already journaled itself. Bound to resultIO so one flatTap below emits
     // exactly one StatementExecuted event on every exit path, including the denial arms.
@@ -1308,7 +1320,7 @@ final class FlightSqlRouter(
         .flatMap(rewriteRevalidated) match
         case Left(f)         => IO.pure(Left(f))
         case Right(finalSql) =>
-          resolveSnapshot(poolKey, kind, wake = purpose == DecidePurpose.Live).flatMap {
+          resolveSnapshot(poolKey, kind, wake = purpose == DecidePurpose.Live, pinIn).flatMap {
             case Left(f: RouterFailure.NotFound) =>
               if s.txOpen then sessions.invalidatePin(connectionId)
               maybeRecord(nodeId = "-", durationMs = 0, status = "no-pool", error = None)
@@ -1325,16 +1337,7 @@ final class FlightSqlRouter(
               )
               IO.pure(Left(f))
             case Right(snap) =>
-              // Tx pin wins; then the soft preferredNode while it is still in the snapshot,
-              // routable, role-compatible and under capacity; else Router.pick's load-aware
-              // choice.
-              val txPin  = s.pinnedNodeId.filter(_ => s.txOpen)
-              val pinned =
-                txPin.orElse(
-                  preferredNode.filter(id =>
-                    Router.softPinUsable(snap, kind, id, ignoreCapacity = softPinOverCapacity)
-                  )
-                )
+              val pinned = pinIn(snap)
               // Each statement lands in a fresh remote DuckDB session, so unqualified
               // refs need the USE prefix (see wrapWithDefaultSchema).
               val wrappedSql = wrapWithDefaultSchema(supervisor.get(poolKey), finalSql)
@@ -1655,7 +1658,9 @@ final class FlightSqlRouter(
     * or every node while the manager starts. The probe checks such a node within a fraction of a
     * second, so the statement waits for that rather than fail; the wait polls every
     * resumePollInterval and ends at resumeHoldTimeout, and either way the snapshot then goes to the
-    * router, which answers as it would have.
+    * router, which answers as it would have. A statement `pinIn` names a node for never waits:
+    * [[Router.pick]] sends it there whatever the other nodes' state (a transaction's pin, whose
+    * node takes it at capacity too, or a usable soft pin).
     */
   private def answers(n: ai.starlake.quack.model.RunningNode): IO[Boolean] =
     nodeAnswers.fold(adapter.answers(n, readinessTimeout))(_(n))
@@ -1685,7 +1690,8 @@ final class FlightSqlRouter(
   private def resolveSnapshot(
       poolKey: PoolKey,
       kind: StatementKind,
-      wake: Boolean
+      wake: Boolean,
+      pinIn: PoolSnapshot => Option[String]
   ): IO[Either[RouterFailure, PoolSnapshot]] =
     supervisor.get(poolKey) match
       case None => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
@@ -1727,7 +1733,8 @@ final class FlightSqlRouter(
           IO.defer {
             supervisor.snapshot(poolKey) match
               case None => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
-              case Some(snap) if FlightSqlRouter.awaitsFirstCheck(snap, kind) =>
+              case Some(snap)
+                  if pinIn(snap).isEmpty && FlightSqlRouter.awaitsFirstCheck(snap, kind) =>
                 IO.monotonic.flatMap { now =>
                   if now >= deadline then IO.pure(Right(snap))
                   else IO.sleep(resumePollInterval.min(deadline - now)) *> checked(deadline)

@@ -74,15 +74,16 @@ object NodeUnhealthy:
   def firstCheck(host: String, port: Int): Cause =
     Cause(NotChecked, s"this manager's health probe has not checked the node at $host:$port yet")
 
-  /** The node answered the probe, but this manager has not yet seen it refuse a statement that
-    * carries no session handle ([[ai.starlake.quack.edge.adapter.ProbeVerdict.Unverified]]): out of
-    * routing, and checked again, until it does.
+  /** The node answers, but this manager's probe has not seen its process refuse a statement that
+    * carries no session handle (an inconclusive canary,
+    * [[ai.starlake.quack.edge.adapter.ProbeVerdict.Unverified]]): out of routing, and checked
+    * again, until it does.
     */
   def unverified(host: String, port: Int): Cause =
     Cause(
       NotChecked,
-      s"the node at $host:$port answered the health probe, but its check that it refuses a " +
-        "statement with no session handle was inconclusive; this manager checks it again"
+      s"this manager's health probe has not yet seen the node at $host:$port refuse a statement " +
+        "with no session handle; it checks it again"
     )
 
   /** The probe statement left and its answer was lost. */

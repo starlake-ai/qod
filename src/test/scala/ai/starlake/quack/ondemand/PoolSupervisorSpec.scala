@@ -3562,7 +3562,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       node,
       2L,
       Some(NodeUnhealthy.unreachable("127.0.0.1", 1)),
-      listedAt = tracker.mark()
+      listedAt = tracker.mark(),
+      enforcing = None
     )
     tracker.onStart(node.nodeId)
 
@@ -3578,7 +3579,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     after.quarantined shouldBe true
     after.inFlight shouldBe 1
     // Once this replica's probe answers for the new process, it is what routing reads.
-    tracker.probed(elsewhere, 3L, None, listedAt = tracker.mark())
+    tracker.probed(elsewhere, 3L, None, listedAt = tracker.mark(), enforcing = Some(true))
     sup.snapshot(poolKey).get.loadOf(node.nodeId).healthy shouldBe true
 
   it should "keep the tracker entry of a node whose placement did not change" in:
@@ -3599,7 +3600,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val poolKey = PoolKey("acme", "acme_default", "sales")
     sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val node = sup.get(poolKey).get.nodes.head
-    tracker.probed(node, 2L, None, listedAt = tracker.mark())
+    tracker.probed(node, 2L, None, listedAt = tracker.mark(), enforcing = Some(true))
     store.upsertNode(
       node.copy(lastSeen = Some(Instant.EPOCH), maxConcurrent = 7),
       sup.poolId(poolKey).get

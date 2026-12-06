@@ -186,7 +186,8 @@ final class HealthProbe(
             System.currentTimeMillis(),
             failure,
             ProbeVerdict.localFilesHold(verdict),
-            listedAt = listedAt
+            listedAt = listedAt,
+            enforcing = ProbeVerdict.enforcing(verdict)
           )
         }.flatMap { recorded =>
           if ok && followUp && recorded then
@@ -204,7 +205,8 @@ final class HealthProbe(
             n,
             System.currentTimeMillis(),
             Some(NodeUnhealthy.leftover(n, recordsPids).getOrElse(NodeUnhealthy.ProbeError)),
-            listedAt = listedAt
+            listedAt = listedAt,
+            enforcing = None
           )
           ()
         }

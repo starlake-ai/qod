@@ -664,7 +664,7 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       .downField("principal")
       .get[Boolean]("system") shouldBe Right(true)
 
-  it should "admit a process only once it saw its canary refused for want of a session handle" in:
+  it should "tell a refused canary from one that ran and from an inconclusive one" in:
     val unavailable =
       () => QuackResponse.Failed(QuackError.Transient("HTTP 503 from Quack node"), 1)
     val refused = () =>
@@ -683,28 +683,21 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
     )
     val n = node("p-503")
-    // Inconclusive on a new process: not admitted, the probe statement's success notwithstanding.
+    // The probe statement ran, the canary told nothing: healthy, and no evidence of enforcement,
+    // which the tracker reads (NodeLoadTracker.probed).
     adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unverified
+    ProbeVerdict.enforcing(ProbeVerdict.Unverified) shouldBe None
+    ProbeVerdict.cause(n, ProbeVerdict.Unverified) shouldBe None
     canary = refused
     adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Ok
-    // Once seen enforcing, an inconclusive canary does not take the process out of routing.
+    ProbeVerdict.enforcing(ProbeVerdict.Ok) shouldBe Some(true)
+    // The adapter keeps nothing between probes: the same answer reads the same after a refusal.
     canary = unavailable
-    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Ok
-    // The node restarted as another process is verified again.
-    val restarted = n.copy(startedAt = Instant.EPOCH.plusSeconds(60))
-    adapter.probe(restarted).unsafeRunSync() shouldBe ProbeVerdict.Unverified
-    // A node that runs the canary loses what was verified of it.
+    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unverified
     canary = () => TestArrow.okResponse(1L)
     adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unenforced
-    canary = unavailable
-    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unverified
-    // And a node the tick no longer lists is forgotten.
-    canary = refused
-    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Ok
-    adapter.retainVerified(Set.empty)
-    canary = unavailable
-    adapter.probe(n).unsafeRunSync() shouldBe ProbeVerdict.Unverified
-    client.canaries shouldBe 8
+    ProbeVerdict.enforcing(ProbeVerdict.Unenforced) shouldBe Some(false)
+    client.canaries shouldBe 4
 
   it should "carry the node's answer when it refuses the probe's own session handle" in:
     val answer = "qod-node: session handle refused: handle MAC does not verify"
@@ -729,8 +722,14 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
 
   /** A node that passes the probe and refuses the canary, answering `read` to the setting's read.
     */
-  private final class FilesClient(var read: () => QuackResponse)
-      extends QuackHttpClient(TestArrow.sharedAllocator):
+  private final class FilesClient(
+      var read: () => QuackResponse,
+      var canaryAnswer: () => QuackResponse = () =>
+        QuackResponse.Failed(
+          QuackError.Permanent("qod-node: this connection has no verified principal"),
+          1
+        )
+  ) extends QuackHttpClient(TestArrow.sharedAllocator):
     val statements = scala.collection.mutable.ListBuffer.empty[String]
     val preludes   = scala.collection.mutable.ListBuffer.empty[String]
     override def query(
@@ -750,10 +749,7 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
     override def queryWithoutHandle(endpoint: String, token: String, sql: String) =
       IO {
         statements += "canary"
-        QuackResponse.Failed(
-          QuackError.Permanent("qod-node: this connection has no verified principal"),
-          1
-        )
+        canaryAnswer()
       }
     override def queryWithin(
         endpoint: String,
@@ -793,7 +789,23 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
   private def filesAdapter(client: FilesClient, tracker: NodeLoadTracker) =
     new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
 
-  "healthProbe" should "send nothing more than the probe with local files on" in:
+  "healthProbe" should "read the setting after an inconclusive canary too, keeping its verdict" in:
+    val client = new FilesClient(
+      answering("false"),
+      canaryAnswer = () => QuackResponse.Failed(QuackError.Transient("HTTP 503 from Quack node"), 1)
+    )
+    val adapter = filesAdapter(client, new NodeLoadTracker)
+    adapter
+      .healthProbe(node("unsure"), "SELECT 1", allowsLocalFiles = false)
+      .unsafeRunSync() shouldBe
+      ProbeVerdict.Unverified
+    client.statements.toList shouldBe List("SELECT 1", "canary", QuackHttpAdapter.ExternalAccessSql)
+    client.read = answering("true")
+    adapter
+      .healthProbe(node("unsure"), "SELECT 1", allowsLocalFiles = false)
+      .unsafeRunSync() shouldBe a[ProbeVerdict.LocalFilesNotOff]
+
+  it should "send nothing more than the probe with local files on" in:
     val client  = new FilesClient(() => fail("the setting's read was sent"))
     val tracker = new NodeLoadTracker
     filesAdapter(client, tracker)

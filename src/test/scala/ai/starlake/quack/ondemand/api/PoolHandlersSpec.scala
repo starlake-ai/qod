@@ -146,15 +146,33 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
     val node        = sup.list().flatMap(_.nodes).find(_.nodeId == id).get
     val unreachable = ai.starlake.quack.route.NodeUnhealthy.unreachable("127.0.0.1", 23901)
     // Two failed probes: the run of failures starts at the first, the last answer is the second.
-    tracker.probed(node, 1_700_000_000_000L, Some(unreachable), listedAt = tracker.mark())
-    tracker.probed(node, 1_700_000_100_000L, Some(unreachable), listedAt = tracker.mark())
+    tracker.probed(
+      node,
+      1_700_000_000_000L,
+      Some(unreachable),
+      listedAt = tracker.mark(),
+      enforcing = None
+    )
+    tracker.probed(
+      node,
+      1_700_000_100_000L,
+      Some(unreachable),
+      listedAt = tracker.mark(),
+      enforcing = None
+    )
     val sick = nodes.find(_.nodeId == id).get
     sick.healthy shouldBe false
     sick.unhealthyReason shouldBe Some("unreachable")
     sick.unhealthyDetail.get should include("127.0.0.1:23901")
     sick.unhealthySince shouldBe Some("2023-11-14T22:13:20Z")
     sick.lastProbeAt shouldBe Some("2023-11-14T22:15:00Z")
-    tracker.probed(node, 1_700_000_200_000L, None, listedAt = tracker.mark())
+    tracker.probed(
+      node,
+      1_700_000_200_000L,
+      None,
+      listedAt = tracker.mark(),
+      enforcing = Some(true)
+    )
     val well = nodes.find(_.nodeId == id).get
     well.unhealthyReason shouldBe None
     well.unhealthyDetail shouldBe None

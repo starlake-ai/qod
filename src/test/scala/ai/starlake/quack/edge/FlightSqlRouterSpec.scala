@@ -2877,7 +2877,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       /** The endpoints the statements were sent to. */
       sent: scala.collection.mutable.ListBuffer[String] = scala.collection.mutable.ListBuffer.empty,
       /** What routing reads of a node no probe has answered for: no probe runs here. */
-      unchecked: NodeLoadTracker.Unchecked = NodeLoadTracker.Unchecked.Routed
+      unchecked: NodeLoadTracker.Unchecked = NodeLoadTracker.Unchecked.Routed,
+      maxConcurrentPerNode: Int = 0
   ) =
     // The first `refusedQueries` node calls fail as a connect refusal would: a respawned node whose
     // process does not listen yet.
@@ -2926,7 +2927,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         writerTrusted = true
       )
       .unsafeRunSync()
-    sup.createPool(poolKey, distribution).unsafeRunSync()
+    sup
+      .createPool(poolKey, distribution, maxConcurrentPerNode = maxConcurrentPerNode)
+      .unsafeRunSync()
     if failResumeStarts then failStart.set(true)
     if localFilesOff then filesOff.set(true)
 
@@ -2984,7 +2987,13 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       failure: Option[ai.starlake.quack.route.NodeUnhealthy.Cause]
   ): Unit =
     (IO.sleep(after) *> IO(
-      tracker.probed(node, System.currentTimeMillis(), failure, listedAt = tracker.mark())
+      tracker.probed(
+        node,
+        System.currentTimeMillis(),
+        failure,
+        listedAt = tracker.mark(),
+        enforcing = Option.when(failure.isEmpty)(true)
+      )
     ))
       .unsafeRunAndForget()
 
@@ -3049,7 +3058,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       distribution = RoleDistribution(0, 0, 2)
     )
     val List(a, b) = sup.get(poolKey).get.nodes: @unchecked
-    router.tracker.probed(a, 1L, None, listedAt = router.tracker.mark())
+    router.tracker.probed(a, 1L, None, listedAt = router.tracker.mark(), enforcing = Some(true))
     router.tracker.snapshot(b).awaitsCheck shouldBe true
     val t0 = System.nanoTime()
     router
@@ -3057,6 +3066,26 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .isRight shouldBe true
     (System.nanoTime() - t0) should be < 5_000_000_000L
+
+  it should "not hold a pinned transaction's statement for a node awaiting its check" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumeHoldTimeout = 60.seconds,
+      resumePollInterval = 20.millis,
+      distribution = RoleDistribution(0, 0, 2),
+      maxConcurrentPerNode = 1
+    )
+    val List(a, b) = sup.get(poolKey).get.nodes: @unchecked
+    router.tracker.probed(a, 1L, None, listedAt = router.tracker.mark(), enforcing = Some(true))
+    viaLink(router, "pin-1", poolKey, "BEGIN").map(_.nodeId) shouldBe Right(a.nodeId)
+    // The pinned node is at its cap, and the other awaits its first check: an unpinned statement
+    // would wait for it, the transaction's goes to its pin at once, as Router.pick sends it there.
+    router.tracker.onStart(a.nodeId)
+    router.tracker.snapshot(b).awaitsCheck shouldBe true
+    val t0     = System.nanoTime()
+    val commit = viaLink(router, "pin-1", poolKey, "COMMIT")
+    (System.nanoTime() - t0) should be < 5_000_000_000L
+    commit.map(_.nodeId) shouldBe Right(a.nodeId)
 
   "awaitsFirstCheck" should "wait for a node awaiting its check while every checked node is full" in:
     import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy, PoolSnapshot}

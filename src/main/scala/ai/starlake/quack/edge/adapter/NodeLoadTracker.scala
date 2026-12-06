@@ -31,6 +31,13 @@ import scala.jdk.CollectionConverters.*
   * nodes with local files off, show them off. A statement's outcome ([[served]], [[lost]]) does not
   * count as a check. [[NodeLoadTracker.Unchecked.Routed]] routes such a node, for a tracker no
   * health probe writes.
+  *
+  * Enforcement is kept apart from health, on the same entry: whether the probe saw the process the
+  * entry describes refuse a statement that carries no session handle (its canary). Only the probe's
+  * write sets or clears it ([[probed]]'s `enforcing`), a new process starts without it, and under
+  * `OutOfRouting` a process without it reads not checked whatever its health says, so nothing a
+  * statement's outcome does to health ([[served]] clears every cause) can route a process the probe
+  * has not seen enforce, or one it saw run the canary.
   */
 final class NodeLoadTracker(
     alpha: Double = 0.3,
@@ -49,7 +56,7 @@ final class NodeLoadTracker(
     state.compute(
       nodeId,
       (_, cur) =>
-        if cur == null then Entry(f(NodeLoad.empty), writes.incrementAndGet(), None, 0L)
+        if cur == null then Entry(f(NodeLoad.empty), writes.incrementAndGet(), None, 0L, false)
         else cur.copy(load = f(cur.load), touched = writes.incrementAndGet())
     )
     ()
@@ -58,9 +65,12 @@ final class NodeLoadTracker(
     * process's health first ([[NodeLoadTracker.unmeasured]]), and the entry then describes
     * `node`'s. The health probe's write: what it measured is the truth about the process it asked.
     * Unless the other process was measured after `listedAt`: its answer is then newer than this
-    * one, which is dropped. Whether `f` applied.
+    * one, which is dropped. `enforcing` sets what was seen of the process's enforcement, or keeps
+    * it (None); a process the entry did not describe starts without it. Whether `f` applied.
     */
-  private def measured(node: RunningNode, listedAt: Long)(f: NodeLoad => NodeLoad): Boolean =
+  private def measured(node: RunningNode, listedAt: Long, enforcing: Option[Boolean])(
+      f: NodeLoad => NodeLoad
+  ): Boolean =
     val process = node.process
     var applied = false
     state.compute(
@@ -68,13 +78,15 @@ final class NodeLoadTracker(
       (_, cur) =>
         if cur != null && cur.process.exists(_ != process) && cur.measuredAt > listedAt then cur
         else
+          val same = cur != null && cur.process.forall(_ == process)
           val base =
             if cur == null then NodeLoad.empty
-            else if cur.process.forall(_ == process) then cur.load
+            else if same then cur.load
             else NodeLoadTracker.unmeasured(cur.load)
-          val seq = writes.incrementAndGet()
+          val seen = enforcing.getOrElse(same && cur.enforcing)
+          val seq  = writes.incrementAndGet()
           applied = true
-          Entry(f(base), seq, Some(process), measuredAt = seq)
+          Entry(f(base), seq, Some(process), measuredAt = seq, enforcing = seen)
     )
     applied
 
@@ -86,7 +98,8 @@ final class NodeLoadTracker(
     state.compute(
       node.nodeId,
       (_, cur) =>
-        if cur == null then Entry(f(NodeLoad.empty), writes.incrementAndGet(), Some(process), 0L)
+        if cur == null then
+          Entry(f(NodeLoad.empty), writes.incrementAndGet(), Some(process), 0L, false)
         else if cur.process.forall(_ == process) then
           cur.copy(load = f(cur.load), touched = writes.incrementAndGet(), process = Some(process))
         else cur
@@ -121,7 +134,7 @@ final class NodeLoadTracker(
         if load.draining then cur
         else
           admitted = true
-          if cur == null then Entry(f(load), writes.incrementAndGet(), None, 0L)
+          if cur == null then Entry(f(load), writes.incrementAndGet(), None, 0L, false)
           else cur.copy(load = f(load), touched = writes.incrementAndGet())
     )
     admitted
@@ -192,15 +205,21 @@ final class NodeLoadTracker(
     * meanwhile), so the answer is dropped rather than undo that check. It compares this replica's
     * order of writes, never clocks. Whether the answer was recorded: a dropped one must not drive
     * anything else either, as its process is no longer the node's.
+    *
+    * `enforcing` is what the canary showed of the process ([[ProbeVerdict.enforcing]]):
+    * `Some(true)` it refused a statement for want of a session handle, `Some(false)` it ran one,
+    * None the probe could not tell (it keeps what was seen of this process, and a new process
+    * starts without it). It has no default: only a canary that was refused admits a process.
     */
   def probed(
       node: RunningNode,
       nowMs: Long,
       failure: Option[NodeUnhealthy.Cause],
       hold: Option[Option[String]] = None,
-      listedAt: Long
+      listedAt: Long,
+      enforcing: Option[Boolean]
   ): Boolean =
-    measured(node, listedAt) { l =>
+    measured(node, listedAt, enforcing) { l =>
       val answered = l.copy(
         lastProbeAtMs = Some(nowMs),
         localFilesNotOff = hold.getOrElse(l.localFilesNotOff)
@@ -211,7 +230,8 @@ final class NodeLoadTracker(
     }
 
   /** A statement `node`'s process served: it is healthy. Ignored when the entry describes another
-    * process.
+    * process. It says nothing of enforcement, which only the probe writes, so a process the probe
+    * has not seen enforce stays out of routing (see [[snapshot(node)]]).
     */
   def served(node: RunningNode): Unit =
     observed(node)(_.copy(healthy = true, unhealthy = None))
@@ -275,7 +295,11 @@ final class NodeLoadTracker(
   /** `node`'s load as routing reads it: [[snapshot]], unless this replica's probe has not answered
     * for the process `node` runs as, which is then not checked yet ([[NodeLoad.awaitsCheck]]): a
     * peer restarted the node elsewhere and this replica has not asked the new process, or, under
-    * [[NodeLoadTracker.Unchecked.OutOfRouting]], the probe has not answered for the node at all.
+    * [[NodeLoadTracker.Unchecked.OutOfRouting]], the probe has not answered for the node at all, or
+    * has not seen the process refuse a statement with no session handle
+    * ([[NodeUnhealthy.unverified]]: a process otherwise healthy, whose canary was inconclusive, or
+    * one a statement's success made healthy after the probe saw it run the canary, until the probe
+    * asks it again).
     */
   def snapshot(node: RunningNode): NodeLoad =
     val e = state.get(node.nodeId)
@@ -287,18 +311,44 @@ final class NodeLoadTracker(
       NodeLoadTracker.notChecked(e.load, node, NodeUnhealthy.notChecked)
     else if refusesUnchecked && e.load.lastProbeAtMs.isEmpty then
       NodeLoadTracker.notChecked(e.load, node, NodeUnhealthy.firstCheck)
+    else if refusesUnchecked && unproven(e) then
+      val cause = NodeUnhealthy.unverified(node.host, node.port)
+      e.load.copy(
+        healthy = false,
+        unhealthy = Some(NodeUnhealthy(cause.code, cause.detail, node.startedAt.toEpochMilli))
+      )
     else e.load
 
+  /** Healthy as measured, but not seen to enforce session handles. */
+  private def unproven(e: Entry): Boolean = e.load.healthy && !e.enforcing
+
   /** Whether this replica's probe has yet to admit the process `node` runs as: no answer recorded,
-    * one measured on another process, or one that left it `not_checked` (its canary was
-    * inconclusive before this manager saw it enforce session handles,
-    * [[NodeUnhealthy.unverified]]). What the health probe checks at once ([[HealthProbe.start]]),
-    * under either [[NodeLoadTracker.Unchecked]] mode.
+    * one measured on another process, or one healthy as measured that the probe has not seen refuse
+    * a statement with no session handle. What the health probe checks at once
+    * ([[HealthProbe.start]]), under either [[NodeLoadTracker.Unchecked]] mode. A process the probe
+    * saw run the canary is unhealthy for it and waits for the tick, not this.
     */
   def awaitsCheck(node: RunningNode): Boolean =
     val e = state.get(node.nodeId)
     e == null || e.process.exists(_ != node.process) || e.load.lastProbeAtMs.isEmpty ||
-    e.load.awaitsCheck
+    e.load.awaitsCheck || unproven(e)
+
+  /** Run `f` while the entry describes `node`'s process as the one its probe measured last, and
+    * whether it ran: atomically with the probe's write of another process ([[probed]]), so a sample
+    * read from a process the node has moved off of is not published once the probe measured the new
+    * one. `f` must be short and must not touch this tracker.
+    */
+  def whileMeasured(node: RunningNode)(f: => Unit): Boolean =
+    var ran = false
+    state.computeIfPresent(
+      node.nodeId,
+      (_, e) =>
+        if e.process.contains(node.process) && e.measuredAt > 0 then
+          f
+          ran = true
+        e
+    )
+    ran
 
   def snapshotAll: Map[String, NodeLoad] =
     state.asScala.iterator.map { case (k, v) => k -> v.load }.toMap
@@ -320,14 +370,16 @@ object NodeLoadTracker:
     case Routed
 
   /** A node's load, the write sequence value of its latest write, the process its health was
-    * measured on (None before the first measure), and the write sequence value of the probe answer
-    * that measured it (0 before the first).
+    * measured on (None before the first measure), the write sequence value of the probe answer that
+    * measured it (0 before the first), and whether the probe saw that process refuse a statement
+    * with no session handle.
     */
   private final case class Entry(
       load: NodeLoad,
       touched: Long,
       process: Option[RunningNode.Process],
-      measuredAt: Long
+      measuredAt: Long,
+      enforcing: Boolean
   )
 
   /** `l` unhealthy for `cause` at `nowMs`, keeping the start of a run of failures already going. */

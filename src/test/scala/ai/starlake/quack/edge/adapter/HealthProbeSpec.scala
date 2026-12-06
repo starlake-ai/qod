@@ -190,7 +190,7 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
       before.copy(host = "10.0.0.9", port = 23903, startedAt = Instant.EPOCH.plusSeconds(60))
     val oldAnswer        = scala.concurrent.Promise[ProbeVerdict]()
     @volatile var listed = List(before)
-    tracker.probed(before, 1L, None, listedAt = tracker.mark())
+    tracker.probed(before, 1L, None, listedAt = tracker.mark(), enforcing = Some(true))
     val probe = new HealthProbe(
       tracker = tracker,
       recordsPids = false,
@@ -261,7 +261,7 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
     val after   =
       before.copy(host = "10.0.0.9", port = 23907, startedAt = Instant.EPOCH.plusSeconds(60))
     // Checked already, so only the tick, which follows a healthy answer up, asks it.
-    tracker.probed(before, 1L, None, listedAt = tracker.mark())
+    tracker.probed(before, 1L, None, listedAt = tracker.mark(), enforcing = Some(true))
     @volatile var current = before
     val lookups           = new java.util.concurrent.atomic.AtomicInteger(0)
     val lookedUp          = new java.util.concurrent.CountDownLatch(1)
@@ -373,6 +373,39 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
     eventually(tracker.snapshot(unsure).routable)
     fiber.cancel.unsafeRunSync()
     answers.get should be >= 3
+
+  it should "keep a node that ran the canary out of routing through a statement it served" in:
+    val tracker                        = new NodeLoadTracker
+    @volatile var answer: ProbeVerdict = ProbeVerdict.Ok
+    val probe                          = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = _ => IO(answer),
+      interval = 1.hour,
+      afterTick = _ => (),
+      firstCheckEvery = 1.hour
+    )
+    val n                              = node("canary")
+    val listed: RunningNode => Boolean = _ => true
+    probe.checkOnce(n, listed).unsafeRunSync()
+    tracker.snapshot(n).routable shouldBe true
+    answer = ProbeVerdict.Unenforced
+    probe.checkOnce(n, listed).unsafeRunSync()
+    tracker.snapshot(n).routable shouldBe false
+    // A statement that was already out on the node succeeds after the probe saw it run the canary.
+    tracker.served(n)
+    tracker.snapshot(n).routable shouldBe false
+    // A probe whose canary tells nothing does not admit it either.
+    answer = ProbeVerdict.Unverified
+    probe.checkOnce(n, listed).unsafeRunSync()
+    tracker.snapshot(n).routable shouldBe false
+    answer = ProbeVerdict.Ok
+    probe.checkOnce(n, listed).unsafeRunSync()
+    tracker.snapshot(n).routable shouldBe true
+    // Once its refusal was seen, a canary that tells nothing keeps it routable.
+    answer = ProbeVerdict.Unverified
+    probe.checkOnce(n, listed).unsafeRunSync()
+    tracker.snapshot(n).routable shouldBe true
 
   it should "keep checking other nodes while one node's follow-up never ends" in:
     // A federated re-attach that hangs, say: it holds its own node's check, nothing else.

@@ -401,7 +401,9 @@ class LocalFilesBlockSpec extends AnyFlatSpec with Matchers:
         System.currentTimeMillis(),
         hold.map(NodeUnhealthy.localFilesOn),
         hold = Some(hold),
-        listedAt = f.tracker.mark()
+        listedAt = f.tracker.mark(),
+        // Its canary was refused; the hold, if any, came from the read after it.
+        enforcing = Some(true)
       )
 
     listed.status shouldBe "ready"
