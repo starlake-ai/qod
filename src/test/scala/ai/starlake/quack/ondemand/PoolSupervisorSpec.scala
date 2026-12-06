@@ -1,13 +1,33 @@
 package ai.starlake.quack.ondemand
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
-import ai.starlake.quack.route.NodeUnhealthy
-import ai.starlake.quack.model.{Names, NodePlacement, NodeSpec, PoolCohort, PoolKey, Role, RoleDistribution, RunningNode, Tenant, TenantDb, TenantDbKind}
+import ai.starlake.quack.model.{
+  Names,
+  NodePlacement,
+  NodeSpec,
+  PoolCohort,
+  PoolKey,
+  Role,
+  RoleDistribution,
+  RunningNode,
+  Tenant,
+  TenantDb,
+  TenantDbKind
+}
 import ai.starlake.quack.ondemand.branch.BranchNames
 import ai.starlake.quack.ondemand.fleet.MissingSlots
 import ai.starlake.quack.ondemand.ha.PoolLocker
 import ai.starlake.quack.ondemand.runtime.{KubernetesQuackBackend, QuackBackend}
-import ai.starlake.quack.ondemand.state.{ControlPlaneStore, DbAdmin, InMemoryControlPlaneStore, RbacRole, RbacUser, RoleColumnPolicy, RowPolicyCommand}
+import ai.starlake.quack.ondemand.state.{
+  ControlPlaneStore,
+  DbAdmin,
+  InMemoryControlPlaneStore,
+  RbacRole,
+  RbacUser,
+  RoleColumnPolicy,
+  RowPolicyCommand
+}
+import ai.starlake.quack.route.NodeUnhealthy
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -24,7 +44,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // tenant-db is the composed `${tenant}_${tenantDb}` Postgres name, which
     // legitimately carries an underscore. K8s pod + service names cannot,
     // so the node-id surface must hyphenize it.
-    val k = PoolKey("tpch", "tpch_tpch1", "sales")
+    val k  = PoolKey("tpch", "tpch_tpch1", "sales")
     val id = PoolSupervisor.nodeId(k, 1)
     id shouldBe "quack--tpch--tpch-tpch1--sales--1"
     id should fullyMatch regex "[a-z0-9]([-a-z0-9]*[a-z0-9])?"
@@ -286,7 +306,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   private def ruleNodes(seed: Long, count: Int): List[(PoolKey, Int)] =
     val random                    = new scala.util.Random(seed)
     def pick(chars: String): Char = chars(random.nextInt(chars.length))
-    def segment(): String =
+    def segment(): String         =
       val length = if random.nextInt(8) == 0 then 8 + random.nextInt(12) else 1 + random.nextInt(2)
       (pick("ab") +: List.fill(length - 1)(pick("ab0"))).mkString
     def name(separators: String): String =
@@ -296,7 +316,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val tenants = Vector("a", "b", "a_a", "a_b", "a_a_b")
     List
       .fill(count) {
-        val tenant = if random.nextBoolean() then tenants(random.nextInt(tenants.size)) else name("_")
+        val tenant =
+          if random.nextBoolean() then tenants(random.nextInt(tenants.size)) else name("_")
         Names.normalizeTenantDbName(tenant, name("_")).toOption.map { db =>
           (PoolKey(tenant, db, name("_-")), indices(random.nextInt(indices.size)))
         }
@@ -304,9 +325,12 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .flatten
 
   "PoolSupervisor.replaceLastSegment" should "derive sibling paths for filesystem roots" in {
-    PoolSupervisor.replaceLastSegment("./ducklake/tpch", "acme_tpch")  shouldBe "./ducklake/acme_tpch"
-    PoolSupervisor.replaceLastSegment("/var/data/tpch", "acme_tpch")   shouldBe "/var/data/acme_tpch"
-    PoolSupervisor.replaceLastSegment("tpch", "acme_tpch")             shouldBe "acme_tpch"
+    PoolSupervisor.replaceLastSegment(
+      "./ducklake/tpch",
+      "acme_tpch"
+    ) shouldBe "./ducklake/acme_tpch"
+    PoolSupervisor.replaceLastSegment("/var/data/tpch", "acme_tpch") shouldBe "/var/data/acme_tpch"
+    PoolSupervisor.replaceLastSegment("tpch", "acme_tpch") shouldBe "acme_tpch"
   }
 
   it should "preserve the scheme separator for URI-style roots (DuckLake __ducklake_metadata.data_path match)" in {
@@ -315,9 +339,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // canonical `s3://...` form. See run-local-stack-k8s.sh failure.
     PoolSupervisor.replaceLastSegment("s3://qod-ducklake/tpch", "acme_tpch") shouldBe
       "s3://qod-ducklake/acme_tpch"
-    PoolSupervisor.replaceLastSegment("gs://bucket/tpch", "acme_tpch")       shouldBe
+    PoolSupervisor.replaceLastSegment("gs://bucket/tpch", "acme_tpch") shouldBe
       "gs://bucket/acme_tpch"
-    PoolSupervisor.replaceLastSegment("azure://acct/ctr/tpch", "acme_tpch")  shouldBe
+    PoolSupervisor.replaceLastSegment("azure://acct/ctr/tpch", "acme_tpch") shouldBe
       "azure://acct/ctr/acme_tpch"
   }
 
@@ -328,24 +352,31 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   private val key: PoolKey = PoolKey("acme", "acme_default", "sales")
   private val ms           = Map("pgHost" -> "localhost")
 
-  /** Captures NodeSpecs as the backend sees them - used to assert the
-    * metastore that PoolSupervisor passes through. */
+  /** Captures NodeSpecs as the backend sees them - used to assert the metastore that PoolSupervisor
+    * passes through.
+    */
   private final class CapturingBackend extends QuackBackend:
     def allowsLocalFiles = true
 
     private val nodes = TrieMap.empty[String, RunningNode]
-    val specs     = scala.collection.mutable.ListBuffer.empty[NodeSpec]
-    val stopped   = scala.collection.mutable.Set.empty[String]
+    val specs         = scala.collection.mutable.ListBuffer.empty[NodeSpec]
+    val stopped       = scala.collection.mutable.Set.empty[String]
+
     /** Node ids whose stop raises (simulated apiserver failure). */
     val failStops = scala.collection.mutable.Set.empty[String]
+
     /** Node ids whose start raises (a non-NoFreeServer start failure). */
     val failStarts = scala.collection.mutable.Set.empty[String]
-    /** Node ids whose start never completes (cancellation tests); `hangEntered` records the
-      * starts that reached the hang. */
+
+    /** Node ids whose start never completes (cancellation tests); `hangEntered` records the starts
+      * that reached the hang.
+      */
     val hangStarts  = scala.collection.mutable.Set.empty[String]
     val hangEntered = TrieMap.empty[String, Unit]
+
     /** pid stamped on started nodes; None simulates the k8s backend. */
     var spawnPid: Option[Long] = Some(1L)
+
     /** liveNodeIds answer; None = cannot enumerate (default trait behavior). */
     var liveIds: Option[Set[String]] = None
 
@@ -357,24 +388,34 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       else
         IO {
           specs += spec
-          val n = RunningNode(spec.nodeId, spec.poolKey, spec.role,
-            "127.0.0.1", 21000 + nodes.size, "tok-" + spec.nodeId,
-            spawnPid, None, Instant.EPOCH, maxConcurrent = spec.maxConcurrent)
+          val n = RunningNode(
+            spec.nodeId,
+            spec.poolKey,
+            spec.role,
+            "127.0.0.1",
+            21000 + nodes.size,
+            "tok-" + spec.nodeId,
+            spawnPid,
+            None,
+            Instant.EPOCH,
+            maxConcurrent = spec.maxConcurrent
+          )
           nodes.put(spec.nodeId, n); n
         }
     def stop(key: PoolKey, id: String): IO[Unit] =
       if failStops.contains(id) then
         IO.raiseError(new RuntimeException(s"apiserver 503 stopping $id"))
       else IO { stopped += id; nodes.remove(id); () }
-    def isAlive(id: String): Boolean = nodes.contains(id)
-    def discoverExisting(): IO[List[RunningNode]] = IO.pure(nodes.values.toList)
-    def cleanup(): IO[Unit] = IO { nodes.clear() }
+    def isAlive(id: String): Boolean                                = nodes.contains(id)
+    def discoverExisting(): IO[List[RunningNode]]                   = IO.pure(nodes.values.toList)
+    def cleanup(): IO[Unit]                                         = IO(nodes.clear())
     override def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = IO.pure(liveIds)
 
   private def fakeBackend(): QuackBackend = new CapturingBackend
 
-  /** Supervisor + tenant `acme` + tenant-db `acme_default` carrying the
-    * test metastore. Pool tests can call `createPool(key, ...)` directly. */
+  /** Supervisor + tenant `acme` + tenant-db `acme_default` carrying the test metastore. Pool tests
+    * can call `createPool(key, ...)` directly.
+    */
   private def freshSupervisor() =
     val sup = new PoolSupervisor(
       fakeBackend(),
@@ -382,7 +423,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       new InMemoryControlPlaneStore()
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup
 
   private def freshSupervisorWithBackend(): (PoolSupervisor, CapturingBackend) =
@@ -394,8 +444,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     )
     (sup, b)
 
-  /** Like freshSupervisorWithBackend but also hands back the store, for tests that seed or
-    * inspect rows the in-memory supervisor state never saw. */
+  /** Like freshSupervisorWithBackend but also hands back the store, for tests that seed or inspect
+    * rows the in-memory supervisor state never saw.
+    */
   private def freshSupervisorWithStore()
       : (PoolSupervisor, CapturingBackend, InMemoryControlPlaneStore) =
     val b   = new CapturingBackend
@@ -403,7 +454,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup = new PoolSupervisor(b, new NodeLoadTracker, st)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     (sup, b, st)
 
@@ -440,25 +498,34 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   /** A supervisor whose store holds tenant `acme` and the given tenant-db rows, hydrated through
     * `restore()`: rows with no data path of their own reach the cache that way (manifest import, a
-    * legacy row), never through createTenantDb's validator. */
+    * legacy row), never through createTenantDb's validator.
+    */
   private def supWithRows(defaults: Map[String, String], rows: List[TenantDb]): PoolSupervisor =
     val st  = new InMemoryControlPlaneStore()
-    val sup = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st, defaultMetastore = defaults)
+    val sup =
+      new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st, defaultMetastore = defaults)
     st.upsertTenant(Tenant("acme", "acme"))
     rows.foreach(st.upsertTenantDb)
     sup.restore()
     sup
 
   private def pathless(name: String, kind: TenantDbKind = TenantDbKind.DuckLake): TenantDb =
-    TenantDb(id = s"td-$name", tenantId = "acme", name = name, kind = kind,
-      metastore = Map.empty, dataPath = "")
+    TenantDb(
+      id = s"td-$name",
+      tenantId = "acme",
+      name = name,
+      kind = kind,
+      metastore = Map.empty,
+      dataPath = ""
+    )
 
   /** The location rules `sup` feeds a user holding an S3 credential for `s3://lake/`, of a tenant
-    * that authorized the local folder `/srv/qod-files/acme/lake/`. */
+    * that authorized the local folder `/srv/qod-files/acme/lake/`.
+    */
   private def rulesOf(sup: PoolSupervisor) =
     val locs = List(
-      ai.starlake.quack.model.TenantLocation(
-        "tl-2", "acme", "local", "/srv/qod-files/acme/lake/", 0L, None)
+      ai.starlake.quack.model
+        .TenantLocation("tl-2", "acme", "local", "/srv/qod-files/acme/lake/", 0L, None)
     )
     new ai.starlake.quack.edge.authz.location.LiveLocationRules(
       holders = () => sup.dataPathHolders(),
@@ -473,9 +540,10 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     ai.starlake.quack.edge.authz.location.LocationChecker.check(path, rules)
 
   it should "deny each default-path DuckLake database at its own folder beside the default" in:
-    val sup = supWithRows(Map("dataPath" -> "s3://lake/qod/tpch"), List(pathless("a"), pathless("b")))
+    val sup =
+      supWithRows(Map("dataPath" -> "s3://lake/qod/tpch"), List(pathless("a"), pathless("b")))
     sup.dataPaths().toSet shouldBe Set("s3://lake/qod/a", "s3://lake/qod/b", "s3://lake/qod/tpch")
-    val rules = rulesOf(sup)
+    val rules  = rulesOf(sup)
     val denied = ai.starlake.quack.edge.authz.location.LocationChecker.DataFolder
     checked("s3://lake/qod/a/main/t/x.parquet", rules) shouldBe
       Left(s"s3://lake/qod/a/main/t/x.parquet $denied")
@@ -499,9 +567,13 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   it should "count a DuckLake or duckdb-file database whose nodes get no data path as unplaced" in:
     val unplaced = ai.starlake.quack.edge.authz.location.DataFolders.Unplaced
-    val sup = supWithRows(
+    val sup      = supWithRows(
       Map.empty,
-      List(pathless("a"), pathless("f", TenantDbKind.DuckDbFile), pathless("m", TenantDbKind.InMemory))
+      List(
+        pathless("a"),
+        pathless("f", TenantDbKind.DuckDbFile),
+        pathless("m", TenantDbKind.InMemory)
+      )
     )
     sup.dataPaths() shouldBe List(unplaced)
     val rules = rulesOf(sup)
@@ -515,12 +587,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   it should "name each unplaced tenant-db in one WARN, however often the rules are read" in:
     val (_, events) =
-      ai.starlake.quack.ondemand.runtime.testkit.LogCapture.logged(classOf[PoolSupervisor].getName) {
-        val sup = supWithRows(Map.empty, List(pathless("a"), pathless("f", TenantDbKind.DuckDbFile)))
-        (1 to 3).foreach(_ => rulesOf(sup))
-        sup.restore()
-        (1 to 3).foreach(_ => rulesOf(sup))
-      }
+      ai.starlake.quack.ondemand.runtime.testkit.LogCapture
+        .logged(classOf[PoolSupervisor].getName) {
+          val sup =
+            supWithRows(Map.empty, List(pathless("a"), pathless("f", TenantDbKind.DuckDbFile)))
+          (1 to 3).foreach(_ => rulesOf(sup))
+          sup.restore()
+          (1 to 3).foreach(_ => rulesOf(sup))
+        }
     val warned = events.filter(e =>
       e.getLevel == ch.qos.logback.classic.Level.WARN &&
         e.getFormattedMessage.startsWith("location rules: tenant-db ")
@@ -567,7 +641,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   // ---------- createPool / scale / setMaxConcurrent / stopPool ----------
 
   "PoolSupervisor.createPool" should "start N nodes matching the role distribution" in:
-    val sup = freshSupervisor()
+    val sup   = freshSupervisor()
     val nodes = sup.createPool(key, RoleDistribution(0, 2, 1)).unsafeRunSync()
     nodes.map(_.role).sortBy(_.toString) shouldBe List(Role.Dual, Role.ReadOnly, Role.ReadOnly)
     sup.list().map(_.key) shouldBe List(key)
@@ -579,9 +653,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     )
 
   it should "apply pool-level maxConcurrentPerNode to every node at create" in:
-    val sup = freshSupervisor()
-    val nodes = sup.createPool(key, RoleDistribution(0, 1, 1),
-                               maxConcurrentPerNode = 4).unsafeRunSync()
+    val sup   = freshSupervisor()
+    val nodes =
+      sup.createPool(key, RoleDistribution(0, 1, 1), maxConcurrentPerNode = 4).unsafeRunSync()
     nodes.forall(_.maxConcurrent == 4) shouldBe true
 
   it should "fail with IllegalStateException when the tenant-db does not exist" in:
@@ -595,7 +669,15 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   "a spawned node" should "carry no engine lockdown block: qod-node enforces on every pool" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val spec = backend.specs.last
@@ -608,7 +690,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   "PoolSupervisor.autoscaleBand" should "persist and expose the autoscale band" in:
     val sup = freshSupervisor()
-    sup.createPool(key, RoleDistribution(0, 1, 0), minNodes = Some(1), maxNodes = Some(3))
+    sup
+      .createPool(key, RoleDistribution(0, 1, 0), minNodes = Some(1), maxNodes = Some(3))
       .unsafeRunSync()
     sup.autoscaleBand(key) shouldBe Some((1, 3))
 
@@ -644,7 +727,15 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "ship initSql as NodeSpec.tenantPoolInitSql, untrusted for a tenant admin's" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val pragma = "SET memory_limit='8GB';"
     sup.createPool(key, RoleDistribution(0, 0, 1), initSql = pragma).unsafeRunSync()
@@ -656,25 +747,49 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "mark a superuser's pool initSql trusted on the NodeSpec" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
-    sup.createPool(key, RoleDistribution(0, 0, 1), initSql = "SET threads=2;", initSqlTrusted = true)
+    sup
+      .createPool(key, RoleDistribution(0, 0, 1), initSql = "SET threads=2;", initSqlTrusted = true)
       .unsafeRunSync()
     backend.specs.head.tenantPoolInitTrusted shouldBe true
 
   it should "expose initSql on the PoolState so the UI can render it later" in:
     val (sup, _) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
-    sup.createPool(key, RoleDistribution(0, 0, 1),
-                   initSql = "SET threads=2;").unsafeRunSync()
+    sup.createPool(key, RoleDistribution(0, 0, 1), initSql = "SET threads=2;").unsafeRunSync()
     sup.get(key).map(_.initSql) shouldBe Some("SET threads=2;")
 
   it should "default initSql to the empty string for backward compat" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     sup.get(key).map(_.initSql) shouldBe Some("")
@@ -742,7 +857,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val n3 = "quack--acme--acme-default--sales--3"
     b.hangStarts += n3
     def awaitHang: IO[Unit] =
-      IO(b.hangEntered.contains(n3)).flatMap(if _ then IO.unit else IO.sleep(10.millis) *> awaitHang)
+      IO(b.hangEntered.contains(n3))
+        .flatMap(if _ then IO.unit else IO.sleep(10.millis) *> awaitHang)
     // -2 starts, -3 hangs forever, then the scale fiber is cancelled (request timeout, shutdown).
     val outcome = (for
       fib <- sup.scale(key, 3, RoleDistribution(0, 0, 3), force = true).start
@@ -839,7 +955,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val backend = new CapturingBackend
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val nodeId = sup.get(key).get.nodes.head.nodeId
     store.setNodeQuarantined(nodeId, true)
@@ -868,7 +993,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val (sup, b) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val before = b.specs.size // 1: the initial createPool spawn
@@ -892,7 +1024,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val (sup, b) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     val td = sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
       .toOption
       .get
@@ -1036,8 +1175,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val stray  = "quack-acme-acme-default-sales-9"
     val pid    = st.snapshot().pools.head.id
     st.upsertNode(
-      RunningNode(stray, key, Role.Dual, "127.0.0.1", 21999, "tok", None, None, Instant.EPOCH,
-        maxConcurrent = 4),
+      RunningNode(
+        stray,
+        key,
+        Role.Dual,
+        "127.0.0.1",
+        21999,
+        "tok",
+        None,
+        None,
+        Instant.EPOCH,
+        maxConcurrent = 4
+      ),
       pid
     )
     b.liveIds = Some(Set(liveId, stray)) // the stray row has a live pod behind it
@@ -1045,8 +1194,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     st.listNodes(pid).map(_.nodeId).sorted shouldBe List(liveId, stray).sorted
     b.stopped should not contain stray
 
-  "reconcile heal" should
-    "read the target from the persisted pool row, not a stale in-memory distribution" in:
+  "reconcile heal" should "read the target from the persisted pool row, not a stale in-memory distribution" in:
     // Regression: reconcilePoolUnlocked's in-lock refresh re-read node rows from the store but
     // took `distribution` from the in-memory `pools` cache. A peer replica's fresh scale-up (or
     // any write this replica's cache hasn't caught up to via LISTEN/NOTIFY) leaves this replica
@@ -1056,7 +1204,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     b.spawnPid = None // k8s-style: liveNodeIds is the only membership signal
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync() // in-memory distribution total=1
     val firstNodeId = sup.get(key).get.nodes.head.nodeId
-    val pid          = st.snapshot().pools.head.id
+    val pid         = st.snapshot().pools.head.id
 
     // Simulate the stale-low in-memory cache: the persisted row now carries total=2 (as a peer's
     // scale-up would leave it), but `pools` in this process still has the createPool-time total=1.
@@ -1066,8 +1214,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // A second node row exists (matching the scaled-up target) but its pod is dead.
     val secondNodeId = PoolSupervisor.nodeId(key, 2)
     st.upsertNode(
-      RunningNode(secondNodeId, key, Role.Dual, "127.0.0.1", 21998, "tok", None, None,
-        Instant.EPOCH, maxConcurrent = 4),
+      RunningNode(
+        secondNodeId,
+        key,
+        Role.Dual,
+        "127.0.0.1",
+        21998,
+        "tok",
+        None,
+        None,
+        Instant.EPOCH,
+        maxConcurrent = 4
+      ),
       pid
     )
     b.liveIds = Some(Set(firstNodeId)) // second node is dead
@@ -1084,7 +1242,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "respawn a node of a long-named pool under its id, placed by the index it ends in" in:
     val (sup, b, _) = freshSupervisorWithStore()
     b.spawnPid = None // k8s-style: liveNodeIds is the only membership signal
-    val long = PoolKey("acme", "acme_default", "p" * 63)
+    val long                 = PoolKey("acme", "acme_default", "p" * 63)
     def cohort(zone: String) =
       PoolCohort(NodePlacement(Map("zone" -> zone), Nil), RoleDistribution(0, 0, 1))
     sup
@@ -1112,8 +1270,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     earlier.length should be > 63
     st.deleteNode(sup.get(long).get.nodes.head.nodeId)
     st.upsertNode(
-      RunningNode(earlier, long, Role.Dual, "127.0.0.1", 21998, "tok", None, None,
-        Instant.EPOCH, maxConcurrent = 4),
+      RunningNode(
+        earlier,
+        long,
+        Role.Dual,
+        "127.0.0.1",
+        21998,
+        "tok",
+        None,
+        None,
+        Instant.EPOCH,
+        maxConcurrent = 4
+      ),
       pid
     )
 
@@ -1152,8 +1320,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     st.deleteNodesForPool(pid)
     List(old1, old2).zipWithIndex.foreach { (id, i) =>
       st.upsertNode(
-        RunningNode(id, key, Role.Dual, "127.0.0.1", 21990 + i, "tok", None, None,
-          Instant.EPOCH, maxConcurrent = 4),
+        RunningNode(
+          id,
+          key,
+          Role.Dual,
+          "127.0.0.1",
+          21990 + i,
+          "tok",
+          None,
+          None,
+          Instant.EPOCH,
+          maxConcurrent = 4
+        ),
         pid
       )
     }
@@ -1203,8 +1381,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     )
     val stored = oldForm(odd, 1)
     st.upsertNode(
-      RunningNode(stored, odd, Role.Dual, "127.0.0.1", 21990, "tok", None, None, Instant.EPOCH,
-        maxConcurrent = 4),
+      RunningNode(
+        stored,
+        odd,
+        Role.Dual,
+        "127.0.0.1",
+        21990,
+        "tok",
+        None,
+        None,
+        Instant.EPOCH,
+        maxConcurrent = 4
+      ),
       "p-1a"
     )
     sup.restore()
@@ -1227,7 +1415,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val (sup, b, st) = freshSupervisorWithStore()
     b.spawnPid = None
     val otherDb = sup
-      .createTenantDb("acme", "default_eu", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default_eu",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
       .toOption
       .get
@@ -1251,8 +1446,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       )
     }
     st.upsertNode(
-      RunningNode(shared, holder, Role.Dual, "127.0.0.1", 21990, "tok", None, None, Instant.EPOCH,
-        maxConcurrent = 4),
+      RunningNode(
+        shared,
+        holder,
+        Role.Dual,
+        "127.0.0.1",
+        21990,
+        "tok",
+        None,
+        None,
+        Instant.EPOCH,
+        maxConcurrent = 4
+      ),
       "p-eu_west"
     )
 
@@ -1305,7 +1510,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "accept a hyphen, and refuse a pool that reads the same as another of its database" in:
     val (sup, _, st) = freshSupervisorWithStore()
     sup
-      .createTenantDb("acme", "other", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "other",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val dist = RoleDistribution(0, 0, 1)
     sup.createPool(PoolKey("acme", "acme_default", "eu-west"), dist).unsafeRunSync()
@@ -1353,12 +1565,19 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
           atFirstWrite.countDown()
           letItWrite.await(20, java.util.concurrent.TimeUnit.SECONDS)
         super.upsertPool(p)
-    val locks  = PoolLocker.inProcess()
+    val locks   = PoolLocker.inProcess()
     def replica = new PoolSupervisor(new CapturingBackend, new NodeLoadTracker, st, locks = locks)
-    val first  = replica
+    val first   = replica
     first.createTenant(Tenant("acme")).unsafeRunSync()
     first
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val second = replica
     second.restore()
@@ -1395,19 +1614,40 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val (sup, _, _) = freshSupervisorWithStore()
     List("_x", "x_", "a__b", "acme__b", "acme_a__b").foreach { name =>
       sup
-        .createTenantDb("acme", name, TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+        .createTenantDb(
+          "acme",
+          name,
+          TenantDbKind.InMemory,
+          Map.empty,
+          dataPath = "",
+          writerTrusted = true
+        )
         .unsafeRunSync() match
         case Left(err: ai.starlake.quack.ondemand.SupervisorError.InvalidName) =>
           withClue(name)(err.message should include("'--'"))
         case other => fail(s"$name: $other")
     }
     sup
-      .createTenantDb("acme", "a_b", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "a_b",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
       .map(_.name) shouldBe Right("acme_a_b")
     // The composed name's own prefix does not count against the suffix.
     sup
-      .createTenantDb("acme", "acme_c", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "acme_c",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
       .map(_.name) shouldBe Right("acme_c")
 
@@ -1420,7 +1660,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     )
     sup.restore()
     sup
-      .createTenantDb("a__b", "sales", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "a__b",
+        "sales",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
       .map(_.name) shouldBe Right("a__b_sales")
 
@@ -1443,8 +1690,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     b.specs.head.nodeId should fullyMatch regex ".*-[0-9a-f]{16}-1"
     sup.get(old).get.nodes.size shouldBe 1
 
-  "reconcile heal" should "fall back to the flat distribution in spawnFromDistribution when the cached " +
-    "cohort plan disagrees with the authoritative target" in:
+  "reconcile heal" should "fall back to the flat distribution in spawnFromDistribution when the cached cohort plan disagrees with the authoritative target" in:
     // Fix 2 makes the empty-pool spawn gate (state.nodes.isEmpty && distribution.total > 0) fire
     // off the authoritative, store-refreshed distribution -- but spawnFromDistribution's PLAN
     // still comes from the poolRows cache's authored cohorts, which restore() only refreshes on
@@ -1454,7 +1700,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // target -- including going to 0, per the reviewer's repro. Assert the fallback: a flat,
     // placement-less spawn to the authoritative total instead.
     val (sup, b, st) = freshSupervisorWithStore()
-    val td            = st.snapshot().tenantDbs.head
+    val td           = st.snapshot().tenantDbs.head
     // Seed a pool row directly in the store with an authored single-node cohort and NO node rows
     // (the "fresh YAML bootstrap" shape spawnFromDistribution exists for), then restore() to
     // rehydrate `pools` + `poolRows` from it in one consistent shot.
@@ -1502,7 +1748,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val created = sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val nodeId  = created.head.nodeId
@@ -1523,7 +1776,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val nodeId = sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync().head.nodeId
 
@@ -1537,7 +1797,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val ids = sup.createPool(key, RoleDistribution(0, 1, 1)).unsafeRunSync().map(_.nodeId)
 
@@ -1549,14 +1816,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   "PoolSupervisor.createTenant" should "register a new tenant" in:
     val (sup, _) = freshSupervisorWithBackend()
-    val res = sup.createTenant(Tenant("foo")).unsafeRunSync()
+    val res      = sup.createTenant(Tenant("foo")).unsafeRunSync()
     res.isRight shouldBe true
     val t = res.toOption.get
-    t.id        shouldBe "foo"
+    t.id shouldBe "foo"
     t.displayName shouldBe "foo"
-    t.id            should not be empty
+    t.id should not be empty
     sup.getTenant("foo").map(_.displayName) shouldBe Some("foo")
-    sup.listTenants().map(_.displayName)    shouldBe List("foo")
+    sup.listTenants().map(_.displayName) shouldBe List("foo")
 
   it should "reject a duplicate tenant name" in:
     val (sup, _) = freshSupervisorWithBackend()
@@ -1632,15 +1899,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(_.message).getOrElse("") should include("stop them first")
     sup.getTenant("acme") shouldBe defined
 
-  it should "refuse the delete (Conflict, not a store exception) when a stray pool row exists " +
-    "only in the store, not yet in memory" in:
+  it should "refuse the delete (Conflict, not a store exception) when a stray pool row exists only in the store, not yet in memory" in:
     // Symmetric with deleteTenantDb's stray-row regression: a DB-only pool row (crash orphan, or
     // a peer replica's fresh pool the LISTEN/NOTIFY hasn't propagated yet) must not pass an
     // in-memory-only guard and then blow up on store.deleteTenantDb's FK RESTRICT partway through
     // deleteTenant's per-tenant-db loop -- that would be both a bodyless 500 and a non-atomic
     // partial deletion (some tenant-dbs gone, others not, tenant itself still there).
     val (sup, _, st) = freshSupervisorWithStore()
-    val td = st.snapshot().tenantDbs.head
+    val td           = st.snapshot().tenantDbs.head
     // Seed the stray pool row directly via the store -- never through sup.createPool, so the
     // in-memory poolRows cache never sees it.
     st.upsertPool(
@@ -1664,10 +1930,12 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "cascade-delete tenant-dbs (no pools) when deleting the tenant" in:
     val (sup, _) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("foo")).unsafeRunSync()
-    sup.createTenantDb("foo", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb("foo", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
     sup.deleteTenant("foo").unsafeRunSync() shouldBe Right(())
     sup.listTenantDbsByTenant("foo") shouldBe empty
-    sup.getTenant("foo")             shouldBe None
+    sup.getTenant("foo") shouldBe None
 
   it should "return Left for an unknown tenant" in:
     val (sup, _) = freshSupervisorWithBackend()
@@ -1675,18 +1943,19 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   // ---------- Explicit createTenantDb + bootstrap chain ----------
 
-  "PoolSupervisor.createTenantDb" should
-    "compose `${tenant}_${suffix}` and persist the tenant-db row" in:
+  "PoolSupervisor.createTenantDb" should "compose `${tenant}_${suffix}` and persist the tenant-db row" in:
     val (sup, _) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("tpch")).unsafeRunSync()
-    val out = sup.createTenantDb(
-      tenantName  = "tpch",
-      suffix      = "tpch1",
-      kind        = TenantDbKind.InMemory,
-      metastore   = Map.empty,
-      dataPath    = "",
-      writerTrusted = true
-    ).unsafeRunSync()
+    val out = sup
+      .createTenantDb(
+        tenantName = "tpch",
+        suffix = "tpch1",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     out.isRight shouldBe true
     out.toOption.get.name shouldBe "tpch_tpch1"
     sup.listTenantDbsByTenant("tpch").map(_.name) shouldBe List("tpch_tpch1")
@@ -1694,25 +1963,35 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "reject a duplicate tenant-db inside the same tenant" in:
     val (sup, _) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("tpch")).unsafeRunSync()
-    sup.createTenantDb("tpch", "tpch1", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
-    val again = sup.createTenantDb("tpch", "tpch1", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb("tpch", "tpch1", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    val again = sup
+      .createTenantDb("tpch", "tpch1", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
     again.isLeft shouldBe true
     again.swap.toOption.get.message should include("already exists")
 
   it should "reject a tenant-db when the tenant doesn't exist" in:
     val (sup, _) = freshSupervisorWithBackend()
-    val out = sup.createTenantDb("ghost", "prod", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
+    val out      = sup
+      .createTenantDb("ghost", "prod", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
     out.isLeft shouldBe true
 
   "bootstrap chain" should "thread createTenant -> createTenantDb -> createPool" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("tpch")).unsafeRunSync()
-    sup.createTenantDb("tpch", "tpch1",
-      kind      = TenantDbKind.DuckDbFile,
-      metastore = Map("dbName" -> "tpch_tpch1", "schemaName" -> "main"),
-      dataPath  = "/data/tpch_tpch1",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "tpch",
+        "tpch1",
+        kind = TenantDbKind.DuckDbFile,
+        metastore = Map("dbName" -> "tpch_tpch1", "schemaName" -> "main"),
+        dataPath = "/data/tpch_tpch1",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     val poolKey = PoolKey("tpch", "tpch_tpch1", "sales")
     sup.createPool(poolKey, RoleDistribution(0, 1, 1)).unsafeRunSync()
     backend.specs.size shouldBe 2
@@ -1721,39 +2000,57 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   // ---------- DbAdmin invocation ----------
 
-  /** Capturing DbAdmin: every CREATE / DROP call is recorded so tests
-    * can assert ordering + name composition without a live Postgres. */
+  /** Capturing DbAdmin: every CREATE / DROP call is recorded so tests can assert ordering + name
+    * composition without a live Postgres.
+    */
   private final class RecordingDbAdmin extends DbAdmin:
     val created = scala.collection.mutable.ListBuffer.empty[String]
     val dropped = scala.collection.mutable.ListBuffer.empty[String]
-    def createDatabase(name: String): Either[String, Unit] = { created += name; Right(()) }
-    def dropDatabase(name: String):   Either[String, Unit] = { dropped += name; Right(()) }
-    def holdsAnything(name: String):  Either[String, Boolean] = Right(false)
+    def createDatabase(name: String): Either[String, Unit]   = { created += name; Right(()) }
+    def dropDatabase(name: String): Either[String, Unit]     = { dropped += name; Right(()) }
+    def holdsAnything(name: String): Either[String, Boolean] = Right(false)
 
   /** A row of the server [[supWithAdmin]] names as QoD's own. */
   private val adminRowMeta = Map(
-    "pgHost" -> "h", "pgPort" -> "0", "pgUser" -> "u", "pgPassword" -> "s", "schemaName" -> "main"
+    "pgHost"     -> "h",
+    "pgPort"     -> "0",
+    "pgUser"     -> "u",
+    "pgPassword" -> "s",
+    "schemaName" -> "main"
   )
 
   private def supWithAdmin(): (PoolSupervisor, RecordingDbAdmin) =
     val admin = new RecordingDbAdmin
     val sup   = new PoolSupervisor(
-      fakeBackend(), new NodeLoadTracker, new InMemoryControlPlaneStore(),
+      fakeBackend(),
+      new NodeLoadTracker,
+      new InMemoryControlPlaneStore(),
       // The rows below name this host and port: QoD's own server.
-      defaultMetastore = Map("pgHost" -> "h", "pgPort" -> "0"), dbAdmin = admin
+      defaultMetastore = Map("pgHost" -> "h", "pgPort" -> "0"),
+      dbAdmin = admin
     )
     (sup, admin)
 
   "PoolSupervisor.createTenantDb" should "invoke DbAdmin.createDatabase with the composed name" in:
     val (sup, admin) = supWithAdmin()
     sup.createTenant(Tenant("tpch")).unsafeRunSync()
-    val out = sup.createTenantDb("tpch", "tpch1",
-      TenantDbKind.DuckLake,
-      Map("pgHost" -> "h", "pgPort" -> "0", "pgUser" -> "u",
-          "pgPassword" -> "s", "dbName" -> "ignored", "schemaName" -> "main"),
-      "/data/tpch_tpch1",
-      writerTrusted = true
-    ).unsafeRunSync()
+    val out = sup
+      .createTenantDb(
+        "tpch",
+        "tpch1",
+        TenantDbKind.DuckLake,
+        Map(
+          "pgHost"     -> "h",
+          "pgPort"     -> "0",
+          "pgUser"     -> "u",
+          "pgPassword" -> "s",
+          "dbName"     -> "ignored",
+          "schemaName" -> "main"
+        ),
+        "/data/tpch_tpch1",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     out.isRight shouldBe true
     admin.created.toList shouldBe List("tpch_tpch1")
     admin.dropped.toList shouldBe Nil
@@ -1761,14 +2058,26 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "auto-populate metastore.dbName with the composed name" in:
     val (sup, _) = supWithAdmin()
     sup.createTenant(Tenant("tpch")).unsafeRunSync()
-    val td = sup.createTenantDb("tpch", "prod",
-      TenantDbKind.DuckLake,
-      Map("pgHost" -> "h", "pgPort" -> "0", "pgUser" -> "u",
-          "pgPassword" -> "s", "dbName" -> "ignored", "schemaName" -> "main"),
-      "/data/tpch_prod",
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
-    td.metastore("dbName")     shouldBe "tpch_prod"
+    val td = sup
+      .createTenantDb(
+        "tpch",
+        "prod",
+        TenantDbKind.DuckLake,
+        Map(
+          "pgHost"     -> "h",
+          "pgPort"     -> "0",
+          "pgUser"     -> "u",
+          "pgPassword" -> "s",
+          "dbName"     -> "ignored",
+          "schemaName" -> "main"
+        ),
+        "/data/tpch_prod",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+    td.metastore("dbName") shouldBe "tpch_prod"
     td.metastore("schemaName") shouldBe "main"
 
   private val sparseDefaults = Map(
@@ -1796,17 +2105,24 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     "accept a ducklake create with no pg keys when defaults cover them" in {
       val sup = sparseFixture()
       val out = sup
-        .createTenantDb("acme", "prod", TenantDbKind.DuckLake, Map.empty, "/data/acme_prod", writerTrusted = true)
+        .createTenantDb(
+          "acme",
+          "prod",
+          TenantDbKind.DuckLake,
+          Map.empty,
+          "/data/acme_prod",
+          writerTrusted = true
+        )
         .unsafeRunSync()
       out.isRight shouldBe true
       // Sparse row: only the auto-injected dbName is stored, so the database follows
       // later QOD_PG_* changes instead of freezing a copy of the credentials.
       out.toOption.get.metastore shouldBe Map("dbName" -> "acme_prod")
       val eff = sup.effectiveMetastoreFor("acme", "acme_prod")
-      eff("pgHost")     shouldBe "localhost"
+      eff("pgHost") shouldBe "localhost"
       eff("pgPassword") shouldBe "pw"
-      eff("dbName")     shouldBe "acme_prod"
-      eff("dataPath")   shouldBe "/data/acme_prod"
+      eff("dbName") shouldBe "acme_prod"
+      eff("dataPath") shouldBe "/data/acme_prod"
     }
 
   it should "let a partial override win over the defaults" in {
@@ -1824,7 +2140,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .isRight shouldBe true
     val eff = sup.effectiveMetastoreFor("acme", "acme_prod")
     eff("pgPassword") shouldBe "tenant-secret"
-    eff("pgHost")     shouldBe "localhost"
+    eff("pgHost") shouldBe "localhost"
   }
 
   it should "still reject when a key is missing from both the request and the defaults" in {
@@ -1836,7 +2152,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     val out = sup
-      .createTenantDb("acme", "prod", TenantDbKind.DuckLake, Map.empty, "/data/acme_prod", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "prod",
+        TenantDbKind.DuckLake,
+        Map.empty,
+        "/data/acme_prod",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     out.isLeft shouldBe true
     val msg = out.swap.toOption.get.message
@@ -1845,8 +2168,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   }
 
   /** Captures both arguments the initializer seam receives. The `encrypted` half matters more than
-    * the map: DuckLake stamps a catalog's encryption once, at the creating ATTACH, and it can
-    * never be changed afterwards, so dropping or hardcoding the flag on the way in is a permanent,
+    * the map: DuckLake stamps a catalog's encryption once, at the creating ATTACH, and it can never
+    * be changed afterwards, so dropping or hardcoding the flag on the way in is a permanent,
     * unfixable defect that no later test could catch.
     */
   private def capturingInitializer()
@@ -1942,7 +2265,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   private def lakeDb(sup: PoolSupervisor, name: String): TenantDb =
     sup
-      .createTenantDb("acme", name, TenantDbKind.DuckLake, Map.empty, s"/data/acme_$name", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        name,
+        TenantDbKind.DuckLake,
+        Map.empty,
+        s"/data/acme_$name",
+        writerTrusted = true
+      )
       .unsafeRunSync()
       .toOption
       .get
@@ -1992,11 +2322,19 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       new NodeLoadTracker,
       store,
       defaultMetastore = sparseDefaults,
-      duckLakeInitializer = (m, _, _) => failing.get(m.getOrElse("dbName", "")).foreach(t => throw t)
+      duckLakeInitializer =
+        (m, _, _) => failing.get(m.getOrElse("dbName", "")).foreach(t => throw t)
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     val created = sup
-      .createTenantDb("acme", "c", TenantDbKind.DuckLake, Map.empty, "/data/acme_c", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "c",
+        TenantDbKind.DuckLake,
+        Map.empty,
+        "/data/acme_c",
+        writerTrusted = true
+      )
       .unsafeRunSync()
       .toOption
       .get
@@ -2153,7 +2491,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       Map("dataPath" -> "/old/sales"),
       ""
     )
-    val r = PoolSupervisor.dataPathBlockReason(td, "acme", "/a/data", "/old/sales", "/new dir/sales")
+    val r =
+      PoolSupervisor.dataPathBlockReason(td, "acme", "/a/data", "/old/sales", "/new dir/sales")
     r.reason should startWith("its metastore dataPath /old/sales")
     r.fixes.head should include("--metastore 'dataPath=/new dir/sales'")
   }
@@ -2240,61 +2579,83 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   private def managedCfg(): ai.starlake.quack.ManagedObjectStoreConfig =
     ai.starlake.quack.ManagedObjectStoreConfig(
-      enabled         = true,
-      bucket          = "qod-managed",
-      accessKeyId     = "AK",
+      enabled = true,
+      bucket = "qod-managed",
+      accessKeyId = "AK",
       secretAccessKey = "SK"
     )
 
-  /** Managed creates go through the DuckLake arm, so they need the RecordingDbAdmin stub the
-    * other DuckLake create tests use; the DuckLake pre-init itself fails against the fake
-    * metastore and falls through to the swallow-and-retry arm, exactly as in those tests. */
+  /** Managed creates go through the DuckLake arm, so they need the RecordingDbAdmin stub the other
+    * DuckLake create tests use; the DuckLake pre-init itself fails against the fake metastore and
+    * falls through to the swallow-and-retry arm, exactly as in those tests.
+    */
   private def supManaged(
       cfg: Option[ai.starlake.quack.ManagedObjectStoreConfig]
   ): (PoolSupervisor, InMemoryControlPlaneStore) =
     val st  = new InMemoryControlPlaneStore()
     val sup = new PoolSupervisor(
-      fakeBackend(), new NodeLoadTracker, st,
-      defaultMetastore = Map.empty, dbAdmin = new RecordingDbAdmin, managedStore = cfg
+      fakeBackend(),
+      new NodeLoadTracker,
+      st,
+      defaultMetastore = Map.empty,
+      dbAdmin = new RecordingDbAdmin,
+      managedStore = cfg
     )
     (sup, st)
 
   private val managedMeta = Map(
-    "pgHost" -> "h", "pgPort" -> "0", "pgUser" -> "u",
-    "pgPassword" -> "s", "dbName" -> "ignored", "schemaName" -> "main"
+    "pgHost"     -> "h",
+    "pgPort"     -> "0",
+    "pgUser"     -> "u",
+    "pgPassword" -> "s",
+    "dbName"     -> "ignored",
+    "schemaName" -> "main"
   )
 
-  "PoolSupervisor.createTenantDb (managed)" should
-    "resolve an id-keyed managed dataPath and fill objectStore from config" in:
+  "PoolSupervisor.createTenantDb (managed)" should "resolve an id-keyed managed dataPath and fill objectStore from config" in:
     val (sup, st) = supManaged(Some(managedCfg()))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    val td = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
+    val td = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     td.dataPath should fullyMatch regex "s3://qod-managed/acme_sales-[0-9a-f]{8}/"
     td.dataPath shouldBe s"s3://qod-managed/acme_sales-${td.id.stripPrefix("td-").take(8)}/"
-    td.objectStore("s3_access_key_id")     shouldBe "AK"
+    td.objectStore("s3_access_key_id") shouldBe "AK"
     td.objectStore("s3_secret_access_key") shouldBe "SK"
-    td.objectStore("s3_region")            shouldBe "us-east-1"
-    td.objectStore("s3_url_style")         shouldBe "path"
+    td.objectStore("s3_region") shouldBe "us-east-1"
+    td.objectStore("s3_url_style") shouldBe "path"
     td.objectStore.contains("s3_endpoint") shouldBe false
     val row = st.managedPrefix(td.id)
     row shouldBe defined
-    row.get.tenant       shouldBe "acme"
+    row.get.tenant shouldBe "acme"
     row.get.tenantDbName shouldBe "acme_sales"
-    row.get.prefix       shouldBe td.dataPath
-    row.get.deletedAt    shouldBe None
+    row.get.prefix shouldBe td.dataPath
+    row.get.deletedAt shouldBe None
 
   it should "refuse managed create when unconfigured" in:
     val (sup, st) = supManaged(None)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    val out = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync()
+    val out = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     out.swap.toOption.get shouldBe a[SupervisorError.InvalidArgument]
     out.swap.toOption.get.message should include("QOD_MANAGED_STORE_ENABLED")
     sup.listTenantDbsByTenant("acme") shouldBe empty
@@ -2302,53 +2663,91 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "refuse managed create when the config block is disabled" in:
     val (sup, _) = supManaged(Some(managedCfg().copy(enabled = false)))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    val out = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync()
+    val out = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     out.swap.toOption.get shouldBe a[SupervisorError.InvalidArgument]
 
   it should "give a recreated database a fresh prefix" in:
     val (sup, st) = supManaged(Some(managedCfg()))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    val first = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
+    val first = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     sup.deleteTenantDb("acme", "acme_sales").unsafeRunSync() shouldBe Right(())
-    val second = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
-    second.id       should not be first.id
+    val second = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+    second.id should not be first.id
     second.dataPath should not be first.dataPath
-    st.managedPrefix(first.id).get.deletedAt  shouldBe defined
+    st.managedPrefix(first.id).get.deletedAt shouldBe defined
     st.managedPrefix(second.id).get.deletedAt shouldBe None
 
-  "PoolSupervisor.deleteTenantDb (managed)" should
-    "stamp eligibility per retainDays and immediately with the purge flag" in:
+  "PoolSupervisor.deleteTenantDb (managed)" should "stamp eligibility per retainDays and immediately with the purge flag" in:
     val (sup, st) = supManaged(Some(managedCfg()))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    val first = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
+    val first = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     sup.deleteTenantDb("acme", "acme_sales").unsafeRunSync() shouldBe Right(())
     val retained = st.managedPrefix(first.id).get
     val deleted  = retained.deletedAt.get
     retained.purgeEligibleAt.get shouldBe deleted.plus(7, java.time.temporal.ChronoUnit.DAYS)
     retained.purgedAt shouldBe None
 
-    val second = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
-    sup.deleteTenantDb("acme", "acme_sales", purgeManagedData = true)
+    val second = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+    sup
+      .deleteTenantDb("acme", "acme_sales", purgeManagedData = true)
       .unsafeRunSync() shouldBe Right(())
     val purged = st.managedPrefix(second.id).get
     purged.purgeEligibleAt.get shouldBe purged.deletedAt.get
@@ -2359,36 +2758,61 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "leave a BYO database alone when purgeManagedData is set" in:
     val (sup, st) = supManaged(Some(managedCfg()))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    val td = sup.createTenantDb(
-      "acme", "byo", TenantDbKind.DuckLake, managedMeta, dataPath = "/data/acme_byo",
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
+    val td = sup
+      .createTenantDb(
+        "acme",
+        "byo",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "/data/acme_byo",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     st.managedPrefix(td.id) shouldBe None
-    sup.deleteTenantDb("acme", "acme_byo", purgeManagedData = true)
+    sup
+      .deleteTenantDb("acme", "acme_byo", purgeManagedData = true)
       .unsafeRunSync() shouldBe Right(())
     st.managedPrefix(td.id) shouldBe None
 
-  "PoolSupervisor.deleteTenant (managed)" should
-    "stamp deletedAt and purgeEligibleAt on the managed prefix row during the cascade delete" in:
+  "PoolSupervisor.deleteTenant (managed)" should "stamp deletedAt and purgeEligibleAt on the managed prefix row during the cascade delete" in:
     // deleteTenant's per-tenant-db loop calls stampManagedPrefixDeleted itself (it does not
     // route through deleteTenantDb) -- pin that the cascade leaves the same tombstone behind
     // so a managed prefix is never stranded un-eligible for purge.
     val (sup, st) = supManaged(Some(managedCfg()))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    val td = sup.createTenantDb(
-      "acme", "sales", TenantDbKind.DuckLake, managedMeta, dataPath = "",
-      managedStorage = true,
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get
+    val td = sup
+      .createTenantDb(
+        "acme",
+        "sales",
+        TenantDbKind.DuckLake,
+        managedMeta,
+        dataPath = "",
+        managedStorage = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     sup.deleteTenant("acme").unsafeRunSync() shouldBe Right(())
-    val row = st.managedPrefix(td.id).get
+    val row     = st.managedPrefix(td.id).get
     val deleted = row.deletedAt.get
     row.purgeEligibleAt.get shouldBe deleted.plus(7, java.time.temporal.ChronoUnit.DAYS)
 
   "PoolSupervisor.deleteTenantDb" should "invoke DbAdmin.dropDatabase after the row is gone" in:
     val (sup, admin) = supWithAdmin()
     sup.createTenant(Tenant("tpch")).unsafeRunSync()
-    sup.createTenantDb("tpch", "tpch1", TenantDbKind.DuckLake, adminRowMeta, "/data/tpch_tpch1", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "tpch",
+        "tpch1",
+        TenantDbKind.DuckLake,
+        adminRowMeta,
+        "/data/tpch_tpch1",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup.deleteTenantDb("tpch", "tpch_tpch1").unsafeRunSync() shouldBe Right(())
     admin.dropped.toList shouldBe List("tpch_tpch1")
     sup.listTenantDbsByTenant("tpch") shouldBe empty
@@ -2396,15 +2820,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "refuse the delete when a pool still points at the tenant-db" in:
     val (sup, admin) = supWithAdmin()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val out = sup.deleteTenantDb("acme", "acme_default").unsafeRunSync()
     out.swap.toOption.get shouldBe a[SupervisorError.Conflict]
     out.swap.toOption.get.message should include("stop them first")
     admin.dropped.toList shouldBe Nil
 
-  it should "refuse the delete (Conflict, not a store exception) when a stray pool row exists " +
-    "only in the store, not yet in memory" in:
+  it should "refuse the delete (Conflict, not a store exception) when a stray pool row exists only in the store, not yet in memory" in:
     // A DB-only stray pool row is a crash orphan or a peer replica's fresh pool the
     // LISTEN/NOTIFY hasn't propagated yet. Before this fix the guard read only the in-memory
     // poolRows cache, missed it, and store.deleteTenantDb(td.id) blew up on the
@@ -2413,11 +2838,23 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       val admin = new RecordingDbAdmin
       val st    = new InMemoryControlPlaneStore()
       val sup   = new PoolSupervisor(
-        fakeBackend(), new NodeLoadTracker, st,
-        defaultMetastore = Map.empty, dbAdmin = admin
+        fakeBackend(),
+        new NodeLoadTracker,
+        st,
+        defaultMetastore = Map.empty,
+        dbAdmin = admin
       )
       sup.createTenant(Tenant("acme")).unsafeRunSync()
-      sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
+      sup
+        .createTenantDb(
+          "acme",
+          "default",
+          TenantDbKind.InMemory,
+          Map.empty,
+          "",
+          writerTrusted = true
+        )
+        .unsafeRunSync()
       (sup, admin, st)
     }
     val td = st.snapshot().tenantDbs.head
@@ -2445,7 +2882,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "still delete when there are no pools at all (happy path unaffected)" in:
     val (sup, admin) = supWithAdmin()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.DuckLake, adminRowMeta, "/data/acme_default", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.DuckLake,
+        adminRowMeta,
+        "/data/acme_default",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup.deleteTenantDb("acme", "acme_default").unsafeRunSync() shouldBe Right(())
     admin.dropped.toList shouldBe List("acme_default")
 
@@ -2454,13 +2900,22 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   "PoolSupervisor.createPool" should "pass the tenant-db's metastore into the NodeSpec" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default",
-      TenantDbKind.DuckDbFile,
-      Map("pgHost" -> "tenant-host", "pgPort" -> "5432",
-          "shared" -> "tenant-val", "dbName" -> "acme_default", "schemaName" -> "main"),
-      dataPath = "/data/acme_default",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.DuckDbFile,
+        Map(
+          "pgHost"     -> "tenant-host",
+          "pgPort"     -> "5432",
+          "shared"     -> "tenant-val",
+          "dbName"     -> "acme_default",
+          "schemaName" -> "main"
+        ),
+        dataPath = "/data/acme_default",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val spec = backend.specs.head
     spec.metastore("pgHost") shouldBe "tenant-host"
@@ -2472,26 +2927,35 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // could have swapped in or resurrected.
     spec.metastore("dataPath") shouldBe "/data/acme_default"
 
-  "PoolSupervisor.effectiveMetastoreFor" should
-    "return the tenant-db's dataPath when multiple tenant-dbs coexist" in:
+  "PoolSupervisor.effectiveMetastoreFor" should "return the tenant-db's dataPath when multiple tenant-dbs coexist" in:
     val sup = new PoolSupervisor(
-      new CapturingBackend, new NodeLoadTracker, new InMemoryControlPlaneStore(),
+      new CapturingBackend,
+      new NodeLoadTracker,
+      new InMemoryControlPlaneStore(),
       defaultMetastore = Map("dataPath" -> "/data/global")
     )
     sup.createTenant(Tenant("eu")).unsafeRunSync()
     sup.createTenant(Tenant("us")).unsafeRunSync()
-    sup.createTenantDb("eu", "default",
-      TenantDbKind.DuckDbFile,
-      Map("dataPath" -> "/data/eu-west", "dbName" -> "eu_default", "schemaName" -> "main"),
-      "/data/eu-west",
-      writerTrusted = true
-    ).unsafeRunSync()
-    sup.createTenantDb("us", "default",
-      TenantDbKind.DuckDbFile,
-      Map("dataPath" -> "s3://us-east-data/", "dbName" -> "us_default", "schemaName" -> "main"),
-      "s3://us-east-data/",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "eu",
+        "default",
+        TenantDbKind.DuckDbFile,
+        Map("dataPath" -> "/data/eu-west", "dbName" -> "eu_default", "schemaName" -> "main"),
+        "/data/eu-west",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+    sup
+      .createTenantDb(
+        "us",
+        "default",
+        TenantDbKind.DuckDbFile,
+        Map("dataPath" -> "s3://us-east-data/", "dbName" -> "us_default", "schemaName" -> "main"),
+        "s3://us-east-data/",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup.effectiveMetastoreFor("eu", "eu_default")("dataPath") shouldBe "/data/eu-west"
     sup.effectiveMetastoreFor("us", "us_default")("dataPath") shouldBe "s3://us-east-data/"
 
@@ -2499,7 +2963,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     * `restore()`. Needed for the tenant-db shapes `createTenantDb`'s validator refuses at the REST
     * boundary (a duckdb-file row with no dataPath at all, a memory row carrying an explicit
     * metastore) but that DO reach the in-memory cache via manifest import, config import, or a
-    * legacy persisted row. */
+    * legacy persisted row.
+    */
   private def supWithSeededTenantDb(
       defaults: Map[String, String],
       kind: TenantDbKind,
@@ -2509,22 +2974,29 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   ): (PoolSupervisor, CapturingBackend) =
     val st      = new InMemoryControlPlaneStore()
     val backend = new CapturingBackend
-    val sup = new PoolSupervisor(
-      backend, new NodeLoadTracker, st,
+    val sup     = new PoolSupervisor(
+      backend,
+      new NodeLoadTracker,
+      st,
       defaultMetastore = defaults
     )
     st.upsertTenant(Tenant("acme", "acme"))
     st.upsertTenantDb(
       ai.starlake.quack.model.TenantDb(
-        id = "td-seed", tenantId = "acme", name = tdName,
-        kind = kind, metastore = metastore, dataPath = dataPath
+        id = "td-seed",
+        tenantId = "acme",
+        name = tdName,
+        kind = kind,
+        metastore = metastore,
+        dataPath = dataPath
       )
     )
     sup.restore()
     (sup, backend)
 
   /** Manager default: a DuckLake DIRECTORY plus the bootstrap tenant-db's own naming. Inheriting
-    * any of it into a duckdb-file / memory tenant-db is the bug the cases below pin. */
+    * any of it into a duckdb-file / memory tenant-db is the bug the cases below pin.
+    */
   private val bugDefaults: Map[String, String] =
     Map("dataPath" -> "./ducklake/tpch", "dbName" -> "tpch", "schemaName" -> "main")
 
@@ -2533,120 +3005,158 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // Inheriting the manager default (a DuckLake directory) made every node fail with
     // "Is a directory" and never acquire its catalog.
     val sup = new PoolSupervisor(
-      new CapturingBackend, new NodeLoadTracker, new InMemoryControlPlaneStore(),
+      new CapturingBackend,
+      new NodeLoadTracker,
+      new InMemoryControlPlaneStore(),
       defaultMetastore = bugDefaults
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default",
-      TenantDbKind.DuckDbFile,
-      Map("dbName" -> "acme_default", "schemaName" -> "main"),
-      dataPath = "/data/acme_default.duckdb",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.DuckDbFile,
+        Map("dbName" -> "acme_default", "schemaName" -> "main"),
+        dataPath = "/data/acme_default.duckdb",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
-    eff("dataPath")   shouldBe "/data/acme_default.duckdb"
-    eff("dbName")     shouldBe "acme_default"
+    eff("dataPath") shouldBe "/data/acme_default.duckdb"
+    eff("dbName") shouldBe "acme_default"
     eff("schemaName") shouldBe "main"
 
   it should "default a duckdb-file tenant-db's dbName to the tenant-db name, not the default" in:
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.DuckDbFile,
+      bugDefaults,
+      TenantDbKind.DuckDbFile,
       metastore = Map("schemaName" -> "main"),
-      dataPath  = "/data/acme_default.duckdb"
+      dataPath = "/data/acme_default.duckdb"
     )
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
-    eff("dbName")   shouldBe "acme_default"
+    eff("dbName") shouldBe "acme_default"
     eff("dataPath") shouldBe "/data/acme_default.duckdb"
 
   it should "drop dataPath entirely for a duckdb-file tenant-db with no path anywhere" in:
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.DuckDbFile,
+      bugDefaults,
+      TenantDbKind.DuckDbFile,
       metastore = Map("schemaName" -> "main"),
-      dataPath  = ""
+      dataPath = ""
     )
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
     eff.contains("dataPath") shouldBe false
-    eff("dbName")            shouldBe "acme_default"
+    eff("dbName") shouldBe "acme_default"
 
   it should "let an explicit metastore dataPath/dbName win for a duckdb-file tenant-db" in:
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.DuckDbFile,
-      metastore = Map("dataPath" -> "/explicit/file.duckdb", "dbName" -> "explicit_db",
-        "schemaName" -> "main"),
-      dataPath  = ""
+      bugDefaults,
+      TenantDbKind.DuckDbFile,
+      metastore = Map(
+        "dataPath"   -> "/explicit/file.duckdb",
+        "dbName"     -> "explicit_db",
+        "schemaName" -> "main"
+      ),
+      dataPath = ""
     )
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
     eff("dataPath") shouldBe "/explicit/file.duckdb"
-    eff("dbName")   shouldBe "explicit_db"
+    eff("dbName") shouldBe "explicit_db"
 
   it should "carry a memory tenant-db's dataPath through as the object-store scope" in:
     // A `memory` database of views over remote parquet needs ObjectStoreSecret's SCOPE, which
     // PoolSupervisor reads from the EFFECTIVE metastore's dataPath. Dropping it here left the
     // node with no CREATE SECRET and every remote read failing.
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.InMemory,
+      bugDefaults,
+      TenantDbKind.InMemory,
       metastore = Map.empty,
-      dataPath  = "s3://bucket/sales/"
+      dataPath = "s3://bucket/sales/"
     )
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
     eff("dataPath") shouldBe "s3://bucket/sales/"
-    eff("dbName")   shouldBe "memory"
+    eff("dbName") shouldBe "memory"
 
   it should "still drop dataPath for a memory tenant-db that has none" in:
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.InMemory,
+      bugDefaults,
+      TenantDbKind.InMemory,
       metastore = Map.empty,
-      dataPath  = ""
+      dataPath = ""
     )
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
     eff.contains("dataPath") shouldBe false
-    eff("dbName")            shouldBe "memory"
+    eff("dbName") shouldBe "memory"
 
   it should "resolve a memory tenant-db to the built-in `memory` catalog with no dataPath" in:
     // Regression: inheriting the default dbName made Main's health probe run
     // `CREATE SCHEMA IF NOT EXISTS tpch.main` on a node that only has the `memory` catalog,
     // so the probe failed on every tick and the node stayed permanently unroutable.
     val sup = new PoolSupervisor(
-      new CapturingBackend, new NodeLoadTracker, new InMemoryControlPlaneStore(),
+      new CapturingBackend,
+      new NodeLoadTracker,
+      new InMemoryControlPlaneStore(),
       defaultMetastore = bugDefaults
     )
     sup.createTenant(Tenant("legacy")).unsafeRunSync()
-    sup.createTenantDb("legacy", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "legacy",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     val eff = sup.effectiveMetastoreFor("legacy", "legacy_default")
     eff.contains("dataPath") shouldBe false
-    eff("dbName")            shouldBe "memory"
-    eff("schemaName")        shouldBe "main"
+    eff("dbName") shouldBe "memory"
+    eff("schemaName") shouldBe "main"
 
   it should "let an explicit metastore dbName win for a memory tenant-db, still without dataPath" in:
     // A metastore-map "dataPath" entry alone (no row-level dataPath field) still doesn't leak:
     // only the tenant-db row's own dataPath is the object-store scope (see the InMemory arm of
     // effectiveMetastoreFor); this pins that the metastore map is never consulted for it.
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.InMemory,
+      bugDefaults,
+      TenantDbKind.InMemory,
       metastore = Map("dbName" -> "explicit_mem", "dataPath" -> "/ignored"),
-      dataPath  = ""
+      dataPath = ""
     )
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
-    eff("dbName")            shouldBe "explicit_mem"
+    eff("dbName") shouldBe "explicit_mem"
     eff.contains("dataPath") shouldBe false
 
   it should "leave the DuckLake derivation untouched (sibling dataPath + composed dbName)" in:
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.DuckLake,
-      metastore = Map("pgHost" -> "h", "pgPort" -> "5432", "pgUser" -> "u",
-        "pgPassword" -> "s", "schemaName" -> "main"),
-      dataPath  = ""
+      bugDefaults,
+      TenantDbKind.DuckLake,
+      metastore = Map(
+        "pgHost"     -> "h",
+        "pgPort"     -> "5432",
+        "pgUser"     -> "u",
+        "pgPassword" -> "s",
+        "schemaName" -> "main"
+      ),
+      dataPath = ""
     )
     val eff = sup.effectiveMetastoreFor("acme", "acme_default")
-    eff("dbName")   shouldBe "acme_default"
+    eff("dbName") shouldBe "acme_default"
     eff("dataPath") shouldBe "./ducklake/acme_default"
 
   it should "keep honoring an explicit DuckLake dataPath field" in:
     val (sup, _) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.DuckLake,
-      metastore = Map("pgHost" -> "h", "pgPort" -> "5432", "pgUser" -> "u",
-        "pgPassword" -> "s", "schemaName" -> "main"),
-      dataPath  = "s3://bucket/acme_default"
+      bugDefaults,
+      TenantDbKind.DuckLake,
+      metastore = Map(
+        "pgHost"     -> "h",
+        "pgPort"     -> "5432",
+        "pgUser"     -> "u",
+        "pgPassword" -> "s",
+        "schemaName" -> "main"
+      ),
+      dataPath = "s3://bucket/acme_default"
     )
     sup.effectiveMetastoreFor("acme", "acme_default")("dataPath") shouldBe
       "s3://bucket/acme_default"
@@ -2659,28 +3169,28 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   // deliberately dropped before the backend ever saw it. These cases go through `createPool` so
   // `CapturingBackend.specs` records exactly what a real backend's `start(spec)` would receive.
 
-  it should
-    "carry NO dataPath key on the captured NodeSpec for a seeded pathless duckdb-file tenant-db" in:
+  it should "carry NO dataPath key on the captured NodeSpec for a seeded pathless duckdb-file tenant-db" in:
     val (sup, backend) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.DuckDbFile,
+      bugDefaults,
+      TenantDbKind.DuckDbFile,
       metastore = Map("schemaName" -> "main"),
-      dataPath  = ""
+      dataPath = ""
     )
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val spec = backend.specs.head
     spec.metastore.contains("dataPath") shouldBe false
     spec.metastore("dbName") shouldBe "acme_default"
 
-  it should
-    "let the tenant-db's dataPath FIELD win over its metastore map entry on the captured NodeSpec" in:
+  it should "let the tenant-db's dataPath FIELD win over its metastore map entry on the captured NodeSpec" in:
     // Minor 4a from review: td.dataPath and td.metastore("dataPath") both set, to DIFFERENT
     // values. effectiveMetastoreFor's DuckDbFile branch checks td.dataPath first, so the field
     // must be what reaches the backend, not the map entry.
     val (sup, backend) = supWithSeededTenantDb(
-      bugDefaults, TenantDbKind.DuckDbFile,
-      metastore = Map("dataPath" -> "/map/loses.duckdb", "dbName" -> "acme_default",
-        "schemaName" -> "main"),
-      dataPath  = "/field/wins.duckdb"
+      bugDefaults,
+      TenantDbKind.DuckDbFile,
+      metastore =
+        Map("dataPath" -> "/map/loses.duckdb", "dbName" -> "acme_default", "schemaName" -> "main"),
+      dataPath = "/field/wins.duckdb"
     )
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val spec = backend.specs.head
@@ -2688,21 +3198,24 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   // ---------- NodeSpec.objectStoreSql (per-db object-store CREATE SECRET) ----------
 
-  "PoolSupervisor.createPool" should
-    "produce a node spec with objectStoreSql for a tenant-db with objectStore + s3 dataPath" in:
+  "PoolSupervisor.createPool" should "produce a node spec with objectStoreSql for a tenant-db with objectStore + s3 dataPath" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "objstore",
-      TenantDbKind.DuckDbFile,
-      Map("dataPath" -> "s3://bucket/db", "dbName" -> "acme_objstore", "schemaName" -> "main"),
-      dataPath = "s3://bucket/db",
-      objectStore = Map(
-        "s3_access_key_id" -> "k",
-        "s3_secret_access_key" -> "s",
-        "s3_region" -> "us-east-1"
-      ),
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "objstore",
+        TenantDbKind.DuckDbFile,
+        Map("dataPath" -> "s3://bucket/db", "dbName" -> "acme_objstore", "schemaName" -> "main"),
+        dataPath = "s3://bucket/db",
+        objectStore = Map(
+          "s3_access_key_id"     -> "k",
+          "s3_secret_access_key" -> "s",
+          "s3_region"            -> "us-east-1"
+        ),
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     val objKey = PoolKey("acme", "acme_objstore", "sales")
     sup.createPool(objKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val spec = backend.specs.head
@@ -2712,26 +3225,37 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "produce an empty objectStoreSql for a tenant-db with no objectStore" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     backend.specs.head.objectStoreSql shouldBe ""
 
-  it should
-    "produce a node spec with objectStoreSql for an InMemory tenant-db with objectStore + s3 dataPath" in:
+  it should "produce a node spec with objectStoreSql for an InMemory tenant-db with objectStore + s3 dataPath" in:
     val (sup, backend) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "objmem",
-      TenantDbKind.InMemory,
-      Map.empty,
-      dataPath = "s3://bucket/mem/",
-      objectStore = Map(
-        "s3_access_key_id" -> "k",
-        "s3_secret_access_key" -> "s",
-        "s3_region" -> "us-east-1"
-      ),
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "objmem",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "s3://bucket/mem/",
+        objectStore = Map(
+          "s3_access_key_id"     -> "k",
+          "s3_secret_access_key" -> "s",
+          "s3_region"            -> "us-east-1"
+        ),
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     val memKey = PoolKey("acme", "acme_objmem", "sales")
     sup.createPool(memKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val spec = backend.specs.head
@@ -2740,22 +3264,24 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   // ---------- maintenanceNodeSpec: no-donor s3 fallback ----------
 
-  "PoolSupervisor.maintenanceNodeSpec" should
-    "author objectStoreSql from the tenant-db's own objectStore when no serving pool exists (no donor)" in:
+  "PoolSupervisor.maintenanceNodeSpec" should "author objectStoreSql from the tenant-db's own objectStore when no serving pool exists (no donor)" in:
     val (sup, _) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      "acme", "objmaint",
-      TenantDbKind.DuckDbFile,
-      Map("dataPath" -> "s3://bucket/db", "dbName" -> "acme_objmaint", "schemaName" -> "main"),
-      dataPath = "s3://bucket/db",
-      objectStore = Map(
-        "s3_access_key_id"     -> "k",
-        "s3_secret_access_key" -> "s",
-        "s3_region"            -> "us-east-1"
-      ),
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "objmaint",
+        TenantDbKind.DuckDbFile,
+        Map("dataPath" -> "s3://bucket/db", "dbName" -> "acme_objmaint", "schemaName" -> "main"),
+        dataPath = "s3://bucket/db",
+        objectStore = Map(
+          "s3_access_key_id"     -> "k",
+          "s3_secret_access_key" -> "s",
+          "s3_region"            -> "us-east-1"
+        ),
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     // No createPool call: no serving pool of this tenant-db exists, so maintenanceNodeSpec must
     // fall back to td.objectStore (not Map.empty) for its s3 field.
     val spec = sup.maintenanceNodeSpec("acme", "acme_objmaint").get
@@ -2769,14 +3295,17 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // The API server's rule for a Service name, and the composed tenant-db at its longest.
     val serviceName = "[a-z]([-a-z0-9]*[a-z0-9])?"
     List("my_db", "n" * 58).foreach { suffix =>
-      sup.createTenantDb("acme", suffix, TenantDbKind.InMemory, Map.empty, "", writerTrusted = true).unsafeRunSync()
-      val db = s"acme_$suffix"
+      sup
+        .createTenantDb("acme", suffix, TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+        .unsafeRunSync()
+      val db    = s"acme_$suffix"
       val maint = sup.maintenanceNodeSpec("acme", db).get.nodeId
       withClue(maint) {
         maint should fullyMatch regex serviceName
         maint.length should be <= 63
       }
-      val merge = sup.mergeNodeSpec("acme", db, s"${db.take(50)}__br_ab12cd34", "/var/x/").get.nodeId
+      val merge =
+        sup.mergeNodeSpec("acme", db, s"${db.take(50)}__br_ab12cd34", "/var/x/").get.nodeId
       withClue(merge) {
         merge should fullyMatch regex serviceName
         // `merge-`, the id8, `-`, a Long: neither name, so a propose has no limit of a branch's.
@@ -2791,21 +3320,21 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     val t     = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
     // createRole registers the role in the rbacResolver so effectiveSetForUser can resolve it.
-    val role  = sup.createRole(t.id, "analyst").unsafeRunSync().toOption.get
+    val role = sup.createRole(t.id, "analyst").unsafeRunSync().toOption.get
     // Insert the user directly (createUser requires a UserStore; for this test we bypass it).
-    val user  = RbacUser(id = "u-cp1", tenant = Some(t.id), username = "alice", kind = "user")
+    val user = RbacUser(id = "u-cp1", tenant = Some(t.id), username = "alice", kind = "user")
     store.upsertUserIdentity(user)
     // addUserRole goes through the supervisor so the effective-set cache is cleared.
     sup.addUserRole(user.id, role.id).unsafeRunSync()
     store.insertColumnPolicy(
       RoleColumnPolicy(
-        id           = "cp-1",
-        roleId       = role.id,
-        catalogName  = "*",
-        schemaName   = "tpch1",
-        tableName    = "customer",
-        columnName   = "c_email",
-        action       = "mask",
+        id = "cp-1",
+        roleId = role.id,
+        catalogName = "*",
+        schemaName = "tpch1",
+        tableName = "customer",
+        columnName = "c_email",
+        action = "mask",
         transformSql = Some("'***'")
       )
     )
@@ -2868,7 +3397,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       )
     do
       refusal(
-        sup.createColumnPolicy(role.id, cat, sch, tbl, "c_email", "mask", Some("'***'")).unsafeRunSync()
+        sup
+          .createColumnPolicy(role.id, cat, sch, tbl, "c_email", "mask", Some("'***'"))
+          .unsafeRunSync()
       ) should include(field)
       refusal(
         sup
@@ -2889,7 +3420,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     val t     = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
     val role  = sup.createRole(t.id, "analyst").unsafeRunSync().toOption.get
-    val out = sup
+    val out   = sup
       .createRowPolicy(
         role.id,
         "*",
@@ -2911,7 +3442,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val poolKey = PoolKey("acme", "acme_default", "sales")
     sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
@@ -2938,7 +3476,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val poolKey = PoolKey("acme", "acme_default", "sales")
     sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
@@ -2976,7 +3521,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val sup     = new PoolSupervisor(fakeBackend(), tracker, store)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val poolKey = PoolKey("acme", "acme_default", "sales")
     sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
@@ -2996,7 +3548,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.onNodesMoved(ns => ns.foreach(moved.add))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val poolKey = PoolKey("acme", "acme_default", "sales")
     sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
@@ -3005,7 +3564,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     tracker.probed(node, 2L, Some(NodeUnhealthy.unreachable("127.0.0.1", 1)))
     tracker.onStart(node.nodeId)
 
-    val elsewhere = node.copy(host = "10.0.0.9", port = node.port + 1, startedAt = node.startedAt.plusSeconds(60))
+    val elsewhere =
+      node.copy(host = "10.0.0.9", port = node.port + 1, startedAt = node.startedAt.plusSeconds(60))
     store.upsertNode(elsewhere, sup.poolId(poolKey).get)
     sup.restore()
 
@@ -3028,13 +3588,23 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.onNodesMoved(ns => ns.foreach(moved.add))
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
-      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val poolKey = PoolKey("acme", "acme_default", "sales")
     sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val node = sup.get(poolKey).get.nodes.head
     tracker.probed(node, 2L, None)
-    store.upsertNode(node.copy(lastSeen = Some(Instant.EPOCH), maxConcurrent = 7), sup.poolId(poolKey).get)
+    store.upsertNode(
+      node.copy(lastSeen = Some(Instant.EPOCH), maxConcurrent = 7),
+      sup.poolId(poolKey).get
+    )
     sup.restore()
     sup.snapshot(poolKey).get.loadOf(node.nodeId).lastProbeAtMs shouldBe Some(2L)
     moved.asScala shouldBe empty
@@ -3075,8 +3645,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     res.left.toOption.get.message should include("cross-tenant")
 
   "addUserGroup" should "reject attaching a tenant-B group to a tenant-A user" in:
-    val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
+    val store  = new InMemoryControlPlaneStore()
+    val sup    = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     val a      = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
     val b      = sup.createTenant(Tenant("globex")).unsafeRunSync().toOption.get
     val groupB = sup.createGroup(b.id, "team").unsafeRunSync().toOption.get
@@ -3087,8 +3657,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     res.left.toOption.get.message should include("cross-tenant")
 
   it should "accept a same-tenant group membership" in:
-    val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
+    val store  = new InMemoryControlPlaneStore()
+    val sup    = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     val a      = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
     val groupA = sup.createGroup(a.id, "team").unsafeRunSync().toOption.get
     val userA  = RbacUser(id = "u-a4", tenant = Some(a.id), username = "alice", kind = "user")
@@ -3096,8 +3666,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.addUserGroup(userA.id, groupA.id).unsafeRunSync() shouldBe Right(())
 
   "addGroupRole" should "reject attaching a tenant-B role to a tenant-A group" in:
-    val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
+    val store  = new InMemoryControlPlaneStore()
+    val sup    = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     val a      = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
     val b      = sup.createTenant(Tenant("globex")).unsafeRunSync().toOption.get
     val groupA = sup.createGroup(a.id, "team").unsafeRunSync().toOption.get
@@ -3107,8 +3677,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     res.left.toOption.get.message should include("cross-tenant")
 
   it should "accept a same-tenant group-role edge" in:
-    val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
+    val store  = new InMemoryControlPlaneStore()
+    val sup    = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     val a      = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
     val groupA = sup.createGroup(a.id, "team").unsafeRunSync().toOption.get
     val roleA  = sup.createRole(a.id, "analyst").unsafeRunSync().toOption.get
@@ -3122,9 +3692,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val backend = new CapturingBackend
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
-    val nodeId       = sup.get(key).get.nodes.head.nodeId
+    val nodeId        = sup.get(key).get.nodes.head.nodeId
     val beforeRespawn = backend.specs.size
 
     // Quarantine in both store and tracker, mirroring what the operator endpoint does.
@@ -3134,7 +3713,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // Let reconcile run; the node's socket is unreachable so it will be respawned.
     val fiber    = sup.reconcileLoop(20.millis).start.unsafeRunSync()
     val deadline = System.currentTimeMillis() + 3000L
-    while (backend.specs.size < beforeRespawn + 1 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+    while (backend.specs.size < beforeRespawn + 1 && System.currentTimeMillis() < deadline)
+      Thread.sleep(10)
     fiber.cancel.unsafeRunSync()
 
     backend.specs.size should be >= beforeRespawn + 1
@@ -3176,11 +3756,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       federationBlobOf = _ => IO.pure(Some(blob))
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     val sql = sup
       .mergeNodeSpec("acme", "acme_default", "acme_default__br_ab12cd34", "/var/lake__br_ab12cd34/")
@@ -3194,13 +3779,21 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val b   = new CapturingBackend
     val sup = new PoolSupervisor(b, new NodeLoadTracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      tenantName = "acme", suffix = "mem1", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "", initSql = "SET memory_limit = '2GB';",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "mem1",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        initSql = "SET memory_limit = '2GB';",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     val poolKey2 = PoolKey("acme", "acme_mem1", "bi")
-    sup.createPool(poolKey2, RoleDistribution(0, 0, 1), initSql = "SET threads = 2;").unsafeRunSync()
+    sup
+      .createPool(poolKey2, RoleDistribution(0, 0, 1), initSql = "SET threads = 2;")
+      .unsafeRunSync()
     val spec = b.specs.head
     spec.tenantDbInitSql shouldBe "SET memory_limit = '2GB';"
     spec.tenantDbInitTrusted shouldBe false
@@ -3212,11 +3805,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val store2 = new InMemoryControlPlaneStore()
     val sup2   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store2)
     sup2.createTenant(Tenant("acme")).unsafeRunSync()
-    sup2.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "", initSql = "SET x=1;", initSqlTrusted = true,
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup2
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        initSql = "SET x=1;",
+        initSqlTrusted = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup2.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     sup2.restore()
     sup2.get(key).get.dbInitSql shouldBe "SET x=1;"
@@ -3231,12 +3831,18 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val store2 = new InMemoryControlPlaneStore()
     val sup2   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store2)
     sup2.createTenant(Tenant("acme")).unsafeRunSync()
-    sup2.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      defaultDatabase = Some("memory"), defaultSchema = Some("tpch1"),
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup2
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        defaultDatabase = Some("memory"),
+        defaultSchema = Some("tpch1"),
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup2.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
     sup2.restore()
     sup2.get(key).get.defaultSchema shouldBe Some("tpch1")
@@ -3253,11 +3859,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       federationBlobOf = _ => IO.pure(Some("ATTACH 'fed.db' AS fedx;"))
     )
     sup2.createTenant(Tenant("acme")).unsafeRunSync()
-    sup2.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup2
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     sup2.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
     val before = sup2.get(key).get
@@ -3286,11 +3897,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       federationBlobOf = _ => IO.pure(Some("ATTACH 'fed.db' AS fedx;"))
     )
     supA.createTenant(Tenant("acme")).unsafeRunSync()
-    supA.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      writerTrusted = true
-    ).unsafeRunSync()
+    supA
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     supA.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
     val supB = new PoolSupervisor(
@@ -3310,11 +3926,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val store4 = new InMemoryControlPlaneStore()
     val supA   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store4)
     supA.createTenant(Tenant("acme")).unsafeRunSync()
-    supA.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      writerTrusted = true
-    ).unsafeRunSync()
+    supA
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     supA.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
     val supB = new PoolSupervisor(
@@ -3342,15 +3963,20 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       // restore()" above), so the seed itself does not depend on the behavior under test.
       val supA = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store5)
       supA.createTenant(Tenant("acme")).unsafeRunSync()
-      supA.createTenantDb(
-        tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-        metastore = Map.empty, dataPath = "",
-        writerTrusted = true
-      ).unsafeRunSync()
+      supA
+        .createTenantDb(
+          tenantName = "acme",
+          suffix = "default",
+          kind = TenantDbKind.InMemory,
+          metastore = Map.empty,
+          dataPath = "",
+          writerTrusted = true
+        )
+        .unsafeRunSync()
       supA.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
       var invoked = false
-      val supB = new PoolSupervisor(
+      val supB    = new PoolSupervisor(
         fakeBackend(),
         new NodeLoadTracker,
         store5,
@@ -3365,9 +3991,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     }
 
   it should "resolve federation blob for a tenant-db that IS a member of federatedTenantDbIds" in {
-    val store6 = new InMemoryControlPlaneStore()
+    val store6  = new InMemoryControlPlaneStore()
     var invoked = false
-    val sup6 = new PoolSupervisor(
+    val sup6    = new PoolSupervisor(
       fakeBackend(),
       new NodeLoadTracker,
       store6,
@@ -3375,11 +4001,19 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       federatedTenantDbIds = () => None // not used to create the pool; set below post-hoc
     )
     sup6.createTenant(Tenant("acme")).unsafeRunSync()
-    val tdId = sup6.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      writerTrusted = true
-    ).unsafeRunSync().toOption.get.id
+    val tdId = sup6
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+      .id
     sup6.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
     // Fresh (cold) supervisor over the same store, this time scoped to the real td id.
@@ -3398,15 +4032,20 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "degrade a throwing federatedTenantDbIds supplier to resolving every tenant-db" in {
-    val store7 = new InMemoryControlPlaneStore()
+    val store7  = new InMemoryControlPlaneStore()
     var invoked = false
-    val supA = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store7)
+    val supA    = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store7)
     supA.createTenant(Tenant("acme")).unsafeRunSync()
-    supA.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      writerTrusted = true
-    ).unsafeRunSync()
+    supA
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     supA.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
     val supB = new PoolSupervisor(
@@ -3426,11 +4065,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val store8 = new InMemoryControlPlaneStore()
     val supA   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store8)
     supA.createTenant(Tenant("acme")).unsafeRunSync()
-    supA.createTenantDb(
-      tenantName = "acme", suffix = "default", kind = TenantDbKind.InMemory,
-      metastore = Map.empty, dataPath = "",
-      writerTrusted = true
-    ).unsafeRunSync()
+    supA
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "default",
+        kind = TenantDbKind.InMemory,
+        metastore = Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     supA.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
     val supB = new PoolSupervisor(
@@ -3473,7 +4117,15 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       federatedTenantDbIds = federatedIds
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     (sup, b)
 
@@ -3558,7 +4210,15 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       blobResolveTimeout = 100.millis
     )
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
@@ -3659,7 +4319,9 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     st.upsertTenant(Tenant("acme", "acme"))
     st.upsertTenantDb(
       ai.starlake.quack.model.TenantDb(
-        id = "td-seed", tenantId = "acme", name = "acme_default",
+        id = "td-seed",
+        tenantId = "acme",
+        name = "acme_default",
         kind = TenantDbKind.DuckDbFile,
         metastore = Map("dbName" -> "acme_default", "schemaName" -> "main"),
         dataPath = "/data/acme_default.duckdb"
@@ -3690,20 +4352,22 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
     backend.specs.head.kindWire shouldBe "duckdb-file"
 
-  "PoolSupervisor.maintenanceNodeSpec" should
-    "fall back to the tenant-db's own kindWire when there is no donor pool" in:
+  "PoolSupervisor.maintenanceNodeSpec" should "fall back to the tenant-db's own kindWire when there is no donor pool" in:
     // Sibling of the "no donor" objectStoreSql test above: same donor-less shape, but on a
     // duckdb-file tenant-db, pinning that the fallback reads td.kind rather than hardcoding
     // "ducklake".
     val (sup, _) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      "acme", "kindmaint",
-      TenantDbKind.DuckDbFile,
-      Map("dbName" -> "acme_kindmaint", "schemaName" -> "main"),
-      dataPath = "/data/acme_kindmaint.duckdb",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        "acme",
+        "kindmaint",
+        TenantDbKind.DuckDbFile,
+        Map("dbName" -> "acme_kindmaint", "schemaName" -> "main"),
+        dataPath = "/data/acme_kindmaint.duckdb",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     // No createPool call: no serving pool of this tenant-db exists, so maintenanceNodeSpec must
     // fall back to td.kind.wireValue (not the "ducklake" literal) for its kindWire field.
     val spec = sup.maintenanceNodeSpec("acme", "acme_kindmaint").get
@@ -3711,44 +4375,65 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   // ---------- updateTenantDb ----------
 
-  /** Fresh supervisor + tenant acme + DuckDbFile tenant-db with pgPassword in metastore
-    * + one pool with 2 dual nodes. Returns (supervisor, backend, composed db name).
+  /** Fresh supervisor + tenant acme + DuckDbFile tenant-db with pgPassword in metastore + one pool
+    * with 2 dual nodes. Returns (supervisor, backend, composed db name).
     */
   private def updateTenantDbFixture(): (PoolSupervisor, CapturingBackend, String) =
     val b   = new CapturingBackend
     val sup = new PoolSupervisor(b, new NodeLoadTracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      tenantName  = "acme",
-      suffix      = "secret",
-      kind        = TenantDbKind.DuckDbFile,
-      metastore   = Map("dbName" -> "acme_secret", "schemaName" -> "main", "pgPassword" -> "secret1"),
-      dataPath    = "/tmp/test",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "secret",
+        kind = TenantDbKind.DuckDbFile,
+        metastore =
+          Map("dbName" -> "acme_secret", "schemaName" -> "main", "pgPassword" -> "secret1"),
+        dataPath = "/tmp/test",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     val dbPoolKey = PoolKey("acme", "acme_secret", "bi")
     sup.createPool(dbPoolKey, RoleDistribution(0, 0, 2)).unsafeRunSync()
     (sup, b, "acme_secret")
 
   "updateTenantDb" should "merge the patch, preserve redacted keys, and skip restart for metadata-only edits" in {
     val (sup, backend, dbName) = updateTenantDbFixture()
-    val before = backend.stopped.size
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      defaultDatabase = Some("acme_secret"), defaultSchema = Some("")
-    )).unsafeRunSync().toOption.get
+    val before                 = backend.stopped.size
+    val out                    = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          defaultDatabase = Some("acme_secret"),
+          defaultSchema = Some("")
+        )
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     out.td.defaultDatabase shouldBe Some("acme_secret")
-    out.td.defaultSchema shouldBe None            // empty string clears
+    out.td.defaultSchema shouldBe None                          // empty string clears
     out.td.metastore.get("pgPassword") shouldBe Some("secret1") // untouched section preserved
-    out.restartedNodes shouldBe Nil               // metadata-only: no restart
+    out.restartedNodes shouldBe Nil                             // metadata-only: no restart
     backend.stopped.size shouldBe before
   }
 
   it should "replace an edited map but preserve pgPassword when the incoming map lacks it" in {
     val (sup, _, dbName) = updateTenantDbFixture()
     // Send the full required-key set (dbName + schemaName); pgPassword is omitted so it is preserved.
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2", "applicationName" -> "qod"))
-    )).unsafeRunSync().toOption.get
+    val out = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore =
+            Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2", "applicationName" -> "qod"))
+        )
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     out.td.metastore.get("schemaName") shouldBe Some("s2")
     out.td.metastore.get("pgPassword") shouldBe Some("secret1") // preserved
     out.td.metastore.contains("applicationName") shouldBe true
@@ -3756,25 +4441,43 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
 
   it should "remove pgPassword when explicitly sent empty, and restart all nodes of the db" in {
     val (sup, backend, dbName) = updateTenantDbFixture()
-    val before = backend.stopped.size
+    val before                 = backend.stopped.size
     // Send the full required-key set; pgPassword empty removes it explicitly.
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2", "pgPassword" -> "")),
-      writerTrusted = true
-    )).unsafeRunSync().toOption.get
+    val out = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore =
+            Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2", "pgPassword" -> "")),
+          writerTrusted = true
+        )
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     out.td.metastore.contains("pgPassword") shouldBe false
-    out.restartedNodes.size shouldBe 2            // both nodes of the db's pool restarted
+    out.restartedNodes.size shouldBe 2 // both nodes of the db's pool restarted
     out.failedRestarts shouldBe Nil
     backend.stopped.size shouldBe before + 2
   }
 
   it should "collect a raised restart failure and keep rolling the remaining nodes" in {
     val (sup, backend, dbName) = updateTenantDbFixture()
-    val firstId = sup.list().head.nodes.head.nodeId
+    val firstId                = sup.list().head.nodes.head.nodeId
     backend.failStops += firstId // k8s apiserver error: restartNode RAISES, not Left
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2", "applicationName" -> "qod"))
-    )).unsafeRunSync().toOption.get
+    val out = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore =
+            Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2", "applicationName" -> "qod"))
+        )
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
     out.failedRestarts.map(_._1) shouldBe List(firstId)
     out.restartedNodes.size shouldBe 1
   }
@@ -3794,9 +4497,15 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     sup.blockDataPathForTest(tdId, "dataPath mismatch (test)")
     sup.isDataPathBlockedForTest(tdId) shouldBe true
 
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2"))
-    )).unsafeRunSync()
+    val out = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore = Some(Map("dbName" -> "acme_secret", "schemaName" -> "s2"))
+        )
+      )
+      .unsafeRunSync()
     out.isRight shouldBe true
 
     sup.isDataPathBlockedForTest(tdId) shouldBe false
@@ -3805,10 +4514,16 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "reject a patch that drops a required metastore key" in {
     // DuckDbFile requires dbName and schemaName; sending only pgPassword loses both.
     val (sup, _, dbName) = updateTenantDbFixture()
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(Map("pgPassword" -> "x")),
-      writerTrusted = true
-    )).unsafeRunSync()
+    val out              = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore = Some(Map("pgPassword" -> "x")),
+          writerTrusted = true
+        )
+      )
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get.message should include("drops required")
   }
@@ -3821,17 +4536,21 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     * database that can still be opened afterwards.
     */
   private def encryptedFileFixture(): (PoolSupervisor, String, String) =
-    val sup = new PoolSupervisor(new CapturingBackend, new NodeLoadTracker, new InMemoryControlPlaneStore())
+    val sup =
+      new PoolSupervisor(new CapturingBackend, new NodeLoadTracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      tenantName = "acme",
-      suffix     = "enc",
-      kind       = TenantDbKind.DuckDbFile,
-      metastore  = Map("dbName" -> "acme_enc", "schemaName" -> "main"),
-      dataPath   = "/tmp/acme_enc.duckdb",
-      encrypted  = true,
-      writerTrusted = true
-    ).unsafeRunSync().isRight shouldBe true
+    sup
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "enc",
+        kind = TenantDbKind.DuckDbFile,
+        metastore = Map("dbName" -> "acme_enc", "schemaName" -> "main"),
+        dataPath = "/tmp/acme_enc.duckdb",
+        encrypted = true,
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+      .isRight shouldBe true
     val stored = sup.findTenantDb("acme", "acme_enc").get.metastore(TenantDb.EncryptionKeyName)
     stored should not be empty
     (sup, "acme_enc", stored)
@@ -3839,31 +4558,57 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   "updateTenantDb" should "preserve the encryption key when the incoming metastore omits it" in {
     // The ordinary round-trip: responses redact encryptionKey, so no client can send it back.
     val (sup, dbName, stored) = encryptedFileFixture()
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(Map("dbName" -> "acme_enc", "schemaName" -> "s2"))
-    )).unsafeRunSync()
+    val out                   = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore = Some(Map("dbName" -> "acme_enc", "schemaName" -> "s2"))
+        )
+      )
+      .unsafeRunSync()
     out.isRight shouldBe true
     out.toOption.get.td.metastore(TenantDb.EncryptionKeyName) shouldBe stored
   }
 
   it should "accept an update that resends the very same encryption key" in {
     val (sup, dbName, stored) = encryptedFileFixture()
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(
-        Map("dbName" -> "acme_enc", "schemaName" -> "main", TenantDb.EncryptionKeyName -> stored)
+    val out                   = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore = Some(
+            Map(
+              "dbName"                   -> "acme_enc",
+              "schemaName"               -> "main",
+              TenantDb.EncryptionKeyName -> stored
+            )
+          )
+        )
       )
-    )).unsafeRunSync()
+      .unsafeRunSync()
     out.isRight shouldBe true
     out.toOption.get.td.metastore(TenantDb.EncryptionKeyName) shouldBe stored
   }
 
   it should "refuse an update that rotates the encryption key" in {
     val (sup, dbName, stored) = encryptedFileFixture()
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(
-        Map("dbName" -> "acme_enc", "schemaName" -> "main", TenantDb.EncryptionKeyName -> "some-other-key")
+    val out                   = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore = Some(
+            Map(
+              "dbName"                   -> "acme_enc",
+              "schemaName"               -> "main",
+              TenantDb.EncryptionKeyName -> "some-other-key"
+            )
+          )
+        )
       )
-    )).unsafeRunSync()
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get.message should include("encryptionKey cannot be changed")
     // The stored row is untouched, so the file is still openable with the key it was created with.
@@ -3874,11 +4619,17 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // An empty value is how mergeSecretKeys REMOVES a redacted key, which would leave an encrypted
     // row with no key at all: the node would then ATTACH with ENCRYPTION_KEY '' and fail forever.
     val (sup, dbName, stored) = encryptedFileFixture()
-    val out = sup.updateTenantDb("acme", dbName, TenantDbPatch(
-      metastore = Some(
-        Map("dbName" -> "acme_enc", "schemaName" -> "main", TenantDb.EncryptionKeyName -> "")
+    val out                   = sup
+      .updateTenantDb(
+        "acme",
+        dbName,
+        TenantDbPatch(
+          metastore = Some(
+            Map("dbName" -> "acme_enc", "schemaName" -> "main", TenantDb.EncryptionKeyName -> "")
+          )
+        )
       )
-    )).unsafeRunSync()
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get.message should include("encryptionKey cannot be changed")
     sup.findTenantDb("acme", dbName).get.metastore(TenantDb.EncryptionKeyName) shouldBe stored
@@ -3897,9 +4648,15 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       )
       .unsafeRunSync()
       .isRight shouldBe true
-    val out = sup.updateTenantDb("acme", "acme_file", TenantDbPatch(
-      metastore = Some(Map("schemaName" -> "s2"))
-    )).unsafeRunSync()
+    val out = sup
+      .updateTenantDb(
+        "acme",
+        "acme_file",
+        TenantDbPatch(
+          metastore = Some(Map("schemaName" -> "s2"))
+        )
+      )
+      .unsafeRunSync()
     out.isLeft shouldBe true
     out.swap.toOption.get.message should include("dbName")
   }
@@ -3923,10 +4680,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     // the row otherwise): with sparse semantics this reverts to the default instead of being
     // refused as a dropped required key.
     val out = sup
-      .updateTenantDb("acme", "acme_prod", TenantDbPatch(
-        metastore = Some(Map("dbName" -> "acme_prod", "pgPassword" -> "")),
-        writerTrusted = true
-      ))
+      .updateTenantDb(
+        "acme",
+        "acme_prod",
+        TenantDbPatch(
+          metastore = Some(Map("dbName" -> "acme_prod", "pgPassword" -> "")),
+          writerTrusted = true
+        )
+      )
       .unsafeRunSync()
     out.isRight shouldBe true
     sup.effectiveMetastoreFor("acme", "acme_prod")("pgHost") shouldBe "localhost"
@@ -3947,10 +4708,14 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .isRight shouldBe true
     val out = sup
-      .updateTenantDb("acme", "acme_prod", TenantDbPatch(
-        metastore = Some(Map("dbName" -> "acme_prod", "pgPassword" -> "")),
-        writerTrusted = true
-      ))
+      .updateTenantDb(
+        "acme",
+        "acme_prod",
+        TenantDbPatch(
+          metastore = Some(Map("dbName" -> "acme_prod", "pgPassword" -> "")),
+          writerTrusted = true
+        )
+      )
       .unsafeRunSync()
     out.isRight shouldBe true
     out.toOption.get.td.metastore.contains("pgPassword") shouldBe false
@@ -3962,64 +4727,82 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val b   = new CapturingBackend
     val sup = new PoolSupervisor(b, new NodeLoadTracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      tenantName = "acme", suffix = "custom", kind = TenantDbKind.DuckDbFile,
-      metastore  = Map("dbName" -> "acme_custom", "schemaName" -> "main", "appName" -> "qod"),
-      dataPath   = "/tmp/custom",
-      writerTrusted = true
-    ).unsafeRunSync()
+    sup
+      .createTenantDb(
+        tenantName = "acme",
+        suffix = "custom",
+        kind = TenantDbKind.DuckDbFile,
+        metastore = Map("dbName" -> "acme_custom", "schemaName" -> "main", "appName" -> "qod"),
+        dataPath = "/tmp/custom",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
     // Send the full required set; omit the non-required "appName" key.
-    val out = sup.updateTenantDb("acme", "acme_custom", TenantDbPatch(
-      metastore = Some(Map("dbName" -> "acme_custom", "schemaName" -> "s2"))
-    )).unsafeRunSync()
+    val out = sup
+      .updateTenantDb(
+        "acme",
+        "acme_custom",
+        TenantDbPatch(
+          metastore = Some(Map("dbName" -> "acme_custom", "schemaName" -> "s2"))
+        )
+      )
+      .unsafeRunSync()
     out.isRight shouldBe true
     out.toOption.get.td.metastore.get("appName") shouldBe None
-    out.toOption.get.td.metastore("schemaName")  shouldBe "s2"
+    out.toOption.get.td.metastore("schemaName") shouldBe "s2"
   }
 
   it should
     "replace an edited objectStore map but preserve s3_secret_access_key when the incoming map " +
     "lacks it (redacted round-trip), and re-author objectStoreSql with the preserved secret" in {
-    val b   = new CapturingBackend
-    val sup = new PoolSupervisor(b, new NodeLoadTracker, new InMemoryControlPlaneStore())
-    sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb(
-      tenantName  = "acme",
-      suffix      = "objstore2",
-      kind        = TenantDbKind.DuckDbFile,
-      metastore   = Map(
-        "dataPath" -> "s3://bucket/db", "dbName" -> "acme_objstore2", "schemaName" -> "main"
-      ),
-      dataPath    = "s3://bucket/db",
-      objectStore = Map(
-        "s3_access_key_id"     -> "k",
-        "s3_secret_access_key" -> "topsecret",
-        "s3_region"            -> "us-east-1"
-      ),
-      writerTrusted = true
-    ).unsafeRunSync()
-    val dbPoolKey = PoolKey("acme", "acme_objstore2", "bi")
-    sup.createPool(dbPoolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      val b   = new CapturingBackend
+      val sup = new PoolSupervisor(b, new NodeLoadTracker, new InMemoryControlPlaneStore())
+      sup.createTenant(Tenant("acme")).unsafeRunSync()
+      sup
+        .createTenantDb(
+          tenantName = "acme",
+          suffix = "objstore2",
+          kind = TenantDbKind.DuckDbFile,
+          metastore = Map(
+            "dataPath"   -> "s3://bucket/db",
+            "dbName"     -> "acme_objstore2",
+            "schemaName" -> "main"
+          ),
+          dataPath = "s3://bucket/db",
+          objectStore = Map(
+            "s3_access_key_id"     -> "k",
+            "s3_secret_access_key" -> "topsecret",
+            "s3_region"            -> "us-east-1"
+          ),
+          writerTrusted = true
+        )
+        .unsafeRunSync()
+      val dbPoolKey = PoolKey("acme", "acme_objstore2", "bi")
+      sup.createPool(dbPoolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
 
-    // Simulate a GET (redacted: no s3_secret_access_key) round-tripped back on an edit that only
-    // means to change s3_region, the way the UI's edit form does for a superuser
-    // (DatabaseSection.tsx); anyone else sends the secret with the change.
-    val out = sup.updateTenantDb(
-      "acme",
-      "acme_objstore2",
-      TenantDbPatch(
-        objectStore = Some(Map("s3_access_key_id" -> "k", "s3_region" -> "eu-west-1")),
-        writerTrusted = true
-      )
-    ).unsafeRunSync().toOption.get
+      // Simulate a GET (redacted: no s3_secret_access_key) round-tripped back on an edit that only
+      // means to change s3_region, the way the UI's edit form does for a superuser
+      // (DatabaseSection.tsx); anyone else sends the secret with the change.
+      val out = sup
+        .updateTenantDb(
+          "acme",
+          "acme_objstore2",
+          TenantDbPatch(
+            objectStore = Some(Map("s3_access_key_id" -> "k", "s3_region" -> "eu-west-1")),
+            writerTrusted = true
+          )
+        )
+        .unsafeRunSync()
+        .toOption
+        .get
 
-    out.td.objectStore.get("s3_secret_access_key") shouldBe Some("topsecret") // carried, not lost
-    out.td.objectStore.get("s3_region") shouldBe Some("eu-west-1")            // explicit edit applied
-    out.restartedNodes.size shouldBe 1 // objectStore change is node-affecting
+      out.td.objectStore.get("s3_secret_access_key") shouldBe Some("topsecret") // carried, not lost
+      out.td.objectStore.get("s3_region") shouldBe Some("eu-west-1") // explicit edit applied
+      out.restartedNodes.size shouldBe 1 // objectStore change is node-affecting
 
-    val respawned = b.specs.last
-    respawned.objectStoreSql should include("SECRET 'topsecret'")
-  }
+      val respawned = b.specs.last
+      respawned.objectStoreSql should include("SECRET 'topsecret'")
+    }
 
   // ---------- setPoolResources / setPoolTemplate ----------
 
@@ -4048,17 +4831,30 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val backend = new CapturingBackend
     val sup     = new PoolSupervisor(backend, new NodeLoadTracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val tmpl = "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n    - name: quack\n      image: x"
-    sup.createPool(
-      key, RoleDistribution(0, 0, 2),
-      cpu = "500m", memory = "2Gi", podTemplateYaml = tmpl
-    ).unsafeRunSync()
+    sup
+      .createPool(
+        key,
+        RoleDistribution(0, 0, 2),
+        cpu = "500m",
+        memory = "2Gi",
+        podTemplateYaml = tmpl
+      )
+      .unsafeRunSync()
     backend.specs.size shouldBe 2
     backend.specs.foreach { spec =>
-      spec.cpu             shouldBe Some("500m")
-      spec.memory          shouldBe Some("2Gi")
+      spec.cpu shouldBe Some("500m")
+      spec.memory shouldBe Some("2Gi")
       spec.podTemplateYaml shouldBe Some(tmpl)
     }
   }
@@ -4066,15 +4862,28 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
   it should "expose cpu/memory/podTemplateYaml on the PoolState after createPool" in {
     val (sup, _) = freshSupervisorWithBackend()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     val tmpl = "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n    - name: quack\n      image: x"
-    sup.createPool(
-      key, RoleDistribution(0, 0, 1),
-      cpu = "250m", memory = "1Gi", podTemplateYaml = tmpl
-    ).unsafeRunSync()
-    sup.get(key).map(_.cpu)             shouldBe Some("250m")
-    sup.get(key).map(_.memory)          shouldBe Some("1Gi")
+    sup
+      .createPool(
+        key,
+        RoleDistribution(0, 0, 1),
+        cpu = "250m",
+        memory = "1Gi",
+        podTemplateYaml = tmpl
+      )
+      .unsafeRunSync()
+    sup.get(key).map(_.cpu) shouldBe Some("250m")
+    sup.get(key).map(_.memory) shouldBe Some("1Gi")
     sup.get(key).map(_.podTemplateYaml) shouldBe Some(tmpl)
   }
 
@@ -4090,7 +4899,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     */
   private final class FaultInjectingStore extends ControlPlaneStore:
     val inner = new InMemoryControlPlaneStore()
-    export inner.{upsertRole as _, upsertNode as _, *}
+    export inner.{upsertNode as _, upsertRole as _, *}
 
     @volatile var failAfterUpsertRole = false
     @volatile var failUpsertNode      = false
@@ -4128,7 +4937,15 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val store = new FaultInjectingStore
     val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
     sup.createTenant(Tenant("acme")).unsafeRunSync()
-    sup.createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, dataPath = "", writerTrusted = true)
+    sup
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
       .unsafeRunSync()
     sup.createPool(key, RoleDistribution(0, 0, 1), maxConcurrentPerNode = 2).unsafeRunSync()
     val nodeId = sup.get(key).get.nodes.head.nodeId
@@ -4155,12 +4972,12 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     store.findRole(tenantId, "analyst") shouldBe defined
   }
 
-  /** A peer commits between this replica's reads: it lands right after `snapshot()` returns, so
-    * the snapshot holds the state before it while every later read sees the commit (a new policy
+  /** A peer commits between this replica's reads: it lands right after `snapshot()` returns, so the
+    * snapshot holds the state before it while every later read sees the commit (a new policy
     * version, a new credential).
     */
   private final class PeerCommitsAfterSnapshot extends InMemoryControlPlaneStore:
-    @volatile var armed = false
+    @volatile var armed                                                            = false
     override def snapshot(): ai.starlake.quack.ondemand.state.ControlPlaneSnapshot =
       val snap = super.snapshot()
       if armed then
@@ -4168,8 +4985,17 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
         bumpPolicyVersion("acme")
         putUserS3Credential(
           ai.starlake.quack.model.UserS3Credential(
-            "0123456789abcdef0123456789abcdef", "u-1", "s3://acme-etl/", "AK", "SK", None, None,
-            None, None, 0L, 0L
+            "0123456789abcdef0123456789abcdef",
+            "u-1",
+            "s3://acme-etl/",
+            "AK",
+            "SK",
+            None,
+            None,
+            None,
+            None,
+            0L,
+            0L
           )
         )
       snap
