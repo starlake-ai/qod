@@ -579,7 +579,10 @@ object Main extends IOApp with LazyLogging:
       case Some(_) => new SmtpMailSender(mgrCfg.smtp)
       case None    => new LogMailSender()
 
-    val tracker            = new NodeLoadTracker
+    // Out of routing until this replica's health probe has checked a node as the process it runs
+    // as: the probe below checks a node it has not seen within a fraction of a second.
+    val tracker =
+      new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.OutOfRouting)
     val engineStatsTracker = new EngineStatsTracker
     // Each node's authorization counters (decision 26): the health probe reads them on healthy
     // ticks on every replica, MetricsBindings exports them as qod_node_authz_<counter>_total from
@@ -1298,15 +1301,11 @@ object Main extends IOApp with LazyLogging:
             case Some(td) => catalogAliasOfDbId(td.id)
             case None     => IO.pure(None),
         renderOne = src => builder.buildOne(src),
+        // Bounded like every request of the health loop, which runs the verifier after a healthy
+        // probe: a node that stops answering mid re-attach cannot hold the check.
         runOnNode = (n, sql) =>
           adapter
-            .send(
-              n,
-              sql,
-              ai.starlake.quack.edge.authz.NodePrincipal.System,
-              session = None,
-              recordLoad = false
-            )
+            .systemRead(n, sql)
             .map {
               case QuackResponse.Ok(_, _, close) => close(); Right(())
               case QuackResponse.Failed(err, _)  => Left(err.toString)
@@ -1340,8 +1339,9 @@ object Main extends IOApp with LazyLogging:
         // tracker still holds the PREVIOUS tick's healthy flag here: HealthProbe.start only
         // records the verdict after this pingFn IO completes, so reading it
         // now is a transition check (was healthy, now failing) without restructuring HealthProbe
-        // to expose one itself.
-        val wasHealthy = tracker.snapshot(n).healthy
+        // to expose one itself. A node never checked counts as healthy: its first probe failing is
+        // the transition (an encrypted database's key mismatch fails the node's first probe).
+        val wasHealthy = { val l = tracker.snapshot(n); l.healthy || l.awaitsCheck }
         adapter.healthProbe(n, probeSql, backend.allowsLocalFiles).map { verdict =>
           val ok = verdict.healthy
           if ok && initSql.isDefined then schemaInited.markDone(n.nodeId)
@@ -1391,14 +1391,6 @@ object Main extends IOApp with LazyLogging:
     // under the same id is dropped. One pool's nodes, not every node of the manager.
     val listedNow: RunningNode => Boolean =
       n => sup.get(n.poolKey).exists(_.nodes.exists(_.sameProcessAs(n)))
-    // A node a peer restarted as another process reads as not checked on this replica until its
-    // probe asks the new process: ask it now, outside the loop, which may be busy elsewhere.
-    sup.onNodesMoved { moved =>
-      healthProbe
-        .checkNow(moved, listedNow)
-        .handleError(t => logger.warn(s"health check of moved nodes failed: ${t.getMessage}"))
-        .unsafeRunAndForget()(using cats.effect.unsafe.implicits.global)
-    }
 
     def runWithMetrics(
         metricsReg: MetricsRegistry,

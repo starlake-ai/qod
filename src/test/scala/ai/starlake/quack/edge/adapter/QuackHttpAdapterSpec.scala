@@ -758,7 +758,7 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       recordsPids = false,
       interval = 1.hour,
       afterTick = _ => ()
-    ).checkNow(List(n), _ => true).unsafeRunSync()
+    ).checkOnce(n, _ => true).unsafeRunSync()
     verdict
 
   private def filesAdapter(client: FilesClient, tracker: NodeLoadTracker) =

@@ -277,10 +277,11 @@ final class QuackHttpAdapter(
       }
 
   /** Whether the node answers a statement right now: the wake hold's readiness check
-    * ([[ai.starlake.quack.edge.FlightSqlRouter]]). A node the supervisor just respawned is routable
-    * by default ([[ai.starlake.quack.route.NodeLoad]] starts healthy) before its process listens,
-    * so the hold asks the node itself. Same bookkeeping-free path as [[probe]], without the canary:
-    * the periodic probe still judges enforcement. Never fails: any error is "not yet".
+    * ([[ai.starlake.quack.edge.FlightSqlRouter]]). A node is routable once this replica's health
+    * probe answered for its process ([[NodeLoadTracker.snapshot]]); the hold asks the node itself
+    * as well, so the statement goes to a node that answered after the wake. Same bookkeeping-free
+    * path as [[probe]], without the canary: the probe judges enforcement. Never fails: any error is
+    * "not yet".
     *
     * Each request the check sends is bounded by `within` ([[QuackHttpClient.queryWithin]]), so a
     * check its caller stopped waiting for ends by itself on a node that never answers, closing the

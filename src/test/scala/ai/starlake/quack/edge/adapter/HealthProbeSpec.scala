@@ -16,6 +16,12 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
   private def node(id: String): RunningNode =
     RunningNode(id, key, Role.Dual, "127.0.0.1", 0, "tok", Some(1L), None, Instant.EPOCH)
 
+  /** Waits, up to 5 s, for `cond`, then asserts it. */
+  private def eventually(cond: => Boolean): Unit =
+    val until = System.nanoTime() + 5.seconds.toNanos
+    while !cond && System.nanoTime() < until do Thread.sleep(10)
+    cond shouldBe true
+
   "HealthProbe" should "mark a healthy node healthy and a failing node unhealthy" in:
     val tracker = new NodeLoadTracker
     val results = Map("ok" -> ProbeVerdict.Ok, "bad" -> ProbeVerdict.Unenforced)
@@ -66,10 +72,10 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
     fiber.cancel.unsafeRunSync()
     tracker.snapshot("ok").healthy shouldBe true
 
-  it should "hand afterTick the ids it listed, after pinging them, and survive its failure" in:
+  it should "hand afterTick the ids it listed and survive its failure" in:
     val tracker          = new NodeLoadTracker
     val pinged           = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
-    val ticks            = new java.util.concurrent.ConcurrentLinkedQueue[(Set[String], Boolean)]()
+    val ticks            = new java.util.concurrent.ConcurrentLinkedQueue[Set[String]]()
     @volatile var listed = List(node("a"), node("b"))
     val probe            = new HealthProbe(
       tracker = tracker,
@@ -77,8 +83,7 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
       pingFn = n => IO.delay { pinged.add(n.nodeId); ProbeVerdict.Ok },
       interval = 50.millis,
       afterTick = ids => {
-        // Every id handed over was pinged first in the same tick.
-        ticks.add((ids, ids.forall(pinged.contains)))
+        ticks.add(ids)
         throw new RuntimeException("prune blew up")
       }
     )
@@ -89,9 +94,9 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
     fiber.cancel.unsafeRunSync()
     import scala.jdk.CollectionConverters.*
     val seen = ticks.asScala.toList
-    seen.map(_._1) should contain(Set("a", "b"))
-    seen.last._1 shouldBe Set("b")
-    seen.forall(_._2) shouldBe true
+    seen should contain(Set("a", "b"))
+    seen.last shouldBe Set("b")
+    pinged.asScala shouldBe Set("a", "b")
     // The loop kept ticking although afterTick threw every time.
     seen.size should be >= 3
 
@@ -185,7 +190,7 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
       before.copy(host = "10.0.0.9", port = 23903, startedAt = Instant.EPOCH.plusSeconds(60))
     val oldAnswer        = scala.concurrent.Promise[ProbeVerdict]()
     @volatile var listed = List(before)
-    tracker.probed(before, 1L, None)
+    tracker.probed(before, 1L, None, listedAt = tracker.mark())
     val probe = new HealthProbe(
       tracker = tracker,
       recordsPids = false,
@@ -193,48 +198,148 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
         if n.sameProcessAs(before) then IO.fromFuture(IO.pure(oldAnswer.future))
         else IO.pure(ProbeVerdict.Ok),
       interval = 1.hour,
-      afterTick = _ => ()
+      afterTick = _ => (),
+      firstCheckEvery = 20.millis
     )
     val fiber = probe.start(() => listed).unsafeRunSync()
     Thread.sleep(100)
-    // A peer restarts the node elsewhere while the probe of its old address is out.
+    // A peer restarts the node elsewhere while the probe of its old address is out: the new
+    // process is checked on its own, at once.
     listed = List(after)
+    eventually(tracker.snapshot(after).lastProbeAtMs.isDefined)
+    tracker.snapshot(after).routable shouldBe true
     oldAnswer.success(ProbeVerdict.Failed(QuackError.Transient("timed out", notSent = true)))
     Thread.sleep(150)
     fiber.cancel.unsafeRunSync()
-    // The old address's failure is not recorded, and nothing measured the new process yet.
-    tracker.snapshot("moved").healthy shouldBe true
-    tracker.snapshot(after).healthy shouldBe false
-    tracker.snapshot(after).unhealthy.map(_.code) shouldBe Some("not_checked")
+    // The old address's failure is not recorded.
+    tracker.snapshot(after).healthy shouldBe true
+    tracker.snapshot(after).unhealthy shouldBe None
 
-  it should "check moved nodes at once, outside the loop, and route them only then" in:
+  it should "drop an answer looked up before the node moved, once the new process is checked" in:
     val tracker = new NodeLoadTracker
-    val before  = node("moved").copy(port = 23902)
+    val before  = node("moved").copy(port = 23904)
     val after   =
-      before.copy(host = "10.0.0.9", port = 23903, startedAt = Instant.EPOCH.plusSeconds(60))
-    val healthy = new java.util.concurrent.atomic.AtomicInteger(0)
-    tracker.probed(
-      before,
-      1L,
-      Some(ai.starlake.quack.route.NodeUnhealthy.unreachable("127.0.0.1", 23902))
+      before.copy(host = "10.0.0.9", port = 23905, startedAt = Instant.EPOCH.plusSeconds(60))
+    @volatile var current = before
+    val lookedUp          = new java.util.concurrent.CountDownLatch(1)
+    val resume            = new java.util.concurrent.CountDownLatch(1)
+    val afterChecks       = new java.util.concurrent.atomic.AtomicInteger(0)
+    val probe             = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = n =>
+        if n.sameProcessAs(before) then IO.pure(ProbeVerdict.Unenforced)
+        else IO(afterChecks.incrementAndGet()).as(ProbeVerdict.Ok),
+      interval = 1.hour,
+      afterTick = _ => (),
+      firstCheckEvery = 20.millis
     )
-    val probe = new HealthProbe(
+    // The lookup answers for the process listed at that moment; the old process's check then
+    // waits, between its lookup and its write.
+    val listed: RunningNode => Boolean = n =>
+      val is = current.sameProcessAs(n)
+      if n.sameProcessAs(before) then
+        lookedUp.countDown()
+        resume.await(5, java.util.concurrent.TimeUnit.SECONDS)
+      is
+    val fiber = probe.start(() => List(current), listed).unsafeRunSync()
+    lookedUp.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    current = after
+    eventually(tracker.snapshot(after).routable)
+    resume.countDown()
+    Thread.sleep(200)
+    fiber.cancel.unsafeRunSync()
+    // The old process's answer was dropped: the new one stayed checked, so nothing asked it again.
+    tracker.snapshot(after).routable shouldBe true
+    afterChecks.get shouldBe 1
+    tracker.snapshot(before).unhealthy.map(_.code) shouldBe Some("not_checked")
+
+  it should "keep checking other nodes while one node's follow-up never ends" in:
+    // A federated re-attach that hangs, say: it holds its own node's check, nothing else.
+    val tracker  = new NodeLoadTracker
+    val okChecks = new java.util.concurrent.atomic.AtomicInteger(0)
+    val probe    = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = n => IO(if n.nodeId == "ok" then okChecks.incrementAndGet()).as(ProbeVerdict.Ok),
+      interval = 20.millis,
+      afterTick = _ => (),
+      onHealthy = n => if n.nodeId == "repair" then IO.never else IO.unit
+    )
+    val fiber = probe.start(() => List(node("repair"), node("ok"))).unsafeRunSync()
+    Thread.sleep(300)
+    fiber.cancel.unsafeRunSync()
+    okChecks.get should be >= 5
+
+  it should "check a node it has not checked yet within firstCheckEvery, without onHealthy" in:
+    val tracker          = new NodeLoadTracker
+    val healthy          = new java.util.concurrent.atomic.AtomicInteger(0)
+    @volatile var listed = List.empty[RunningNode]
+    val probe            = new HealthProbe(
       tracker = tracker,
       recordsPids = false,
       pingFn = _ => IO.pure(ProbeVerdict.Ok),
       interval = 1.hour,
       afterTick = _ => (),
-      onHealthy = _ => IO(healthy.incrementAndGet()).void
+      onHealthy = _ => IO(healthy.incrementAndGet()).void,
+      firstCheckEvery = 20.millis
     )
-    tracker.snapshot(after).routable shouldBe false
-    probe.checkNow(List(after), _.sameProcessAs(after)).unsafeRunSync()
-    tracker.snapshot(after).routable shouldBe true
-    tracker.snapshot(after).lastProbeAtMs shouldBe defined
-    // onHealthy is the loop's: the immediate check sends nothing more.
+    val fresh = node("fresh")
+    val fiber = probe.start(() => listed).unsafeRunSync()
+    Thread.sleep(100)
+    // Started after the tick: out of routing until it is checked, long before the next tick.
+    listed = List(fresh)
+    tracker.snapshot(fresh).awaitsCheck shouldBe true
+    eventually(tracker.snapshot(fresh).routable)
+    fiber.cancel.unsafeRunSync()
+    tracker.snapshot(fresh).lastProbeAtMs shouldBe defined
+    // onHealthy is the tick's: a first check sends nothing more.
     healthy.get shouldBe 0
-    // An answer about the old process that comes in later is not the new process's.
-    probe.checkNow(List(before), _.sameProcessAs(after)).unsafeRunSync()
-    tracker.snapshot(after).routable shouldBe true
+    // An answer about another process of the node that comes in later is not this one's.
+    val moved = fresh.copy(port = 23999, startedAt = Instant.EPOCH.plusSeconds(60))
+    probe.checkOnce(moved, _.sameProcessAs(fresh)).unsafeRunSync()
+    tracker.snapshot(fresh).routable shouldBe true
+
+  it should "check nodes in parallel, never one process twice at once" in:
+    val tracker   = new NodeLoadTracker
+    val slowAsked = new java.util.concurrent.atomic.AtomicInteger(0)
+    val okAsked   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val probe     = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = n =>
+        if n.nodeId == "slow" then IO(slowAsked.incrementAndGet()) *> IO.never
+        else IO(okAsked.incrementAndGet()).as(ProbeVerdict.Ok),
+      interval = 20.millis,
+      afterTick = _ => ()
+    )
+    val fiber = probe.start(() => List(node("slow"), node("ok"))).unsafeRunSync()
+    Thread.sleep(300)
+    fiber.cancel.unsafeRunSync()
+    // The node that never answers held no other node's check, and was asked once.
+    okAsked.get should be >= 5
+    slowAsked.get shouldBe 1
+    tracker.snapshot(node("slow")).awaitsCheck shouldBe true
+
+  it should "run at most maxConcurrent checks at once" in:
+    val tracker = new NodeLoadTracker
+    val now     = new java.util.concurrent.atomic.AtomicInteger(0)
+    val most    = new java.util.concurrent.atomic.AtomicInteger(0)
+    val probe   = new HealthProbe(
+      tracker = tracker,
+      recordsPids = false,
+      pingFn = _ =>
+        IO(most.accumulateAndGet(now.incrementAndGet(), math.max)) *> IO.sleep(30.millis) *>
+          IO(now.decrementAndGet()).as(ProbeVerdict.Ok),
+      interval = 1.hour,
+      afterTick = _ => (),
+      maxConcurrent = 2
+    )
+    val nodes = (1 to 6).toList.map(i => node(s"n$i"))
+    val fiber = probe.start(() => nodes).unsafeRunSync()
+    eventually(nodes.forall(n => tracker.snapshot(n).routable))
+    fiber.cancel.unsafeRunSync()
+    most.get shouldBe 2
 
   it should "keep ticking when listing the nodes fails" in:
     val tracker = new NodeLoadTracker
@@ -254,7 +359,7 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
     fiber.cancel.unsafeRunSync()
     tracker.snapshot("later").lastProbeAtMs shouldBe defined
 
-  it should "go on to the next node when a node accepts the probe and never answers" in:
+  it should "check other nodes while one that accepts the probe never answers, and fail it in time" in:
     val silent  = SilentNode()
     val tracker = new NodeLoadTracker
     val adapter = new QuackHttpAdapter(
@@ -274,12 +379,11 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
       )
       val hung  = node("hung").copy(port = silent.port)
       val fiber = probe.start(() => List(hung, node("ok"))).unsafeRunSync()
-      val until = System.nanoTime() + 15.seconds.toNanos
-      while tracker.snapshot("ok").lastProbeAtMs.isEmpty && System.nanoTime() < until do
-        Thread.sleep(50)
-      // Not awaited: the cancel waits for the probe of the node that never answers, up to its
-      // 1 s bound.
-      fiber.cancel.unsafeRunAndForget()
-      tracker.snapshot("ok").lastProbeAtMs shouldBe defined
-      tracker.snapshot("hung").healthy shouldBe false
+      eventually(tracker.snapshot("ok").lastProbeAtMs.isDefined)
+      // Checked while the silent node's own check is still out: it is not checked yet.
+      tracker.snapshot(hung).awaitsCheck shouldBe true
+      // Its check ends by itself, within the 1 s lease.
+      eventually(tracker.snapshot(hung).lastProbeAtMs.isDefined)
+      fiber.cancel.unsafeRunSync()
+      tracker.snapshot(hung).healthy shouldBe false
     finally silent.close()

@@ -1637,17 +1637,25 @@ final class FlightSqlRouter(
 
   /** Resolve the routing snapshot, waking a suspended (never a disabled) pool first: fire
     * resumePool then poll for a routable node eligible for `kind` that answers a statement
-    * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.answers]]: a respawned node is routable by
-    * default before its process listens, so routability alone sent the waking statement to a closed
-    * port), until resumeHoldTimeout has passed on the monotonic clock (the probes' own time counts
-    * against it); expiry yields the retryable "pool is resuming" UNAVAILABLE. The eligible nodes
-    * are probed at once, and the snapshot handed to the router holds only those that answered: a
-    * node still starting would otherwise be picked and fail its connect. resumePool errors are
-    * swallowed (.attempt): reconcile retries the spawn and the poll either sees a node or times
-    * out. All but one: a pool no node of its database could serve (local files off, a local data
-    * path) stays suspended and nothing retries, so it is answered
-    * [[FlightSqlRouter.CannotWakeLocalFilesOff]] at once. With `wake` false (the OPA dry run) a
-    * suspended pool is answered [[FlightSqlRouter.PoolNotWoken]] instead.
+    * ([[ai.starlake.quack.edge.adapter.QuackHttpAdapter.answers]]: a respawned node is routable
+    * once this replica's health probe checked it, and the hold asks it again so that the waking
+    * statement goes to a node that answers now), until resumeHoldTimeout has passed on the
+    * monotonic clock (the probes' own time counts against it); expiry yields the retryable "pool is
+    * resuming" UNAVAILABLE. The eligible nodes are probed at once, and the snapshot handed to the
+    * router holds only those that answered: a node still starting would otherwise be picked and
+    * fail its connect. resumePool errors are swallowed (.attempt): reconcile retries the spawn and
+    * the poll either sees a node or times out. All but one: a pool no node of its database could
+    * serve (local files off, a local data path) stays suspended and nothing retries, so it is
+    * answered [[FlightSqlRouter.CannotWakeLocalFilesOff]] at once. With `wake` false (the OPA dry
+    * run) a suspended pool is answered [[FlightSqlRouter.PoolNotWoken]] instead.
+    *
+    * A pool that is not suspended waits too, while no node can take a statement of `kind` and one
+    * that could is out of routing only until this replica's health probe checks it
+    * ([[FlightSqlRouter.awaitsFirstCheck]]): a node just started, adopted or restarted elsewhere,
+    * or every node while the manager starts. The probe checks such a node within a fraction of a
+    * second, so the statement waits for that rather than fail; the wait polls every
+    * resumePollInterval and ends at resumeHoldTimeout, and either way the snapshot then goes to the
+    * router, which answers as it would have.
     */
   private def answers(n: ai.starlake.quack.model.RunningNode): IO[Boolean] =
     nodeAnswers.fold(adapter.answers(n, readinessTimeout))(_(n))
@@ -1715,9 +1723,18 @@ final class FlightSqlRouter(
           case _ => IO.monotonic.flatMap(now => poll(now + resumeHoldTimeout))
         }
       case Some(_) =>
-        supervisor.snapshot(poolKey) match
-          case None       => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
-          case Some(snap) => IO.pure(Right(snap))
+        def checked(deadline: FiniteDuration): IO[Either[RouterFailure, PoolSnapshot]] =
+          IO.defer {
+            supervisor.snapshot(poolKey) match
+              case None => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
+              case Some(snap) if FlightSqlRouter.awaitsFirstCheck(snap, kind) =>
+                IO.monotonic.flatMap { now =>
+                  if now >= deadline then IO.pure(Right(snap))
+                  else IO.sleep(resumePollInterval.min(deadline - now)) *> checked(deadline)
+                }
+              case Some(snap) => IO.pure(Right(snap))
+          }
+        IO.monotonic.flatMap(now => checked(now + resumeHoldTimeout))
 
   /** One more try of a statement that failed in transport, on another node (never inside a client
     * transaction). Mirrors the primary path: `sql` (the fully rewritten statement) runs, the kill
@@ -1887,6 +1904,19 @@ object FlightSqlRouter:
     */
   private[edge] def oneLogLine(text: String): String =
     text.map(c => if c.isControl then '?' else c)
+
+  /** Whether no node of `snap` can take a statement of `kind` now and one that could is out of
+    * routing only until this replica's health probe checks it
+    * ([[ai.starlake.quack.route.NodeLoad.awaitsCheck]], neither draining nor quarantined): the
+    * router's wait for a first check (`resolveSnapshot`).
+    */
+  private[edge] def awaitsFirstCheck(snap: PoolSnapshot, kind: StatementKind): Boolean =
+    val loads    = snap.nodes.map(n => n -> snap.loadOf(n.nodeId))
+    val routable = loads.collect { case (n, l) if l.routable => n.role }.toSet
+    def waiting  = loads.collect {
+      case (n, l) if l.awaitsCheck && !l.draining && !l.quarantined => n.role
+    }.toSet
+    RoleMatcher.fallback(kind, routable).isEmpty && RoleMatcher.fallback(kind, waiting).nonEmpty
 
   /** `UNDROP TABLE` inside a client transaction (review M5): refused on both doors, since its
     * recovery commits on a connection of its own and the client's ROLLBACK would not undo it.

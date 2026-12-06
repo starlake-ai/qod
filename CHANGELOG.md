@@ -67,12 +67,26 @@
   connect retries, so the nodes stayed unhealthy there for minutes. Each replica now keeps the
   health it measured with the node process it measured it on. A node a peer restarted under the
   same id (another host, port or process) reads as `not_checked`, out of routing, until this
-  replica's probe asks the new process, which its restore does at once. A late answer from the old
+  replica's probe asks the new process, within a fraction of a second. A late answer from the old
   address is dropped, a statement's outcome on one process never changes another's health, and an
   operator quarantine and the node's load counters are kept. Each request of the health loop (the
   probe, its canary, its `enable_external_access` read and the reads after a healthy probe) is
   bounded by the node lease (`QOD_QUACK_NODE_LEASE_SEC`, 30 s by default), and a tick that fails no
   longer ends the loop.
+- **A node takes statements only once its manager has checked it, and a slow node no longer delays
+  the other nodes' checks.** A node just started, adopted at boot or restarted by a peer was
+  routable from its start, before any health check, so until the next tick of the health loop a
+  statement could reach a node whose process did not listen yet, or one that runs without
+  enforcement. Each replica now keeps a node out of routing (`not_checked`) until its own probe has
+  answered for the node's process, and checks such a node within a quarter of a second rather than
+  at the next tick. A statement sent meanwhile to a pool with no other node for it waits for that
+  check, up to `PROXY_RESUME_HOLD_TIMEOUT_SEC`, rather than fail. The health loop checks nodes in
+  parallel, at most 32 at once and one check per node process at a time, so a node that answers
+  slowly no longer holds the others' checks back; every request of a check, the federated catalog
+  attach check included, is bounded by the node lease over its whole answer (a node that sent the
+  start of an answer and then stalled held its check for as long as the connection stayed up), and a
+  probe loop that stops is started again. An answer about a node's old process that arrives after its
+  new process was checked is dropped, so it can no longer take the node out of routing again.
 - **The control plane runs at READ COMMITTED whatever the server's default** (#416). Its pools
   and the connections it opens for rows took the server's `default_transaction_isolation`, so on a
   Postgres set to REPEATABLE READ or SERIALIZABLE, concurrent writes the code expects to wait for
