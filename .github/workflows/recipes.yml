@@ -6,7 +6,8 @@ name: recipes
 # commit for 60 days, and the recipes rarely change while this repository does.
 
 on:
-  # PRIVATE-ONLY (qod-distributed): no schedule in the private repo, run by hand. Revert at launch.
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
   workflow_dispatch:
 
 permissions:

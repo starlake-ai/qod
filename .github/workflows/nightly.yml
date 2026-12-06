@@ -22,7 +22,8 @@
 name: nightly
 
 on:
-  # PRIVATE-ONLY (qod-distributed): no schedule in the private repo, run by hand. Revert at launch.
+  schedule:
+    - cron: "17 2 * * *" # 02:17 UTC
   workflow_dispatch:
   pull_request:
     paths:
