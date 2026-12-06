@@ -178,7 +178,7 @@ export function RunGraph({
             >
               <title>{[title, ...g.lines.ops, ...g.lines.reads, g.lines.summary].join('\n')}</title>
               <rect x={g.x} y={g.y} width={boxW} height={g.h} rx={6} fill="var(--bg-card)"
-                stroke={selected ? 'var(--text)' : 'var(--border)'} strokeWidth={selected ? 2 : 1} />
+                stroke={color} strokeWidth={selected ? 2.5 : 1} />
               <rect x={g.x} y={g.y} width={5} height={g.h} rx={2} fill={color} />
               <text x={g.x + 14} y={y()} className="run-box-title">{title}</text>
               {g.lines.ops.map((o, i) => (

@@ -59,11 +59,12 @@
 ### Added
 
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
-  Recent statements opens a detail drawer: who ran it, its timings and error, its SQL laid out on
-  several lines (with a "show as sent" toggle and a copy button) and, for a distributed run, its stage
-  graph (each stage's operators, cuts and tasks, the exchanges between stages with the bytes they
-  moved) above a node timeline of every task, the two linked by selection. Up and Down move through the
-  list, Esc closes. The list keeps each statement on one line, with a pill for a distributed run.
+  Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
+  "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)
+  and, for a distributed run, its stage graph (each stage's operators, cuts and tasks, the exchanges
+  between stages with the bytes they moved) above a node timeline of every task, the two linked by
+  selection. Up and Down move through the list, Esc closes. The list keeps each statement on one
+  line, with a pill for a distributed run.
   Statement history records the profile of each distributed run (a new `run_profile` column), except
   for a principal holding column or row policies, whose run shape stays withheld. New routes `GET
   /api/history/statements/{id}/run` (admins, tenant-scoped) and `GET /api/profile/statements/{id}/run`
