@@ -636,6 +636,19 @@ qod pool set-autoscale --tenant acme --db acme_tpch --pool bi
 # log with actor "autoscale" and in the manager log as
 # "autoscale: acme/acme_tpch/bi out 2 -> 3 util=0.91".
 
+# Distributed queries: let a large lone SELECT over the pool's DuckLake tables run
+# on several idle readers (readonly or dual) at once. Off by default, per pool;
+# also `--split` on pool create. QOD_SPLIT_ENABLED=false turns it off everywhere.
+qod pool set-split --tenant acme --db acme_tpch --pool bi --split
+# It splits only when one node is predicted to take >= QOD_SPLIT_MIN_SECONDS (5)
+# and the split to be >= QOD_SPLIT_MIN_GAIN (1.5) times faster; anything else, and
+# any run that fails before its answer starts, runs on one node with the same
+# answer. Needs Linux or macOS nodes (a Windows reader: reason no_exchange) and
+# the nodes reaching each other on their node port + 1 (fleet: open 21901 between
+# servers; a worker container publishes both ports). Why a statement stayed on one
+# node: splitReason in `qod --json history statements`; how a run went:
+# `qod history run <id>` (admins), `qod profile statement-run <id>` (own).
+
 # Delete a pool: stops nodes AND removes the pool from the registry
 qod pool delete --tenant acme --db acme_tpch --pool bi --force
 

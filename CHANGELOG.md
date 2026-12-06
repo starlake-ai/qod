@@ -58,6 +58,20 @@
 
 ### Added
 
+- **Distributed queries.** A lone `SELECT` over a pool's DuckLake tables can run on several idle
+  nodes of the pool at once. The manager asks one node for DuckDB's optimized plan of the statement,
+  plans it into stages whose tasks each read a range of a table's files and send each other rows
+  node to node over Arrow Flight, and runs it so only when it predicts a gain
+  (`QOD_SPLIT_MIN_SECONDS`, `QOD_SPLIT_MIN_GAIN`, learned rates). Every task runs as the caller,
+  under the caller's grants and column and row policies, and reads the same DuckLake snapshot; a
+  run that fails before its answer's first byte reruns the statement on one node. Off by default,
+  per pool: `qod pool set-split --split`, `POST /api/pool/setSplit`, MCP `set_pool_split`, or
+  `split` on `pool/create`; `QOD_SPLIT_ENABLED=false` turns it off on every pool. Settings in the
+  `split` (`QOD_SPLIT_*`) and `engine` (`QOD_ENGINE_*`) blocks, metrics `qod_split_*` and
+  `qod_engine_*`. Nodes exchange rows on their node port plus one: on a fleet, open it between the
+  servers (a worker container publishes both ports); the chart's NetworkPolicies open it between
+  node pods; the local runtime leases node ports in pairs. Linux and macOS nodes only: a pool with a
+  Windows reader never distributes.
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
   Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
   "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)

@@ -194,8 +194,8 @@ jobs:
 
       # Compiled apart, with the job's 4 GB for sbt (the compiler peaks near that), so that the test
       # run can start a fresh sbt with a smaller heap: a JVM keeps the memory it grew to, and with
-      # sbt's 4 GB beside the test JVM's 2 GB, Postgres and the fixtures, the private repository's
-      # 2-core, 7.9 GB runner swapped until it was lost (run 47517416681).
+      # sbt's 4 GB beside the test JVM's 2 GB, Postgres and the fixtures, a 2-core, 7.9 GB runner
+      # swapped until it was lost.
       - name: Compile
         run: sbt -no-colors Test/fullClasspath
 

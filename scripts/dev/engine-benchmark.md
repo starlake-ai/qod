@@ -17,8 +17,7 @@ their ratio) is pinned beside its decision in
 ## What you need
 
 - The qod-deployment stack `terraform/aws/fleet`, with the changes of "Changes the stack needs"
-  below applied on a local branch of qod-deployment. Keep that branch local until launch: the
-  repository is public.
+  below applied.
 - The SF1000 DuckLake catalog's `pg_dump` (custom format), at
   `s3://<data bucket>/catalog-dumps/bench_tpch1000.dump`, its tables in two schemas: `by_key`
   (`lineitem` and `orders` sorted by their key) and `by_date` (sorted by their date). The data
@@ -33,7 +32,7 @@ their ratio) is pinned beside its decision in
 
 ## Changes the stack needs
 
-Hand-offs for qod-deployment, kept on a local branch until launch:
+Until qod-deployment carries them, apply these to your checkout of it:
 
 1. **The exchange port.** Nodes exchange data on their node port + 1 (21901 in the stack), and
    `intra_ports` in `aws/modules/fleet-security/main.tf` opens 21900 only: add `"21901"` to it, or
