@@ -191,7 +191,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
         ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
       history: StatementHistoryStore = new StatementHistoryStore()
   ): Setup = {
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = buildSupervisor(tracker, nodes)
     val store   = new RecordingTelemetryStore
     val journal = new EventJournal(store)

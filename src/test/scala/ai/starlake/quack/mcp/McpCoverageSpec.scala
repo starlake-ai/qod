@@ -224,7 +224,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
   private def identityTools: McpIdentityTools =
     val store   = new InMemoryControlPlaneStore()
     val backend = ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend.noop()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.restore()
     val userStore   = makeDuckDbUserStore("qod-mcp-coverage-identity-users")
@@ -239,7 +239,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
   private def accessTools: McpAccessTools =
     val store   = new InMemoryControlPlaneStore()
     val backend = ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend.noop()
-    val tracker = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.restore()
     sup.createTenant(Tenant(Tenant0)).unsafeRunSync()
@@ -254,7 +254,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
   private def adminTools: McpAdminTools =
     val store    = new InMemoryControlPlaneStore()
     val backend  = ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend.noop()
-    val tracker  = new NodeLoadTracker
+    val tracker  = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup      = new PoolSupervisor(backend, tracker, store)
     val registry = new ai.starlake.quack.edge.ActiveStatementRegistry()
     sup.createTenant(Tenant(Tenant0)).unsafeRunSync()
@@ -342,7 +342,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
       val store = new InMemoryControlPlaneStore()
       val sup   = new PoolSupervisor(
         ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend.noop(),
-        new NodeLoadTracker,
+        new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
         store
       )
       val cfg      = CatalogConfig()

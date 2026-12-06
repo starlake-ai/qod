@@ -49,10 +49,11 @@ trait QuackTransport:
 
   /** This transport with each request bounded by `within`: one the node has not begun to answer by
     * then fails [[QuackWireError.Transient]], whatever the node did with it. Only the wake's
-    * readiness check asks for it ([[QuackProtocol.open]]'s `within`), so that a check nobody waits
-    * for any more ends by itself on a node that never answers; a statement's own requests are never
-    * bounded, as it runs for as long as it takes. A transport with no clock of its own (a spec's
-    * stub) returns itself, unbounded.
+    * readiness check and the health loop's requests (the probe, its canary and the reads after a
+    * healthy probe) ask for it ([[QuackProtocol.open]]'s `within`), so that a check ends by itself
+    * on a node that never answers; a statement's own requests are never bounded, as it runs for as
+    * long as it takes. A transport with no clock of its own (a spec's stub) returns itself,
+    * unbounded.
     */
   def bounded(within: FiniteDuration): QuackTransport = this
 
@@ -195,6 +196,13 @@ object QuackProtocol:
   /** Default node lease (Quack v3 `heartbeat_timeout_seconds`), config `nodeLeaseSec`. */
   val DefaultNodeLeaseSec: Int = 30
 
+  /** How long a connect to a node may take before it fails as [[CannotConnect]]. A statement's
+    * requests are never bounded and the JDK client has no connect bound of its own, so a statement
+    * routed to the address of a server that died would wait for the kernel's SYN retries (about 75
+    * to 140 seconds) before the router could retry it on another node.
+    */
+  val NodeConnectTimeout: FiniteDuration = 5.seconds
+
   /** A refused or timed-out connect, as clients read it: no address, which only the log carries. */
   val CannotConnect = "cannot connect to the Quack node"
 
@@ -235,9 +243,11 @@ object QuackProtocol:
     * calling thread until the full response body is received. cats-effect routes blocking calls to
     * a dedicated thread pool so they do not starve compute fibers.
     *
-    * `within` (set by [[bounded]] alone) is each request's JDK timeout: past it the send throws and
-    * the JDK closes the request's connection. It covers the wait for the answer to begin, not the
-    * reading of its body, which is enough for a node that never answers.
+    * `within` (set by [[bounded]] alone) is each request's deadline, over the whole exchange: the
+    * connect, the answer's headers and its body. Past it the request fails and its exchange is
+    * cancelled, which closes its connection. The JDK's own request timeout, set too, stops once the
+    * answer's headers arrive (JDK 25), so on its own it let a node that sent them and then stalled
+    * hold the call for as long as the connection stayed up.
     */
   final class JdkHttpTransport(http: HttpClient, within: Option[FiniteDuration] = None)
       extends QuackTransport
@@ -288,20 +298,18 @@ object QuackProtocol:
 
     def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.blocking {
       val resp =
-        try
-          http.send(
-            request(uri, HttpRequest.BodyPublishers.ofByteArray(body)),
-            HttpResponse.BodyHandlers.ofByteArray()
-          )
+        try exchange(request(uri, HttpRequest.BodyPublishers.ofByteArray(body)))
         catch case e: java.io.IOException => throw thrown(uri, e)
       answered(uri, resp)
     }
 
     /** The exchange cancelled with its caller (the JDK aborts it and closes its connection), so a
-      * kill or a cancel never waits for a FETCH in flight (plan E, decision 10).
+      * kill or a cancel never waits for a FETCH in flight (plan E, decision 10). Under `within` it
+      * is bounded over the whole exchange, as [[post]] is: past it the exchange is cancelled and
+      * the call fails as [[QuackProtocol.NoAnswer]].
       */
     override def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
-      IO.async[HttpResponse[Array[Byte]]] { cb =>
+      val exchange = IO.async[HttpResponse[Array[Byte]]] { cb =>
         IO {
           val cf = http.sendAsync(
             request(uri, HttpRequest.BodyPublishers.ofByteArray(body)),
@@ -319,8 +327,39 @@ object QuackProtocol:
           }
           Some(IO(cf.cancel(true)).void)
         }
-      }.adaptError { case e => thrown(uri, e) }
+      }
+      within
+        .fold(exchange)(w =>
+          exchange.timeoutTo(
+            w,
+            IO.raiseError(new java.net.http.HttpTimeoutException(s"no whole answer within $w"))
+          )
+        )
+        .adaptError { case e => thrown(uri, e) }
         .flatMap(resp => IO(answered(uri, resp)))
+
+    /** `req`'s exchange, whole: under `within`, an answer that is not complete by then throws
+      * [[java.net.http.HttpTimeoutException]] and the exchange is cancelled. Otherwise, or when the
+      * exchange fails, it throws what [[HttpClient.send]] would.
+      */
+    private def exchange(req: HttpRequest): HttpResponse[Array[Byte]] =
+      within match
+        case None    => http.send(req, HttpResponse.BodyHandlers.ofByteArray())
+        case Some(w) =>
+          val answer = http.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray())
+          try answer.get(w.toNanos, java.util.concurrent.TimeUnit.NANOSECONDS)
+          catch
+            case _: java.util.concurrent.TimeoutException =>
+              answer.cancel(true)
+              throw new java.net.http.HttpTimeoutException(s"no whole answer within $w")
+            case e: InterruptedException =>
+              answer.cancel(true)
+              throw e
+            case e: java.util.concurrent.ExecutionException =>
+              e.getCause match
+                case t: java.io.IOException => throw t
+                case t: RuntimeException    => throw t
+                case t                      => throw new java.io.IOException(t)
 
 /** Per logical query handle. Construction by [[QuackProtocol.open]] captures the server-assigned
   * `connectionId`. [[execute]] runs one SQL statement and returns a streaming `ArrowReader`;

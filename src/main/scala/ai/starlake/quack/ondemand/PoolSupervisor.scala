@@ -1482,6 +1482,10 @@ final class PoolSupervisor(
       opt.foreach { case (td, t) =>
         val key = PoolKey(t.id, td.name, p.name)
         poolIdByKey.put(key, p.id)
+        // A node a peer restarted under the same id (another host, port or process) keeps its
+        // tracker entry, whose health was measured on the old process: routing reads it as not
+        // checked (NodeLoadTracker.snapshot(node)) until this replica's probe asks the new one,
+        // which its first-check loop does within a fraction of a second (HealthProbe.start).
         val nodesHere = snap.nodes.filter(_.poolKey == key)
         val merged    = effectiveMetastoreFor(td)
         // On resolution failure, fall back to this supervisor's PREVIOUS in-memory blob for this
@@ -3014,7 +3018,15 @@ final class PoolSupervisor(
   def poolEntity(id: String): Option[Pool]         = poolRows.get(id)
   def list(): List[PoolState]                      = pools.values.toList
   def snapshot(key: PoolKey): Option[PoolSnapshot] =
-    pools.get(key).map(p => PoolSnapshot(p.key, p.nodes, tracker.snapshotAll))
+    pools
+      .get(key)
+      .map(p =>
+        PoolSnapshot(
+          p.key,
+          p.nodes,
+          p.nodes.iterator.map(n => n.nodeId -> tracker.snapshot(n)).toMap
+        )
+      )
 
   def listTenants(): List[Tenant] = tenants.values.toList.sortBy(_.displayName)
 

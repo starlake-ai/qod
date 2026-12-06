@@ -61,7 +61,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
 
   private def buildSupervisor(
       dist: RoleDistribution = RoleDistribution(0, 0, 1),
-      tracker: NodeLoadTracker = new NodeLoadTracker
+      tracker: NodeLoadTracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
   ): PoolSupervisor = {
     val backend = new QuackBackend {
       def allowsLocalFiles = true
@@ -106,7 +106,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
   private def setup(
       decisions: SplitDecisions,
       dist: RoleDistribution = RoleDistribution(0, 0, 1),
-      tracker: NodeLoadTracker = new NodeLoadTracker
+      tracker: NodeLoadTracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
   ): (FlightSqlRouter, EventJournal, RecordingTelemetryStore, PoolSupervisor) = {
     val sup     = buildSupervisor(dist, tracker)
     val store   = new RecordingTelemetryStore
@@ -222,7 +222,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         )
       )
     )
-    val tracker                       = new NodeLoadTracker
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val (router, journal, store, sup) = setup(decisions, RoleDistribution(0, 0, 2), tracker)
     val nodes                         = sup.snapshot(poolKey).get.nodes
     nodes should have size 2
