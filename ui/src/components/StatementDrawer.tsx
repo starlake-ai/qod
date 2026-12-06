@@ -27,9 +27,10 @@ type RunState =
   | { kind: 'ok'; profile: RunProfile };
 
 /** The detail of one statement, over the right of the page: who ran it and how long it took, its
- * error, its SQL laid out on several lines and, for a distributed run, how it ran (the stage graph
- * and the node timeline, linked). Esc clears a selection in the diagram first, then closes; Up and
- * Down move to the previous and next statement of the list. */
+ * error, its SQL as sent (laid out on several lines once "show as sent" is cleared) and, for a
+ * distributed run, how it ran (the stage graph and the node timeline, linked). Esc clears a
+ * selection in the diagram first, then closes; Up and Down move to the previous and next statement
+ * of the list. */
 export function StatementDrawer({
   row,
   fetchRun,
@@ -45,7 +46,7 @@ export function StatementDrawer({
 }) {
   const [run, setRun] = useState<RunState>({ kind: 'none' });
   const [selection, setSelection] = useState<RunSelection>(null);
-  const [asSent, setAsSent] = useState(false);
+  const [asSent, setAsSent] = useState(true);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {

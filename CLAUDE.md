@@ -1182,9 +1182,10 @@ for a missing, another's or a one-node row (`HistoryHandlers.runOf`); `qod histo
 profile statement-run <id>` print it. `GET /api/profile/statements` reads statement history (the
 caller's user name within the tenants it sees, the admin list's rows), not the replica's ring. The
 console's statement list (`StatementTable`, a pill from `ui/src/history/runPill.ts`) opens
-`StatementDrawer`: the SQL laid out by `sql-formatter` (DuckDB dialect, "show as sent" toggle) and, for
-a run with a profile, the stage graph (`RunGraph`, `graphLayout.ts`) and node timeline (`RunTimeline`,
-`timelineLayout.ts`), linked by selection. Meters, per tenant and pool:
+`StatementDrawer`: the SQL as sent, or laid out by `sql-formatter` (DuckDB dialect) once its "show as
+sent" box, checked by default, is cleared, and, for a run with a profile, the stage graph
+(`RunGraph`, `graphLayout.ts`) and node timeline (`RunTimeline`, `timelineLayout.ts`), linked by
+selection. Meters, per tenant and pool:
 `qod_engine_runs_total{outcome=completed|rerun|failed}`, `qod_engine_stages`,
 `qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
 `qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition that carried at least
