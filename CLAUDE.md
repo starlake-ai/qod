@@ -1109,7 +1109,11 @@ node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange mo
 at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
 64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Rates are kept per
 replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
-is the median of its last 20 measured runs that read at least 64 MiB (`ShapeStats`, per replica, loaded
+is the median of its last 20 measured runs that read at least 64 MiB, a measured run being a one-node
+run whose first answer waits for every row the node reads (`SplitDecider.pipelineBreaker`, which walks
+the path the first answer comes up: an ORDER BY, a top-n, an aggregate, a DISTINCT, a window with a
+partitioned or ordered call, a set operation other than UNION ALL; under a LIMIT, a DISTINCT or a
+grouping with no aggregate call streams) (`ShapeStats`, per replica, loaded
 from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
 `QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
 from history: every decision then reads the configured rate and 256 MiB/s. Groups DuckDB
