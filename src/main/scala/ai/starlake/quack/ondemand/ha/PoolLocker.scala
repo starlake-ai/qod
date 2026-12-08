@@ -118,7 +118,7 @@ final class PgPoolLocker(jdbcUrl: String, user: String, password: String, sessio
     s"qod-pool:${key.tenant}/${key.tenantDb}/${key.pool}"
 
   private def open(): Connection =
-    session.open(jdbcUrl, user, password, PgPoolLocker.ApplicationName)
+    session.open(jdbcUrl, user, password, PgPoolLocker.ApplicationName, LockSession.Holder.PoolLock)
 
   private def acquire(key: PoolKey): Connection =
     val c = open()

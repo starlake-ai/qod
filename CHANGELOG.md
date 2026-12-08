@@ -104,6 +104,9 @@
 
 - **HA refuses to boot with `QOD_LEADER_RETRY_SEC` outside 1 to 60 seconds.** The HA lock
   sessions' timeouts are multiples of it (see Fixed), and 0 left them without one.
+- **HA needs PostgreSQL 14 or later for the control plane.** The coordinator's heartbeat deadline
+  is `idle_session_timeout`, which older servers lack: there the coordinator never connects, no
+  replica leads, and one ERROR says so.
 - **Quick Connect: pick one of your tokens, or name the new one.** A Token select offers New token
   and your live tokens open to the chosen database and pool (newest first, a read-only one marked
   so). Picking one shows every tool setup with `<YOUR_TOKEN>` in place of its secret, which was
@@ -122,9 +125,12 @@
   session now sets its own TCP keepalive and `tcp_user_timeout`, so Postgres ends a lost replica's
   session, freeing its locks, 8 HA ticks (`QOD_LEADER_RETRY_SEC`, 3 s by default: 24 s) after it last
   heard from it; every statement on these sessions waits at most 3 ticks for an answer, after which
-  the coordinator demotes; and a leader stops claiming its term 4 ticks after it sent the last round
-  trip that found its lock held, whatever its tick is blocked on. A wait for a pool lock is a series
-  of one-tick waits, so another replica's long mutation never times it out. A replica that is up but
+  the coordinator demotes; and the coordinator's session carries a heartbeat deadline the server
+  enforces (`idle_session_timeout`, 8 ticks), so a leader whose connection a proxy holds open
+  without forwarding, or whose tick its NOTIFY handlers hold, hands the lead to a standby after 8
+  ticks too. A leader stops claiming its term 6 ticks after it sent the last round trip that found
+  its lock held, whatever its tick is blocked on, before the server can free the lock. A wait for a
+  pool lock is a series of one-tick waits, so another replica's long mutation never times it out. A replica that is up but
   cut off from Postgres now loses its pool locks after 8 ticks too, while a mutation it started may
   still run.
 - **A fleet release no longer clears a claim made after it was read.** A node start, the orphan

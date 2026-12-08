@@ -13,13 +13,16 @@ import scala.concurrent.duration.DurationInt
   *
   * Leadership is a session advisory lock (`pg_try_advisory_lock` on a fixed key), which Postgres
   * frees when the holding session ends. A leader that closes its connection, or whose process dies
-  * on a host that stays up, is replaced within one tick (`session.tickSec`); one whose host or
-  * network is lost, within a tick of [[LockSession.releaseAfterSec]] (eight ticks) after the server
-  * last heard from it, when the server ends its session. The bounds of both ends of the connection
-  * are [[LockSession]]'s. Handlers receive at most one dispatch per channel per tick (notifications
-  * coalesce; payload = latest). Every failure path demotes first, then drops the connection; the
-  * next tick reconnects, so a tick whose answer does not come within the socket timeout demotes.
-  * Never pool this connection: HikariCP would recycle it and silently drop both the lock and the
+  * on a host that stays up, is replaced within one tick (`session.tickSec`). Every tick sends a
+  * statement, and the server ends the session once none has reached it for
+  * [[LockSession.heartbeatDeadlineSec]] (eight ticks): a leader whose host or network is lost,
+  * whose connection a proxy holds open without forwarding, or whose tick its handlers hold, is
+  * replaced within a tick of that deadline. The bounds of both ends of the connection are
+  * [[LockSession]]'s. Handlers receive at most one dispatch per channel per tick (notifications
+  * coalesce; payload = latest), on the tick, so a tick its handlers hold past the deadline hands
+  * the lead over. Every failure path demotes first, then drops the connection; the next tick
+  * reconnects, so a tick whose answer does not come within the socket timeout demotes. Never pool
+  * this connection: HikariCP would recycle it and silently drop both the lock and the
   * subscriptions. `onAcquired` runs on the tick that wins the lock, once per term: it wakes the
   * refresh loop so the new term's leader duties start at once (`LeaderWake`); it must not block.
   */
@@ -36,9 +39,10 @@ final class HaCoordinator(
 
   private val leaseNanos = session.leaseSec.toLong * 1_000_000_000L
 
-  private val heldTerm     = new AtomicLong(0L)
-  private val acquisitions = new AtomicLong(0L)
-  private val closed       = new AtomicBoolean(false)
+  private val heldTerm        = new AtomicLong(0L)
+  private val acquisitions    = new AtomicLong(0L)
+  private val closed          = new AtomicBoolean(false)
+  private val unsupportedSaid = new AtomicBoolean(false)
   // System.nanoTime() at the send of the last round trip that found the lock held: the lease runs
   // from it.
   @volatile private var confirmedAt: Long        = 0L
@@ -50,9 +54,9 @@ final class HaCoordinator(
     * starts a new term (1, 2, ...), so a replica that is demoted and wins the lock again between
     * two reads is seen in a new term. A term is claimed only for [[LockSession.leaseSec]] after the
     * send of the last round trip that found the lock held: a leader whose tick is stuck (a handler
-    * that does not return, a statement that waits) stops claiming it before the server could free
-    * the lock for another replica, and claims it again, in the same term, once a round trip on the
-    * same session finds it held, since the session held it all along.
+    * that does not return, a statement that waits) stops claiming it two ticks before the server
+    * ends its session for want of a statement, which frees the lock for another replica. A round
+    * trip on the same session before then finds the lock still held and resumes the same term.
     */
   def leaderTerm: Option[Long] =
     val t = heldTerm.get()
@@ -73,7 +77,12 @@ final class HaCoordinator(
       catch
         case t: Throwable =>
           if heldTerm.getAndSet(0L) != 0L then logger.warn(s"ha: demoted (${t.getMessage})")
-          else logger.debug(s"ha: tick failed (${t.getMessage})")
+          else
+            t match
+              // Every tick fails alike, so it is said once, at the level the default log shows.
+              case u: LockSession.UnsupportedServer =>
+                if !unsupportedSaid.getAndSet(true) then logger.error(u.getMessage)
+              case _ => logger.debug(s"ha: tick failed (${t.getMessage})")
           closeQuietly()
 
   def loop: IO[Unit] =
@@ -88,7 +97,8 @@ final class HaCoordinator(
   private[ha] def connection: Option[Connection] = conn
 
   private def connect(): Connection =
-    val c = session.open(jdbcUrl, user, password, "qod-ha-coordinator")
+    val c =
+      session.open(jdbcUrl, user, password, "qod-ha-coordinator", LockSession.Holder.Coordinator)
     conn = Some(c)
     handlers.keys.foreach { ch =>
       val st = c.createStatement()

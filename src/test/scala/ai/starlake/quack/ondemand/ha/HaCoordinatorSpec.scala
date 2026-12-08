@@ -237,7 +237,8 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       c.tickNow()
       c.isLeader shouldBe true
       val conn = c.connection.getOrElse(fail("no session after a tick"))
-      LockSessionSpec.serverEnds(conn) shouldBe LockSessionSpec.expected(LockSession(1))
+      LockSessionSpec.serverEnds(conn) shouldBe
+        LockSessionSpec.expected(LockSession(1), LockSession.Holder.Coordinator)
       conn.getNetworkTimeout shouldBe 3000
     finally c.close()
   }
@@ -263,16 +264,110 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       stuck.setDaemon(true)
       stuck.start()
       inHandler.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
-      // With a 1 s tick the lease is 4 s from the send of the last round trip that confirmed it.
+      // With a 1 s tick the lease is 6 s from the send of the last round trip that confirmed it,
+      // two seconds before the server ends a session that sent nothing.
       awaitUntil("the lease to lapse")(!c.isLeader)
       c.leaderTerm shouldBe None
       release.countDown()
       stuck.join(10_000)
       stuck.isAlive shouldBe false
-      // The session held the lock all along: the next round trip confirms it, in the same term.
+      // Within those two seconds the session still holds the lock: the next round trip confirms
+      // it, in the same term.
       c.tickNow()
       c.leaderTerm shouldBe term
     finally
       release.countDown()
       c.close()
+  }
+
+  /** Ticks `standby` until it leads, at most `bound`, checking at every tick that the two never
+    * claim the lead at once.
+    */
+  private def standbyTakesOver(
+      leader: HaCoordinator,
+      standby: HaCoordinator,
+      bound: FiniteDuration
+  ): Unit =
+    val deadline = System.nanoTime() + bound.toNanos
+    while !standby.isLeader && System.nanoTime() < deadline do
+      standby.tickNow()
+      withClue("both replicas claimed the lead: ")(
+        (leader.isLeader && standby.isLeader) shouldBe false
+      )
+      Thread.sleep(100)
+    withClue(s"the standby did not lead within $bound: ")(standby.isLeader shouldBe true)
+
+  it should "hand the lead to a standby while the leader's connection stays stalled (#407)" in {
+    requirePg()
+    val proxy  = new StallProxy(pgHost, pgPort)
+    val leader =
+      new HaCoordinator(proxy.url("postgres"), pgUser, pgPass, LockSession(1), Map.empty, () => ())
+    val standby = coordinator()
+    val stop    = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val ticks   = new Thread(
+      () =>
+        while !stop.get() do
+          leader.tickNow()
+          Thread.sleep(1000)
+      ,
+      "ha-coordinator-spec: the stalled leader's ticks"
+    )
+    ticks.setDaemon(true)
+    try
+      leader.tickNow()
+      leader.isLeader shouldBe true
+      standby.tickNow()
+      standby.isLeader shouldBe false
+      // The proxy keeps both sockets open and answers the server's keepalives: only a deadline the
+      // server enforces on the session itself frees the lock while it stalls.
+      proxy.stall()
+      ticks.start()
+      standbyTakesOver(leader, standby, 20.seconds)
+      leader.isLeader shouldBe false
+    finally
+      stop.set(true)
+      ticks.join(10_000)
+      leader.close()
+      standby.close()
+      proxy.close()
+  }
+
+  it should "hand the lead to a standby while the leader's tick is held by a handler (#407)" in {
+    requirePg()
+    val inHandler = new java.util.concurrent.CountDownLatch(1)
+    val release   = new java.util.concurrent.CountDownLatch(1)
+    val leader    = coordinator(handlers = Map("qod_test_held" -> { _ =>
+      inHandler.countDown()
+      release.await(60, java.util.concurrent.TimeUnit.SECONDS)
+      ()
+    }))
+    val standby = coordinator()
+    try
+      leader.tickNow()
+      leader.isLeader shouldBe true
+      standby.tickNow()
+      standby.isLeader shouldBe false
+      val sender = java.sql.DriverManager.getConnection(url, pgUser, pgPass)
+      try sender.createStatement().execute("NOTIFY qod_test_held, 'x'")
+      finally sender.close()
+      val stuck =
+        new Thread(() => leader.tickNow(), "ha-coordinator-spec: a tick held by a handler")
+      stuck.setDaemon(true)
+      stuck.start()
+      inHandler.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      standbyTakesOver(leader, standby, 20.seconds)
+      leader.leaderTerm shouldBe None
+      release.countDown()
+      stuck.join(10_000)
+      stuck.isAlive shouldBe false
+      // Its session is gone: its next tick demotes it, and it stays a follower.
+      leader.tickNow()
+      leader.isLeader shouldBe false
+      leader.tickNow()
+      leader.isLeader shouldBe false
+      standby.isLeader shouldBe true
+    finally
+      release.countDown()
+      leader.close()
+      standby.close()
   }
