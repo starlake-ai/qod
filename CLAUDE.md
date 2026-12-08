@@ -232,7 +232,10 @@ macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
 `native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
 `exchange=false`. Windows nodes carry no distributed engine at all (`QOD_NODE_ENGINE`, off and refused on
 Windows): no exchange store or expiry, none of its functions, and a handle naming a task is refused.
-The exchange port is the node port plus one on every runtime (`ExchangePort`): the local
+The exchange port is the node port plus one on every runtime (`ExchangePort`), so a node port is at
+most 65534: the chart refuses a larger `quackNode.port` and a Kubernetes manager a larger
+`QOD_K8S_QUACK_PORT` at boot (`BootPreflight.checkKubernetesNodePort`; `qod fleet join --node-port`
+does not check it yet). The local
 `PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
 two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
 (fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
