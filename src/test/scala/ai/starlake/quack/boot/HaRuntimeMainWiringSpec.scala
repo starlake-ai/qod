@@ -30,7 +30,9 @@ class HaRuntimeMainWiringSpec extends AnyFlatSpec with Matchers:
     includes("val haRuntime =")
     includes("haWiring.prepare(")
     includes("haRuntime.beforeServe *>")
-    includes("haRuntime.background.use")
+    includes("haRuntime.background.allocated.flatMap { (_, stopHaLoops) =>")
+    // The HA loops stop right after the health probe, before the other fibers.
+    includes("fiber.cancel *> stopHaLoops *> jFiber.cancel")
     includes("reconcileLoop = gate =>")
     includes(
       "sup.reconcileLoop(" +

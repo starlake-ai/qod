@@ -10,6 +10,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -125,6 +126,44 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
       }
       .unsafeRunSync()
 
+  it should "stop the reconcile loop while the coordinator still renews its lock" in {
+    // The coordinator dispatches a NOTIFY on its next tick, so a handled one proves its loop runs.
+    val ticked = new CountDownLatch(1)
+    postgres
+      .use { pg =>
+        (Deferred[IO, Unit], Deferred[IO, Unit]).tupled.flatMap { (cancelStarted, finishCancel) =>
+          // A pass in flight: its cancel ends only when the test lets it.
+          val passInFlight: (() => Boolean) => IO[Unit] =
+            _ => IO.never[Unit].onCancel(cancelStarted.complete(()).void *> finishCancel.get)
+          replica(
+            pg,
+            handlers = Map(TickChannel -> (_ => ticked.countDown())),
+            reconcileLoop = Some(passInFlight)
+          ).use { leader =>
+            (for
+              _       <- leader.runtime.beforeServe
+              _       <- IO(leader.coordinator.isLeader shouldBe true)
+              release <- leader.runtime.background.allocated.map(_._2)
+              stopped <- release.start
+              _       <- cancelStarted.get
+              _       <- sendNotify(pg, TickChannel)
+              handled <- IO.blocking(ticked.await(5, TimeUnit.SECONDS))
+              _       <- IO {
+                withClue("the coordinator loop stopped before the reconcile loop: ") {
+                  handled shouldBe true
+                }
+                leader.coordinator.isLeader shouldBe true
+              }
+              _ <- finishCancel.complete(())
+              _ <- stopped.joinWithNever
+            yield ()).guarantee(finishCancel.complete(()).void)
+          }
+        }
+      }
+      .timeout(15.seconds)
+      .unsafeRunSync()
+  }
+
   it should "complete single-manager duties before serving and leave periodic reconcile open" in
     (for
       sup <- StubSupervisor.create(holdPrerequisites = false, holdInitialization = false)
@@ -167,7 +206,9 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
       pg: EmbeddedPostgres,
       holdPrerequisites: Boolean = false,
       holdInitialization: Boolean = false,
-      refreshPeriod: FiniteDuration = 1.hour
+      refreshPeriod: FiniteDuration = 1.hour,
+      handlers: Map[String, String => Unit] = Map.empty,
+      reconcileLoop: Option[(() => Boolean) => IO[Unit]] = None
   ): Resource[IO, Replica] =
     Resource
       .make(
@@ -183,7 +224,7 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
                 role,
                 "",
                 LockSession(1),
-                handlers = Map.empty,
+                handlers = handlers,
                 onAcquired = onAcquired
               )
             )
@@ -197,7 +238,7 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
         StubSupervisor.create(holdPrerequisites, holdInitialization).map { sup =>
           Replica(
             wiring.coordinator.get,
-            prepare(wiring, sup, refreshPeriod),
+            prepare(wiring, sup, refreshPeriod, reconcileLoop),
             sup,
             demote(pg, role, wiring.coordinator.get)
           )
@@ -229,10 +270,20 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
       else IO.unit
     }
 
+  private val TickChannel = "qod_test_tick"
+
+  private def sendNotify(pg: EmbeddedPostgres, channel: String): IO[Unit] =
+    IO.blocking {
+      Using.resource(pg.getPostgresDatabase.getConnection) { c =>
+        Using.resource(c.createStatement())(_.execute(s"NOTIFY $channel"))
+      }
+    }.void
+
   private def prepare(
       wiring: HaRuntimeWiring,
       sup: StubSupervisor,
-      refreshPeriod: FiniteDuration
+      refreshPeriod: FiniteDuration,
+      reconcileLoop: Option[(() => Boolean) => IO[Unit]] = None
   ): HaRuntimeWiring.Runtime =
     wiring.prepare(
       bootstrap = IO(sup.bootstraps.incrementAndGet()).void,
@@ -246,7 +297,7 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
       seedRevoked = sup.seed,
       restoreReplica = sup.restore,
       purgeExpiredRevoked = sup.purge,
-      reconcileLoop = sup.reconcileLoop,
+      reconcileLoop = reconcileLoop.getOrElse(sup.reconcileLoop),
       refreshPeriod = refreshPeriod
     )
 

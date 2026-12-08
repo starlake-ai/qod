@@ -93,12 +93,16 @@ object HaRuntimeWiring:
   ):
 
     /** Start after the listeners are up: a fleet leader's duties may need server heartbeats. All
-      * three fibers are canceled on release, including a partial startup. The manager's shutdown
-      * coordinator still owns closing the HA JDBC session.
+      * three fibers are canceled on release, including a partial startup. The coordinator starts
+      * first so that it stops last: release ends the reconcile loop, then the refresh loop, and
+      * only then the coordinator, so this replica keeps renewing its lock while either still runs
+      * leader work. Stopped first, its lease would lapse under a pass in flight and another replica
+      * could take the lead meanwhile. The manager's shutdown coordinator still owns closing the HA
+      * JDBC session.
       */
     def background: Resource[IO, Unit] =
       for
-        _ <- Resource.make(reconcileLoop.start)(_.cancel)
         _ <- Resource.make(coordinatorLoop.start)(_.cancel)
         _ <- Resource.make(refreshLoop.start)(_.cancel)
+        _ <- Resource.make(reconcileLoop.start)(_.cancel)
       yield ()

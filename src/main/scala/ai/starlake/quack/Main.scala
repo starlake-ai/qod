@@ -2924,30 +2924,33 @@ object Main extends IOApp with LazyLogging:
                   singletonTasks.loops(() => coordinator.forall(_.isLeader)).traverse(_.start)
 
                 healthProbe.start(() => sup.list().flatMap(_.nodes), listedNow).flatMap { fiber =>
-                  haRuntime.background
-                    .use { _ =>
-                      journalFiber.flatMap { jFiber =>
-                        auditPurgeFiber.flatMap { pFiber =>
-                          rollupFiber.flatMap { rlFiber =>
-                            maintenanceSchedulerFiber.flatMap { msFiber =>
-                              maintenanceDrainFiber.flatMap { mdFiber =>
-                                autoscaleFiber.flatMap { asFiber =>
-                                  hibernationFiber.flatMap { hbFiber =>
-                                    managedPurgeFiber.flatMap { mpFiber =>
-                                      branchExpiryFiber.flatMap { beFiber =>
-                                        moduleDispatcherFibers.flatMap { modDispFibers =>
-                                          moduleSingletonFibers.flatMap { modSingFibers =>
-                                            IO.never[Unit]
-                                              .guarantee(
-                                                jFiber.cancel *> pFiber.cancel *>
-                                                  rlFiber.cancel *> msFiber.cancel *>
-                                                  mdFiber.cancel *> asFiber.cancel *>
-                                                  hbFiber.cancel *> mpFiber.cancel *>
-                                                  beFiber.cancel *>
-                                                  modDispFibers.traverse_(_.cancel) *>
-                                                  modSingFibers.traverse_(_.cancel)
-                                              )
-                                          }
+                  // Allocated, not used: the HA loops start before the other fibers and stop
+                  // right after the health probe, ahead of them, so no reconcile pass starts
+                  // while a slower cancel waits on work in flight.
+                  haRuntime.background.allocated.flatMap { (_, stopHaLoops) =>
+                    journalFiber.flatMap { jFiber =>
+                      auditPurgeFiber.flatMap { pFiber =>
+                        rollupFiber.flatMap { rlFiber =>
+                          maintenanceSchedulerFiber.flatMap { msFiber =>
+                            maintenanceDrainFiber.flatMap { mdFiber =>
+                              autoscaleFiber.flatMap { asFiber =>
+                                hibernationFiber.flatMap { hbFiber =>
+                                  managedPurgeFiber.flatMap { mpFiber =>
+                                    branchExpiryFiber.flatMap { beFiber =>
+                                      moduleDispatcherFibers.flatMap { modDispFibers =>
+                                        moduleSingletonFibers.flatMap { modSingFibers =>
+                                          IO.never[Unit]
+                                            .guarantee(
+                                              fiber.cancel *> stopHaLoops *> jFiber.cancel *>
+                                                pFiber.cancel *>
+                                                rlFiber.cancel *> msFiber.cancel *>
+                                                mdFiber.cancel *> asFiber.cancel *>
+                                                hbFiber.cancel *> mpFiber.cancel *>
+                                                beFiber.cancel *>
+                                                modDispFibers.traverse_(_.cancel) *>
+                                                modSingFibers.traverse_(_.cancel) *>
+                                                gracefulShutdown
+                                            )
                                         }
                                       }
                                     }
@@ -2959,7 +2962,7 @@ object Main extends IOApp with LazyLogging:
                         }
                       }
                     }
-                    .guarantee(fiber.cancel *> gracefulShutdown)
+                  }
                 }
               case Left(t) =>
                 // Never parked: the boot fails, so the process exits non-zero, after releasing the
