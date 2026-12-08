@@ -1260,7 +1260,22 @@ and its load average beside the CSV.
 All replicas serve REST + FlightSQL; one holds a Postgres session advisory lock
 (`HaCoordinator`) and runs the singleton duties (reconcile respawns, bootstrap,
 `qod serve` provisioning, DuckLake init, revoked-jti purge). Each acquisition of the lock starts a
-new leadership term (`HaCoordinator.leaderTerm`, this replica's own count of its wins). Every HA
+new leadership term (`HaCoordinator.leaderTerm`, this replica's own count of its wins). The lock
+sessions (the coordinator's and each `PgPoolLocker` acquisition's) take every bound from
+`LockSession` (`ondemand/ha/`, #407), all multiples of the HA tick `QOD_LEADER_RETRY_SEC` (1 to 60;
+HA refuses to boot otherwise, as 0 left them unbounded): pgjdbc's `socketTimeout`, `connectTimeout`
+and `loginTimeout` of 3 ticks (a tick whose answer is lost demotes and reconnects); the session's
+own `tcp_keepalives_idle` / `_interval` / `_count` and `tcp_user_timeout`, applied by `SET`, never
+the `options` startup parameter, which poolers refuse, so Postgres ends a lost replica's session,
+freeing its locks, 8 ticks after it last heard from it (Linux's defaults took over two hours, or 15
+minutes once a NOTIFY was in flight; a server that cannot set `tcp_user_timeout`, off Linux, reads
+it as 0 and relies on the keepalives); and the leader's lease: `leaderTerm` is None 4 ticks after
+the send of the last round trip that found the lock held, whatever the tick is blocked on (a
+handler included), and the same session finding it held again resumes the same term, as the session
+held the lock all along. The lease ends before the server can free the lock. A pool lock's wait is
+a series of one-tick `lock_timeout` waits, so the socket timeout never cuts a wait for another
+replica's long mutation; a holder that is up and reachable keeps its lock, one cut off from
+Postgres loses it after 8 ticks while its mutation may still run. Every HA
 replica serves before it runs the leader duties: it binds REST first (a fleet claim waits for a
 heartbeat that only REST receives), and one whose boot tick already won the lock logs `ha: leading
 at boot; leader duties run once REST is up`. `LeaderDutiesRunner` (`boot/`) runs the leader duties

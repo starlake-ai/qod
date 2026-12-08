@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.ha
 
 import ai.starlake.quack.boot.{LeaderDuties, LeaderDutiesRunner, LeaderDuty, LeaderWake}
-import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import ai.starlake.quack.ondemand.state.testkit.{StallProxy, TestPostgres}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -19,7 +19,7 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       handlers: Map[String, String => Unit] = Map.empty,
       onAcquired: () => Unit = () => ()
   ) =
-    new HaCoordinator(url, pgUser, pgPass, 1.second, handlers, onAcquired)
+    new HaCoordinator(url, pgUser, pgPass, LockSession(1), handlers, onAcquired)
 
   private def requirePg(): Unit =
     if !TestPostgres.reachable then
@@ -195,4 +195,84 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       b.isLeader shouldBe true
       a.isLeader shouldBe false
     finally b.close()
+  }
+
+  /** Runs `body` on a thread of its own and waits for it at most `bound`, so a regression that
+    * hangs fails the case instead of the suite.
+    */
+  private def within[A](bound: FiniteDuration, what: String)(body: => A): A =
+    val task   = new java.util.concurrent.FutureTask[A](() => body)
+    val runner = new Thread(task, s"ha-coordinator-spec: $what")
+    runner.setDaemon(true)
+    runner.start()
+    try task.get(bound.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+    catch
+      case _: java.util.concurrent.TimeoutException =>
+        fail(s"$what was still running after $bound")
+
+  it should "demote within its socket timeout when the control plane stops answering (#407)" in {
+    requirePg()
+    val proxy = new StallProxy(pgHost, pgPort)
+    val c     =
+      new HaCoordinator(proxy.url("postgres"), pgUser, pgPass, LockSession(1), Map.empty, () => ())
+    try
+      c.tickNow()
+      c.isLeader shouldBe true
+      // The tick's answer never comes back; with a 1 s tick the socket timeout is 3 s.
+      proxy.stall()
+      val started = System.nanoTime()
+      within(10.seconds, "the tick on a control plane that stopped answering")(c.tickNow())
+      c.isLeader shouldBe false
+      c.leaderTerm shouldBe None
+      (System.nanoTime() - started).nanos should be < 6.seconds
+    finally
+      c.close()
+      proxy.close()
+  }
+
+  it should "have the server end its session a few ticks after it loses this replica (#407)" in {
+    requirePg()
+    val c = coordinator()
+    try
+      c.tickNow()
+      c.isLeader shouldBe true
+      val conn = c.connection.getOrElse(fail("no session after a tick"))
+      LockSessionSpec.serverEnds(conn) shouldBe LockSessionSpec.expected(LockSession(1))
+      conn.getNetworkTimeout shouldBe 3000
+    finally c.close()
+  }
+
+  it should "stop claiming the lead once its lease lapses, whatever its tick waits for (#407)" in {
+    requirePg()
+    val inHandler = new java.util.concurrent.CountDownLatch(1)
+    val release   = new java.util.concurrent.CountDownLatch(1)
+    val c         = coordinator(handlers = Map("qod_test_lease" -> { _ =>
+      inHandler.countDown()
+      release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+      ()
+    }))
+    try
+      c.tickNow()
+      val term = c.leaderTerm
+      term should not be empty
+      val sender = java.sql.DriverManager.getConnection(url, pgUser, pgPass)
+      try sender.createStatement().execute("NOTIFY qod_test_lease, 'x'")
+      finally sender.close()
+      // The tick blocks in the handler: nothing confirms the lock any more.
+      val stuck = new Thread(() => c.tickNow(), "ha-coordinator-spec: a tick stuck in a handler")
+      stuck.setDaemon(true)
+      stuck.start()
+      inHandler.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      // With a 1 s tick the lease is 4 s from the send of the last round trip that confirmed it.
+      awaitUntil("the lease to lapse")(!c.isLeader)
+      c.leaderTerm shouldBe None
+      release.countDown()
+      stuck.join(10_000)
+      stuck.isAlive shouldBe false
+      // The session held the lock all along: the next round trip confirms it, in the same term.
+      c.tickNow()
+      c.leaderTerm shouldBe term
+    finally
+      release.countDown()
+      c.close()
   }
