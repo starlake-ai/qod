@@ -512,7 +512,10 @@ final class EngineRunner(
                       }
                     )
                 }
-            body.start.flatMap(f => fibers.update(f :: _))
+            // Started and kept for the cleanup below as one step a cancel cannot split: a task
+            // started but not kept would run on after the run ended. The task itself stays
+            // cancelable.
+            IO.uncancelable(_ => body.start.flatMap(f => fibers.update(f :: _)))
           def dispatch(state: RunState): IO[RunState] =
             (0 until claimed.size).toList.foldLeftM(state) { (st, n) =>
               st.next(n) match

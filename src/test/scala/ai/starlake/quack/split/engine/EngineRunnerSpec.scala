@@ -550,6 +550,30 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.cooled shouldBe false
   }
 
+  it should "cancel every task it started when a kill lands while it hands tasks out" in
+    // The kill fires from inside the first task, while the run is still starting the others: a
+    // task started but not yet kept for the run's cleanup would run on after the run ended.
+    (1 to 200).foreach { round =>
+      val kill      = cats.effect.Deferred.unsafe[IO, Unit]
+      val started   = new java.util.concurrent.atomic.AtomicInteger(0)
+      val cancelled = new java.util.concurrent.atomic.AtomicInteger(0)
+      // A task counts as started only where its cancel is counted too: one cancelled before
+      // either counts as neither.
+      val h = new Harness(
+        task = (_, _, sql) =>
+          IO.uncancelable { poll =>
+            IO(started.incrementAndGet()) *>
+              (if sql == "S0T0" then kill.complete(()).void else IO.unit) *>
+              poll(IO.never[TaskAnswer]).onCancel(IO(cancelled.incrementAndGet()).void)
+          },
+        killed = kill.get
+      )
+      withClue(s"round $round") {
+        h.run() shouldBe a[SplitRunResult.Killed]
+        eventually(cancelled.get shouldBe started.get)
+      }
+    }
+
   it should "end with the final stage's reason when it does not answer" in {
     val h = new Harness(finalAnswer =
       IO.pure(NodeOutcome.Permanent("Invalid Input Error: QoD: exchange_incomplete: e1", 3L))
