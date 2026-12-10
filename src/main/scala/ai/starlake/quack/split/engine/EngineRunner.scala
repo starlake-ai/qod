@@ -110,7 +110,9 @@ object EngineRunning:
   * stage its node answers with DuckDB's interrupt (its statement cancelled there, a blocked send
   * included) ends the run as a kill does, never as a failed task: it does not run again and cools
   * nothing. Nothing of the writer's answer, a task's SQL or a node's error is logged or returned.
-  * `run` never fails.
+  * At the end of each attempt that answered or overran, what its producing stages sent teaches
+  * `learned` ([[LearnedSizes]], design: Phase 5, D6), which the decider plans the shape's next run
+  * with. `run` never fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -126,7 +128,8 @@ final class EngineRunner(
     splitInstruments: SplitInstruments,
     clock: () => Long = () => System.currentTimeMillis(),
     newRunId: () => String = () => SplitRun.newRunId(),
-    failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run
+    failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
+    learned: LearnedSizes = new LearnedSizes
 ) extends EngineRunning:
 
   /** The bound of the run's own statements: the writer, the opens and the closes. The writer binds
@@ -257,6 +260,28 @@ final class EngineRunner(
     private val schedule    = Schedule(graph, claimed.size)
     private val tasks       = new AtomicReference[Vector[StatementTask]](Vector.empty)
     private val runTasks    = new AtomicReference[Vector[RunTask]](Vector.empty)
+
+    /** What this attempt's plan assumed of each operator ([[EnginePlan.sizes]]; DuckDB's estimates
+      * for a plan that carries none).
+      */
+    private val sizes: Sizes = r.planned.plan.sizes.getOrElse(Sizes(r.planned.facts))
+
+    /** Teaches [[learned]] what this attempt measured ([[Measured]]), `overrun` the exchange that
+      * ended it: nothing for a statement with no shape, nor for a policy holder's run. Never fails.
+      */
+    private def teach(state: RunState, overrun: Option[Int]): Unit =
+      if r.shapeShown then
+        r.shape.foreach { shape =>
+          quietly("learn") {
+            val observed = Measured.observed(graph, state, overrun)
+            learned.learn(
+              r.poolKey,
+              shape,
+              r.planned.facts,
+              Measured.corrections(r.planned.facts, sizes, observed)
+            )
+          }
+        }
 
     /** The run's record: its stage count, its tasks and, when its shape is shown, its profile for
       * the console ([[RunProfile]]). `extra` is the final task, which started its duration before
@@ -612,8 +637,10 @@ final class EngineRunner(
                               broadcastMaxBytes
                             ) match
                               case Some(o) =>
-                                IO(warnOverrun(o, replanning = false))
-                                  .as(Left(EngineReasons.overrunOf(o.kind)))
+                                IO {
+                                  teach(next, Some(o.exchange))
+                                  warnOverrun(o, replanning = false)
+                                }.as(Left(EngineReasons.overrunOf(o.kind)))
                               case None => loop(next))
                       case TaskAnswer.Interrupted =>
                         IO(
@@ -752,8 +779,11 @@ final class EngineRunner(
                 else StatementTask.Failed
               ends(task(clock() - c0, status), reason)
 
-    /** Feedback, the learned throughput and the meters of a run whose final stage answered. */
+    /** What the run measured ([[teach]]), feedback, the learned throughput and the meters of a run
+      * whose final stage answered.
+      */
     private def completed(rec: SplitRecord, state: RunState): Unit =
+      teach(state, None)
       val runMs    = clock() - startedAt
       val baseline = feedback.baseline(r.poolKey, r.shape, r.decision.bytesRead.getOrElse(0L))
       val gain     = feedback.completed(

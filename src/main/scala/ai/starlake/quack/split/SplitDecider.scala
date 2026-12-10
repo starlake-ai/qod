@@ -7,6 +7,7 @@ import ai.starlake.quack.model.{PoolKey, RunningNode, SplitSettings, StatementKi
 import ai.starlake.quack.observability.metrics.SplitInstruments
 import ai.starlake.quack.route.{PoolSnapshot, RoleMatcher}
 import ai.starlake.quack.split.engine.{
+  Correction,
   CostModel,
   EnginePlanned,
   EnginePlanner,
@@ -19,6 +20,7 @@ import ai.starlake.quack.split.engine.{
   FactsAnswer,
   KeyRange,
   KeyRangeSql,
+  LearnedSizes,
   OpBody,
   PlanFacts,
   Prepared
@@ -187,7 +189,8 @@ final class SplitDecider(
     planner: SplitDecider.Planner = EnginePlanner.prepare,
     finisher: SplitDecider.Finisher = EnginePlanner.finish,
     failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.default,
-    rangeLog: SplitDecider.FailureLog = SplitDecider.FailureLog.keyRanges
+    rangeLog: SplitDecider.FailureLog = SplitDecider.FailureLog.keyRanges,
+    learned: LearnedSizes = new LearnedSizes
 ) extends SplitDecisions:
   import SplitDecider.*
   import SplitDecision.oneNode
@@ -353,7 +356,9 @@ final class SplitDecider(
   /** The planner in two steps around the key range read ([[engine.KeyRanges]]): at the catalog's
     * current snapshot, read after the facts call, on the idle nodes and the pool's cost model. Each
     * step recurses over the facts, so each runs inside [[TooDeep.orElse]] on the thread that
-    * recurses; a throw (a catalog read of [[engine.Leaves]]) is `plan_failed`.
+    * recurses; a throw (a catalog read of [[engine.Leaves]]) is `plan_failed`. The planner's first
+    * step's answer is handed what runs of the shape learned (`Prepared.corrections`), which its
+    * second step plans with.
     */
   private def measure(
       r: SplitRequest,
@@ -373,11 +378,12 @@ final class SplitDecider(
           case Some(snapshot) =>
             Right(snapshot -> deep {
               planner(answer, cat, alias, snapshot, idle, settings, cost) match
-                case EngineStep.Done(planning)    => Left(planning)
-                case EngineStep.Measured(p, None) => Left(finisher(p, Map.empty))
-                case EngineStep.Measured(p, Some(_)) if rangesMoot(r, p) =>
-                  Left(finisher(p, Map.empty))
-                case EngineStep.Measured(p, Some(sql)) => Right(p -> sql)
+                case EngineStep.Done(planning)          => Left(planning)
+                case EngineStep.Measured(measured, sql) =>
+                  val p = measured.copy(corrections = learnedOf(r, measured.facts))
+                  sql match
+                    case Some(read) if !rangesMoot(r, p) => Right(p -> read)
+                    case _                               => Left(finisher(p, Map.empty))
             }(Left(EnginePlanning(None, Left(PlanFacts.TooDeep)))))
       }.getOrElse(Left(PlannerBusy))
     }.handleError { e =>
@@ -404,6 +410,12 @@ final class SplitDecider(
   private def rangesMoot(r: SplitRequest, p: Prepared): Boolean =
     r.shape.exists(stats.coolingDown(r.poolKey, _)) ||
       EnginePlanner.oneNodeSec(p) < cfg.minSeconds
+
+  /** What runs of the statement's shape learned of its operators ([[LearnedSizes]], design: Phase
+    * 5, D5): none for a statement with no shape.
+    */
+  private def learnedOf(r: SplitRequest, facts: PlanFacts): Map[Int, Correction] =
+    r.shape.fold(Map.empty[Int, Correction])(learned.of(r.poolKey, _, facts))
 
   /** `body` inside [[TooDeep.orElse]], `tooDeep` past the depth bound. */
   private def deep[A](body: => A)(tooDeep: => A): A = TooDeep.orElse(tooDeep)(body)

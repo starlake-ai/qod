@@ -166,6 +166,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     val stats         = new ShapeStats()
     val registry      = new SimpleMeterRegistry
     val rates         = new ExchangeRates()
+    val learned       = new LearnedSizes
     val finalSent     = new ConcurrentLinkedQueue[(String, String, NodePrincipal)]()
     val pinned        = new ConcurrentLinkedQueue[String]()
     val pinsAtFinal   = new java.util.concurrent.atomic.AtomicReference[Set[String]](Set.empty)
@@ -192,7 +193,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       splitInstruments = new SplitInstruments(registry),
       // Every reading a second after the last, so each task lasts a second.
       clock = () => ticks.addAndGet(1000L),
-      newRunId = () => RunId
+      newRunId = () => RunId,
+      learned = learned
     )
     val pool = PoolSnapshot(Key, (0 until nodeCount).map(node).toList, Map.empty)
 
@@ -666,6 +668,38 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     finally
       logger.detachAppender(appender)
       logger.setLevel(level)
+  }
+
+  it should "teach what an answered run measured of its stages' roots, for its shape" in {
+    val h = new Harness()
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    val roots = Graph.stages.filter(_.outputs.nonEmpty).map(_.root).toSet
+    roots.subsetOf(h.learned.of(Key, "shape", Facts).keySet) shouldBe true
+  }
+
+  it should "teach nothing from a policy holder's run" in {
+    val h = new Harness(shapeShown = false)
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.learned.of(Key, "shape", Facts) shouldBe Map.empty
+  }
+
+  it should "teach what a run measured before its gather overran" in {
+    val h = partials(
+      task = (_, p, sql) =>
+        if sql.startsWith("S0") then IO.pure(sentAll(p))
+        else if sql == "S1T0" then IO.pure(sending(p, 2L << 30))
+        else IO.never,
+      plannedBytes = Map(0 -> 1.0e6, 1 -> 1.0e6),
+      engine = EngineConfig(runTimeoutSec = 2)
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.GatherOverrun, _) => ()
+      case other => fail(s"not a gather overrun: $other")
+    // Stage 0's get (op 2) answered whole; the gather's producer, op 7, is a top-n's partial,
+    // which teaches nothing.
+    val learned = h.learned.of(Key, "shape", PartialsFacts)
+    learned.get(2).flatMap(_.rows) shouldBe defined
+    learned.get(7) shouldBe None
   }
 
   it should "read a send that fails at the run's limit as run_timeout, and one well before it as itself" in {

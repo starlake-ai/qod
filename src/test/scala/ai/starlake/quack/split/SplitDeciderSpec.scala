@@ -7,6 +7,7 @@ import ai.starlake.quack.model.{PoolKey, Role, RunningNode, SplitSettings, State
 import ai.starlake.quack.observability.metrics.SplitInstruments
 import ai.starlake.quack.route.{NodeLoad, PoolSnapshot}
 import ai.starlake.quack.split.engine.{
+  Correction,
   CostModel,
   EnginePlan,
   EnginePlanned,
@@ -20,6 +21,7 @@ import ai.starlake.quack.split.engine.{
   KeyAsk,
   KeyRange,
   Leaf,
+  LearnedSizes,
   Leaves,
   PlanFacts,
   Prepared,
@@ -147,7 +149,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         LoggerFactory.getLogger("test.split.harness.ranges"),
         () => System.currentTimeMillis(),
         60000L
-      )
+      ),
+      learned: LearnedSizes = new LearnedSizes
   ):
     val stats          = new ShapeStats()
     val rates          = new ExchangeRates()
@@ -170,8 +173,9 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       None
     @volatile var keyRangeArgs: Option[(RunningNode, Option[String], String, FiniteDuration)] =
       None
-    val finishedWith = new CopyOnWriteArrayList[Map[Int, KeyRange]]()
-    val decider      = new SplitDecider(
+    val finishedWith        = new CopyOnWriteArrayList[Map[Int, KeyRange]]()
+    val finishedCorrections = new CopyOnWriteArrayList[Map[Int, Correction]]()
+    val decider             = new SplitDecider(
       cfg = cfg.copy(gateTimeoutMs = gateTimeoutMs),
       engine = EngineConfig(),
       settingsOf = settingsOf.getOrElse((k: PoolKey) => Option.when(k == Key)(split)),
@@ -223,6 +227,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         IO { keyRangeArgs = Some((n, use, sql, within)) } *> keyRows,
       finisher = (p, ranges) => {
         finishedWith.add(ranges)
+        finishedCorrections.add(p.corrections)
         finishEntered.countDown()
         if finisherDelayMs > 0 then Thread.sleep(finisherDelayMs)
         if finisherThrows then throw new IllegalStateException("secret_finisher_text")
@@ -231,7 +236,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
           EnginePlanning(bytes.map(_ / ShapeStats.Gib * p.cost.secPerGib), outcome, bytes)
         )
       },
-      rangeLog = rangeLog
+      rangeLog = rangeLog,
+      learned = learned
     )
     def decide(r: SplitRequest = request()): Option[SplitDecision] =
       decider.decide(r).unsafeRunSync()
@@ -909,6 +915,22 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     h.decide().map(_.reason) shouldBe Some("would_split")
     h.finishedWith.asScala.toList shouldBe List(Map.empty)
     h.keyRangeArgs shouldBe None
+  }
+
+  it should "plan with what runs of the statement's shape learned of its operators" in {
+    val learned = new LearnedSizes
+    learned.learn(Key, "s1", Facts, Map(0 -> Correction(rows = Some(3.0))))
+    val h = new Harness(measured = true, learned = learned)
+    h.decide()
+    h.finishedCorrections.asScala.toList shouldBe List(Map(0 -> Correction(rows = Some(3.0))))
+  }
+
+  it should "plan a statement with no shape on DuckDB's estimates" in {
+    val learned = new LearnedSizes
+    learned.learn(Key, "s1", Facts, Map(0 -> Correction(rows = Some(3.0))))
+    val h = new Harness(measured = true, learned = learned)
+    h.decide(request(shape = None))
+    h.finishedCorrections.asScala.toList shouldBe List(Map.empty[Int, Correction])
   }
 
   it should "read the key ranges on the coordinator, as asked, and finish with what it answers" in {
