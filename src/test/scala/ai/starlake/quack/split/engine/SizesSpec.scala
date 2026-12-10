@@ -169,6 +169,64 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     Sizes(facts, kept = Map(big.op -> 0.5)).rows(skip.op) shouldBe 495.0
   }
 
+  it should "price a top-n at its count when its input holds it, however far its input's factor falls" in {
+    // A top 100 over the projection of an aggregate DuckDB counts at 621,657,276 groups, which a
+    // run bounded at 5,721,144: its input's factor is under a hundredth, yet the input holds far
+    // more than 100 rows, so the top 100 outputs 100.
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, 1300000000L)
+    val agg =
+      b.aggregate(big, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), 621657276L)
+    val proj  = b.projection(agg, agg.cols)
+    val top   = b.topN(proj, List(proj.cols(0)), 100L)
+    val facts = b.build(b.projection(top, top.cols))
+    val sizes =
+      Sizes(facts, corrections = Map(agg.op -> Correction(rows = Some(5721144.0 / 621657276.0))))
+    sizes.rows(proj.op) shouldBe (5721144.0 +- 1e-3)
+    sizes.rows(top.op) shouldBe 100.0
+    sizes.rows(top.op + 1) shouldBe 100.0
+  }
+
+  it should "price a limit or a top-n over an input under its count at its input's rows past its offset" in {
+    // big estimated at 10,000 rows, runs found 50: a top 100, a top 100 past 10 rows, a limit 100
+    // past 10 rows, each estimated at 100 by DuckDB.
+    def over(build: (FactsBuilder, Node) => Node): Double =
+      val b     = new FactsBuilder
+      val big   = b.get("big", BigCols, 10000L)
+      val op    = build(b, big)
+      val facts = b.build(b.projection(op, op.cols))
+      Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(0.005)))).rows(op.op)
+    over((b, big) => b.topN(big, List(big.cols(0)), 100L)) shouldBe 50.0
+    over((b, big) => b.topN(big, List(big.cols(0)), 100L, offset = 10L)) shouldBe 40.0
+    over((b, big) => b.limit(big, 100L, offset = Some(10L))) shouldBe 40.0
+    // Grown past its count, its input leaves a limit at its count, as before.
+    val b     = new FactsBuilder
+    val few   = b.get("big", BigCols, 50L)
+    val cap   = b.limit(few, 100L)
+    val facts = b.build(b.projection(cap, cap.cols))
+    Sizes(facts, corrections = Map(few.op -> Correction(rows = Some(8.0)))).rows(cap.op) shouldBe
+      100.0
+  }
+
+  it should "assume every limit's and top-n's estimate exactly when nothing is learned" in {
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, 1000L)
+    val skip  = b.limit(big, 990L, offset = Some(5L))
+    val top   = b.topN(skip, List(big.cols(0)), 10L, offset = 3L)
+    val small = b.get("small", SmallCols, 5L)
+    val cap   = b.limit(small, 100L)
+    val both  = b.join("inner", top, cap, List(big.cols(1) -> small.cols(0)), 7L)
+    val built = b.build(b.topN(both, List(big.cols(0)), 4L))
+    // DuckDB may estimate a limit under its count and its input's rows: 7 for a top 100 of 1,000.
+    val low = built.op(top.op).copy(estimate = 7L, body = OpBody.TopN(Nil, 100L, 0L))
+    List(built, built.copy(operators = built.operators.updated(top.op, low))).foreach { facts =>
+      val sizes = Sizes(facts)
+      facts.operators.foreach(op =>
+        withClue(s"op ${op.id}: ")(sizes.rows(op.id) shouldBe math.max(op.estimate, 1L).toDouble)
+      )
+    }
+  }
+
   it should "keep an aggregate of known groups, and scale one of unknown groups with its input" in {
     val b       = new FactsBuilder
     val big     = b.get("big", BigCols, 1000000L)

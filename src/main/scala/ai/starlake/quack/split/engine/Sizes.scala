@@ -162,8 +162,14 @@ final case class Sizes(
       op.children.headOption.fold(e) { c =>
         if CostModel.groupsUnknown(e, est(c)) then e * factor(c) else math.min(e, rowsOf(c))
       }
-    def capped(op: FactOp, e: Double, limit: Double): Double =
-      op.children.headOption.fold(e)(c => math.min(e * factor(c), math.max(limit, e)))
+    // A limit or a top-n: its estimate scaled by its input's factor, at most the larger of its
+    // count and its estimate; and never under the rows its input holds past its offset, up to its
+    // estimate: an input that holds its count makes it output its count, however far the input's
+    // factor falls. With nothing learned that floor is at most the estimate, which stands as it is.
+    def capped(op: FactOp, e: Double, limit: Double, offset: Double): Double =
+      op.children.headOption.fold(e) { c =>
+        math.max(math.min(e * factor(c), math.max(limit, e)), math.min(e, rowsOf(c) - offset))
+      }
     facts.operators.foreach { op =>
       val e = est(op.id)
       val b = op.body match
@@ -173,9 +179,10 @@ final case class Sizes(
         case OpBody.AnyJoin(t, _)                     => joined(op, t, e)
         case OpBody.CrossProduct                      => joined(op, "inner", e)
         case _: OpBody.Aggregate | _: OpBody.Distinct => grouped(op, e)
-        case OpBody.TopN(_, limit, _)                 => capped(op, e, limit.toDouble)
+        case OpBody.TopN(_, limit, offset) => capped(op, e, limit.toDouble, offset.toDouble)
         // A limit with no count (an OFFSET alone) caps nothing: it passes rows through.
-        case OpBody.Limit(Some(limit), _)                      => capped(op, e, limit.toDouble)
+        case OpBody.Limit(Some(limit), offset) =>
+          capped(op, e, limit.toDouble, offset.getOrElse(0L).toDouble)
         case OpBody.SetOperation(_, _) if op.children.nonEmpty =>
           // The ratio first: e times the summed rows, then divided, can round off e.
           e * (op.children.map(rowsOf).sum / op.children.map(est).sum)

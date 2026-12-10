@@ -257,6 +257,15 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val (sets, _, setsAgg, sizes2) = grouping(1000000L, apart, bigFactor = 0.001)
     val (unmoved, _)               = partialsSent(sets, setsAgg, sizes2, 80000L)
     unmoved.rows shouldBe None
+    // GROUPING SETS ((g, x), (x)) lists the finest grouping, so its rows are at least the finest
+    // groups: raised to 10,000, and at most 80,000 x 2 sets.
+    val listed                       = Some(List(List(0, 1), List(1)))
+    val (named, _, namedAgg, sizes3) = grouping(1000000L, listed, bigFactor = 0.001)
+    val (raised, _)                  = partialsSent(named, namedAgg, sizes3, 80000L)
+    raised.rows.get * 1000.0 shouldBe (10000.0 +- 1e-6)
+    val (wide, _, wideAgg, sizes4) = grouping(1000000L, listed)
+    val (lowered, _)               = partialsSent(wide, wideAgg, sizes4, 80000L)
+    lowered.rows.get * 1000000.0 shouldBe (160000.0 +- 1e-6)
   }
 
   it should "be nothing for a stage that sent no row, nor for a partial that is not an aggregate's" in {
