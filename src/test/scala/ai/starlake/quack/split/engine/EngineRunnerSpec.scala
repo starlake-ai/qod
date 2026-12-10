@@ -1265,8 +1265,10 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "teach what an answered run measured of its stages' roots, for its shape" in {
     val h = new Harness()
     h.run() shouldBe a[SplitRunResult.Answered[?]]
-    val roots = Graph.stages.filter(_.outputs.nonEmpty).map(_.root).toSet
-    roots.subsetOf(h.learned.of(Key, "shape", Facts).keySet) shouldBe true
+    // Each root's rows are taught to the operator they count (a projection's to the operator
+    // below it); its width only from a chunk of rows per task, which these answers do not send.
+    val roots = Graph.stages.filter(_.outputs.nonEmpty).map(s => Measured.counted(Facts, s.root))
+    roots.toSet.subsetOf(h.learned.of(Key, "shape", Facts).keySet) shouldBe true
   }
 
   it should "teach nothing from a policy holder's run" in {

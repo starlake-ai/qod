@@ -39,35 +39,78 @@ object Measured:
       }
     }
 
-  /** The corrections `observed` teaches over `sizes`, the sizes the run's plan assumed: for a root
-    * run whole or as a final, its bytes per row when it measured any byte (a width of zero would
-    * replace one learned before), and the rows of the operator they count ([[counted]]) over that
-    * operator's [[Sizes.base]], with every such operator known at its observed rows; for an
-    * aggregate run as a partial, its rows over what the sizes price them at before any learned
-    * factor ([[Sizes.pricedPartials]], its groups and input as known). An observation of no row, or
-    * of a partial that is not an aggregate's, teaches nothing.
+  /** The fewest rows per task an exchange must carry to teach its producer's bytes per row (design:
+    * Phase 5, D3 as amended): one DuckDB chunk. What DuckDB holds counts a chunk at its allocation,
+    * whatever rows it holds, so an exchange of fewer rows measures the allocation, not the rows'
+    * width (TPC-DS q25 at SF1000: 166 rows from 8 tasks held 33 MB, about 200 KB a row). Below it
+    * the plan keeps its type widths.
+    */
+  val MinRowsPerTaskForWidth: Int = 2048
+
+  /** The corrections `observed` teaches over `sizes`, the sizes the run's plan assumed:
+    *   - for a root run whole or as a final, the rows of the operator they count ([[counted]]) over
+    *     that operator's [[Sizes.base]], with every such operator known at its observed rows; and
+    *     its bytes per row, when its tasks sent at least [[MinRowsPerTaskForWidth]] rows each and
+    *     any byte (a width of zero would replace one learned before);
+    *   - for an aggregate run as a partial, the rows its groups lie within ([[groupsWithin]]):
+    *     where the sizes assume rows outside them and no root run whole measured the aggregate, a
+    *     rows correction to the nearer end, over its base; then the partials' rows over what the
+    *     sizes, so bounded, price them at before any learned factor ([[Sizes.pricedPartials]],
+    *     counted once the aggregate's rows are corrected).
+    *
+    * An observation of no row, or of a partial that is not an aggregate's, teaches nothing.
     */
   def corrections(facts: PlanFacts, sizes: Sizes, observed: List[Observed]): Map[Int, Correction] =
-    val seen  = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
-    val whole = seen.filter(_.mode != OpMode.Partial)
-    val known = sizes.withKnown(whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap)
-    val rows  = whole.flatMap { o =>
+    val seen     = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
+    val whole    = seen.filter(_.mode != OpMode.Partial)
+    val measured = whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap
+    val known    = sizes.withKnown(measured)
+    val rows     = whole.flatMap { o =>
       val c     = counted(facts, o.op)
-      val width = Option.when(o.bytes > 0)(o.bytes.toDouble / o.rows)
+      val chunk = o.rows >= o.tasks.toLong * MinRowsPerTaskForWidth
+      val width = Option.when(o.bytes > 0 && chunk)(o.bytes.toDouble / o.rows)
       (c -> Correction(rows = Some(o.rows / known.base(c)))) ::
         width.map(w => o.op -> Correction(rowBytes = Some(w))).toList
     }
-    val partials = seen.filter(_.mode == OpMode.Partial).flatMap { o =>
+    val aggregates = seen.filter(_.mode == OpMode.Partial).flatMap { o =>
       val op = facts.op(o.op)
       (op.body, op.children.headOption) match
-        case (_: OpBody.Aggregate, Some(child)) =>
-          val priced = known.pricedPartials(o.op, child, o.tasks)
-          Some(o.op -> Correction(partial = Some(o.rows / priced)))
-        case _ => None
+        case (a: OpBody.Aggregate, Some(child)) => Some((o, a, child))
+        case _                                  => None
     }
-    (rows ++ partials).foldLeft(Map.empty[Int, Correction]) { case (acc, (id, c)) =>
+    val bounds = aggregates.flatMap { (o, a, _) =>
+      val (lo, hi) = groupsWithin(a, o)
+      val assumed  = known.rows(o.op)
+      Option.when(!measured.contains(o.op) && (assumed < lo || assumed > hi)) {
+        o.op -> Correction(rows = Some(math.min(math.max(assumed, lo), hi) / known.base(o.op)))
+      }
+    }.toMap
+    val within   = known.copy(corrections = Correction.merge(known.corrections, bounds))
+    val partials = aggregates.map { (o, _, child) =>
+      o.op -> Correction(partial = Some(o.rows / within.pricedPartials(o.op, child, o.tasks)))
+    }
+    (rows ++ bounds ++ partials).foldLeft(Map.empty[Int, Correction]) { case (acc, (id, c)) =>
       Correction.merge(acc, Map(id -> c))
     }
+
+  /** The rows aggregate `a` outputs, as its partials `o` prove them: `o.rows` rows from `o.tasks`
+    * tasks, each task sending one row per group it holds. Its partials group by every group, its
+    * finest grouping (a grouping-sets aggregate's too: its final makes its sets). So the finest
+    * groups number at least `o.rows / o.tasks` (no task holds more than every group) and at most
+    * `o.rows` (each group is in some task's partials). A plain aggregate outputs its finest groups.
+    * A grouping-sets aggregate outputs each set's groups, each set at most the finest: at most
+    * `o.rows` times its sets; and at least the finest groups when one of its sets is the finest
+    * grouping (a ROLLUP or a CUBE), else no fewer than one row, since sets that leave out different
+    * groups can hold far fewer rows than the finest groups (100 values of g and 100 of x make up to
+    * 10,000 groups of (g, x), and 200 rows for GROUPING SETS ((g), (x))).
+    */
+  private def groupsWithin(a: OpBody.Aggregate, o: Observed): (Double, Double) =
+    val sent  = o.rows.toDouble
+    val least = sent / math.max(o.tasks, 1)
+    if !a.rolled then (least, sent)
+    else
+      val finest = a.sets.exists(_.toSet == a.groups.indices.toSet)
+      (if finest then least else 1.0, sent * a.sets.size)
 
   /** The operator whose rows are `op`'s (design: Phase 5, D6; owner decision 8): `op`, or, below a
     * projection, an order or a window (each keeps its input's rows), the first operator that is

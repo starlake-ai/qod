@@ -99,14 +99,30 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
 
   "what a run teaches" should "be a root's rows over what the plan assumed from its inputs, and its bytes per row" in {
     val sizes = Sizes(Facts)
-    val c     = Measured.corrections(Facts, sizes, List(Observed(2, OpMode.Whole, 5, 50L, 500L)))
-    c(2).rows.get * sizes.base(2) shouldBe (50.0 +- 1e-9)
+    val c     =
+      Measured.corrections(Facts, sizes, List(Observed(2, OpMode.Whole, 5, 10240L, 102400L)))
+    c(2).rows.get * sizes.base(2) shouldBe (10240.0 +- 1e-9)
     c(2).rowBytes shouldBe Some(10.0)
     c(2).partial shouldBe None
   }
 
+  it should "teach bytes per row only from an exchange that sent a chunk of 2048 rows per task" in {
+    // Stage 0 runs 5 tasks: 10,240 rows teach a width, one row fewer teaches none (what DuckDB
+    // holds counts a chunk at its allocation), though it still teaches the rows.
+    def taught(rows: Long): Correction =
+      Measured.corrections(
+        Facts,
+        Sizes(Facts),
+        List(Observed(2, OpMode.Whole, 5, rows, rows * 40))
+      )(2)
+    taught(10240L).rowBytes shouldBe Some(40.0)
+    taught(10239L).rowBytes shouldBe None
+    taught(10239L).rows shouldBe defined
+  }
+
   it should "teach no bytes per row from a run that measured no byte, keeping the figure learned" in {
-    val c = Measured.corrections(Facts, Sizes(Facts), List(Observed(2, OpMode.Whole, 5, 50L, 0L)))
+    val c =
+      Measured.corrections(Facts, Sizes(Facts), List(Observed(2, OpMode.Whole, 5, 10240L, 0L)))
     c(2).rows shouldBe defined
     c(2).rowBytes shouldBe None
     val learned = new LearnedSizes
@@ -118,15 +134,16 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
 
   it should "teach a projection's rows to the operator below it, and its bytes per row to the projection" in {
     val sizes = Sizes(Q01Facts)
-    val c     = Measured.corrections(Q01Facts, sizes, List(Observed(3, OpMode.Whole, 8, 4L, 400L)))
+    val c     =
+      Measured.corrections(Q01Facts, sizes, List(Observed(3, OpMode.Whole, 8, 16384L, 1638400L)))
     c.keySet shouldBe Set(1, 3)
-    c(1).rows.get * sizes.base(1) shouldBe (4.0 +- 1e-9)
+    c(1).rows.get * sizes.base(1) shouldBe (16384.0 +- 1e-9)
     c(1).rowBytes shouldBe None
     c(3) shouldBe Correction(rowBytes = Some(100.0))
     Measured.counted(Q01Facts, 3) shouldBe 1
     Measured.counted(Q01Facts, 1) shouldBe 1
     // The projections above the aggregate keep its rows.
-    Sizes(Q01Facts, corrections = c).rows(3) shouldBe (4.0 +- 1e-6)
+    Sizes(Q01Facts, corrections = c).rows(3) shouldBe (16384.0 +- 1e-6)
   }
 
   it should "be a partial aggregate's rows over the partial rows the cost model prices, its groups as observed" in {
@@ -139,7 +156,107 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val child = Q01Facts.op(1).children.head
     c(1).partial.get * CostModel.partialRows(known.rows(1), known.rows(child), 8) shouldBe
       (800.0 +- 1e-6)
-    c(1).rows shouldBe defined
+    // The aggregate's rows measured whole stand: the bound its partials give does not move them.
+    c(1).rows.get * Sizes(Q01Facts).base(1) shouldBe (4.0 +- 1e-9)
+  }
+
+  /** big (1,000,000 rows), learned at `bigFactor` of that, grouped by `groups` (the positions in
+    * (g, x) of each set, the finest grouping when None), DuckDB estimating `estimate` groups, under
+    * a projection: the facts, big, the aggregate and the plan's sizes.
+    */
+  private def grouping(
+      estimate: Long,
+      sets: Option[List[List[Int]]] = None,
+      bigFactor: Double = 1.0
+  ): (PlanFacts, Node, Node, Sizes) =
+    val b    = new FactsBuilder
+    val big  = b.get("big", BigCols, 1000000L)
+    val keys = if sets.isEmpty then List(big.cols(1)) else List(big.cols(1), big.cols(3))
+    val agg = b.aggregate(big, keys, List(("sum", Some(big.cols(2)), false)), estimate, sets = sets)
+    val facts  = b.build(b.projection(agg, agg.cols))
+    val learnt = Map(big.op -> Correction(rows = Some(bigFactor))).filter(_ => bigFactor != 1.0)
+    (facts, big, agg, Sizes(facts, corrections = learnt))
+
+  /** What one run teaches of `agg` from its partials, `sent` rows from 8 tasks, and the sizes the
+    * next plan of the shape assumes with it.
+    */
+  private def partialsSent(
+      facts: PlanFacts,
+      agg: Node,
+      sizes: Sizes,
+      sent: Long
+  ): (Correction, Sizes) =
+    val c =
+      Measured.corrections(facts, sizes, List(Observed(agg.op, OpMode.Partial, 8, sent, sent * 32)))
+    (c(agg.op), sizes.copy(corrections = Correction.merge(sizes.corrections, c)))
+
+  it should "bound an aggregate by what its partials sent: at most that, at least one task's share" in {
+    // DuckDB guesses 600,000 groups of 1,000,000 rows (unknown): the plan assumes 600,000.
+    val (facts, _, agg, sizes) = grouping(600000L)
+    sizes.rows(agg.op) shouldBe 600000.0
+    // 40,000 partial rows from 8 tasks: at most 40,000 groups, so 600,000 is brought down to it.
+    val (down, downNext) = partialsSent(facts, agg, sizes, 40000L)
+    down.rows.get * 600000.0 shouldBe (40000.0 +- 1e-6)
+    downNext.rows(agg.op) shouldBe (40000.0 +- 1e-6)
+    downNext.rows(agg.op + 1) shouldBe (40000.0 +- 1e-6)
+    // 960,000 from 8 tasks: between 120,000 and 960,000 groups, so 600,000 stands.
+    val (inside, _) = partialsSent(facts, agg, sizes, 960000L)
+    inside.rows shouldBe None
+    inside.partial shouldBe defined
+    // The same aggregate where runs taught big at a thousandth (1,000 rows): it assumes 600 groups,
+    // under the 10,000 that 80,000 partial rows from 8 tasks prove, so it is raised to 10,000.
+    val (fewer, _, fewerAgg, small) = grouping(600000L, bigFactor = 0.001)
+    small.rows(fewerAgg.op) shouldBe (600.0 +- 1e-9)
+    val (up, upNext) = partialsSent(fewer, fewerAgg, small, 80000L)
+    up.rows.get * 600.0 shouldBe (10000.0 +- 1e-6)
+    upNext.rows(fewerAgg.op) shouldBe (10000.0 +- 1e-6)
+    // DuckDB counting 500 groups, under the 10,000 those partials prove: raised to 10,000.
+    val (counted, _, countedAgg, countedSizes) = grouping(500L)
+    val (raised, raisedNext) = partialsSent(counted, countedAgg, countedSizes, 80000L)
+    raised.rows.get * 500.0 shouldBe (10000.0 +- 1e-6)
+    raisedNext.rows(countedAgg.op) shouldBe (10000.0 +- 1e-6)
+  }
+
+  it should "price the next plan's partials at what they sent, with the aggregate bounded" in {
+    val (facts, big, agg, sizes) = grouping(600000L)
+    // Brought down to 40,000 groups: the partials priced counted, min(1,000,000, 40,000 x 8), and
+    // learned at 40,000 over that.
+    val (down, downNext) = partialsSent(facts, agg, sizes, 40000L)
+    down.partial.get shouldBe (0.125 +- 1e-12)
+    downNext.partialRows(agg.op, big.op, 8) shouldBe (40000.0 +- 1e-6)
+    // Within the bound, the aggregate unmoved: priced as expected, and learned over that.
+    val (_, insideNext) = partialsSent(facts, agg, sizes, 960000L)
+    insideNext.rows(agg.op) shouldBe 600000.0
+    insideNext.partialRows(agg.op, big.op, 8) shouldBe (960000.0 +- 1e-6)
+    // Raised to 10,000 groups DuckDB counted at 500: 80,000 partial rows again.
+    val (counted, countedBig, countedAgg, countedSizes) = grouping(500L)
+    val (_, raisedNext) = partialsSent(counted, countedAgg, countedSizes, 80000L)
+    raisedNext.partialRows(countedAgg.op, countedBig.op, 8) shouldBe (80000.0 +- 1e-6)
+  }
+
+  it should "bound a grouping-sets aggregate by its finest grouping, its partials' rows times its sets" in {
+    // A rollup of (g, x): its sets (g, x), (g) and (), DuckDB at about its input, 1,000,000. Its
+    // partials hold its finest grouping, (g, x): 30,000 rows from 8 tasks prove 3,750 to 30,000
+    // finest groups, so the three sets hold at most 90,000 rows.
+    val rollup                   = Some(List(List(0, 1), List(0), Nil))
+    val (facts, big, agg, sizes) = grouping(1000000L, rollup)
+    val (down, downNext)         = partialsSent(facts, agg, sizes, 30000L)
+    down.rows.get * 1000000.0 shouldBe (90000.0 +- 1e-6)
+    downNext.rows(agg.op) shouldBe (90000.0 +- 1e-6)
+    downNext.partialRows(agg.op, big.op, 8) shouldBe (30000.0 +- 1e-6)
+    // The rollup where big was learned at a thousandth: 1,000 assumed, under the 10,000 finest
+    // groups 80,000 partial rows from 8 tasks prove, which the rollup's set (g, x) holds: raised.
+    val (fewer, _, fewerAgg, small) = grouping(1000000L, rollup, bigFactor = 0.001)
+    val (up, upNext)                = partialsSent(fewer, fewerAgg, small, 80000L)
+    up.rows.get * 1000.0 shouldBe (10000.0 +- 1e-6)
+    upNext.rows(fewerAgg.op) shouldBe (10000.0 +- 1e-6)
+    // GROUPING SETS ((g), (x)) holds no set of the finest grouping: its rows may be far fewer than
+    // the finest groups (100 g by 100 x make 10,000 finest groups and 200 rows), so nothing raises
+    // its 1,000.
+    val apart                      = Some(List(List(0), List(1)))
+    val (sets, _, setsAgg, sizes2) = grouping(1000000L, apart, bigFactor = 0.001)
+    val (unmoved, _)               = partialsSent(sets, setsAgg, sizes2, 80000L)
+    unmoved.rows shouldBe None
   }
 
   it should "be nothing for a stage that sent no row, nor for a partial that is not an aggregate's" in {

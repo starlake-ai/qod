@@ -9,9 +9,11 @@ import scala.jdk.CollectionConverters.*
 /** What the 2026-12-07 SF1000 run measured of q25, q35, q72 and q89 (`measured-2026-12-07.tsv`),
   * taught to their recorded facts and planned again as [[TpcdsKeyRangesSpec]] plans them (design:
   * Phase 5, D10): the defaults on the benchmark's eight nodes. With no key range, as that run read,
-  * every exchange fed by a root measured whole or as a final is priced at the bytes it carried, and
-  * no broadcast is fed by a root measured past `broadcastMaxBytes`. The plans with the key ranges
-  * of `key-ranges.tsv` are written beside them, `target/learned-sizes/<query>.txt`, for review.
+  * every plan splits, every exchange fed by a root measured whole or as a final whose run taught it
+  * a width is priced at the bytes it carried (the exchanges so checked are pinned, so the case
+  * cannot pass with none checked), and no broadcast is fed by a root measured past
+  * `broadcastMaxBytes`. The plans with the key ranges of `key-ranges.tsv` are written beside them,
+  * `target/learned-sizes/<query>.txt`, for review.
   */
 class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
 
@@ -21,22 +23,29 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
   /** One line of the fixture: the query, what its stage sent, and DuckDB's estimate of the root. */
   private final case class Measurement(query: String, observed: Observed, estimate: Long)
 
-  private val measurements: List[Measurement] =
+  /** The fixture's measurements, read when a case first needs them: a line that does not parse
+    * fails that case, naming the line.
+    */
+  private lazy val measurements: List[Measurement] =
     Files
       .readAllLines(Fixture)
       .asScala
       .toList
-      .filterNot(l => l.isBlank || l.startsWith("#"))
-      .map { line =>
+      .zipWithIndex
+      .filterNot((l, _) => l.isBlank || l.startsWith("#"))
+      .map { (line, i) =>
+        def bad(what: String): Nothing = fail(s"line ${i + 1} of $Fixture: $what: $line")
         line.split('\t').toList match
           case List(q, op, mode, tasks, estimate, rows, bytes) =>
-            val m = OpMode.of(mode).getOrElse(fail(s"not a mode: $line"))
-            Measurement(
-              q,
-              Observed(op.toInt, m, tasks.toInt, rows.toLong, bytes.toLong),
-              estimate.toLong
-            )
-          case _ => fail(s"not a fixture line: $line")
+            val m = OpMode.of(mode).getOrElse(bad("not a mode"))
+            try
+              Measurement(
+                q,
+                Observed(op.toInt, m, tasks.toInt, rows.toLong, bytes.toLong),
+                estimate.toLong
+              )
+            catch case e: NumberFormatException => bad(s"not a number (${e.getMessage})")
+          case _ => bad("not a fixture line")
       }
 
   private val (_, split, engine) = TpchLakePlans.Profiles.find(_._1 == "default").get
@@ -102,8 +111,9 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
     }
   }
 
-  "a plan taught what the run measured" should "price each exchange fed by a root measured whole at the bytes it carried, and broadcast none measured past broadcastMaxBytes" in {
-    val out = Files.createDirectories(Paths.get("target", "learned-sizes"))
+  "a plan taught what the run measured" should "split, price each exchange fed by a root measured whole at the bytes it carried, and broadcast none measured past broadcastMaxBytes" in {
+    val out     = Files.createDirectories(Paths.get("target", "learned-sizes"))
+    val checked = scala.collection.mutable.Set[(String, Int, Int)]()
     measurements.groupBy(_.query).toList.sortBy(_._1).foreach { (q, ms) =>
       val facts       = factsOf(q)
       val observed    = ms.map(_.observed)
@@ -113,18 +123,22 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
       val plain       = EnginePlanner.finish(p, Map.empty)
       val narrowed    = EnginePlanner.finish(p, ranges)
       val whole       = observed.filter(o => o.mode != OpMode.Partial && o.rows > 0)
-      plain.outcome.foreach { plan =>
-        producers(plan).foreach { (e, root, mode) =>
-          whole.find(o => o.op == root && o.mode == mode).foreach { o =>
+      // A root whose run taught it a width: the plan prices its bytes at what it carried.
+      val widths = whole.filter(o => corrections.get(o.op).flatMap(_.rowBytes).isDefined)
+      val plan   = plain.outcome.fold(r => fail(s"$q with no range plans one node: $r"), identity)
+      producers(plan).foreach { (e, root, mode) =>
+        widths.find(o => o.op == root && o.mode == mode).foreach { o =>
+          plan.plannedBytes.get(e.id).foreach { planned =>
             withClue(s"$q e${e.id} <- op $root: ")(
-              plan.plannedBytes.get(e.id).foreach(_ shouldBe (o.bytes.toDouble +- o.bytes * 0.01))
+              planned shouldBe (o.bytes.toDouble +- o.bytes * 0.01)
             )
+            checked += ((q, e.id, root))
           }
-          if e.kind == ExchangeKind.Broadcast then
-            withClue(s"$q e${e.id} broadcasts op $root: ")(
-              whole.exists(o => o.op == root && o.bytes > settings.broadcastMaxBytes) shouldBe false
-            )
         }
+        if e.kind == ExchangeKind.Broadcast then
+          withClue(s"$q e${e.id} broadcasts op $root: ")(
+            whole.exists(o => o.op == root && o.bytes > settings.broadcastMaxBytes) shouldBe false
+          )
       }
       Files.writeString(
         out.resolve(s"$q.txt"),
@@ -132,4 +146,6 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
       )
       info(s"$q: ${out.resolve(s"$q.txt")}")
     }
+    // The exchanges priced at what they carried: q35's three range exchanges and q72's gather.
+    checked.toSet shouldBe Set(("q35", 0, 6), ("q35", 1, 13), ("q35", 2, 18), ("q72", 0, 10))
   }

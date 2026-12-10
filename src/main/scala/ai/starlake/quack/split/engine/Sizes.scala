@@ -2,10 +2,13 @@ package ai.starlake.quack.split.engine
 
 /** What runs measured of one operator, as factors over what the plan assumed (design: Phase 5,
   * learned sizes, D3; the adjustments of LEO, Stillger, Lohman, Markl and Kandil, VLDB 2001).
-  * `rows`: its output rows over the rows the plan assumed from its inputs ([[Sizes.base]]).
-  * `partial`: an aggregate's partial rows over what the plan prices for them before any learned
-  * factor ([[Sizes.pricedPartials]]). `rowBytes`: its bytes per row as DuckDB held them in an
-  * exchange. None: not measured.
+  * `rows`: its output rows over the rows the plan assumed from its inputs ([[Sizes.base]]); for an
+  * aggregate whose partials a run measured, and whose rows the plan assumed outside the groups they
+  * prove, the factor that brings them to the nearer bound ([[Measured.corrections]]). `partial`: an
+  * aggregate's partial rows over what the plan prices for them before any learned factor
+  * ([[Sizes.pricedPartials]]), its rows so bounded. `rowBytes`: its bytes per row as DuckDB held
+  * them in an exchange of at least a chunk per task ([[Measured.MinRowsPerTaskForWidth]]). None:
+  * not measured.
   */
 final case class Correction(
     rows: Option[Double] = None,
