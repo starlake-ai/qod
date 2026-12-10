@@ -76,6 +76,89 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     sizes.rows(joined.op) shouldBe 1000000.0
   }
 
+  it should "keep a right join's right rows however its left side shrinks" in {
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, 1000000L)
+    val small  = b.get("small", SmallCols, 1000L)
+    val joined = b.join("right", big, small, List(big.cols(1) -> small.cols(0)), 1000L)
+    val facts  = b.build(b.projection(joined, joined.cols))
+    // As an inner join, 1 row; the right side keeps its 1,000.
+    Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(0.001))))
+      .rows(joined.op) shouldBe 1000.0
+    Sizes(facts, corrections = Map(small.op -> Correction(rows = Some(2.0))))
+      .rows(joined.op) shouldBe 2000.0
+  }
+
+  it should "keep a full join's larger side however the other shrinks" in {
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, 1000000L)
+    val small  = b.get("small", SmallCols, 1000L)
+    val joined = b.join("full", big, small, List(big.cols(1) -> small.cols(0)), 1000000L)
+    val facts  = b.build(b.projection(joined, joined.cols))
+    // As an inner join, 1,000 rows; the left side keeps its 1,000,000.
+    Sizes(facts, corrections = Map(small.op -> Correction(rows = Some(0.001))))
+      .rows(joined.op) shouldBe 1000000.0
+    // As an inner join, 100 rows; the right side, now the larger, keeps its 1,000.
+    Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(0.0001))))
+      .rows(joined.op) shouldBe 1000.0
+  }
+
+  it should "scale an anti join by its left side only, at most the larger of its rows and the estimate" in {
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, 1000000L)
+    val big2  = b.get("big2", Big2Cols, 2000L)
+    val anti  = b.join("anti", big, big2, List(big.cols(0) -> big2.cols(0)), 900000L)
+    val facts = b.build(b.projection(anti, anti.cols))
+    Sizes(facts, corrections = Map(big2.op -> Correction(rows = Some(10.0))))
+      .rows(anti.op) shouldBe 900000.0
+    Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(0.5))))
+      .rows(anti.op) shouldBe 450000.0
+    Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(4.0))))
+      .rows(anti.op) shouldBe 3600000.0
+  }
+
+  it should "cap an estimate past MaxRows, so that nothing learned moves nothing above it" in {
+    val b        = new FactsBuilder
+    val huge     = b.get("big", BigCols, 2000000000000000000L)
+    val filtered = b.filter(huge, 1000L)
+    val facts    = b.build(b.projection(filtered, filtered.cols))
+    val sizes    = Sizes(facts)
+    facts.operators.foreach { op =>
+      val bounded = math.min(math.max(op.estimate, 1L).toDouble, Sizes.MaxRows)
+      withClue(s"op ${op.id}: ")(sizes.rows(op.id) shouldBe bounded)
+    }
+    sizes.rows(filtered.op) shouldBe 1000.0
+  }
+
+  it should "apply a correction to the base as reported, at least one row" in {
+    val b        = new FactsBuilder
+    val small    = b.get("small", SmallCols, 100L)
+    val filtered = b.filter(small, 50L)
+    val facts    = b.build(b.projection(filtered, filtered.cols))
+    val fifty    = Correction(rows = Some(50.0))
+    // The range keeps half a row of the get, and so of the filter: each base is one row.
+    val onGet = Sizes(facts, kept = Map(small.op -> 0.005), corrections = Map(small.op -> fifty))
+    onGet.base(small.op) shouldBe 1.0
+    onGet.rows(small.op) shouldBe onGet.base(small.op) * 50
+    val onFilter =
+      Sizes(facts, kept = Map(small.op -> 0.005), corrections = Map(filtered.op -> fifty))
+    onFilter.base(filtered.op) shouldBe 1.0
+    onFilter.rows(filtered.op) shouldBe onFilter.base(filtered.op) * 50
+  }
+
+  it should "scale a limit with no count with its input, as any operator passing rows through" in {
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, 1000L)
+    val skip  = b.limit(big, 990L)
+    val built = b.build(b.projection(skip, skip.cols))
+    // OFFSET 10 alone: no count caps its rows.
+    val offset = built.op(skip.op).copy(body = OpBody.Limit(None, Some(10L)))
+    val facts  = built.copy(operators = built.operators.updated(skip.op, offset))
+    Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(4.0))))
+      .rows(skip.op) shouldBe 3960.0
+    Sizes(facts, kept = Map(big.op -> 0.5)).rows(skip.op) shouldBe 495.0
+  }
+
   it should "keep an aggregate of known groups, and scale one of unknown groups with its input" in {
     val b       = new FactsBuilder
     val big     = b.get("big", BigCols, 1000000L)
@@ -123,7 +206,8 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     (b.build(b.projection(agg, agg.cols)), big, agg)
 
   it should "price the partials of groups DuckDB counted as counted, however a key range shrinks the input" in {
-    // 1,000,000 groups counted over 10,000,000 rows; the range keeps 1,500,000, under twice the groups.
+    // 1,000,000 groups counted over 10,000,000 rows; the range keeps 1,500,000, under twice the
+    // groups.
     val (facts, big, agg) = grouping(10000000L, 1000000L)
     val sizes             = Sizes(facts, kept = Map(big.op -> 0.15))
     sizes.rows(big.op) shouldBe 1500000.0
@@ -159,6 +243,19 @@ class SizesSpec extends AnyFlatSpec with Matchers:
           CostModel.partialRows(groups.toDouble, 10000000.0, 8)
       }
     }
+
+  it should "price the partials of unknown groups as expected, never deciding again on scaled sizes" in {
+    // DuckDB guesses half an odd input for an expression key: 500,000 groups over 1,000,001 rows.
+    val (facts, big, agg) = grouping(1000001L, 500000L)
+    val sizes             = Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(2.0))))
+    sizes.rows(big.op) shouldBe 2000002.0
+    sizes.rows(agg.op) shouldBe 1000000.0
+    // 100,000 groups per task, plus 1% of the gap up to the input; not the worst case, 2,000,002.
+    sizes.partialRows(agg.op, big.op, 8) shouldBe 812000.02 +- 1e-6
+    sizes.pricedPartials(agg.op, big.op, 8) shouldBe
+      CostModel.expectedPartialRows(1000000, 2000002, 8)
+    Sizes(facts).partialRows(agg.op, big.op, 8) shouldBe CostModel.partialRows(500000, 1000001, 8)
+  }
 
   it should "read a set operation's rows from its inputs, and a CTE reference's from its definition" in {
     val b     = new FactsBuilder

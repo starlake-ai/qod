@@ -52,8 +52,11 @@ final case class Sizes(
 ):
   import Sizes.bounded
 
-  /** DuckDB's estimate of `id`'s rows, at least one. */
-  private def est(id: Int): Double = math.max(facts.op(id).estimate, 1L).toDouble
+  /** DuckDB's estimate of `id`'s rows, at least one and at most [[Sizes.MaxRows]]: an estimate past
+    * it would make its operator's factor under one and move what is above it with nothing learned.
+    */
+  private def est(id: Int): Double =
+    math.min(math.max(facts.op(id).estimate, 1L).toDouble, Sizes.MaxRows)
 
   /** Each operator's base (its rows before its own correction) and its rows, by id. */
   private lazy val computed: (Array[Double], Array[Double]) =
@@ -93,15 +96,17 @@ final case class Sizes(
         case OpBody.CrossProduct                      => joined(op, "inner", e)
         case _: OpBody.Aggregate | _: OpBody.Distinct => grouped(op, e)
         case OpBody.TopN(_, limit, _)                 => capped(op, e, limit.toDouble)
-        case OpBody.Limit(limit, _)                   => capped(op, e, limit.fold(e)(_.toDouble))
+        // A limit with no count (an OFFSET alone) caps nothing: it passes rows through.
+        case OpBody.Limit(Some(limit), _)                      => capped(op, e, limit.toDouble)
         case OpBody.SetOperation(_, _) if op.children.nonEmpty =>
           e * op.children.map(rowsOf).sum / op.children.map(est).sum
         case OpBody.CteRef(cteId) => facts.cteDefinition(cteId).fold(e)(d => e * factor(d))
         case OpBody.MaterializedCte(_) if op.children.size > 1 => e * factor(op.children(1))
         case _ => op.children.headOption.fold(e)(c => e * factor(c))
       base(op.id) = bounded(b)
+      // The correction is over the base as reported, which a run's measurement is taught against.
       out(op.id) = bounded(
-        known.getOrElse(op.id, b * corrections.get(op.id).flatMap(_.rows).getOrElse(1.0))
+        known.getOrElse(op.id, base(op.id) * corrections.get(op.id).flatMap(_.rows).getOrElse(1.0))
       )
     }
     (base, out)
@@ -130,15 +135,16 @@ final case class Sizes(
     * them ([[CostModel.groupsUnknown]] false on `op`'s and `child`'s estimates, never on sizes a
     * key range or a correction scaled) or when a run measured them (`op` known, or its rows
     * corrected): then each task sends at most its rows and at most the groups. Otherwise the groups
-    * are DuckDB's guess and the partials are priced as [[CostModel.partialRows]] of the assumed
-    * groups and input.
+    * are DuckDB's guess and the partials are priced at their expected rows
+    * ([[CostModel.expectedPartialRows]]) of the assumed groups and input, without deciding again on
+    * those scaled sizes.
     */
   def pricedPartials(op: Int, child: Int, tasks: Int): Double =
     val counted = !CostModel.groupsUnknown(est(op), est(child)) || known.contains(op) ||
       corrections.get(op).exists(_.rows.isDefined)
     bounded(
       if counted then math.min(rows(child), rows(op) * tasks)
-      else CostModel.partialRows(rows(op), rows(child), tasks)
+      else CostModel.expectedPartialRows(rows(op), rows(child), tasks)
     )
 
   /** These sizes with `measured` rows taken as they are. */

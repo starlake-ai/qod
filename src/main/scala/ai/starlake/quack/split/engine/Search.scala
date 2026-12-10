@@ -99,15 +99,22 @@ object CostModel:
   /** The rows the partials of an aggregate send together, from `tasks` tasks over `inputRows` rows:
     * each task at most its own rows and at most the aggregate's groups. With the groups DuckDB's
     * estimate, that is the figure. With the groups unknown ([[groupsUnknown]]), it is the expected
-    * rows: [[AssumedGroups]] per task, plus [[UnknownGroupsWeight]] of the gap up to the most the
-    * input allows (`groups` per task).
+    * rows ([[expectedPartialRows]]).
     */
   def partialRows(groups: Double, inputRows: Double, tasks: Int): Double =
-    val most = math.min(inputRows, groups * tasks)
-    if !groupsUnknown(groups, inputRows) then most
-    else
-      val bound = math.min(inputRows, math.min(groups, AssumedGroups) * tasks)
-      bound + UnknownGroupsWeight * (most - bound)
+    if !groupsUnknown(groups, inputRows) then math.min(inputRows, groups * tasks)
+    else expectedPartialRows(groups, inputRows, tasks)
+
+  /** The expected rows of the partials of an aggregate whose groups DuckDB does not count, from
+    * `tasks` tasks over `inputRows` rows: [[AssumedGroups]] per task, plus [[UnknownGroupsWeight]]
+    * of the gap up to the most the input allows (`groups` per task), the plan of least expected
+    * cost (Chu, Halpern and Seshadri, PODS 1999). The caller has decided the groups are unknown:
+    * this does not decide again.
+    */
+  def expectedPartialRows(groups: Double, inputRows: Double, tasks: Int): Double =
+    val most  = math.min(inputRows, groups * tasks)
+    val bound = math.min(inputRows, math.min(groups, AssumedGroups) * tasks)
+    bound + UnknownGroupsWeight * (most - bound)
 
 /** The planner's search ("Planner" in the design): bottom-up over the operators (ids are
   * post-order), each keeping its cheapest alternative per distribution; the root's cheapest
