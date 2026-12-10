@@ -129,7 +129,7 @@ final class EngineRunner(
     clock: () => Long = () => System.currentTimeMillis(),
     newRunId: () => String = () => SplitRun.newRunId(),
     failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
-    learned: LearnedSizes = new LearnedSizes
+    learned: LearnedSizes.Store = new LearnedSizes
 ) extends EngineRunning:
 
   /** The bound of the run's own statements: the writer, the opens and the closes. The writer binds
@@ -262,9 +262,10 @@ final class EngineRunner(
     private val runTasks    = new AtomicReference[Vector[RunTask]](Vector.empty)
 
     /** What this attempt's plan assumed of each operator ([[EnginePlan.sizes]]; DuckDB's estimates
-      * for a plan that carries none).
+      * for a plan that carries none). Lazy: only [[teach]] reads it, so its cost and any failure
+      * stay inside its `quietly`.
       */
-    private val sizes: Sizes = r.planned.plan.sizes.getOrElse(Sizes(r.planned.facts))
+    private lazy val sizes: Sizes = r.planned.plan.sizes.getOrElse(Sizes(r.planned.facts))
 
     /** Teaches [[learned]] what this attempt measured ([[Measured]]), `overrun` the exchange that
       * ended it: nothing for a statement with no shape, nor for a policy holder's run. Never fails.

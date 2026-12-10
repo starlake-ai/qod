@@ -157,7 +157,11 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         */
       readBytes: Option[Long] = None,
       graph: StageGraph = Graph,
-      facts: PlanFacts = Facts
+      facts: PlanFacts = Facts,
+      shape: Option[String] = Some("shape"),
+      /** The sizes the plan was searched with ([[EnginePlan.sizes]]); None: a plan built by hand.
+        */
+      sizes: Option[Sizes] = None
   ):
     val tracker       = new NodeLoadTracker
     val nodes         = new Nodes(tracker, writer, open, task)
@@ -167,6 +171,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     val registry      = new SimpleMeterRegistry
     val rates         = new ExchangeRates()
     val learned       = new LearnedSizes
+    val lessons       = new ConcurrentLinkedQueue[(String, Map[Int, Correction])]()
     val finalSent     = new ConcurrentLinkedQueue[(String, String, NodePrincipal)]()
     val pinned        = new ConcurrentLinkedQueue[String]()
     val pinsAtFinal   = new java.util.concurrent.atomic.AtomicReference[Set[String]](Set.empty)
@@ -194,7 +199,18 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       // Every reading a second after the last, so each task lasts a second.
       clock = () => ticks.addAndGet(1000L),
       newRunId = () => RunId,
-      learned = learned
+      // `learned`, recording in `lessons` every learn the run asks, by shape, before it is kept.
+      learned = new LearnedSizes.Store:
+        def of(pool: PoolKey, shape: String, facts: PlanFacts): Map[Int, Correction] =
+          learned.of(pool, shape, facts)
+        def learn(
+            pool: PoolKey,
+            shape: String,
+            facts: PlanFacts,
+            measured: Map[Int, Correction]
+        ): Unit =
+          lessons.add(shape -> measured)
+          learned.learn(pool, shape, facts, measured)
     )
     val pool = PoolSnapshot(Key, (0 until nodeCount).map(node).toList, Map.empty)
 
@@ -210,12 +226,18 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             Alice,
             "alice",
             Some("USE lake.main"),
-            Some("shape"),
+            shape,
             Sql,
             Decision.copy(bytesRead = bytesRead),
             EnginePlanned(
               facts,
-              EnginePlan(graph, 1.0, plannedBytes, readBytes.orElse(bytesRead).getOrElse(0L)),
+              EnginePlan(
+                graph,
+                1.0,
+                plannedBytes,
+                readBytes.orElse(bytesRead).getOrElse(0L),
+                sizes
+              ),
               snapshot,
               plannedNodes.getOrElse(nodeCount)
             ),
@@ -680,7 +702,54 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "teach nothing from a policy holder's run" in {
     val h = new Harness(shapeShown = false)
     h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.lessons shouldBe empty
     h.learned.of(Key, "shape", Facts) shouldBe Map.empty
+  }
+
+  it should "teach over the sizes its plan was searched with, not DuckDB's estimates" in {
+    // A run of the shape learned that op 0, the get, outputs 4 rows (DuckDB: 12035): the plan
+    // assumes op 1, the aggregate of 5 groups DuckDB counts, at min(5, 4) = 4 rows, and its
+    // partials from stage 0's 8 tasks at min(4, rows x 8) = 4. The run measures op 1 at 8 rows
+    // (stage 1's 8 answers, through two projections) and its partials at 64 (stage 0's 8 tasks, 8
+    // partitions each): factors 8 / 4 = 2 and 64 / 4 = 16. DuckDB's estimates would teach 8 / 5 =
+    // 1.6 and 64 / min(12035, 8 x 8) = 1.
+    val h = new Harness(
+      sizes = Some(Sizes(Facts, corrections = Map(0 -> Correction(rows = Some(4.0 / 12035)))))
+    )
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    val op1 = h.learned.of(Key, "shape", Facts).getOrElse(1, fail("op 1 not taught"))
+    op1.rows.getOrElse(fail("no rows")) shouldBe 2.0 +- 1e-9
+    op1.partial.getOrElse(fail("no partial")) shouldBe 16.0 +- 1e-9
+  }
+
+  it should "teach nothing from a run that failed, though a stage answered whole" in {
+    val h = new Harness(task =
+      (_, p, sql) =>
+        IO.pure(
+          if sql.startsWith("S0") then sentAll(p) else TaskAnswer.Ended(EngineReasons.TaskFailed)
+        )
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.TaskFailed, _) => ()
+      case other                                             => fail(s"not a failed task: $other")
+    h.lessons shouldBe empty
+    h.learned.of(Key, "shape", Facts) shouldBe Map.empty
+  }
+
+  it should "teach nothing from a run killed after a stage answered whole" in {
+    val h = new Harness(
+      task = (_, p, sql) => if sql.startsWith("S0") then IO.pure(sentAll(p)) else IO.never,
+      killed = IO.sleep(300.millis)
+    )
+    h.run() shouldBe a[SplitRunResult.Killed]
+    h.lessons shouldBe empty
+    h.learned.of(Key, "shape", Facts) shouldBe Map.empty
+  }
+
+  it should "teach nothing from a statement with no shape" in {
+    val h = new Harness(shape = None)
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.lessons shouldBe empty
   }
 
   it should "teach what a run measured before its gather overran" in {

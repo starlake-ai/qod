@@ -190,7 +190,7 @@ final class SplitDecider(
     finisher: SplitDecider.Finisher = EnginePlanner.finish,
     failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.default,
     rangeLog: SplitDecider.FailureLog = SplitDecider.FailureLog.keyRanges,
-    learned: LearnedSizes = new LearnedSizes
+    learned: LearnedSizes.Store = new LearnedSizes
 ) extends SplitDecisions:
   import SplitDecider.*
   import SplitDecision.oneNode
@@ -412,10 +412,17 @@ final class SplitDecider(
       EnginePlanner.oneNodeSec(p) < cfg.minSeconds
 
   /** What runs of the statement's shape learned of its operators ([[LearnedSizes]], design: Phase
-    * 5, D5): none for a statement with no shape.
+    * 5, D5): none for a statement with no shape, and none, logged ([[FailureLog]]), when the store
+    * fails: the statement is then planned without them, never refused for it.
     */
   private def learnedOf(r: SplitRequest, facts: PlanFacts): Map[Int, Correction] =
-    r.shape.fold(Map.empty[Int, Correction])(learned.of(r.poolKey, _, facts))
+    r.shape.fold(Map.empty[Int, Correction]) { shape =>
+      try learned.of(r.poolKey, shape, facts)
+      catch
+        case NonFatal(e) =>
+          failureLog("learned_sizes", e, UnlearnedPlan)
+          Map.empty
+    }
 
   /** `body` inside [[TooDeep.orElse]], `tooDeep` past the depth bound. */
   private def deep[A](body: => A)(tooDeep: => A): A = TooDeep.orElse(tooDeep)(body)
@@ -575,12 +582,15 @@ object SplitDecider:
   ):
     private val last = new ConcurrentHashMap[(String, String), java.lang.Long]()
 
-    def apply(step: String, e: Throwable): Unit =
+    def apply(step: String, e: Throwable): Unit = apply(step, e, consequence)
+
+    /** [[apply]], with what follows this failure in place of the log's own consequence. */
+    def apply(step: String, e: Throwable, otherwise: String): Unit =
       try
         val key = (step, e.getClass.getName)
         if due(key) then
           log.error(
-            s"$subject: $step failed with ${key._2}; $consequence " +
+            s"$subject: $step failed with ${key._2}; $otherwise " +
               s"(cause not shown: it can quote the statement)\n${FailureLog.frames(e)}"
           )
       catch case NonFatal(_) => ()
@@ -727,8 +737,12 @@ object SplitDecider:
     * unreachable).
     */
   val RefusedReadMeaning = "the manager's own SQL refused, or the node failed to run it"
-  val NoExchange         = EngineReasons.NoExchange
-  val ExchangeType       = EngineReasons.ExchangeType
+
+  /** What follows a failed read of the learned sizes, logged at ERROR: the decision goes on. */
+  val UnlearnedPlan = "the statement is planned without what runs of its shape learned"
+
+  val NoExchange   = EngineReasons.NoExchange
+  val ExchangeType = EngineReasons.ExchangeType
 
   /** The basis of a `not_worth_it` the decider remembered from the rule ([[ShapeStats.quiet]]). */
   val Remembered   = "remembered"

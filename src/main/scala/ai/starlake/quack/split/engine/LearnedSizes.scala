@@ -11,7 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
   * forgets it, and a replica learns only from the runs it ran. Always on: `QOD_SPLIT_LEARN` does
   * not gate it (owner decision 6). Thread-safe.
   */
-final class LearnedSizes:
+final class LearnedSizes extends LearnedSizes.Store:
   import LearnedSizes.Shapes
 
   private val pools = new ConcurrentHashMap[PoolKey, Shapes]()
@@ -46,6 +46,13 @@ final class LearnedSizes:
         shapes(pool).update(shape, before => Correction.merge(before, bySignature))
 
 object LearnedSizes:
+
+  /** What the decider reads and every run teaches: [[LearnedSizes]], or a store a test fails or
+    * records with.
+    */
+  trait Store:
+    def of(pool: PoolKey, shape: String, facts: PlanFacts): Map[Int, Correction]
+    def learn(pool: PoolKey, shape: String, facts: PlanFacts, measured: Map[Int, Correction]): Unit
 
   /** The most shapes one pool keeps, as [[ai.starlake.quack.split.ShapeStats]]. */
   val MaxShapesPerPool: Int = 1000

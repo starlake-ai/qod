@@ -150,7 +150,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         () => System.currentTimeMillis(),
         60000L
       ),
-      learned: LearnedSizes = new LearnedSizes
+      learned: LearnedSizes.Store = new LearnedSizes
   ):
     val stats          = new ShapeStats()
     val rates          = new ExchangeRates()
@@ -931,6 +931,31 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val h = new Harness(measured = true, learned = learned)
     h.decide(request(shape = None))
     h.finishedCorrections.asScala.toList shouldBe List(Map.empty[Int, Correction])
+  }
+
+  it should "plan with no correction, logging it, when what runs learned cannot be read" in {
+    val (log, out) = recording("test.split.learned")
+    val h          = new Harness(
+      measured = true,
+      learned = new LearnedSizes.Store:
+        def of(pool: PoolKey, shape: String, facts: PlanFacts): Map[Int, Correction] =
+          throw new IllegalStateException("secret_store_text")
+        def learn(
+            pool: PoolKey,
+            shape: String,
+            facts: PlanFacts,
+            measured: Map[Int, Correction]
+        ): Unit = ()
+      ,
+      failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    )
+    h.decide().map(_.reason) shouldBe Some("would_split")
+    h.finishedCorrections.asScala.toList shouldBe List(Map.empty[Int, Correction])
+    val logged = out.list.asScala.map(_.getFormattedMessage).toList
+    logged.size shouldBe 1
+    logged.head should include("learned_sizes failed with java.lang.IllegalStateException")
+    logged.head should include("the statement is planned without what runs of its shape learned")
+    logged.head should not include "secret"
   }
 
   it should "read the key ranges on the coordinator, as asked, and finish with what it answers" in {
