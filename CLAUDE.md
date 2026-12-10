@@ -1138,7 +1138,19 @@ and the planner prices a broadcast against a small table's whole read in every t
 aggregate (ROLLUP, CUBE, GROUPING SETS: `Search.rolledUp`) runs whole over one task's rows or over rows
 every task holds, or, when its calls decompose, is split at its finest grouping, each task's partial
 gathered into one final task that makes the sets; it is never hashed, as a coarser set needs every
-task's rows, and the stage writer refuses a whole one over rows a stage's tasks split. Design:
+task's rows, and the stage writer refuses a whole one over rows a stage's tasks split.
+An aggregate that is not a grouping-sets one, whose DISTINCT calls are count, sum or avg of one
+argument, the same column cast or not in each, and whose other calls decompose, none ordered
+(`Search.dedupArgument`, qod-node's `DedupArgument`), splits by deduplicating that column where its
+input does not already keep each group in one task: each task's partial groups by the groups and the
+column, a DISTINCT call's FILTER kept as a count per group and value, and the final runs the DISTINCT
+calls over the values the partials kept and merges the other calls' partials. A grouped one's final is
+always hashed on its groups (so none is offered when a group does not hash), never gathered, as no
+statistic bounds a partial's rows per group and value; a global one's is gathered. The planner also
+needs the column's type to hash, with no collation, and not to be an ENUM. The stage graph says only
+partial and final: the writer tells the split from the aggregate. A lone count of distinct values (no
+group, no FILTER) keeps its own split, its input hashed on the value; DISTINCT calls over several
+columns run whole. Design:
 docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
 
 **The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a
@@ -1200,11 +1212,16 @@ exchange, the final stage and the exchange guard's planned bytes from that, so a
 partials into one task pays for the chance that the groups do not shrink; a lower estimate is used
 as it is. No setting changes either constant. The risk: a
 GROUP BY on a nearly unique key, an id over a large table, is distributed and shuffles every row,
-which may take longer than one node would. A split grouping-sets aggregate is priced as a GROUP BY at
-its finest grouping and its final's work over the sets is not, so a rollup over a nearly unique key
-tuple (TPC-DS q67) gathers about every row into its one final task, which may take longer than one
-node would. A cut whose every file holds NULLs saves nothing, so such a statement stays on one node
-(`one_node_cheaper`).
+which may take longer than one node would. A deduplicating split's partial is priced at the larger of
+the aggregate's own partial and the column's values read as unknown (their expected rows, as above),
+each row wider by the column, or, once a run measured its partials (`Sizes.partialLearned`), at what
+it measured; those partials bound the aggregate's groups from above only, never from below
+(`Measured.groupsWithin`), as a task sends a row per group and value; a global one over a nearly unique column (an order
+number) gathers about every row into its final, which the gather guard judges. A split grouping-sets
+aggregate is priced as a GROUP BY at its finest grouping and its final's work over the sets is not, so
+a rollup over a nearly unique key tuple (TPC-DS q67) gathers about every row into its one final task,
+which may take longer than one node would. A cut whose every file holds NULLs saves nothing, so such a
+statement stays on one node (`one_node_cheaper`).
 
 **Learned sizes** (`split.engine.LearnedSizes`, `Measured`, `Sizes`, `OperatorSignature`). What runs
 measure of a statement's operators is learned always, with no switch (`QOD_SPLIT_LEARN` gates the

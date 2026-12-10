@@ -141,6 +141,10 @@ object Measured:
     * groups can hold far fewer rows than the finest groups (100 values of g and 100 of x make up to
     * 10,000 groups of (g, x), and 200 rows for GROUPING SETS ((g), (x))).
     *
+    * The partials of an aggregate holding a DISTINCT call deduplicate its column
+    * ([[Search.dedupArgument]]): a task sends a row per group and value, so they bound its groups
+    * from above only, the least being one row.
+    *
     * Partials `extrapolated` from the tasks that answered bound the groups from below only: the
     * least, `o.rows / o.tasks`, is then at most the mean of the answered tasks' partials (`a` of
     * `t` tasks sent `r` rows, scaled to `r * t / a`, rounded down), so at most the largest of them,
@@ -149,7 +153,7 @@ object Measured:
     */
   private def groupsWithin(a: OpBody.Aggregate, o: Observed): (Double, Double) =
     val sent     = o.rows.toDouble
-    val least    = sent / math.max(o.tasks, 1)
+    val least    = if a.aggregates.exists(_.distinct) then 1.0 else sent / math.max(o.tasks, 1)
     val (lo, hi) =
       if !a.rolled then (least, sent)
       else

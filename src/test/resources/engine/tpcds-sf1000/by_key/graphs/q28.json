@@ -46,6 +46,10 @@
         {
           "mode" : "whole",
           "op" : 39
+        },
+        {
+          "mode" : "partial",
+          "op" : 40
         }
       ],
       "outputs" : [
@@ -104,7 +108,7 @@
           "op" : 37
         }
       ],
-      "root" : 39,
+      "root" : 40,
       "tasks" : 8
     },
     {
@@ -118,7 +122,7 @@
       ],
       "ops" : [
         {
-          "mode" : "whole",
+          "mode" : "final",
           "op" : 40
         },
         {

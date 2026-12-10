@@ -493,6 +493,87 @@ object DifferentialQueries:
     )
   )
 
+  /** Aggregates holding DISTINCT calls, each beside whether the `eager` profile must split it by
+    * deduplicating their column (stage_sql.cpp's DedupArgument), must not, or is not asserted:
+    * beside other calls; grouped by a few groups; each call under its own FILTER (TPC-DS q28's
+    * shape, one FILTER keeping no row); sum, avg and count of distinct values of one DECIMAL; a
+    * column holding NULLs (a left join's unmatched side); a cast column; a nearly unique column (an
+    * order key); no row at all; and two that are not deduplicated: over two columns, and a lone
+    * count of distinct values with no FILTER, whose input is hashed on the value instead.
+    */
+  val Distincts: List[(DiffQuery, Option[Boolean])] = List(
+    DiffQuery(
+      "dedup1",
+      "SELECT count(DISTINCT l_suppkey) AS a1, sum(l_quantity) AS a2, count(*) AS a3 FROM lineitem",
+      false,
+      "dedup"
+    ) -> Some(true),
+    DiffQuery(
+      "dedup2",
+      "SELECT l_returnflag AS k1, count(DISTINCT l_partkey) AS a1, avg(l_extendedprice) AS a2 " +
+        "FROM lineitem GROUP BY l_returnflag",
+      false,
+      "dedup"
+    ) -> Some(true),
+    DiffQuery(
+      "dedup3",
+      "SELECT count(DISTINCT l_extendedprice) FILTER (WHERE l_quantity BETWEEN 0 AND 5) AS a1, " +
+        "avg(l_extendedprice) FILTER (WHERE l_quantity BETWEEN 0 AND 5) AS a2, " +
+        "count(DISTINCT l_extendedprice) FILTER (WHERE l_quantity BETWEEN 6 AND 10 AND l_discount > 0.05) AS a3, " +
+        "avg(l_extendedprice) FILTER (WHERE l_quantity BETWEEN 6 AND 10 AND l_discount > 0.05) AS a4, " +
+        "count(DISTINCT l_extendedprice) FILTER (WHERE l_quantity > 1000) AS a5, " +
+        "count(l_extendedprice) FILTER (WHERE l_quantity > 1000) AS a6 FROM lineitem",
+      false,
+      "dedup"
+    ) -> Some(true),
+    DiffQuery(
+      "dedup4",
+      "SELECT l_linestatus AS k1, sum(DISTINCT l_discount) AS a1, avg(DISTINCT l_discount) AS a2, " +
+        "count(DISTINCT l_discount) AS a3, max(l_tax) AS a4 FROM lineitem GROUP BY l_linestatus",
+      false,
+      "dedup"
+    ) -> Some(true),
+    DiffQuery(
+      "dedup5",
+      "SELECT count(DISTINCT o_orderkey) AS a1, count(*) AS a2 FROM customer " +
+        "LEFT JOIN orders ON c_custkey = o_custkey AND o_totalprice > 400000",
+      false,
+      "dedup"
+    ) -> Some(true),
+    DiffQuery(
+      "dedup6",
+      "SELECT count(DISTINCT CAST(l_partkey AS VARCHAR)) AS a1, sum(l_quantity) AS a2 FROM lineitem " +
+        "WHERE l_shipdate < DATE '1995-01-01'",
+      false,
+      "dedup"
+    ) -> Some(true),
+    DiffQuery(
+      "dedup7",
+      "SELECT count(DISTINCT l_orderkey) AS a1, sum(l_extendedprice) AS a2 FROM lineitem",
+      false,
+      "dedup"
+    ) -> Some(true),
+    DiffQuery(
+      "dedup8",
+      "SELECT count(DISTINCT l_suppkey) AS a1, sum(l_quantity) AS a2, count(*) AS a3 FROM lineitem " +
+        "WHERE l_quantity > 1000",
+      false,
+      "dedup"
+    ) -> None,
+    DiffQuery(
+      "dedup9",
+      "SELECT count(DISTINCT l_suppkey) AS a1, count(DISTINCT l_partkey) AS a2 FROM lineitem",
+      false,
+      "dedup"
+    ) -> Some(false),
+    DiffQuery(
+      "dedup10",
+      "SELECT count(DISTINCT l_suppkey) AS a1 FROM lineitem",
+      false,
+      "dedup"
+    ) -> Some(false)
+  )
+
   /** The inner side of a LEFT JOIN that DuckDB's join elimination removes on one node (its rows are
     * DISTINCT and nothing above reads its column), holding an expression that raises: one node
     * never runs it and answers, where the stages would run it and fail. The node refuses their
@@ -1122,13 +1203,14 @@ object DifferentialQueries:
     )
   )
 
-  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[OneNode]],
-    * [[Reruns]], [[Shared]], [[SharedNot]], [[Merged]], [[MergedAsWritten]], [[MergedNot]], then
-    * [[Partitionings]].
+  /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[Distincts]],
+    * [[OneNode]], [[Reruns]], [[Shared]], [[SharedNot]], [[Merged]], [[MergedAsWritten]],
+    * [[MergedNot]], then [[Partitionings]].
     */
   val Always: List[DiffQuery] =
-    Raising ++ Rollups ++ OneNode.map(_._1) ++ Reruns.map(_._1) ++ Shared.map(_._1) ++
-      SharedNot.map(_._1) ++ Merged ++ MergedAsWritten ++ MergedNot.map(_._1) ++ Partitionings
+    Raising ++ Rollups ++ Distincts.map(_._1) ++ OneNode.map(_._1) ++ Reruns.map(_._1) ++
+      Shared.map(_._1) ++ SharedNot.map(_._1) ++ Merged ++ MergedAsWritten ++ MergedNot.map(_._1) ++
+      Partitionings
 
   /** TPC-H's tables, as dbgen generates them. */
   lazy val Tpch: Schema = Schema(

@@ -976,6 +976,46 @@ private:
 		return aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty();
 	}
 
+	//! A function whose DISTINCT call a deduplicating split applies, in its final half, to the values its partials kept
+	//! (Search.DedupFunctions).
+	static bool DedupFunction(const std::string &name) {
+		return name == "count" || name == "sum" || name == "avg";
+	}
+
+	//! The argument a split aggregate's partial half also groups by to deduplicate its DISTINCT calls
+	//! (Search.dedupArgument): some call DISTINCT, the aggregate neither a lone count of distinct values (split over
+	//! its input hashed on the value) nor rolled, and every DISTINCT call a count, sum or avg of one argument, a column
+	//! cast or not (KeyColumn), the same in each. Null otherwise.
+	static const Expression *DedupArgument(const LogicalAggregate &aggregate) {
+		if (LoneCountDistinct(aggregate) || Rolled(aggregate)) {
+			return nullptr;
+		}
+		const Expression *argument = nullptr;
+		for (auto &expression : aggregate.expressions) {
+			auto &call = expression->Cast<BoundAggregateExpression>();
+			if (!call.IsDistinct()) {
+				continue;
+			}
+			auto &children = call.GetChildren();
+			if (!DedupFunction(call.Function().GetName().GetIdentifierName()) || children.size() != 1 ||
+			    !KeyColumn(*children[0]) || (argument && !argument->Equals(*children[0]))) {
+				return nullptr;
+			}
+			argument = children[0].get();
+		}
+		return argument;
+	}
+
+	//! `exported`, a DISTINCT call's SQL, as the flag a deduplicating partial keeps per group and argument: a count of
+	//! the argument under the call's FILTER, DISTINCT dropped, positive when a row of the group passed the FILTER.
+	static std::string DedupFlag(ParsedExpression &exported) {
+		auto copy = exported.Copy();
+		auto &function = copy->Cast<FunctionExpression>();
+		function.SetFunctionName("count");
+		function.DistinctMutable() = false;
+		return copy->ToString();
+	}
+
 	//! A whole grouping-sets aggregate makes each set from the rows its task holds (Search.rolledUp). In a stage of
 	//! more than one task, every task must then hold every row under it: read whole, or from a broadcast or a gather
 	//! (the planner's Dist.Replicated). Over rows its tasks split (a cut read, a hash or range exchange's partitions),
@@ -1010,6 +1050,8 @@ private:
 		walk(aggregate);
 	}
 
+	//! A split aggregate's calls each have a partial and a final half (Decomposable, none ordered); its DISTINCT calls
+	//! are a lone count of distinct values (split over its input hashed on the value) or deduplicated (DedupArgument).
 	//! A split grouping-sets aggregate groups its partial half by every group and makes its sets in one final task
 	//! (Search.rolledUp): its partials must gather (CheckPartialAggregate, FinalAggregate).
 	static void CheckSplittable(const LogicalAggregate &aggregate) {
@@ -1017,19 +1059,30 @@ private:
 		for (auto &expression : aggregate.expressions) {
 			auto &call = expression->Cast<BoundAggregateExpression>();
 			auto name = call.Function().GetName().GetIdentifierName();
-			if (!Decomposable(call) || (call.IsDistinct() && name != "count") || call.GetOrderBys()) {
+			if (!Decomposable(call) || (call.IsDistinct() && !DedupFunction(name)) || call.GetOrderBys()) {
 				throw StageRefusal("unrenderable", "a split aggregate " + name);
 			}
 			distinct = distinct || call.IsDistinct();
 		}
-		if (distinct && !LoneCountDistinct(aggregate)) {
-			BadGraph("a split count of distinct values not alone");
+		if (distinct && !LoneCountDistinct(aggregate) && !DedupArgument(aggregate)) {
+			BadGraph("a split aggregate of distinct values not over one column");
 		}
 	}
 
 	//! The exchange a partial half sends into: the one its stage feeds (ReadStageGraph checks there is one).
 	const GraphExchange &PartialExchange() const {
 		return graph_.exchanges[static_cast<size_t>(stage_->outputs[0])];
+	}
+
+	//! The column a deduplicating partial groups its DISTINCT calls' argument under: the first DISTINCT call's column
+	//! name and `_x`.
+	std::string DedupColumn(const LogicalAggregate &aggregate) const {
+		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
+			if (aggregate.expressions[i]->Cast<BoundAggregateExpression>().IsDistinct()) {
+				return Col(ColumnId(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i)))) + "_x";
+			}
+		}
+		throw StageRefusal("unrenderable", "a deduplicating split with no DISTINCT call");
 	}
 
 	//! Where an aggregate's partial results go, as the planner sends them (Search.aggregate): a count of distinct
@@ -1123,8 +1176,10 @@ private:
 	//! one, else the child exported; then each group, then each call's items as `call_items` renders them. With
 	//! `sets`, a grouping-sets aggregate (Rolled) adds each GROUPING() call and is grouped by position over its
 	//! grouping sets; without, it is grouped by every group alone, as any other aggregate is (a split one's partial
-	//! half, whose final half makes the sets).
-	std::string AggregateSql(LogicalAggregate &aggregate, const CallItems &call_items, bool sets) {
+	//! half, whose final half makes the sets). With `dedup`, the argument a deduplicating split's partial groups by
+	//! after the groups (DedupArgument).
+	std::string AggregateSql(LogicalAggregate &aggregate, const CallItems &call_items, bool sets,
+	                         const Expression *dedup) {
 		auto &child = *aggregate.children[0];
 		auto input = InputAt(IdOf(aggregate), 0);
 		auto child_sql = input ? InputSql(*input, child) : Export(child, NamesOf(child));
@@ -1146,6 +1201,11 @@ private:
 			group_sql.push_back(Exported(BoundExpressionSQLExporter::Export(*aggregate.groups[i], names))->ToString());
 			auto name = Col(ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(i))));
 			items.push_back(group_sql.back() + " AS " + Ident(name));
+		}
+		if (dedup) {
+			// A deduplicating partial groups by its DISTINCT calls' argument too, right after the groups.
+			auto sql = Exported(BoundExpressionSQLExporter::Export(*dedup, names))->ToString();
+			items.push_back(sql + " AS " + Ident(DedupColumn(aggregate)));
 		}
 		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
 			auto &call = aggregate.expressions[i]->Cast<BoundAggregateExpression>();
@@ -1174,7 +1234,8 @@ private:
 		if (rolled) {
 			group_by = GroupingSetsClause(aggregate);
 		} else {
-			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+			auto keys = aggregate.groups.size() + (dedup ? 1 : 0);
+			for (idx_t i = 0; i < keys; i++) {
 				group_by += (i ? ", " : " GROUP BY ") + std::to_string(i + 1);
 			}
 		}
@@ -1194,21 +1255,27 @@ private:
 	}
 
 	//! An aggregate's partial half: per group (every group of a grouping-sets aggregate, its finest grouping), each
-	//! aggregate's partial result (an avg as a sum and a count).
+	//! aggregate's partial result (an avg as a sum and a count). A deduplicating split's partial also groups by its
+	//! DISTINCT calls' argument and keeps, for each of them under a FILTER, the count of the group's rows that pass it.
 	std::string PartialAggregate(LogicalAggregate &aggregate) {
 		CheckSplittable(aggregate);
 		if (task_ == 0) {
 			CheckPartialAggregate(aggregate);
 		}
-		return AggregateSql(aggregate, [](idx_t, BoundAggregateExpression &call, ParsedExpression &exported,
-		                                  const std::string &name, std::vector<std::string> &items) {
-			if (call.Function().GetName().GetIdentifierName() == "avg") {
+		auto dedup = DedupArgument(aggregate);
+		return AggregateSql(aggregate, [dedup](idx_t, BoundAggregateExpression &call, ParsedExpression &exported,
+		                                       const std::string &name, std::vector<std::string> &items) {
+			if (dedup && call.IsDistinct()) {
+				if (call.GetFilter()) {
+					items.push_back(DedupFlag(exported) + " AS " + Ident(name + "_f"));
+				}
+			} else if (call.Function().GetName().GetIdentifierName() == "avg") {
 				items.push_back(Renamed(exported, "sum") + " AS " + Ident(name + "_s"));
 				items.push_back(Renamed(exported, "count") + " AS " + Ident(name + "_n"));
 			} else {
 				items.push_back(exported.ToString() + " AS " + Ident(name));
 			}
-		}, false);
+		}, false, dedup);
 	}
 
 	//! The physical width of an average's argument when it is an integer or a DECIMAL, which avg.cpp sums exactly (16,
@@ -1233,6 +1300,27 @@ private:
 		default:
 			return 0;
 		}
+	}
+
+	//! A DISTINCT call's final half over a deduplicating split's partials: the call over the values they kept
+	//! (`argument`), under the partials' count of its FILTER (`<name>_f`) when it has one; an exact average finished as
+	//! WholeAggregate finishes it, so that its value is the one one node answers.
+	static std::string DedupFinal(const BoundAggregateExpression &call, const std::string &function,
+	                              const std::string &argument, const std::string &name, const LogicalType &type) {
+		auto filter = call.GetFilter() ? " FILTER (WHERE " + Builtin(">") + "(q." + Ident(name + "_f") + ", 0))"
+		                               : std::string();
+		auto over = [&](const std::string &f) {
+			return Builtin(f) + "(DISTINCT " + argument + ")" + filter;
+		};
+		auto bits = ExactAverageBits(call);
+		if (bits) {
+			if (type.id() != LogicalTypeId::DOUBLE) {
+				throw StageRefusal("unrenderable", "a split avg that is not DOUBLE");
+			}
+			return Builtin(kAvgFinalizeFunction) + "(" + over("sum") + ", " + over("count") + ", " +
+			       std::to_string(bits) + ")";
+		}
+		return "CAST(" + over(function) + " AS " + type.ToString() + ")";
 	}
 
 	//! Whether `aggregate` holds a native average of an integer or a DECIMAL: one DuckDB's rewrite, which the facts
@@ -1261,7 +1349,7 @@ private:
 			} else {
 				items.push_back(exported.ToString() + " AS " + Ident(name));
 			}
-		}, true);
+		}, true, nullptr);
 		// Relation trusts the columns to be the aggregate's own types: a group or a call DuckDB binds otherwise from
 		// this SQL is refused, never passed on mistyped.
 		if (BindSql(context_, sql).types != aggregate.types) {
@@ -1273,9 +1361,12 @@ private:
 	//! An aggregate's final half: its partial results regrouped, cast to the aggregate's own types. A grouping-sets
 	//! aggregate's are regrouped over its sets, with its GROUPING() calls over the partial's group columns, in the one
 	//! task its partials gather into: the merge is associative, so grouping the merged partials by any set gives that
-	//! set's rows.
+	//! set's rows. A deduplicating split's DISTINCT calls run over the values its partials kept, each under its
+	//! FILTER's count (DedupFinal); merging the other calls' partials over every partial row of a group gives what
+	//! merging them per task does.
 	LogicalPlanSQLExportRelation FinalAggregate(LogicalAggregate &aggregate, int64_t id) {
 		CheckSplittable(aggregate);
+		auto dedup = DedupArgument(aggregate);
 		auto input = InputAt(id, 0);
 		if (!input) {
 			throw StageRefusal("unrenderable", "a final aggregate without its input");
@@ -1303,7 +1394,9 @@ private:
 			auto column = "q." + Ident(name);
 			auto type = aggregate.types[groups + i];
 			std::string item;
-			if (function == "count" || function == "count_star") {
+			if (dedup && call.IsDistinct()) {
+				item = DedupFinal(call, function, "q." + Ident(DedupColumn(aggregate)), name, type);
+			} else if (function == "count" || function == "count_star") {
 				item = "CAST(COALESCE(" + Builtin("sum") + "(" + column + "), 0) AS " +
 				       type.ToString() + ")";
 			} else if (function == "sum") {

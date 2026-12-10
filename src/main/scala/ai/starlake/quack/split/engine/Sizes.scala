@@ -214,6 +214,9 @@ final case class Sizes(
   def rowBytes(op: Int): Option[Double] =
     corrections.get(op).flatMap(_.rowBytes).filter(b => b > 0 && !b.isInfinite)
 
+  /** Whether a run measured the partials of aggregate `op` (a [[Correction.partial]] factor). */
+  def partialLearned(op: Int): Boolean = corrections.get(op).exists(_.partial.isDefined)
+
   /** The rows the partials of aggregate `op` over its input `child` send from `tasks` tasks:
     * [[pricedPartials]] times the learned partial factor, never past the input's rows.
     */
