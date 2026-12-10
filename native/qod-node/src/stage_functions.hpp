@@ -3,8 +3,9 @@
 // The relations of a distributed run's tasks (the distributed SELECT engine, plans 3 and 4):
 //   system.main.qod_exchange_send((<stage>), '<run>', [<exchange>, ...]): every row of the stage, whose last
 //     columns are one partition number per exchange, appended to that partition of the exchange. Answers one
-//     row per exchange and partition: exchange, partition, rows and bytes sent (per thread; the task's SQL
-//     sums them).
+//     row per exchange and partition: exchange, partition, rows and bytes sent, the bytes put on the wire, and the
+//     chunk collections opened (one per thread and partition it sent to, and one more after each flush), per
+//     thread; the task's SQL sums them.
 //   system.main.qod_input('<run>', <exchange>, <partition>, CAST(NULL AS STRUCT(<columns>))): the rows that
 //     partition received, with the declared columns.
 // Both bind only under a stage task's handle whose directive names the run and the exchange (and, for

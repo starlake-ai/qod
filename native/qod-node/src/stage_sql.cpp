@@ -1577,7 +1577,9 @@ private:
 		}
 		return "SELECT \"exchange\", \"partition\", CAST(" + Builtin("sum") + "(\"rows\") AS BIGINT) AS \"rows\", CAST(" +
 		       Builtin("sum") + "(\"bytes\") AS BIGINT) AS \"bytes\", CAST(" + Builtin("sum") +
-		       "(\"wire\") AS BIGINT) AS \"wire\" FROM " + Builtin("qod_exchange_send") + "((SELECT q.*" + partitions +
+		       "(\"wire\") AS BIGINT) AS \"wire\", CAST(" + Builtin("sum") +
+		       "(\"collections\") AS BIGINT) AS \"collections\" FROM " + Builtin("qod_exchange_send") +
+		       "((SELECT q.*" + partitions +
 		       " FROM (" + body + ") AS q), " + Literal(run_) + ", [" + exchanges + "]) GROUP BY 1, 2 ORDER BY 1, 2";
 	}
 

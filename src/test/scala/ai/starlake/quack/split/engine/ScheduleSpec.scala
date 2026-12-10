@@ -111,6 +111,7 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
     s.finish(0, 0, 0, List(SentRows(0, Q01.exchange(0).partitions, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, 0, -1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, 0, 1L, 1L, -1L))).isLeft shouldBe true
+    s.finish(0, 0, 0, List(SentRows(0, 0, 1L, 1L, 0L, Some(-1L)))).isLeft shouldBe true
     s.finish(0, 0, 0, List(SentRows(0, 0, 1L, 1L), SentRows(0, 0, 1L, 1L))).isLeft shouldBe true
     s.finish(0, 0, 0, Nil).isRight shouldBe true
   }
@@ -125,6 +126,35 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       s1.start(0, 1, 1).finish(0, 1, 1, List(SentRows(0, 0, 1L, 7L))).fold(e => fail(e), identity)
     s2.exchangeBytes shouldBe Map(0 -> 157L)
     s2.bytes shouldBe 157L
+  }
+
+  it should "count the chunk collections each exchange's producers opened, none once an answer lacks it" in {
+    val s0 = RunState.start(Schedule(Q01, 2)).start(0, 0, 0)
+    val s1 = s0
+      .finish(
+        0,
+        0,
+        0,
+        List(SentRows(0, 0, 3L, 100L, 0L, Some(2L)), SentRows(0, 1, 2L, 50L, 0L, Some(1L)))
+      )
+      .fold(e => fail(e), identity)
+    s1.exchangeCollections shouldBe Map(0 -> Some(3L))
+    val s2 = s1
+      .start(0, 1, 1)
+      .finish(0, 1, 1, List(SentRows(0, 0, 1L, 7L, 0L, Some(4L))))
+      .fold(e => fail(e), identity)
+    s2.exchangeCollections shouldBe Map(0 -> Some(7L))
+    // An earlier node's answer, with no count: the exchange's count is unknown from then on.
+    val s3 = s2
+      .start(0, 2, 0)
+      .finish(0, 2, 0, List(SentRows(0, 0, 1L, 7L)))
+      .fold(e => fail(e), identity)
+    s3.exchangeCollections shouldBe Map(0 -> None)
+    val s4 = s3
+      .start(0, 3, 1)
+      .finish(0, 3, 1, List(SentRows(0, 0, 1L, 7L, 0L, Some(1L))))
+      .fold(e => fail(e), identity)
+    s4.exchangeCollections shouldBe Map(0 -> None)
   }
 
   private val Run   = "00112233445566778899aabbccddeeff"

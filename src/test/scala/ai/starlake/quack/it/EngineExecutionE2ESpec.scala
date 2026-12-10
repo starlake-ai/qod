@@ -5,6 +5,7 @@ import ai.starlake.quack.ondemand.runtime.{QodNodeBinary, QodNodeTestBinary}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import io.circe.Json
 import io.circe.parser.parse
+import org.apache.arrow.memory.RootAllocator
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -62,6 +63,9 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
   private var tolerance: Double               = 0.0
   private var setupFailure: Option[Throwable] = None
 
+  private lazy val allocator = new RootAllocator()
+  private lazy val holdings  = new ExchangeHoldings(stack, Acme, () => lake, allocator)
+
   // ---------- setup ----------
 
   override def beforeAll(): Unit =
@@ -92,6 +96,7 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
   override def afterAll(): Unit =
     try if stack != null then stack.stop()
     finally
+      Try(allocator.close())
       Try {
         val tree = Files.walk(work)
         try tree.sorted(java.util.Comparator.reverseOrder()).forEach(p => Files.deleteIfExists(p))
@@ -171,7 +176,8 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
     readerRole = idOf(
       stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_reader")))
     )
-    List("facts", "dim", "tiny", "inl", "events", "nulls", "bulk").foreach(grant(readerRole, _))
+    List("facts", "dim", "tiny", "inl", "events", "nulls", "bulk", "skewed", "big")
+      .foreach(grant(readerRole, _))
     val carolRole = idOf(
       stack.post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("split_carol")))
     )
@@ -225,8 +231,9 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
   /** The tables, each big one sorted on its cut column and loaded as several files with disjoint
     * ranges of it: `facts` (six files of 5,000 rows, one inlined row, delete files), `events` (a
     * TIMESTAMPTZ cut, four files), `nulls` (a nullable cut, two files), `moved` (renamed after its
-    * load), `bulk` (six files of 100,000 rows, see [[LargeGroups]]); the small `dim` (16 rows, no
-    * id 7) and `tiny` (20 rows); `inl` (three inlined rows).
+    * load), `bulk` (six files of 100,000 rows, see [[LargeGroups]]), `skewed` and `big` (six files
+    * of 100,000 and of 500,000 rows, see [[Overrun]]); the small `dim` (16 rows, no id 7) and
+    * `tiny` (20 rows); `inl` (three inlined rows).
     */
   private def provisionData(): Unit =
     List("split", "one").foreach(awaitPool)
@@ -279,6 +286,16 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
     admin("one", s"ALTER TABLE $c.bulk SET SORTED BY (k)")
     (0 until 6).foreach(i =>
       admin("one", s"INSERT INTO $c.bulk ${bulkRows(i * 100000L, (i + 1) * 100000L)}")
+    )
+    admin("one", s"CREATE TABLE $c.skewed (k BIGINT, flag INTEGER, w1 VARCHAR, w2 VARCHAR)")
+    admin("one", s"ALTER TABLE $c.skewed SET SORTED BY (k)")
+    (0 until 6).foreach(i =>
+      admin("one", s"INSERT INTO $c.skewed ${skewedRows(i * 100000L, (i + 1) * 100000L)}")
+    )
+    admin("one", s"CREATE TABLE $c.big (k BIGINT, sel INTEGER, key VARCHAR)")
+    admin("one", s"ALTER TABLE $c.big SET SORTED BY (k)")
+    (0 until 6).foreach(i =>
+      admin("one", s"INSERT INTO $c.big ${bigRows(i * 500000L, (i + 1) * 500000L)}")
     )
     admin(
       "one",
@@ -813,6 +830,59 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
     delta("qod_split_gain_count") shouldBe 1
   }
 
+  "a run whose broadcast overruns" should "re-plan with what it measured, answer from a second attempt, and plan the shape's next run from it" in {
+    // The shape learns from a run of its rare literal that the filter on `skewed` keeps 6 of its
+    // 600,000 rows and the one on `big` 6,000 of its 3,000,000, whatever DuckDB estimated. Its
+    // common literal keeps 599,994 rows of `skewed`: planned from what was learned, they are
+    // broadcast, and their producers pass the guard's 64 MiB. Planned again from what they sent,
+    // they move otherwise (the runner takes no plan that repeats the move), `big` kept at its 6,000
+    // rows: a plan that beats one node, which reads all of `big`'s files.
+    val rare            = Overrun(1)
+    val (rareOut, rRow) = recorded("split", rare)(alice("split", rare))
+    same(rareOut, alice("one", rare), ordered = false)
+    rareOut.map(_.takeWhile(_ != ',')) shouldBe List("30")
+    withClue(s"reason ${reason(rRow)}: ")(runMode(rRow) shouldBe "engine")
+    val common        = Overrun(0)
+    val before        = freshScrape()
+    val (answer, row) = recorded("split", common)(alice("split", common))
+    val replanned     = freshScrape()
+    def delta(from: String, to: String, name: String, labels: (String, String)*): Double =
+      val of = ("tenant" -> Acme) :: ("pool" -> "split") :: labels.toList
+      sampled(to, name, of*) - sampled(from, name, of*)
+    same(answer, alice("one", common), ordered = false)
+    answer.map(_.takeWhile(_ != ',')) shouldBe List("5970")
+    // The answer came from the second attempt, distributed: no rerun on one node.
+    withClue(s"reason ${reason(row)}: ")(runMode(row) shouldBe "engine")
+    reason(row) shouldBe None
+    delta(before, replanned, "qod_engine_runs_total", "outcome" -> "replanned") shouldBe 1
+    delta(before, replanned, "qod_engine_runs_total", "outcome" -> "completed") shouldBe 1
+    delta(before, replanned, "qod_engine_runs_total", "outcome" -> "rerun") shouldBe 0
+    // Both attempts' costs show: the meters record what the first attempt's producers sent past
+    // the guard, and the history row holds the first attempt's tasks before those of the second,
+    // which its profile draws alone.
+    delta(before, replanned, "qod_engine_exchange_bytes_count") shouldBe 2
+    delta(before, replanned, "qod_engine_exchange_bytes_sum") should be > (64.0 * 1024 * 1024)
+    tasksOf(row).count(_._2 == "final") shouldBe 1
+    val session  = stack.login(Some(Acme), "alice", AlicePw)
+    val id       = row.hcursor.get[String]("id").getOrElse(fail(s"no id: $row"))
+    val (rc, rb) = stack.getStatus(s"/api/profile/statements/$id/run", session)
+    rc shouldBe 200
+    val drawn = parse(rb).toOption
+      .flatMap(_.hcursor.downField("profile").downField("tasks").as[List[Json]].toOption)
+      .getOrElse(fail(s"no profile tasks: $rb"))
+    tasksOf(row).size should be > drawn.size
+    // Every node released both attempts' exchanges.
+    holdings.nothingHeld("split", 3, 30.seconds)
+    // The shape's next run is planned from what the overrun and the second attempt measured: it
+    // runs distributed, and nothing overruns.
+    val (again, againRow) = recorded("split", common)(alice("split", common))
+    val after             = freshScrape()
+    same(again, answer, ordered = false)
+    withClue(s"reason ${reason(againRow)}: ")(runMode(againRow) shouldBe "engine")
+    delta(replanned, after, "qod_engine_runs_total", "outcome" -> "replanned") shouldBe 0
+    delta(replanned, after, "qod_engine_runs_total", "outcome" -> "completed") shouldBe 1
+  }
+
   // ---------- failures (last: the kill takes a node away) ----------
 
   /** The qod-node process of `nodeId` (its argv names it; the wrapper's does not). */
@@ -962,10 +1032,11 @@ object EngineExecutionE2ESpec:
 
   /** `quack-on-demand` keys forcing the split: no size or time threshold; a default rate of a
     * million seconds per GiB, so the data's few MiB predict minutes on one node and every
-    * distributed plan wins whatever its stage overhead (the data is under the 64 MiB a run must
-    * read to teach a rate, so no shape learns a faster one); a gain of 1; small tables under 4 KiB
-    * and nothing broadcast past 4 KiB, so joins exchange both sides by key; 64 KiB per hash
-    * partition; no cool-down; the health probe every 30 s, so a frozen node stays routable.
+    * distributed plan wins whatever its stage overhead, and no rate learned (`learn = false`): a
+    * run reading 64 MiB would teach its shape, and through it the pool, the rate it ran at, so the
+    * cases after it would stay on one node ([[Overrun]] reads more); a gain of 1; small tables
+    * under 4 KiB and nothing broadcast past 4 KiB, so joins exchange both sides by key; 64 KiB per
+    * hash partition; no cool-down; the health probe every 30 s, so a frozen node stays routable.
     * `planTimeoutMs` and `gateTimeoutMs` are 30 s, which machine load does not reach (the product's
     * defaults are 500 ms and 50 ms; at a load average between 5 and 46 the gate's 50 ms read of the
     * catalog's sizes ran out up to eleven times a run): no test here is about a timeout
@@ -981,6 +1052,7 @@ object EngineExecutionE2ESpec:
       |  minGain = 1
       |  smallTableBytes = 4096
       |  cooldownMin = 0
+      |  learn = false
       |  planTimeoutMs = 30000
       |  gateTimeoutMs = 30000
       |}
@@ -1029,6 +1101,34 @@ object EngineExecutionE2ESpec:
     "SELECT k, ((k % 997) * 1.25)::DECIMAL(12,2), DATE '2026-01-01' + (k % 90)::INTEGER, " +
       "'l' || (k % 500), 'c' || (k % 4), md5(k::VARCHAR) || md5((k + 1)::VARCHAR) " +
       s"FROM range($from, $to) t(k)"
+
+  /** The rows of `skewed` for `k` in [from, to): `flag` 1 on one row in 100,000 (every file holds
+    * both values, so no file is skipped for either), and two 64-character texts.
+    */
+  def skewedRows(from: Long, to: Long): String =
+    "SELECT k, CASE WHEN k % 100000 = 0 THEN 1 ELSE 0 END, " +
+      "md5(k::VARCHAR) || md5((k + 1)::VARCHAR), md5((k + 2)::VARCHAR) || md5((k + 3)::VARCHAR) " +
+      s"FROM range($from, $to) t(k)"
+
+  /** The rows of `big` for `k` in [from, to): `sel` 1 on one row in 500, and `key` the `w1` of the
+    * `skewed` row of `k % 600000`, so each `skewed` row matches five rows of `big`.
+    */
+  def bigRows(from: Long, to: Long): String =
+    "SELECT k, CASE WHEN k % 500 = 0 THEN 1 ELSE 0 END, " +
+      "md5((k % 600000)::VARCHAR) || md5((k % 600000 + 1)::VARCHAR) " +
+      s"FROM range($from, $to) t(k)"
+
+  /** The rows of `big` whose `sel` is 1 joined on their text `key` to the rows of `skewed` whose
+    * `flag` is `flag`: a text key no range cuts, so the side of `skewed` moves by a hash or a
+    * broadcast. DuckDB estimates the filter alike whatever the literal, and the shape shares what
+    * runs learn of it (the literal is a placeholder in the shape and absent from the filter's
+    * signature). `flag = 0` keeps 599,994 rows of `skewed`, two 64-character texts each: about 96
+    * MB as DuckDB holds them, past the guard's 64 MiB floor for a broadcast, and matches 5,970 rows
+    * of `big` (`flag = 1`, 30).
+    */
+  def Overrun(flag: Int): String =
+    "SELECT count(*), sum(length(y.w2)) FROM big x JOIN " +
+      s"(SELECT w1, w2 FROM skewed WHERE flag = $flag) y ON x.key = y.w1 WHERE x.sel = 1"
 
   /** The rows of `facts` for `k` in [from, to). */
   def factsRows(from: Long, to: Long): String =

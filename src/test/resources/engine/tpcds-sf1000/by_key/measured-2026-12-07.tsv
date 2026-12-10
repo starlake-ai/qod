@@ -1,0 +1,20 @@
+# What the 2026-12-07 SF1000 run (8 nodes, no key range) measured of q25, q35, q72 and q89, from
+# its run profiles: per exchange, the producing stage's root as the operator id of <query>.facts,
+# its mode and tasks, DuckDB's estimate of it, and the rows and bytes its tasks sent. Read by
+# TpcdsLearnedSizesSpec.
+# A run profile leaves projections out: where today's graph roots an exchange at a projection over the profile's last operator, the projection is named.
+# query	op	mode	tasks	estimate	rows	bytes
+q25	7	whole	8	1435090	25940160	1190140928
+q25	8	whole	8	858107	2018	7666176
+q25	11	whole	8	42758	166	33268224
+q35	6	whole	8	2870171	302272453	2466131200
+q35	13	whole	8	717546	80969528	659925760
+q35	18	whole	8	1435071	158735294	1294375680
+q35	20	whole	8	480000	9043389	1331641600
+q35	23	partial	8	100	800	2592768
+q72	10	whole	8	57599216	47615731	6550847488
+q72	17	whole	8	27310463	1095000000	107504939552
+q72	18	whole	1	300000	300000	37928928
+q72	21	partial	8	621657276	5721144	1328793584
+q72	23	partial	8	100	800	1334072
+q89	5	whole	8	574034	40894452	4774519768

@@ -72,10 +72,10 @@ object CostModel:
 
   /** The most groups an aggregate is assumed to hold when DuckDB's estimate of its groups is
     * unknown ([[groupsUnknown]]): the bound each task's partial is expected to send, weighted by
-    * [[UnknownGroupsWeight]] against the most its input allows ([[partialRows]]), so the exchange
-    * and the final stage are priced mostly as if the partials shrank the data. A key that is nearly
-    * unique has as many groups as rows: its partials shrink nothing, every row crosses the
-    * exchange, and the run may take longer than one node would.
+    * [[UnknownGroupsWeight]] against the most its input allows ([[expectedPartialRows]]), so the
+    * exchange and the final stage are priced mostly as if the partials shrank the data. A key that
+    * is nearly unique has as many groups as rows: its partials shrink nothing, every row crosses
+    * the exchange, and the run may take longer than one node would.
     */
   val AssumedGroups: Double = 100000
 
@@ -99,15 +99,22 @@ object CostModel:
   /** The rows the partials of an aggregate send together, from `tasks` tasks over `inputRows` rows:
     * each task at most its own rows and at most the aggregate's groups. With the groups DuckDB's
     * estimate, that is the figure. With the groups unknown ([[groupsUnknown]]), it is the expected
-    * rows: [[AssumedGroups]] per task, plus [[UnknownGroupsWeight]] of the gap up to the most the
-    * input allows (`groups` per task).
+    * rows ([[expectedPartialRows]]).
     */
   def partialRows(groups: Double, inputRows: Double, tasks: Int): Double =
-    val most = math.min(inputRows, groups * tasks)
-    if !groupsUnknown(groups, inputRows) then most
-    else
-      val bound = math.min(inputRows, math.min(groups, AssumedGroups) * tasks)
-      bound + UnknownGroupsWeight * (most - bound)
+    if !groupsUnknown(groups, inputRows) then math.min(inputRows, groups * tasks)
+    else expectedPartialRows(groups, inputRows, tasks)
+
+  /** The expected rows of the partials of an aggregate whose groups DuckDB does not count, from
+    * `tasks` tasks over `inputRows` rows: [[AssumedGroups]] per task, plus [[UnknownGroupsWeight]]
+    * of the gap up to the most the input allows (`groups` per task), the plan of least expected
+    * cost (Chu, Halpern and Seshadri, PODS 1999). The caller has decided the groups are unknown:
+    * this does not decide again.
+    */
+  def expectedPartialRows(groups: Double, inputRows: Double, tasks: Int): Double =
+    val most  = math.min(inputRows, groups * tasks)
+    val bound = math.min(inputRows, math.min(groups, AssumedGroups) * tasks)
+    bound + UnknownGroupsWeight * (most - bound)
 
 /** The planner's search ("Planner" in the design): bottom-up over the operators (ids are
   * post-order), each keeping its cheapest alternative per distribution; the root's cheapest
@@ -121,7 +128,8 @@ final class Search(
     settings: EngineSettings,
     cost: CostModel,
     nodes: Int,
-    shared: Set[Int]
+    shared: Set[Int],
+    sizes: Option[Sizes] = None
 ):
   import Search.*
 
@@ -129,6 +137,12 @@ final class Search(
     shared.forall(id => facts.share(id).isDefined),
     s"shares the facts do not offer: ${shared.filterNot(facts.share(_).isDefined).toList.sorted}"
   )
+  require(sizes.forall(_.facts eq facts), "sizes of other facts")
+
+  /** The rows, partial rows and bytes per row the search prices each operator at ([[Sizes]]):
+    * DuckDB's estimates when none are given.
+    */
+  private val sized: Sizes = sizes.getOrElse(Sizes(facts))
 
   private val table = mutable.Map[Int, List[Alt]]()
   private val ctes  = mutable.Map[Int, CteDef]()
@@ -223,14 +237,15 @@ final class Search(
     val perNode = a.work + a.replicated * math.ceil(tasksOf(a.dist).toDouble / nodes)
     perNode / ShapeStats.Gib * cost.secPerGib + cost.stageOverheadSec
 
-  private def rows(op: FactOp): Double = math.max(op.estimate, 1L).toDouble
+  private def rows(op: FactOp): Double = sized.rows(op.id)
 
   private def typeOf(col: Int): String = facts.column(col).typeName
 
   private def width(cols: List[Int]): Double =
     math.max(1, cols.map(c => Widths.of(typeOf(c))).sum).toDouble
 
-  private def bytes(op: FactOp): Double = rows(op) * width(op.output)
+  private def bytes(op: FactOp): Double =
+    rows(op) * sized.rowBytes(op.id).getOrElse(width(op.output))
 
   private def transferSec(b: Double): Double = b / cost.exchangeBytesPerSec
 
@@ -803,9 +818,9 @@ final class Search(
     * its calls decompose, split at its finest grouping, every task's partial results gathered into
     * one final task that makes the sets (never hashed: a coarser set needs every task's rows). The
     * split is priced as any GROUP BY at its finest grouping: DuckDB estimates a rolled aggregate at
-    * about its input rows, so at the expected rows of [[CostModel.partialRows]]. The final's work
-    * over every set is not priced, so a rollup over a nearly unique key tuple (TPC-DS q67) gathers
-    * about every row into one task and may be slower than one node.
+    * about its input rows, so at the expected rows of [[CostModel.expectedPartialRows]]. The
+    * final's work over every set is not priced, so a rollup over a nearly unique key tuple (TPC-DS
+    * q67) gathers about every row into one task and may be slower than one node.
     */
   private def rolledUp(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
     val c          = facts.op(op.children.head)
@@ -890,11 +905,12 @@ final class Search(
     * of the column its DISTINCT calls read ([[dedupArgument]]), the partial also groups by that
     * column, keeping a row per group and value. It is priced at the larger of the aggregate's own
     * partial rows and the column's values read as a group DuckDB cannot estimate (no statistics
-    * count them: their expected rows, [[CostModel.partialRows]]), each row the wider by the column.
-    * No statistic bounds its rows per group and value, so a grouped one's final is only hashed on
-    * its groups, never gathered into one task, and none is offered when a group does not hash; a
-    * global one is only gathered, and over a nearly unique column (an order number) sends about
-    * every row to its final, which the gather guard judges.
+    * count them: their expected rows, [[CostModel.expectedPartialRows]]), each row the wider by the
+    * column; once a run measured its partials ([[Sizes.partialLearned]]), at what it measured. No
+    * statistic bounds its rows per group and value, so a grouped one's final is only hashed on its
+    * groups, never gathered into one task, and none is offered when a group does not hash; a global
+    * one is only gathered, and over a nearly unique column (an order number) sends about every row
+    * to its final, which the gather guard judges.
     */
   private def split(
       op: FactOp,
@@ -907,12 +923,15 @@ final class Search(
       fewer: List[List[GroupKey]] = Nil
   ): List[Alt] =
     val partialBytes = dedup match
-      case None    => CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
+      case None    => sized.partialRows(op.id, c.id, tasks) * width(op.output)
       case Some(t) =>
-        val partialRows = math.max(
-          CostModel.partialRows(rows(op), rows(c), tasks),
-          CostModel.partialRows(rows(c), rows(c), tasks)
-        )
+        val partialRows =
+          if sized.partialLearned(op.id) then sized.partialRows(op.id, c.id, tasks)
+          else
+            math.max(
+              sized.partialRows(op.id, c.id, tasks),
+              CostModel.expectedPartialRows(rows(c), rows(c), tasks)
+            )
         partialRows * (width(op.output) + Widths.of(t))
     val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
     def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))

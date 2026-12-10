@@ -16,6 +16,16 @@
   a run takes. Until every node restarts, a node of an earlier build that writes a run's stages
   may refuse a graph of this release (the manager logs `bad_stage_graph` at ERROR); the statement
   then runs on one node, so the answer is never wrong.
+- **Restart the nodes with the manager: a producer task's answer gains a column.** Each producer
+  task of a distributed run now also answers the chunk collections it opened, in an optional last
+  column, and `QOD_NODE_PROTOCOL` stays 14. While builds are mixed, a producer task that a node of
+  an earlier build runs from this release's writer, or whose answer a manager of an earlier build
+  reads, fails as `task_failed`: the statement reruns on one node, which cools its shape, and never
+  gives a wrong answer. When a node of an earlier build writes the run's stages, its tasks answer
+  without the count, and such answers teach no width. Builds are not meant to serve distributed
+  queries together: to keep those reruns and the cooling they cause out of the rollout, turn the
+  split off on each split pool first (`qod pool set-split --no-split`, or `QOD_SPLIT_ENABLED=false`
+  on every replica), and on again once every manager and node runs this release.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -99,6 +109,22 @@
   differently on the keys they share, and price the partial results of an aggregate whose group
   count DuckDB does not know at their expected size, so such partials gather into one task only
   when that is cheaper.
+- **The engine learns the sizes its runs measure.** Each run that answers or overruns teaches, per
+  pool and statement shape, what its stages sent against what the plan assumed: an operator's rows,
+  its bytes per row, and an aggregate's partial rows, which also bound how many groups the
+  aggregate holds. The shape's next run plans with them, so a join or an aggregate DuckDB
+  misestimates is planned at its measured size from the second run on. A width is learned only from
+  an exchange that carried a whole chunk of rows for each chunk collection its producers opened,
+  since DuckDB counts a chunk at its allocation. In memory per replica, with no setting: a restart
+  forgets it, and a policy holder's run teaches nothing.
+- **A run re-plans once when an exchange overruns.** When a broadcast passes its limit (see
+  Changed) or a gather of an aggregate's partials passes its own, the attempt ends; the statement is
+  then planned again with what the attempt measured and runs a second attempt on the same nodes,
+  within the same `QOD_ENGINE_RUN_TIMEOUT_SEC`. It reruns on one node when the new plan would move
+  the same rows the same way, when one node is the better plan, when re-planning fails or cannot
+  finish within `QOD_SPLIT_PLAN_TIMEOUT_MS` (waiting for the catalog included), when the run's time
+  is spent, or when the second attempt overruns too. `qod_engine_runs_total` gains
+  `outcome="replanned"`.
 - **Distributed queries split an aggregate whose DISTINCT calls (count, sum or avg) read one
   column**, beside other calls that split and under FILTER: each task keeps each value of that
   column once per group before the rows move, where such an aggregate used to run whole, over its
@@ -186,11 +212,17 @@
   task above a distributed input, or is split at its finest grouping, each task's partial gathered
   into one final task that makes the sets. Since nothing tells the planner how many groups a key
   holds, a split rollup whose partials do not shrink sends nearly all its rows to that one task:
-  a run now ends at the first producer answer that takes a gather closing a partial aggregate past
+  an attempt ends at the first producer answer that takes a gather closing a partial aggregate past
   the most of 1 GiB, eight times the bytes it was planned at and a quarter of the bytes the
-  distributed plan reads, logged at WARN, and the statement runs on one node (`gather_overrun`,
-  which cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a result its producer runs whole
-  is never judged.
+  distributed plan reads, logged at WARN, and the statement re-plans once (see Added) or runs on one
+  node (`gather_overrun`, which then cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a
+  result its producer runs whole is never judged.
+- **A broadcast past `QOD_ENGINE_BROADCAST_MAX_BYTES` ends its attempt** (`broadcast_overrun`,
+  which cools the shape when the statement reruns on one node): the planner never broadcasts past
+  it, so only a misestimate gets there, and every reader would hold all of it. The statement then
+  re-plans once (see Added) or runs on one node. Whatever the setting, a broadcast ends its attempt
+  only past 64 MiB: a smaller one is never worth a rerun, and DuckDB counts a chunk at its
+  allocation, so a few rows can pass a small setting.
 - Restart every node after upgrading: node protocol 14.
 - **The statement history applies its filters with Apply or Enter.** The user and SQL filters
   waited for the Refresh button at the top of the page. The Nodes page links to the statement

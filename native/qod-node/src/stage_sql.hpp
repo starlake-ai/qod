@@ -18,7 +18,7 @@
 // replaced by its compensation, which reads the cover through a cte_ref; the cover is a CTE definition, rendered once,
 // in a stage of its own, and every compensation's cte_ref is an exchange input, as any CTE's.
 // A stage root run as a partial: an aggregate's partial results per group, or a top-n or limit that keeps
-// limit + offset rows. A producer task is SELECT exchange, partition, rows, bytes, wire over
+// limit + offset rows. A producer task is SELECT exchange, partition, rows, bytes, wire, collections over
 // system.main.qod_exchange_send((<stage> plus one partition column per exchange), '<run>', [<exchanges>]); a
 // hash exchange's partition is hash(CAST(<key> AS <type>), ...) % <partitions>; a range exchange's partition is a
 // CASE over its cut's ranges, NULL keys in partition 0. Every column a stage passes on is named c<column id>. The

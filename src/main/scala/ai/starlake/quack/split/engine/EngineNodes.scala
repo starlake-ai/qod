@@ -60,11 +60,21 @@ object EngineReasons:
     */
   val RunTimeout = "run_timeout"
 
-  /** A gather past its limit ([[GatherGuard]]): its one-task reader would do far more than the plan
-    * was chosen for. Cools the shape, since its next run would pay its producers' time again before
-    * its rerun.
+  /** A gather past its limit ([[ExchangeGuard]]): its one-task reader would do far more than the
+    * plan was chosen for. Cools the shape, since its next run would pay its producers' time again
+    * before its rerun.
     */
   val GatherOverrun = "gather_overrun"
+
+  /** A broadcast past `broadcastMaxBytes`, and past [[ExchangeGuard.BroadcastFloorBytes]]: every
+    * reader task would hold more than the planner ever broadcasts. Cools the shape when the
+    * statement reruns on one node, as [[GatherOverrun]] does.
+    */
+  val BroadcastOverrun = "broadcast_overrun"
+
+  /** The reason an overrun of an exchange of `kind` ends a run with. */
+  def overrunOf(kind: ExchangeKind): String =
+    if kind == ExchangeKind.Broadcast then BroadcastOverrun else GatherOverrun
 
   /** Whether a node's error text is DuckDB's interrupt: a cancel of the statement on its node,
     * which a send blocked on a peer surfaces too (plan 4: a cancelled send stays an interrupt,
@@ -100,18 +110,17 @@ object EngineReasons:
     if i > 0 && !m.substring(0, i).contains(':') then m.substring(i + " Error: ".length) else m
 
   /** A producer task's rows as [[SentRows]], or None when one is not `(exchange, partition, rows,
-    * bytes, wire)` of five integers, the ids within an int.
+    * bytes, wire, collections)` of six integers, the ids within an int. A row of the first five
+    * alone, an earlier node's, reads with no count of the chunk collections it opened.
     */
   def sent(rows: List[List[EngineCell]]): Option[List[SentRows]] =
     val read = rows.map {
-      case List(
-            EngineCell.Num(e),
-            EngineCell.Num(p),
-            EngineCell.Num(n),
-            EngineCell.Num(b),
-            EngineCell.Num(w)
-          ) if e.isValidInt && p.isValidInt =>
-        Some(SentRows(e.toInt, p.toInt, n, b, w))
+      case EngineCell.Num(e) :: EngineCell.Num(p) :: EngineCell.Num(n) :: EngineCell.Num(b) ::
+          EngineCell.Num(w) :: rest if e.isValidInt && p.isValidInt =>
+        rest match
+          case Nil                     => Some(SentRows(e.toInt, p.toInt, n, b, w))
+          case List(EngineCell.Num(c)) => Some(SentRows(e.toInt, p.toInt, n, b, w, Some(c)))
+          case _                       => None
       case _ => None
     }
     if read.contains(None) then None else Some(read.flatten)

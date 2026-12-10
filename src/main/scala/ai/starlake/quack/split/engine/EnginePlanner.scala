@@ -5,17 +5,20 @@ import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 /** A distributed plan: its stage graph, the seconds the cost model predicts for it, the bytes it
   * priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
   * definition feeds), which the run holds every gather closing a partial aggregate to
-  * ([[GatherGuard]]), and `readBytes`, the bytes of files the distributed run reads: those of the
+  * ([[ExchangeGuard]]), and `readBytes`, the bytes of files the distributed run reads: those of the
   * gets its plan reaches ([[EnginePlanner.readBytes]]: the statement's own, a chosen share's cover
   * in place of its consumers) in the leaves its search ran over, after pruning and after its key
   * ranges, which the guard judges those gathers' share against. With no share and no range, that is
-  * [[EnginePlanning.bytesRead]].
+  * [[EnginePlanning.bytesRead]]. `sizes`: the rows the plan assumed for each operator ([[Sizes]]),
+  * which a run's measurements are taught against ([[Measured.corrections]]); None for a plan built
+  * by hand, read as DuckDB's estimates.
   */
 final case class EnginePlan(
     graph: StageGraph,
     predictedSec: Double,
     plannedBytes: Map[Int, Double],
-    readBytes: Long
+    readBytes: Long,
+    sizes: Option[Sizes] = None
 )
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
@@ -42,7 +45,9 @@ final case class EnginePlanning(
 
 /** What the planner measured before the key range read: the checked facts, their gets measured at
   * `snapshot` for `nodes` nodes (already capped at `maxWorkers`), the asks the read holds (in its
-  * order) and what the search needs.
+  * order) and what the search needs. `corrections`: what runs of the statement's shape learned of
+  * its operators, by id ([[LearnedSizes]]), which the decider sets before the second step; none by
+  * default.
   */
 final case class Prepared(
     facts: PlanFacts,
@@ -52,7 +57,8 @@ final case class Prepared(
     snapshot: Long,
     nodes: Int,
     settings: EngineSettings,
-    cost: CostModel
+    cost: CostModel,
+    corrections: Map[Int, Correction] = Map.empty
 )
 
 /** The planner's first step: an answer already (a refusal), or the gets measured, with the key
@@ -168,12 +174,12 @@ object EnginePlanner:
     * worse than none: when `ranges` holds one and the narrowed plan is refused (any reason) while
     * the plan with no range splits, it answers the plan with no range, exactly as
     * `finish(prepared, Map.empty)` answers it (no read keeping anything, its `readBytes` read in
-    * the unnarrowed leaves), since the search prices the work after a narrowed read on DuckDB's
-    * unnarrowed estimates and can then find one task cheapest, a graph no node runs. That answer
-    * carries the narrowed plan's refusal as its `rangedRefusal`, so that the caller still reports
-    * an `invalid_graph` only the ranges' keeps bring. When both are refused it answers the narrowed
-    * plan's refusal. A failure of the catalog while narrowing is not an answer: it throws out of
-    * [[Leaves.narrowed]], for the caller to map.
+    * the unnarrowed leaves), since a range that keeps few files can make one task cheapest, a graph
+    * no node runs, even with the narrowed get and the operators under its key range's join priced
+    * at its kept share ([[sizesOver]]). That answer carries the narrowed plan's refusal as its
+    * `rangedRefusal`, so that the caller still reports an `invalid_graph` only the ranges' keeps
+    * bring. When both are refused it answers the narrowed plan's refusal. A failure of the catalog
+    * while narrowing is not an answer: it throws out of [[Leaves.narrowed]], for the caller to map.
     */
   def finish(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val ranged = finishWith(prepared, ranges)
@@ -205,6 +211,8 @@ object EnginePlanner:
     val keeps   = KeyRanges.keepsOf(byFact)
     val leaves  =
       Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.nodes, p.settings)
+    val sizes = sizesOver(p, leaves, ranges)
+
     def judged(s: Shared): Either[String, EnginePlan] =
       judge(
         p.facts,
@@ -214,8 +222,8 @@ object EnginePlanner:
         p.settings,
         Assembly.plannedBytes(s.best.plan, s.ctes, keeps),
         readBytes(p.facts, leaves, s.shared)
-      )
-    val (outcome, sharedRefusal) = searchOver(p, leaves) match
+      ).map(_.copy(sizes = Some(sizes)))
+    val (outcome, sharedRefusal) = searchOver(p, leaves, sizes) match
       case Left(reason) => (Left(reason), None)
       case Right(c)     =>
         val chosen = judged(c.chosen)
@@ -244,15 +252,33 @@ object EnginePlanner:
       p.settings
     )
 
-  /** The statement's search over `leaves`: the shares it runs, chosen as the settings say
-    * ([[Sharing.choose]]), each set priced by a search of its own, with the plan running no share
-    * beside them. [[finish]] plans with it, and the planner trace (tests) reads the same searches.
+  /** The statement's search over `leaves`, priced at `sizes` ([[sizesOver]]): the shares it runs,
+    * chosen as the settings say ([[Sharing.choose]]), each set priced by a search of its own, with
+    * the plan running no share beside them. [[finish]] plans with it, and the planner trace (tests)
+    * reads the same searches.
     */
-  private[engine] def searchOver(p: Prepared, leaves: Leaves): Either[String, Choice] =
+  private[engine] def searchOver(
+      p: Prepared,
+      leaves: Leaves,
+      sizes: Sizes
+  ): Either[String, Choice] =
     Sharing.choose(
       p.facts,
       p.settings.shareChoice,
-      shared => new Search(p.facts, leaves, p.settings, p.cost, p.nodes, shared)
+      shared => new Search(p.facts, leaves, p.settings, p.cost, p.nodes, shared, Some(sizes))
+    )
+
+  /** The sizes a search over `leaves`, narrowed to `ranges` (by the ask's position in `p.asks`),
+    * prices ([[Sizes]]): DuckDB's estimates, each get scaled by the share of its files `leaves`
+    * keeps of what `p` measured up to the join of its key range ([[Sizes.keptUntil]]), and `p`'s
+    * corrections. One node's seconds do not read them ([[oneNodeSec]]).
+    */
+  private[engine] def sizesOver(p: Prepared, leaves: Leaves, ranges: Map[Int, KeyRange]): Sizes =
+    Sizes(
+      p.facts,
+      Sizes.keptShares(p.leaves, leaves),
+      p.corrections,
+      keptUntil = Sizes.keptUntil(p.asks, ranges)
     )
 
   /** What follows assembly, in this order: too many stages; a graph of fewer than two stages

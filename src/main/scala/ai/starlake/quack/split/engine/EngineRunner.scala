@@ -19,13 +19,15 @@ import scala.concurrent.duration.*
 
 /** What the decider hands a run: the facts the coordinator answered, the plan, the DuckLake
   * snapshot the catalog was read at (the run's pin; None for a pool with none) and the nodes it
-  * planned for.
+  * planned for. `replanner`: how a run plans the statement again after an overrun ([[Replanner]]);
+  * None for a plan the decider made without measuring the facts, and for a second attempt.
   */
 final case class EnginePlanned(
     facts: PlanFacts,
     plan: EnginePlan,
     snapshot: Option[Long],
-    nodes: Int
+    nodes: Int,
+    replanner: Option[Replanner] = None
 )
 
 /** What the router hands a run: the pool and its snapshot, the node it picked (the coordinator when
@@ -94,8 +96,12 @@ object EngineRunning:
   *      starting once every producer of each exchange it reads answered, its directive naming, for
   *      each partition it reads, the rows each node sent there; each task runs once, so no node
   *      sends a partition the same rows twice in a run, the first task that does not answer cancels
-  *      the others, and the first answer that takes a gather closing a partial aggregate past its
-  *      limit ([[GatherGuard]]) ends the run with `gather_overrun`, logged at WARN;
+  *      the others, and the first answer that takes a broadcast past `broadcastMaxBytes` (at least
+  *      [[ExchangeGuard.BroadcastFloorBytes]]), or a gather closing a partial aggregate past its
+  *      limit ([[ExchangeGuard]]), ends the run with `broadcast_overrun` or `gather_overrun`,
+  *      logged at WARN. When the plan carries a replanner, an overrun re-plans once with what the
+  *      attempt measured and runs a second attempt on the same nodes within the same run time,
+  *      unless the new plan repeats the move or answers one node (design: Phase 5);
   *   6. the final stage on the coordinator through the door, as the caller under its directive.
   * `QOD_ENGINE_RUN_TIMEOUT_SEC` bounds the run from its start (before the writer): every text it
   * signs expires then, and past it the run ends with `run_timeout` (a rerun on one node, which
@@ -109,7 +115,9 @@ object EngineRunning:
   * stage its node answers with DuckDB's interrupt (its statement cancelled there, a blocked send
   * included) ends the run as a kill does, never as a failed task: it does not run again and cools
   * nothing. Nothing of the writer's answer, a task's SQL or a node's error is logged or returned.
-  * `run` never fails.
+  * At the end of each attempt that answered or overran, what its producing stages sent teaches
+  * `learned` ([[LearnedSizes]], design: Phase 5, D6), which the decider plans the shape's next run
+  * with. `run` never fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -125,7 +133,8 @@ final class EngineRunner(
     splitInstruments: SplitInstruments,
     clock: () => Long = () => System.currentTimeMillis(),
     newRunId: () => String = () => SplitRun.newRunId(),
-    failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run
+    failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
+    learned: LearnedSizes.Store = new LearnedSizes
 ) extends EngineRunning:
 
   /** The bound of the run's own statements: the writer, the opens and the closes. The writer binds
@@ -137,6 +146,11 @@ final class EngineRunner(
 
   private val runTimeout: FiniteDuration = engine.runTimeoutSec.seconds
 
+  /** The planner's own broadcast setting, which [[ExchangeGuard]] holds broadcasts to (at least
+    * [[ExchangeGuard.BroadcastFloorBytes]]).
+    */
+  private val broadcastMaxBytes: Long = EngineSettings.of(engine, split).broadcastMaxBytes
+
   /** How every stage task compresses its sends: EngineConfig refused any other value. */
   private val compression: ExchangeCompression =
     ExchangeCompression.of(engine.exchangeCompression).get
@@ -144,6 +158,15 @@ final class EngineRunner(
   private def quietly(step: String)(f: => Unit): Unit =
     try f
     catch case scala.util.control.NonFatal(e) => failureLog(step, e)
+
+  /** The start of a run, now. */
+  private def started(): EngineRunner.Started =
+    val at = clock()
+    EngineRunner.Started(
+      at,
+      at + engine.runTimeoutSec * 1000L,
+      System.nanoTime() + runTimeout.toNanos
+    )
 
   def run[A](
       r: EngineRunRequest,
@@ -163,8 +186,17 @@ final class EngineRunner(
           val answered = new AtomicReference[Option[() => Unit]](None)
           poll(
             IO.defer(
-              new Launch(r, claimed.map(c => (c._1, c._2)), releaseNodes, releaseCaller, answered)
-                .run(finalStage)
+              new Launch(
+                r,
+                r.planned,
+                claimed.map(c => (c._1, c._2)),
+                releaseNodes,
+                releaseCaller,
+                answered,
+                started(),
+                None,
+                IO.unit
+              ).run(finalStage)
             )
           )
             .handleErrorWith { e =>
@@ -232,32 +264,84 @@ final class EngineRunner(
           failureLog("claim", e)
           Left(SplitDecider.PlanFailed)
 
-  /** One run once its nodes are held. */
+  /** One attempt of a run once its nodes are held: `planned`, the plan it runs (the decision's, or
+    * the replanner's for a second attempt); `started`, the run's start and limits, which every
+    * attempt shares; `earlier`, for a second attempt, what it keeps of the first
+    * ([[EngineRunner.Earlier]]; None for the first attempt); `unpinBefore`, the release of the
+    * first attempt's pin, run once this one's pin holds the snapshot.
+    */
   private final class Launch(
       r: EngineRunRequest,
+      planned: EnginePlanned,
       claimed: Vector[(RunningNode, String)],
       releaseNodes: IO[Unit],
       releaseCaller: () => Unit,
-      answered: AtomicReference[Option[() => Unit]]
+      answered: AtomicReference[Option[() => Unit]],
+      started: EngineRunner.Started,
+      earlier: Option[EngineRunner.Earlier],
+      unpinBefore: IO[Unit]
   ):
     private val tenant      = r.poolKey.tenant
     private val pool        = r.poolKey.pool
-    private val graph       = r.planned.plan.graph
+    private val graph       = planned.plan.graph
     private val coordinator = claimed.head._1
     private val runId       = newRunId()
-    private val startedAt   = clock()
-    private val expires     = startedAt + engine.runTimeoutSec * 1000L
-    private val deadline    = System.nanoTime() + runTimeout.toNanos
+    private val startedAt   = started.atMs
+    private val expires     = started.expires
+    private val deadline    = started.deadline
     private val schedule    = Schedule(graph, claimed.size)
-    private val tasks       = new AtomicReference[Vector[StatementTask]](Vector.empty)
-    private val runTasks    = new AtomicReference[Vector[RunTask]](Vector.empty)
+
+    /** Whether this is a second attempt: the run started before it, so an end before its stages is
+      * a rerun (or a kill) with the first attempt's record, and its writer and pin are bounded by
+      * what is left of the run's time.
+      */
+    private val second   = earlier.isDefined
+    private val tasks    = new AtomicReference[Vector[StatementTask]](Vector.empty)
+    private val runTasks = new AtomicReference[Vector[RunTask]](Vector.empty)
+
+    /** The overrun that ended this attempt's stages, with the state they reached: what it re-plans
+      * from.
+      */
+    private val overran = new AtomicReference[Option[(ExchangeGuard.Overrun, RunState)]](None)
+
+    /** What this attempt's plan assumed of each operator ([[EnginePlan.sizes]]; DuckDB's estimates
+      * for a plan that carries none). Lazy: only [[teach]] reads it, so its cost and any failure
+      * stay inside its `quietly`.
+      */
+    private lazy val sizes: Sizes = planned.plan.sizes.getOrElse(Sizes(planned.facts))
+
+    /** Teaches [[learned]] what this attempt measured ([[Measured]]), `overrun` the exchange that
+      * ended it: nothing for a statement with no shape, nor for a policy holder's run. Never fails.
+      */
+    private def teach(state: RunState, overrun: Option[Int]): Unit =
+      if r.shapeShown then
+        r.shape.foreach { shape =>
+          quietly("learn") {
+            val observed = Measured.observed(graph, state, overrun)
+            learned.learn(
+              r.poolKey,
+              shape,
+              planned.facts,
+              Measured.corrections(planned.facts, sizes, observed)
+            )
+          }
+        }
 
     /** The run's record: its stage count, its tasks and, when its shape is shown, its profile for
       * the console ([[RunProfile]]). `extra` is the final task, which started its duration before
-      * now.
+      * now. A second attempt's record holds the first attempt's tasks before its own; one that ran
+      * no task is the first attempt's record as it ended.
       */
     private def record(extra: List[StatementTask] = Nil): SplitRecord =
-      SplitRecord(graph.stages.size, tasks.get.toList ++ extra, profile(extra))
+      earlier match
+        // A second attempt that ran nothing: the first attempt's record, its profile with it.
+        case Some(e) if tasks.get.isEmpty && extra.isEmpty => e.record
+        case _                                             =>
+          SplitRecord(
+            graph.stages.size,
+            earlier.fold(Nil)(_.record.tasks) ++ tasks.get.toList ++ extra,
+            profile(extra)
+          )
 
     /** The run's profile; None for a policy holder or a run that started no task, and None, logged
       * at ERROR by run id alone, when it cannot be built.
@@ -280,7 +364,7 @@ final class EngineRunner(
           )
           val ran = runTasks.get.toList ++ last
           // A run that ended before any task started has nothing to draw.
-          Option.when(ran.nonEmpty)(RunProfile.of(r.planned.facts, graph, ran, now))
+          Option.when(ran.nonEmpty)(RunProfile.of(planned.facts, graph, ran, now))
         catch
           case scala.util.control.NonFatal(_) =>
             quietly("profile")(EngineRunner.log.error(s"engine run $runId: no run profile"))
@@ -309,6 +393,18 @@ final class EngineRunner(
 
     private def taskMeter(status: String): Unit =
       if r.shapeShown then quietly("metrics")(instruments.task(tenant, pool, status))
+
+    /** The WARN line of an overrun: the run, the exchange, the bytes, its limit and what follows.
+      */
+    private def warnOverrun(o: ExchangeGuard.Overrun, replanning: Boolean): Unit =
+      quietly("overrun")(
+        EngineRunner.log.warn(
+          s"engine run $runId: ${o.kind.wire} ${o.exchange} received ${o.sent} bytes, past its" +
+            s" limit of ${o.limit.toLong} bytes; " +
+            (if replanning then "the statement re-plans with the measured sizes"
+             else "the statement reruns on one node")
+        )
+      )
 
     private def addTask(t: StatementTask, run: RunTask): Unit =
       tasks.updateAndGet(_ :+ t): Unit
@@ -344,24 +440,44 @@ final class EngineRunner(
     def run[A](
         finalStage: EngineRunning.FinalStage[A]
     ): IO[SplitRunResult[A]] =
-      PlanWrite.spec(r.sql, r.planned.snapshot, r.planned.facts, graph, runId) match
-        case None       => IO.pure(notStarted(r, EngineReasons.TaskFailed))
+      PlanWrite.spec(r.sql, planned.snapshot, planned.facts, graph, runId) match
+        case None       => IO.pure(unstarted(EngineReasons.TaskFailed))
         case Some(spec) =>
-          IO.race(r.killed, nodes.system(coordinator, r.use, spec.call, systemWithin)).flatMap {
-            case Left(_)                          => IO(killed(SplitRecord(0, Nil)))
+          val within = bound()
+          IO.race(r.killed, nodes.system(coordinator, r.use, spec.call, within)).flatMap {
+            case Left(_) => IO(killed(if second then record() else SplitRecord(0, Nil)))
             case Right(SystemRows.Answered(rows)) =>
               PlanWrite.tasks(rows, graph) match
                 case Left(_) =>
                   IO {
                     quietly("writer")(EngineRunner.log.error(EngineRunner.WriterAnswerMismatch))
-                    writerRefused(r, "other")
+                    unstarted(writerRefusal(r, "other"))
                   }
                 case Right(written) => pinned(spec.clock, written, finalStage)
             case Right(SystemRows.Refused(message)) =>
-              IO.pure(writerRefused(r, PlanWrite.refusal(message)))
-            case Right(SystemRows.Failed)   => IO.pure(notStarted(r, SplitDecider.PlanFailed))
-            case Right(SystemRows.TimedOut) => IO.pure(notStarted(r, SplitDecider.Timeout))
+              IO.pure(unstarted(writerRefusal(r, PlanWrite.refusal(message))))
+            case Right(SystemRows.Failed)   => IO.pure(unstarted(SplitDecider.PlanFailed))
+            case Right(SystemRows.TimedOut) => IO.pure(unstarted(pastBound(within)))
           }
+
+    /** The end of this attempt before its stages, for `reason`: not started for a first attempt; a
+      * rerun for a second, with the first attempt's record and counted as any rerun is.
+      */
+    private def unstarted[A](reason: String): SplitRunResult[A] =
+      if second then ended(reason, record()) else notStarted(r, reason)
+
+    /** The bound of this attempt's writer and pin: [[systemWithin]] for the first (whose pin has
+      * none), and for a second what is left of the run's time when it is less (design: Phase 5, D9:
+      * a re-plan never makes a statement run past `QOD_ENGINE_RUN_TIMEOUT_SEC` before its rerun).
+      */
+    private def bound(): FiniteDuration =
+      if second then remaining().min(systemWithin) else systemWithin
+
+    /** Why a call bounded by `within` ended past it: `run_timeout` when `within` was what was left
+      * of the run's time, else `timeout`, the call's own bound (load).
+      */
+    private def pastBound(within: FiniteDuration): String =
+      if within < systemWithin then EngineReasons.RunTimeout else SplitDecider.Timeout
 
     /** The pin, renewed while the run goes on; the opens, the stages and the final stage under it.
       * It is held until the run ends without an answer, or until its answer is closed: the final
@@ -382,22 +498,45 @@ final class EngineRunner(
         signer,
         compression
       )
-      val pin = r.planned.snapshot.fold(IO.unit)(s =>
+      val pin = planned.snapshot.fold(IO.unit)(s =>
         IO.blocking {
           pins.sweep()
           pins.pin(runId, tenant, r.poolKey.tenantDb, s, SplitPinStore.LeaseSec)
         }
       )
       val unpin = IO.blocking(pins.unpin(runId)).handleError(e => failureLog("unpin", e))
+      // The pin's end: its failure, or None once it holds, or a second attempt's reason when it
+      // outlasts its bound. A pin cannot be interrupted: one that holds after that is released.
+      val pinning: IO[Either[Throwable, Option[String]]] =
+        if !second then pin.attempt.map(_.map(_ => None))
+        else
+          IO.defer {
+            val within = bound()
+            pin.attempt.start.flatMap { f =>
+              f.joinWithNever
+                .map(_.map(_ => Option.empty[String]))
+                .timeoutTo(
+                  within,
+                  f.joinWithNever
+                    .flatMap(held => if held.isRight then unpin else IO.unit)
+                    .start
+                    .as(Right(Some(pastBound(within))))
+                )
+            }
+          }
       val renew =
         (IO.sleep(SplitPinStore.RenewSec.seconds) *>
           IO.blocking(pins.renew(runId, SplitPinStore.LeaseSec))
             .handleError(e => failureLog("renew", e))).foreverM
+      // Whether this attempt ended on an overrun it re-plans: its nodes stay held for the next one.
+      val replanning = IO(overran.get.isDefined && planned.replanner.isDefined)
       IO.uncancelable { poll =>
-        pin.attempt.flatMap {
-          case Left(e)  => IO(failureLog("pin", e)).as(notStarted[A](r, SplitDecider.PlanFailed))
-          case Right(_) =>
-            renew.start.flatMap { renewing =>
+        pinning.flatMap {
+          case Left(e) => IO(failureLog("pin", e)).as(unstarted[A](SplitDecider.PlanFailed))
+          case Right(Some(why)) => IO.pure(unstarted[A](why))
+          case Right(None)      =>
+            // The attempt before this one keeps the snapshot pinned until this one's pin holds it.
+            unpinBefore *> renew.start.flatMap { renewing =>
               val unpinned          = new AtomicBoolean(false)
               val release: IO[Unit] = IO.defer(
                 if unpinned.compareAndSet(false, true) then renewing.cancel *> unpin else IO.unit
@@ -411,11 +550,28 @@ final class EngineRunner(
                   .timeoutTo(remaining(), IO.pure(Left(EngineReasons.RunTimeout)))
               )
               poll(IO.race(r.killed, work))
-                .guarantee(closeWorkers *> releaseNodes)
+                .guaranteeCase {
+                  case Outcome.Succeeded(result) =>
+                    result.flatMap {
+                      case Right(Left(_)) =>
+                        replanning.flatMap(held =>
+                          if held then closeWorkers else closeWorkers *> releaseNodes
+                        )
+                      case _ => closeWorkers *> releaseNodes
+                    }
+                  case _ => closeWorkers *> releaseNodes
+                }
                 .flatMap {
                   case Left(_)                               => closeAll *> IO(killed(record()))
                   case Right(Left(EngineRunner.Interrupted)) => closeAll *> IO(killed(record()))
-                  case Right(Left(reason)) => closeAll.as(ended[A](reason, record()))
+                  case Right(Left(reason))                   =>
+                    (overran.get, planned.replanner) match
+                      case (Some((o, state)), Some(replanner)) =>
+                        closeAll *> poll(again(o, state, replanner, reason, release, finalStage))
+                      case (Some((o, _)), None) =>
+                        IO(warnOverrun(o, replanning = false)) *>
+                          closeAll.as(ended[A](reason, record()))
+                      case _ => closeAll.as(ended[A](reason, record()))
                   case Right(Right(state)) =>
                     poll(finished(directives, written, state, finalStage, release)).flatMap {
                       case Right(answer) =>
@@ -442,6 +598,78 @@ final class EngineRunner(
             }
         }
       }
+
+    /** After `o` ended this attempt, its producers' work wasted (design: Phase 5, D8): a second
+      * attempt on the plan the replanner makes with what this one measured, on the same nodes,
+      * caller and slot and within the same run time, the replanner bounded by what is left of it.
+      * One node instead (under `reason`, which cools the shape) when the replanner answers it, when
+      * its plan repeats the move `o` ended on ([[Measured.sameMove]]) or when the run's time is
+      * spent; killed when the statement is killed meanwhile. The second attempt pins the snapshot
+      * under its own run id before this one's pin is released (`release`), and has no replanner: at
+      * most one re-plan per statement.
+      */
+    private def again[A](
+        o: ExchangeGuard.Overrun,
+        state: RunState,
+        replanner: Replanner,
+        reason: String,
+        release: IO[Unit],
+        finalStage: EngineRunning.FinalStage[A]
+    ): IO[SplitRunResult[A]] =
+      val measured = IO(
+        Measured.corrections(
+          planned.facts,
+          sizes,
+          Measured.observed(graph, state, Some(o.exchange))
+        )
+      ).handleError { e =>
+        failureLog("replan", e)
+        Map.empty[Int, Correction]
+      }
+      val oneNode: IO[SplitRunResult[A]] =
+        releaseNodes *> IO {
+          warnOverrun(o, replanning = false)
+          ended[A](reason, record())
+        }
+      measured
+        .flatMap(m =>
+          IO.race(
+            r.killed,
+            replanner
+              .replan(m)
+              .timeoutTo(remaining(), IO.pure(Replanned.OneNode(EngineReasons.RunTimeout)))
+          )
+        )
+        .handleError { e =>
+          failureLog("replan", e)
+          Right(Replanned.OneNode(SplitDecider.PlanFailed))
+        }
+        .flatMap {
+          case Left(_) => releaseNodes *> IO(killed(record()))
+          case Right(Replanned.Planned(next))
+              if !spent() && !Measured.sameMove(graph, next.plan.graph, o.exchange) =>
+            IO {
+              warnOverrun(o, replanning = true)
+              // The bytes this attempt's producers sent; no stage count, which the statement's
+              // own outcome records.
+              quietly("metrics")(
+                instruments.run(tenant, pool, EngineInstruments.Replanned, None, state.bytes)
+              )
+            } *> IO.defer(
+              new Launch(
+                r,
+                next.copy(replanner = None),
+                claimed,
+                releaseNodes,
+                releaseCaller,
+                answered,
+                started,
+                Some(EngineRunner.Earlier(record(), clock())),
+                release
+              ).run(finalStage)
+            )
+          case Right(_) => oneNode
+        }
 
     private def closeAnswer: IO[Unit] =
       IO(answered.get.foreach(close => quietly("close")(close())))
@@ -586,22 +814,18 @@ final class EngineRunner(
                         } *> (st.finish(d.stage, d.task, d.node, rows) match
                           case Left(_)     => IO.pure(Left(EngineReasons.TaskFailed))
                           case Right(next) =>
-                            GatherGuard.overrun(
+                            ExchangeGuard.overrun(
                               graph,
-                              r.planned.plan.plannedBytes,
-                              r.planned.plan.readBytes,
-                              next.exchangeBytes
+                              planned.plan.plannedBytes,
+                              planned.plan.readBytes,
+                              next.exchangeBytes,
+                              broadcastMaxBytes
                             ) match
                               case Some(o) =>
-                                IO(
-                                  quietly("overrun")(
-                                    EngineRunner.log.warn(
-                                      s"engine run $runId: gather ${o.exchange} received ${o.sent}" +
-                                        s" bytes, past its limit of ${o.limit.toLong} bytes;" +
-                                        " the statement reruns on one node"
-                                    )
-                                  )
-                                ).as(Left(EngineReasons.GatherOverrun))
+                                IO {
+                                  teach(next, Some(o.exchange))
+                                  overran.set(Some(o -> next))
+                                }.as(Left(EngineReasons.overrunOf(o.kind)))
                               case None => loop(next))
                       case TaskAnswer.Interrupted =>
                         IO(
@@ -740,18 +964,28 @@ final class EngineRunner(
                 else StatementTask.Failed
               ends(task(clock() - c0, status), reason)
 
-    /** Feedback, the learned throughput and the meters of a run whose final stage answered. */
+    /** What the run measured ([[teach]]), feedback, the learned throughput and the meters of a run
+      * whose final stage answered. The feedback judges this attempt alone, its own time and tasks
+      * (design: Phase 5, D9): a re-planned shape's next run plans with what the overrun taught, so
+      * it does not repeat the first attempt's work, which therefore cools nothing. The gain meter
+      * reports the whole run.
+      */
     private def completed(rec: SplitRecord, state: RunState): Unit =
-      val runMs    = clock() - startedAt
-      val baseline = feedback.baseline(r.poolKey, r.shape, r.decision.bytesRead.getOrElse(0L))
-      val gain     = feedback.completed(
+      teach(state, None)
+      val now      = clock()
+      val bytes    = r.decision.bytesRead.getOrElse(0L)
+      val baseline = feedback.baseline(r.poolKey, r.shape, bytes)
+      val ownMs    = rec.computeMs - earlier.fold(0L)(_.record.computeMs)
+      val judged   = feedback.completed(
         r.poolKey,
         r.shape,
-        runMs,
+        now - earlier.fold(startedAt)(_.atMs),
         baseline,
-        rec.computeMs,
-        r.decision.bytesRead.getOrElse(0L)
+        ownMs,
+        bytes
       )
+      val gain =
+        if second then SplitFeedback.gain(now - startedAt, baseline, rec.computeMs) else judged
       instruments.run(tenant, pool, EngineInstruments.Completed, stagesShown, state.bytes)
       gain.foreach(splitInstruments.gain(tenant, pool, _))
 
@@ -770,16 +1004,16 @@ final class EngineRunner(
       }
       SplitRunResult.Rerun(reason, rec)
 
-  private def writerRefused[A](r: EngineRunRequest, code: String): SplitRunResult[A] =
+  /** The run's reason for the writer's refusal `code`, counted by code, and logged at ERROR for a
+    * code that means the manager wrote a bad spec.
+    */
+  private def writerRefusal(r: EngineRunRequest, code: String): String =
     if PlanWrite.Bugs.contains(code) then
       quietly("writer")(
         EngineRunner.log.error(s"engine run: the writer refused the manager's spec: $code")
       )
     quietly("metrics")(instruments.writerRefusal(r.poolKey.tenant, r.poolKey.pool, code))
-    notStarted(
-      r,
-      if code == PlanWrite.PlanDrift then EngineReasons.PlanDrift else SplitDecider.PlanRefused
-    )
+    if code == PlanWrite.PlanDrift then EngineReasons.PlanDrift else SplitDecider.PlanRefused
 
   private def notStarted[A](r: EngineRunRequest, reason: String): SplitRunResult[A] =
     quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason))
@@ -796,6 +1030,18 @@ object EngineRunner:
 
   /** The least bound of the run's own statements. */
   val SystemFloor: FiniteDuration = 10.seconds
+
+  /** When a statement's run started (`atMs`, the run's clock), when the texts it signs expire
+    * (`expires`) and when its time is spent (`deadline`, `System.nanoTime`): every attempt of the
+    * run shares them (design: Phase 5, D9).
+    */
+  private final case class Started(atMs: Long, expires: Long, deadline: Long)
+
+  /** What a second attempt keeps of the first: the record the first ended with (its tasks and
+    * profile), the second's own record until it runs a task, and when the second started (`atMs`,
+    * the run's clock), from which its gain is judged.
+    */
+  private final case class Earlier(record: SplitRecord, atMs: Long)
 
   private val log = org.slf4j.LoggerFactory.getLogger(classOf[EngineRunner])
 

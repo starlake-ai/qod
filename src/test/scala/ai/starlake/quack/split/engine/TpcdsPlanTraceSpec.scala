@@ -57,8 +57,9 @@ class TpcdsPlanTraceSpec extends AnyFlatSpec with Matchers:
         case other                        => fail(s"$q not measured: $other")
       val planning = EnginePlanner.finish(p, ranges)
       val answered = if planning.rangedRefusal.isDefined then Map.empty[Int, KeyRange] else ranges
+      val narrowed = EnginePlanner.narrowedLeaves(p, answered)
       val choice   = EnginePlanner
-        .searchOver(p, EnginePlanner.narrowedLeaves(p, answered))
+        .searchOver(p, narrowed, EnginePlanner.sizesOver(p, narrowed, answered))
         .fold(r => fail(s"$q: $r"), identity)
       val shared  = if planning.sharedRefusal.isDefined then choice.unshared else choice.chosen
       val decided = planning.outcome.fold(

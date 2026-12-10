@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.edge.adapter.EngineCell
 import ai.starlake.quack.edge.adapter.EngineCell.Num
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -51,6 +52,26 @@ class EngineReasonsSpec extends AnyFlatSpec with Matchers:
     ) shouldBe None
     EngineReasons.sent(List(List(Num(1L << 40), Num(2), Num(10), Num(4000), Num(900)))) shouldBe
       None
+  }
+
+  it should "read the chunk collections a producer opened, sixth, and none from an earlier node's five" in {
+    EngineReasons.sent(List(List(Num(1), Num(2), Num(10), Num(4000), Num(900), Num(3)))) shouldBe
+      Some(List(SentRows(1, 2, 10L, 4000L, 900L, Some(3L))))
+    EngineReasons.sent(List(List(Num(1), Num(2), Num(10), Num(4000), Num(900)))) shouldBe
+      Some(List(SentRows(1, 2, 10L, 4000L, 900L, None)))
+    // Rows of both shapes in one answer: each read as it came.
+    EngineReasons.sent(
+      List(
+        List(Num(1), Num(2), Num(10), Num(4000), Num(900), Num(3)),
+        List(Num(1), Num(3), Num(0), Num(0), Num(0))
+      )
+    ) shouldBe Some(List(SentRows(1, 2, 10L, 4000L, 900L, Some(3L)), SentRows(1, 3, 0L, 0L, 0L)))
+    EngineReasons.sent(
+      List(List(Num(1), Num(2), Num(10), Num(4000), Num(900), Num(3), Num(4)))
+    ) shouldBe None
+    EngineReasons.sent(
+      List(List(Num(1), Num(2), Num(10), Num(4000), Num(900), EngineCell.Text("3")))
+    ) shouldBe None
   }
 
   "EngineReasons.interrupted" should "read DuckDB's interrupt, and nothing else" in {

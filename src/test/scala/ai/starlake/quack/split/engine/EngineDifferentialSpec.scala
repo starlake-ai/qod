@@ -21,11 +21,12 @@ import scala.sys.process.{Process, ProcessLogger}
   * fails, by its error, which both sides must give (but for [[DifferentialQueries.Reruns]], whose
   * stages must raise each its own error where the query answers). Planned as
   * [[TpchStageGraphsSpec]] plans the 22 (the estimates times 10000, the gets read as DuckLake gets
-  * of a catalog with TPC-H SF100's sizes and SF0.01's key ranges, eight nodes) under three
-  * profiles: the defaults, `eager`, which splits whatever the planner can cut, into small
-  * partitions and with no broadcast past 4 KiB, and `shared`, which runs every share the facts
-  * offer ([[ShareChoice.All]]), so that each cover and compensation is rendered and run whatever
-  * the cost model would choose.
+  * of a catalog with TPC-H SF100's sizes and SF0.01's key ranges, eight nodes) under four profiles:
+  * the defaults, `eager`, which splits whatever the planner can cut, into small partitions and with
+  * no broadcast past 4 KiB, `shared`, which runs every share the facts offer ([[ShareChoice.All]]),
+  * so that each cover and compensation is rendered and run whatever the cost model would choose,
+  * and `skewed`, which plans every query with sizes wrong by up to a hundred times either way
+  * ([[skewOf]]), so that a plan made from wrong sizes is run too.
   *
   * The 99 TPC-DS queries ([[TpcdsSf1000]]'s texts) run the same way over dsdgen's scale factor
   * [[TpcdsSf]], where each answers rows (27 answer none at 0.01): planned from their facts there,
@@ -114,7 +115,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
             settings,
             cost,
             TpchStageGraphsSpec.catalog,
-            TpchScale
+            TpchScale,
+            skew = Skews.get(profile)
           )
         )
         planned.foreach {
@@ -264,8 +266,15 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           .foreach((name, outcome) =>
             info(s"$profile: $name " + outcome.fold(r => s"not split, $r", _ => "split"))
           )
-        split.map(_._1.name) should contain allElementsOf rollups
-        rollups.filterNot(r => lines.exists(_.startsWith(s"$r: same, "))) shouldBe empty
+        // Under a profile of Skews, only the rollups that split are checked, each answering what it
+        // answers alone: wrong sizes are meant to move decisions, so a skewed profile proves
+        // answers, not choices.
+        val checked =
+          if Skews.contains(profile) then rollups.filter(r => split.exists(_._1.name == r))
+          else
+            split.map(_._1.name) should contain allElementsOf rollups
+            rollups
+        checked.filterNot(r => lines.exists(_.startsWith(s"$r: same, "))) shouldBe empty
         // An aggregate whose DISTINCT calls read one column splits by deduplicating it: under
         // `eager`, each query of DifferentialQueries.Distincts marked so splits deduplicated, each
         // marked otherwise does not (each answers what it answers alone, checked above).
@@ -317,14 +326,14 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     they should s"answer, composed from the planner's stages, what each answers alone ($profile)" in
       withTpcdsFacts { (tsv, dir) =>
         val out = Files.createDirectories(dir.resolve(profile))
-        def planOf(q: String, s: EngineSettings): Planned =
+        def planOf(q: String, s: EngineSettings, skew: Option[Long] = None): Planned =
           val facts = dir.resolve(s"$q.facts")
           if Files.exists(facts) then
-            plan(Files.readString(facts), s, cost, tpcdsCatalog, TpcdsScale)
+            plan(Files.readString(facts), s, cost, tpcdsCatalog, TpcdsScale, skew)
           else
             val reason = "no_facts " + Files.readString(dir.resolve(s"$q.nofacts")).trim
             Planned(Left(reason), None, None)
-        val planned = tpcdsNames.map(q => q -> planOf(q, settings))
+        val planned = tpcdsNames.map(q => q -> planOf(q, settings, Skews.get(profile)))
         planned.foreach {
           case (q, Planned(Right((hash, graph)), _, _)) =>
             Files.writeString(
@@ -391,7 +400,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           settings,
           cost,
           tpcdsCatalog,
-          TpcdsScale
+          TpcdsScale,
+          skew = Skews.get(profile)
         )
         val split         = writeGraphs(out, ranged)
         val (code, lines) = diffTest(binary.get, "--compose", tsv, out, TpcdsData)
@@ -485,7 +495,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
             settings,
             cost,
             catalog,
-            EventsData.Scale
+            EventsData.Scale,
+            skew = Skews.get(profile)
           )
         )
         planned.foreach {
@@ -713,8 +724,34 @@ object EngineDifferentialSpec:
       EngineSettings.Default.copy(shareChoice = ShareChoice.All),
       CostModel(2.5),
       ExchangeKind.values.toSet
-    )
+    ),
+    ("skewed", EngineSettings.Default, CostModel(2.5), ExchangeKind.values.toSet)
   )
+
+  /** The seed of each profile whose sizes are drawn wrong ([[skewOf]]): `skewed`. */
+  val Skews: Map[String, Long] = Map("skewed" -> 20261210L)
+
+  /** Corrections making every operator's rows, and every aggregate's partial rows, wrong by a
+    * factor drawn between a hundredth and a hundred (log-uniform) from `seed` and the facts' hash:
+    * the same for a statement at every run, different across statements (design: Phase 5, D10).
+    * Each factor scales an operator's rows as assumed from its inputs, which carry their own, so an
+    * operator's assumed rows can be wrong by the product of every factor below it, far past a
+    * hundred either way.
+    */
+  def skewOf(facts: PlanFacts, seed: Long): Map[Int, Correction] =
+    val random           = new scala.util.Random(seed ^ facts.hash.hashCode.toLong)
+    def factor(): Double = math.exp((random.nextDouble() * 2 - 1) * math.log(100))
+    facts.operators.map { op =>
+      val rows    = factor()
+      val partial = op.body match
+        case _: OpBody.Aggregate => Some(factor())
+        case _                   => None
+      op.id -> Correction(rows = Some(rows), partial = partial)
+    }.toMap
+
+  /** `p` with the sizes of `seed` ([[skewOf]]) in place of its corrections; `p` with none. */
+  def skewed(p: Prepared, seed: Option[Long]): Prepared =
+    seed.fold(p)(s => p.copy(corrections = skewOf(p.facts, s)))
 
   /** Statements over TPC-DS that reach what the 99 do not of the key range read: a dimension filter
     * no row passes (kr01: the read finds no key, every task reading catalog_sales keeps `false`;
@@ -1015,19 +1052,26 @@ object EngineDifferentialSpec:
 
   /** A query's facts as qod-node answered them, planned on eight nodes over `catalog`
     * ([[Planned]]). The estimates are multiplied by `scale` and the gets read as DuckLake gets, as
-    * [[TpchStageGraphsSpec]] reads the 22.
+    * [[TpchStageGraphsSpec]] reads the 22. Planned in two steps, as [[EnginePlanner.plan]] plans
+    * them, the sizes of `skew` ([[skewed]]) set between the two; with none, exactly as it plans.
     */
   def plan(
       text: String,
       settings: EngineSettings,
       cost: CostModel,
       catalog: SplitCatalogReads,
-      scale: Long
+      scale: Long,
+      skew: Option[Long] = None
   ): Planned =
     scaled(text, scale) match
       case Left(code)            => Planned(Left(code), None, None)
       case Right((hash, answer)) =>
-        Planned.of(hash, EnginePlanner.plan(answer, catalog, "memory", 1L, 8, settings, cost))
+        Planned.of(
+          hash,
+          EnginePlanner.prepare(answer, catalog, "memory", 1L, 8, settings, cost) match
+            case EngineStep.Done(planning) => planning
+            case EngineStep.Measured(p, _) => EnginePlanner.finish(skewed(p, skew), Map.empty)
+        )
 
   /** A query planned in two steps: the asks of its key range read, the ranges the read answered,
     * its planning, and the planning of the same step and ranges under [[defaultChoice]] of the
@@ -1044,7 +1088,8 @@ object EngineDifferentialSpec:
   /** The queries of `names` that have facts in `dir`, planned as the decider plans them: prepared
     * on eight nodes ([[EnginePlanner.prepareNamed]], the read naming the generated tables by their
     * bare names), every read run in one `--rows` call over `data` (its files in `out`), then
-    * finished with the ranges each answered. A query with no facts file is `no_facts`.
+    * finished with the ranges each answered, the sizes of `skew` ([[skewed]]) set before the second
+    * step (skewing changes no ask). A query with no facts file is `no_facts`.
     */
   def rangedPlans(
       bin: Path,
@@ -1055,7 +1100,8 @@ object EngineDifferentialSpec:
       settings: EngineSettings,
       cost: CostModel,
       catalog: SplitCatalogReads,
-      scale: Long
+      scale: Long,
+      skew: Option[Long] = None
   ): List[Ranged] =
     val steps = names.map { q =>
       val facts = dir.resolve(s"$q.facts")
@@ -1091,7 +1137,8 @@ object EngineDifferentialSpec:
       case (q, Right((hash, EngineStep.Done(d)))) =>
         val planned = Planned.of(hash, d)
         Ranged(q, Nil, Map.empty, planned, planned)
-      case (q, Right((hash, EngineStep.Measured(p, _)))) =>
+      case (q, Right((hash, EngineStep.Measured(measured, _)))) =>
+        val p       = skewed(measured, skew)
         val ranges  = KeyRangeSql.read(rows.getOrElse(q, Nil), p.asks)
         val planned = Planned.of(hash, EnginePlanner.finish(p, ranges))
         val other   =
