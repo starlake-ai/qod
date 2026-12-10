@@ -85,8 +85,12 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     // As an inner join, 1 row; the right side keeps its 1,000.
     Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(0.001))))
       .rows(joined.op) shouldBe 1000.0
-    Sizes(facts, corrections = Map(small.op -> Correction(rows = Some(2.0))))
-      .rows(joined.op) shouldBe 2000.0
+    // As an inner join, 2 rows; the right side keeps its 2,000.
+    Sizes(
+      facts,
+      corrections =
+        Map(big.op -> Correction(rows = Some(0.001)), small.op -> Correction(rows = Some(2.0)))
+    ).rows(joined.op) shouldBe 2000.0
   }
 
   it should "keep a full join's larger side however the other shrinks" in {
@@ -104,17 +108,22 @@ class SizesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "scale an anti join by its left side only, at most the larger of its rows and the estimate" in {
+    // DuckDB may estimate an anti join above its left input (1,500 over 1,000).
     val b     = new FactsBuilder
-    val big   = b.get("big", BigCols, 1000000L)
+    val small = b.get("small", SmallCols, 1000L)
     val big2  = b.get("big2", Big2Cols, 2000L)
-    val anti  = b.join("anti", big, big2, List(big.cols(0) -> big2.cols(0)), 900000L)
+    val anti  = b.join("anti", small, big2, List(small.cols(0) -> big2.cols(0)), 1500L)
     val facts = b.build(b.projection(anti, anti.cols))
     Sizes(facts, corrections = Map(big2.op -> Correction(rows = Some(10.0))))
-      .rows(anti.op) shouldBe 900000.0
-    Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(0.5))))
-      .rows(anti.op) shouldBe 450000.0
-    Sizes(facts, corrections = Map(big.op -> Correction(rows = Some(4.0))))
-      .rows(anti.op) shouldBe 3600000.0
+      .rows(anti.op) shouldBe 1500.0
+    Sizes(facts, corrections = Map(small.op -> Correction(rows = Some(0.5))))
+      .rows(anti.op) shouldBe 750.0
+    // 1,800 as scaled, past both the left's 1,200 rows and the estimate: the estimate binds.
+    Sizes(facts, corrections = Map(small.op -> Correction(rows = Some(1.2))))
+      .rows(anti.op) shouldBe 1500.0
+    // 6,000 as scaled, past the left's 4,000 rows, the larger: they bind.
+    Sizes(facts, corrections = Map(small.op -> Correction(rows = Some(4.0))))
+      .rows(anti.op) shouldBe 4000.0
   }
 
   it should "cap an estimate past MaxRows, so that nothing learned moves nothing above it" in {
@@ -255,6 +264,20 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     sizes.pricedPartials(agg.op, big.op, 8) shouldBe
       CostModel.expectedPartialRows(1000000, 2000002, 8)
     Sizes(facts).partialRows(agg.op, big.op, 8) shouldBe CostModel.partialRows(500000, 1000001, 8)
+  }
+
+  it should "keep a set operation exactly at its estimate with nothing learned, however large" in {
+    // 93,810,945 times 96,869,145 passes 2^53: that product divided back rounds under 93,810,945.
+    val b     = new FactsBuilder
+    val g1    = b.get("big", BigCols, 50000000L)
+    val p1    = b.projection(g1, List(g1.cols(0)))
+    val g2    = b.get("big2", Big2Cols, 46869145L)
+    val p2    = b.projection(g2, List(g2.cols(0)))
+    val union = b.setOperation("union", all = false, List(p1, p2), 93810945L)
+    val above = b.projection(union, union.cols)
+    val sizes = Sizes(b.unchecked(above))
+    sizes.rows(union.op) shouldBe 93810945.0
+    sizes.rows(above.op) shouldBe 93810945.0
   }
 
   it should "read a set operation's rows from its inputs, and a CTE reference's from its definition" in {

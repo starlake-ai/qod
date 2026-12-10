@@ -3,9 +3,9 @@ package ai.starlake.quack.split.engine
 /** What runs measured of one operator, as factors over what the plan assumed (design: Phase 5,
   * learned sizes, D3; the adjustments of LEO, Stillger, Lohman, Markl and Kandil, VLDB 2001).
   * `rows`: its output rows over the rows the plan assumed from its inputs ([[Sizes.base]]).
-  * `partial`: an aggregate's partial rows over what the cost model prices for them
-  * ([[CostModel.partialRows]]). `rowBytes`: its bytes per row as DuckDB held them in an exchange.
-  * None: not measured.
+  * `partial`: an aggregate's partial rows over what the plan prices for them before any learned
+  * factor ([[Sizes.pricedPartials]]). `rowBytes`: its bytes per row as DuckDB held them in an
+  * exchange. None: not measured.
   */
 final case class Correction(
     rows: Option[Double] = None,
@@ -39,10 +39,11 @@ object Correction:
   *   - `corrections`: by operator, what runs of the statement's shape measured ([[Correction]]);
   *   - `known`: by operator, rows a run measured, taken as they are ([[withKnown]]).
   *
-  * With no kept share and no correction every operator's rows are DuckDB's estimate (at least one
-  * row): each cap below is the larger of its bound and the estimate. Operator ids are post-order
-  * and a CTE's definition comes before its references, so one pass in id order sees every input
-  * first; an input not seen yet counts as its estimate.
+  * With no kept share and no correction every operator's rows are DuckDB's estimate, counted as at
+  * least one row and at most [[Sizes.MaxRows]]: each cap below is the larger of its bound and the
+  * estimate, and a set operation scales its estimate by one exact ratio. Operator ids are
+  * post-order and a CTE's definition comes before its references, so one pass in id order sees
+  * every input first; an input not seen yet counts as its estimate.
   */
 final case class Sizes(
     facts: PlanFacts,
@@ -99,7 +100,8 @@ final case class Sizes(
         // A limit with no count (an OFFSET alone) caps nothing: it passes rows through.
         case OpBody.Limit(Some(limit), _)                      => capped(op, e, limit.toDouble)
         case OpBody.SetOperation(_, _) if op.children.nonEmpty =>
-          e * op.children.map(rowsOf).sum / op.children.map(est).sum
+          // The ratio first: e times the summed rows, then divided, can round off e.
+          e * (op.children.map(rowsOf).sum / op.children.map(est).sum)
         case OpBody.CteRef(cteId) => facts.cteDefinition(cteId).fold(e)(d => e * factor(d))
         case OpBody.MaterializedCte(_) if op.children.size > 1 => e * factor(op.children(1))
         case _ => op.children.headOption.fold(e)(c => e * factor(c))
