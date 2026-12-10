@@ -127,10 +127,12 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         sql: String,
         within: FiniteDuration
     ): IO[SystemRows] =
+      // Past `within`, timed out, as the node's own call is.
       IO(systemCalls.add((node.nodeId, use, sql))) *>
         (if sql.contains("qod_plan_write(") then writer
          else if sql.contains("qod_exchange_open(") then open(node.nodeId)
          else IO.pure(SystemRows.Answered(List(List(EngineCell.Text(RunId), EngineCell.Num(0))))))
+        .timeoutTo(within, IO.pure(SystemRows.TimedOut))
     def task(node: RunningNode, principal: NodePrincipal, sql: String): IO[TaskAnswer] =
       IO(taskCalls.add((node.nodeId, principal, sql))) *> task(node.nodeId, principal, sql)
     def calls(fn: String): List[String] =
@@ -166,7 +168,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       /** The run's clock, which every reading moves a second on; a task may move it further. */
       ticks: AtomicLong = new AtomicLong(0L),
       /** The run ids whose pin fails. */
-      refusePin: String => Boolean = _ => false
+      refusePin: String => Boolean = _ => false,
+      /** How long each run id's pin blocks before it holds, in ms. */
+      pinDelayMs: String => Long = _ => 0L
   ):
     val tracker     = new NodeLoadTracker
     val nodes       = new Nodes(tracker, writer, open, task)
@@ -195,6 +199,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       pins = new ai.starlake.quack.ondemand.state.SplitPinStore:
         def pin(runId: String, tenant: String, tenantDb: String, s: Long, leaseSec: Int): Unit =
           if refusePin(runId) then throw new IllegalStateException("pin refused")
+          if pinDelayMs(runId) > 0 then Thread.sleep(pinDelayMs(runId))
           pinned.add(runId); pinCalls.add(s"pin $runId")
           pins.pin(runId, tenant, tenantDb, s, leaseSec)
         def renew(runId: String, leaseSec: Int): Unit = pins.renew(runId, leaseSec)
@@ -509,6 +514,237 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     eventually(h.pins.runIds shouldBe empty)
   }
 
+  /** Checks `record` is the first attempt's, a run of [[Partials]] whose stage 0 overran: its stage
+    * tasks only, one of them answered, and its profile.
+    */
+  private def firstAttempt(record: SplitRecord): Unit =
+    record.fragments shouldBe Partials.stages.size
+    record.tasks.map(_.mode).distinct shouldBe List(EngineRun.StageTask)
+    record.tasks.map(_.status) should contain(StatementTask.Ok)
+    record.profile.map(_.stages.map(s => (s.id, s.tasks))) shouldBe
+      Some(Partials.stages.map(s => (s.id, s.tasks)))
+
+  /** A writer answering q03's tasks at its first call, then never answering; `writes` counts calls.
+    */
+  private def writerThenHang(writes: java.util.concurrent.atomic.AtomicInteger) =
+    IO(writes.incrementAndGet()).flatMap(i =>
+      if i == 1 then IO.pure(SystemRows.Answered(written(Partials))) else IO.never
+    )
+
+  /** What a task answers when the first attempt's producers answer 2 GiB after `after`, and every
+    * later task never answers.
+    */
+  private def lateOverrun(
+      writes: java.util.concurrent.atomic.AtomicInteger,
+      after: FiniteDuration
+  ) =
+    (_: String, p: NodePrincipal, sql: String) =>
+      if writes.get() == 1 && sql.startsWith("S0") then IO.sleep(after).as(sending(p, 2L << 30))
+      else IO.never[TaskAnswer]
+
+  /** Checks every hold of `h` was given back: its nodes, its caller and, once settled, its pins. */
+  private def givenBack(h: Harness): Unit =
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+    eventually(h.pins.runIds shouldBe empty)
+
+  it should "end with run_timeout by the run's deadline when the second attempt's writer outlasts what is left of it" in {
+    // The run has 2 s; the first attempt's producers overrun at 1.5 s and its second attempt's
+    // writer never answers: bounded by what is left of the run's time, not the writer's own floor
+    // (EngineRunner.SystemFloor, 10 s).
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Graph, Facts))
+    val h       = new Harness(
+      writer = writerThenHang(writes),
+      task = lateOverrun(writes, 1500.millis),
+      engine = EngineConfig(runTimeoutSec = 2),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    val start = System.nanoTime()
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.RunTimeout, record) => firstAttempt(record)
+      case other => fail(s"not a run timeout: $other")
+    (System.nanoTime() - start).nanos should be < 3500.millis
+    writes.get() shouldBe 2
+    h.runs(EngineInstruments.Replanned) shouldBe 1.0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    h.cooled shouldBe true
+    givenBack(h)
+  }
+
+  it should "end with run_timeout by the run's deadline when the second attempt's pin outlasts what is left of it, releasing the pin once it lands" in {
+    // As above, the second attempt's pin taking 3 s to hold.
+    val second  = "0" * 31 + "1"
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Graph, Facts))
+    val h       = new Harness(
+      writer = writerThen(writes, Graph),
+      task = lateOverrun(writes, 1500.millis),
+      engine = EngineConfig(runTimeoutSec = 2),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner),
+      pinDelayMs = id => if id == second then 3000L else 0L
+    )
+    val start = System.nanoTime()
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.RunTimeout, record) => firstAttempt(record)
+      case other => fail(s"not a run timeout: $other")
+    (System.nanoTime() - start).nanos should be < 3500.millis
+    h.nodes.taskCalls.asScala.count(_._2.stage.exists(_.run != RunId)) shouldBe 0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+    eventually(
+      h.pinCalls.asScala.toList.takeRight(2) shouldBe List(s"pin $second", s"unpin $second")
+    )
+    eventually(h.pins.runIds shouldBe empty)
+  }
+
+  it should "rerun on one node with the first attempt's record when the second attempt's opens are refused" in {
+    val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h      = new Harness(
+      writer = writerThen(writes, Graph),
+      open = _ =>
+        IO(
+          if writes.get() >= 2 then SystemRows.Refused("QoD: exchange open refused: secret")
+          else SystemRows.Answered(Nil)
+        ),
+      task = overrunIn(writes, Set(1)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(new Replans(replanned(Graph, Facts)).replanner)
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.ExchangeOpen, record) => firstAttempt(record)
+      case other => fail(s"not a rerun for exchange_open_failed: $other")
+    writes.get() shouldBe 2
+    h.runs(EngineInstruments.Replanned) shouldBe 1.0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    givenBack(h)
+  }
+
+  it should "end as killed when the statement is killed while it re-plans" in {
+    val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h      = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      killed = IO.sleep(200.millis),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(_ => IO.never)
+    )
+    h.run() match
+      case SplitRunResult.Killed(record) => firstAttempt(record)
+      case other                         => fail(s"not killed: $other")
+    writes.get() shouldBe 1
+    h.runs(EngineInstruments.Failed) shouldBe 1.0
+    h.runs(EngineInstruments.Replanned) shouldBe 0.0
+    h.cooled shouldBe false
+    givenBack(h)
+  }
+
+  it should "rerun on one node when the replanner fails" in {
+    val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h      = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(_ => IO.raiseError(new IllegalStateException("replan")))
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, record) => firstAttempt(record)
+      case other => fail(s"not a broadcast overrun: $other")
+    writes.get() shouldBe 1
+    h.runs(EngineInstruments.Replanned) shouldBe 0.0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    h.cooled shouldBe true
+    givenBack(h)
+  }
+
+  it should "rerun on one node when the replanner outlasts what is left of the run's time" in {
+    val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h      = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      engine = EngineConfig(runTimeoutSec = 1),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(_ => IO.never)
+    )
+    val start = System.nanoTime()
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, record) => firstAttempt(record)
+      case other => fail(s"not a broadcast overrun: $other")
+    (System.nanoTime() - start).nanos should be < 2500.millis
+    writes.get() shouldBe 1
+    h.runs(EngineInstruments.Replanned) shouldBe 0.0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    givenBack(h)
+  }
+
+  it should "rerun on one node when the run's time is spent once the re-plan answers" in {
+    // The re-plan answers well within the run's 1 s, once the kill's watch it races is inside a
+    // wait it cannot leave for 1.5 s (as it is once the first attempt overran): the race ends when
+    // the watch stands down, so the answer is read with the run's time spent.
+    val writes   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val overran  = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val watching = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val calls    = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h        = new Harness(
+      writer = writerThen(writes, Graph),
+      task = (_, p, sql) =>
+        if writes.get() == 1 && sql.startsWith("S0") then
+          IO { overran.set(true); sending(p, 2L << 30) }
+        else IO.pure(sentAll(p)),
+      killed = IO(overran.get).flatMap(late =>
+        if late then
+          IO.uncancelable(_ => IO(watching.set(true)) *> IO.sleep(1500.millis)) *> IO.never
+        else IO.never
+      ),
+      engine = EngineConfig(runTimeoutSec = 1),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(_ =>
+        IO(calls.incrementAndGet()) *>
+          (IO.sleep(10.millis) *> IO(watching.get)).iterateUntil(identity) *>
+          IO.pure(replanned(Graph, Facts))
+      )
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, record) => firstAttempt(record)
+      case other => fail(s"not a broadcast overrun: $other")
+    calls.get() shouldBe 1
+    writes.get() shouldBe 1
+    h.runs(EngineInstruments.Replanned) shouldBe 0.0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    givenBack(h)
+  }
+
+  it should "end as killed, keeping the first attempt's record, when the statement is killed during the second attempt's writer" in {
+    val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+    val h      = new Harness(
+      writer = writerThenHang(writes),
+      task = overrunIn(writes, Set(1)),
+      killed = (IO.sleep(20.millis) *> IO(writes.get())).iterateUntil(_ >= 2).void,
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(new Replans(replanned(Graph, Facts)).replanner)
+    )
+    h.run() match
+      case SplitRunResult.Killed(record) => firstAttempt(record)
+      case other                         => fail(s"not killed: $other")
+    writes.get() shouldBe 2
+    h.finalSent shouldBe empty
+    h.runs(EngineInstruments.Failed) shouldBe 1.0
+    h.runs(EngineInstruments.Replanned) shouldBe 1.0
+    h.cooled shouldBe false
+    givenBack(h)
+  }
+
   it should "judge its gain on the second attempt alone, never cooling the shape over the first attempt's waste" in {
     // The shape's own rate predicts 200 s on one node (50 s a GiB over the 4 GiB read). The first
     // attempt's producers spend ten minutes before the overrun; the second attempt answers within a
@@ -557,9 +793,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       replanner = Some(replans.replanner)
     )
     h.run() match
-      case SplitRunResult.Rerun(EngineReasons.PlanDrift, record) =>
-        record.tasks.map(_.mode).distinct shouldBe List(EngineRun.StageTask)
-        record.tasks.map(_.status) should contain(StatementTask.Ok)
+      case SplitRunResult.Rerun(EngineReasons.PlanDrift, record) => firstAttempt(record)
       case other => fail(s"not a rerun for plan_drift: $other")
     writes.get() shouldBe 2
     h.runs(EngineInstruments.Replanned) shouldBe 1.0
@@ -582,9 +816,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       refusePin = _ != RunId
     )
     h.run() match
-      case SplitRunResult.Rerun(SplitDecider.PlanFailed, record) =>
-        record.tasks.map(_.mode).distinct shouldBe List(EngineRun.StageTask)
-        record.tasks.map(_.status) should contain(StatementTask.Ok)
+      case SplitRunResult.Rerun(SplitDecider.PlanFailed, record) => firstAttempt(record)
       case other => fail(s"not a rerun for plan_failed: $other")
     writes.get() shouldBe 2
     h.runs(EngineInstruments.Replanned) shouldBe 1.0

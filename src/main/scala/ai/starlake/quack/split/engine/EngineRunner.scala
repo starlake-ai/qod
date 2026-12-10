@@ -195,7 +195,6 @@ final class EngineRunner(
                 answered,
                 started(),
                 None,
-                Nil,
                 IO.unit
               ).run(finalStage)
             )
@@ -267,10 +266,9 @@ final class EngineRunner(
 
   /** One attempt of a run once its nodes are held: `planned`, the plan it runs (the decision's, or
     * the replanner's for a second attempt); `started`, the run's start and limits, which every
-    * attempt shares; `attemptAt`, when a second attempt started (the run's clock; None for the
-    * first, which starts with the run); `earlier`, the tasks of the attempt before it, kept in its
-    * record; `unpinBefore`, the release of that attempt's pin, run once this one's pin holds the
-    * snapshot.
+    * attempt shares; `earlier`, for a second attempt, what it keeps of the first
+    * ([[EngineRunner.Earlier]]; None for the first attempt); `unpinBefore`, the release of the
+    * first attempt's pin, run once this one's pin holds the snapshot.
     */
   private final class Launch(
       r: EngineRunRequest,
@@ -280,8 +278,7 @@ final class EngineRunner(
       releaseCaller: () => Unit,
       answered: AtomicReference[Option[() => Unit]],
       started: EngineRunner.Started,
-      attemptAt: Option[Long],
-      earlier: List[StatementTask],
+      earlier: Option[EngineRunner.Earlier],
       unpinBefore: IO[Unit]
   ):
     private val tenant      = r.poolKey.tenant
@@ -295,9 +292,10 @@ final class EngineRunner(
     private val schedule    = Schedule(graph, claimed.size)
 
     /** Whether this is a second attempt: the run started before it, so an end before its stages is
-      * a rerun (or a kill) that keeps the first attempt's tasks.
+      * a rerun (or a kill) with the first attempt's record, and its writer and pin are bounded by
+      * what is left of the run's time.
       */
-    private val second   = attemptAt.isDefined
+    private val second   = earlier.isDefined
     private val tasks    = new AtomicReference[Vector[StatementTask]](Vector.empty)
     private val runTasks = new AtomicReference[Vector[RunTask]](Vector.empty)
 
@@ -331,10 +329,19 @@ final class EngineRunner(
 
     /** The run's record: its stage count, its tasks and, when its shape is shown, its profile for
       * the console ([[RunProfile]]). `extra` is the final task, which started its duration before
-      * now.
+      * now. A second attempt's record holds the first attempt's tasks before its own; one that ran
+      * no task is the first attempt's record as it ended.
       */
     private def record(extra: List[StatementTask] = Nil): SplitRecord =
-      SplitRecord(graph.stages.size, earlier ++ tasks.get.toList ++ extra, profile(extra))
+      earlier match
+        // A second attempt that ran nothing: the first attempt's record, its profile with it.
+        case Some(e) if tasks.get.isEmpty && extra.isEmpty => e.record
+        case _                                             =>
+          SplitRecord(
+            graph.stages.size,
+            earlier.fold(Nil)(_.record.tasks) ++ tasks.get.toList ++ extra,
+            profile(extra)
+          )
 
     /** The run's profile; None for a policy holder or a run that started no task, and None, logged
       * at ERROR by run id alone, when it cannot be built.
@@ -436,7 +443,8 @@ final class EngineRunner(
       PlanWrite.spec(r.sql, planned.snapshot, planned.facts, graph, runId) match
         case None       => IO.pure(unstarted(EngineReasons.TaskFailed))
         case Some(spec) =>
-          IO.race(r.killed, nodes.system(coordinator, r.use, spec.call, systemWithin)).flatMap {
+          val within = bound()
+          IO.race(r.killed, nodes.system(coordinator, r.use, spec.call, within)).flatMap {
             case Left(_) => IO(killed(if second then record() else SplitRecord(0, Nil)))
             case Right(SystemRows.Answered(rows)) =>
               PlanWrite.tasks(rows, graph) match
@@ -449,14 +457,27 @@ final class EngineRunner(
             case Right(SystemRows.Refused(message)) =>
               IO.pure(unstarted(writerRefusal(r, PlanWrite.refusal(message))))
             case Right(SystemRows.Failed)   => IO.pure(unstarted(SplitDecider.PlanFailed))
-            case Right(SystemRows.TimedOut) => IO.pure(unstarted(SplitDecider.Timeout))
+            case Right(SystemRows.TimedOut) => IO.pure(unstarted(pastBound(within)))
           }
 
     /** The end of this attempt before its stages, for `reason`: not started for a first attempt; a
-      * rerun for a second, which keeps the first attempt's tasks and is counted as any rerun is.
+      * rerun for a second, with the first attempt's record and counted as any rerun is.
       */
     private def unstarted[A](reason: String): SplitRunResult[A] =
       if second then ended(reason, record()) else notStarted(r, reason)
+
+    /** The bound of this attempt's writer and pin: [[systemWithin]] for the first (whose pin has
+      * none), and for a second what is left of the run's time when it is less (design: Phase 5, D9:
+      * a re-plan never makes a statement run past `QOD_ENGINE_RUN_TIMEOUT_SEC` before its rerun).
+      */
+    private def bound(): FiniteDuration =
+      if second then remaining().min(systemWithin) else systemWithin
+
+    /** Why a call bounded by `within` ended past it: `run_timeout` when `within` was what was left
+      * of the run's time, else `timeout`, the call's own bound (load).
+      */
+    private def pastBound(within: FiniteDuration): String =
+      if within < systemWithin then EngineReasons.RunTimeout else SplitDecider.Timeout
 
     /** The pin, renewed while the run goes on; the opens, the stages and the final stage under it.
       * It is held until the run ends without an answer, or until its answer is closed: the final
@@ -484,6 +505,25 @@ final class EngineRunner(
         }
       )
       val unpin = IO.blocking(pins.unpin(runId)).handleError(e => failureLog("unpin", e))
+      // The pin's end: its failure, or None once it holds, or a second attempt's reason when it
+      // outlasts its bound. A pin cannot be interrupted: one that holds after that is released.
+      val pinning: IO[Either[Throwable, Option[String]]] =
+        if !second then pin.attempt.map(_.map(_ => None))
+        else
+          IO.defer {
+            val within = bound()
+            pin.attempt.start.flatMap { f =>
+              f.joinWithNever
+                .map(_.map(_ => Option.empty[String]))
+                .timeoutTo(
+                  within,
+                  f.joinWithNever
+                    .flatMap(held => if held.isRight then unpin else IO.unit)
+                    .start
+                    .as(Right(Some(pastBound(within))))
+                )
+            }
+          }
       val renew =
         (IO.sleep(SplitPinStore.RenewSec.seconds) *>
           IO.blocking(pins.renew(runId, SplitPinStore.LeaseSec))
@@ -491,9 +531,10 @@ final class EngineRunner(
       // Whether this attempt ended on an overrun it re-plans: its nodes stay held for the next one.
       val replanning = IO(overran.get.isDefined && planned.replanner.isDefined)
       IO.uncancelable { poll =>
-        pin.attempt.flatMap {
-          case Left(e)  => IO(failureLog("pin", e)).as(unstarted[A](SplitDecider.PlanFailed))
-          case Right(_) =>
+        pinning.flatMap {
+          case Left(e) => IO(failureLog("pin", e)).as(unstarted[A](SplitDecider.PlanFailed))
+          case Right(Some(why)) => IO.pure(unstarted[A](why))
+          case Right(None)      =>
             // The attempt before this one keeps the snapshot pinned until this one's pin holds it.
             unpinBefore *> renew.start.flatMap { renewing =>
               val unpinned          = new AtomicBoolean(false)
@@ -623,8 +664,7 @@ final class EngineRunner(
                 releaseCaller,
                 answered,
                 started,
-                Some(clock()),
-                earlier ++ tasks.get.toList,
+                Some(EngineRunner.Earlier(record(), clock())),
                 release
               ).run(finalStage)
             )
@@ -935,11 +975,11 @@ final class EngineRunner(
       val now      = clock()
       val bytes    = r.decision.bytesRead.getOrElse(0L)
       val baseline = feedback.baseline(r.poolKey, r.shape, bytes)
-      val ownMs    = rec.computeMs - earlier.map(_.durationMs).sum
+      val ownMs    = rec.computeMs - earlier.fold(0L)(_.record.computeMs)
       val judged   = feedback.completed(
         r.poolKey,
         r.shape,
-        now - attemptAt.getOrElse(startedAt),
+        now - earlier.fold(startedAt)(_.atMs),
         baseline,
         ownMs,
         bytes
@@ -996,6 +1036,12 @@ object EngineRunner:
     * run shares them (design: Phase 5, D9).
     */
   private final case class Started(atMs: Long, expires: Long, deadline: Long)
+
+  /** What a second attempt keeps of the first: the record the first ended with (its tasks and
+    * profile), the second's own record until it runs a task, and when the second started (`atMs`,
+    * the run's clock), from which its gain is judged.
+    */
+  private final case class Earlier(record: SplitRecord, atMs: Long)
 
   private val log = org.slf4j.LoggerFactory.getLogger(classOf[EngineRunner])
 
