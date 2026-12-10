@@ -517,6 +517,21 @@ unique_ptr<FunctionData> InputBind(ClientContext &context, TableFunctionBindInpu
 	return std::move(data);
 }
 
+//! The rows the partition holds, as its directive counts them: every sender's count, which the read is held to
+//! (`ExchangeStore::Complete`), so the estimate is exact. Without it DuckDB reads a table function as one row and
+//! orders a task's joins over exchange inputs as if each held one. None outside a directive (a StageCheck).
+unique_ptr<NodeStatistics> InputCardinality(ClientContext &context, const FunctionData *bind_data) {
+	auto &data = bind_data->Cast<InputBindData>();
+	if (!data.directed) {
+		return nullptr;
+	}
+	idx_t rows = 0;
+	for (auto &sender : data.expected) {
+		rows += static_cast<idx_t>(MaxValue<int64_t>(sender.rows, 0));
+	}
+	return make_uniq<NodeStatistics>(rows, rows);
+}
+
 struct InputGlobalState : public GlobalTableFunctionState {
 	shared_ptr<ColumnDataCollection> rows;
 	ColumnDataParallelScanState scan;
@@ -721,6 +736,7 @@ void RegisterStageFunctions(ExtensionLoader &loader, std::shared_ptr<NodeAuthz> 
 
 	TableFunction input(kInputFunction, {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::ANY},
 	                    InputScan, InputBind, InputInitGlobal, InputInitLocal);
+	input.cardinality = InputCardinality;
 	input.function_info = info;
 	loader.RegisterFunction(input);
 

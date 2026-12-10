@@ -996,8 +996,18 @@ final class EngineRunner(
       )
       SplitRunResult.Killed(rec)
 
+    /** Whether an end of this attempt taught its shape what no plan of it knew: a shown shape
+      * learns what every attempt measured ([[teach]]), and this is a first attempt priced with no
+      * learned correction. A second attempt was priced with what the first measured, and a plan
+      * with learned corrections with what earlier runs measured: an overrun of either shows that
+      * learning did not cure it ([[SplitFeedback.OverrunReasons]]).
+      */
+    private def taughtAnew: Boolean =
+      r.shapeShown && r.shape.isDefined && !second &&
+        planned.plan.sizes.forall(_.corrections.isEmpty)
+
     private def ended[A](reason: String, rec: SplitRecord): SplitRunResult[A] =
-      quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason))
+      quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason, taught = taughtAnew))
       quietly("metrics") {
         splitInstruments.fallback(tenant, pool, reason)
         instruments.run(tenant, pool, EngineInstruments.Rerun, stagesShown, 0L)
@@ -1016,7 +1026,7 @@ final class EngineRunner(
     if code == PlanWrite.PlanDrift then EngineReasons.PlanDrift else SplitDecider.PlanRefused
 
   private def notStarted[A](r: EngineRunRequest, reason: String): SplitRunResult[A] =
-    quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason))
+    quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason, taught = false))
     quietly("metrics")(splitInstruments.fallback(r.poolKey.tenant, r.poolKey.pool, reason))
     SplitRunResult.NotStarted(reason)
 

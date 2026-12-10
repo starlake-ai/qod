@@ -68,13 +68,12 @@ class ExchangeGuardSpec extends AnyFlatSpec with Matchers:
     guard(Spread, Map(0 -> 1000.0), Gib, Map(0 -> 100 * Gib)) shouldBe None
   }
 
-  "a broadcast" should "overrun once its producers sent past broadcastMaxBytes, whatever its plan" in {
-    // The default setting, 1 GiB.
+  "a broadcast" should "overrun once its producers sent past broadcastMaxBytes when planned small" in {
+    // The default setting, 1 GiB, over eight times a plan of 1,000 bytes.
     guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> Gib)) shouldBe None
     guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> (Gib + 1))) shouldBe
       Some(ExchangeGuard.Overrun(0, ExchangeKind.Broadcast, Gib + 1, Gib.toDouble))
-    // Planned large or not planned at all, the setting is its limit: the planner never broadcasts
-    // past it.
+    // Not planned at all (a CTE's definition), the setting is its limit.
     guard(Graph, Map.empty, 64 * Gib, Map(0 -> (Gib + 1))).map(_.kind) shouldBe
       Some(ExchangeKind.Broadcast)
     // A setting of 64 MiB or more is the limit as it stands.
@@ -82,6 +81,20 @@ class ExchangeGuardSpec extends AnyFlatSpec with Matchers:
       None
     guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> (128 * Mib + 1)), broadcastMaxBytes = 128 * Mib)
       .map(_.limit) shouldBe Some((128 * Mib).toDouble)
+  }
+
+  it should "run on past broadcastMaxBytes up to eight times its planned bytes" in {
+    // Priced at 900 MiB, under the 1 GiB setting as the planner prices every broadcast it makes:
+    // DuckDB holding a little more than that price is no misestimate worth a rerun, so its limit is
+    // 7200 MiB, eight times its price.
+    val planned = Map(0 -> (900 * Mib).toDouble)
+    guard(Graph, planned, Gib, Map(0 -> (Gib + Gib / 4))) shouldBe None
+    guard(Graph, planned, Gib, Map(0 -> 7200 * Mib)) shouldBe None
+    guard(Graph, planned, Gib, Map(0 -> (7200 * Mib + 1))) shouldBe
+      Some(ExchangeGuard.Overrun(0, ExchangeKind.Broadcast, 7200 * Mib + 1, (7200 * Mib).toDouble))
+    ExchangeGuard.broadcastLimit(Some(900.0 * Mib), Gib) shouldBe (7200.0 * Mib)
+    ExchangeGuard.broadcastLimit(Some(1000.0), Gib) shouldBe Gib.toDouble
+    ExchangeGuard.broadcastLimit(None, 4096) shouldBe (64.0 * Mib)
   }
 
   it should "never overrun at 64 MiB or under, however small the setting" in {

@@ -420,7 +420,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     writes.get() shouldBe 1
     replans.measured.size shouldBe 1
     h.finalSent shouldBe empty
-    h.cooled shouldBe true
+    // A first attempt priced with no learned size taught the shape: no cool-down.
+    h.cooled shouldBe false
     h.runs(EngineInstruments.Replanned) shouldBe 0.0
     h.runs(EngineInstruments.Rerun) shouldBe 1.0
     h.allReleased shouldBe true
@@ -442,7 +443,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => ()
       case other => fail(s"not a broadcast overrun: $other")
     writes.get() shouldBe 1
-    h.cooled shouldBe true
+    // A first attempt priced with no learned size taught the shape: no cool-down.
+    h.cooled shouldBe false
     h.allReleased shouldBe true
     eventually(h.pins.runIds shouldBe empty)
   }
@@ -470,6 +472,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     replans.measured.size shouldBe 1
     h.runs(EngineInstruments.Replanned) shouldBe 1.0
     h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    // The second attempt, priced with what the first measured, overran too: learning did not
+    // cure it, so the shape cools.
     h.cooled shouldBe true
     h.allReleased shouldBe true
     eventually(h.pins.runIds shouldBe empty)
@@ -669,7 +673,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     writes.get() shouldBe 1
     h.runs(EngineInstruments.Replanned) shouldBe 0.0
     h.runs(EngineInstruments.Rerun) shouldBe 1.0
-    h.cooled shouldBe true
+    // A first attempt priced with no learned size taught the shape: no cool-down.
+    h.cooled shouldBe false
     givenBack(h)
   }
 
@@ -1106,7 +1111,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       plannedBytes: Map[Int, Double] = Map.empty,
       bytesRead: Option[Long] = Some(4L << 30),
       readBytes: Option[Long] = None,
-      engine: EngineConfig = EngineConfig()
+      engine: EngineConfig = EngineConfig(),
+      shapeShown: Boolean = true
   ): Harness =
     new Harness(
       writer = IO.pure(SystemRows.Answered(written(Partials))),
@@ -1116,10 +1122,11 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       readBytes = readBytes,
       engine = engine,
       graph = Partials,
-      facts = PartialsFacts
+      facts = PartialsFacts,
+      shapeShown = shapeShown
     )
 
-  it should "end with gather_overrun, cooling the shape and logging a WARN, at the first answer taking a gather closing a partial aggregate past its limit" in {
+  it should "end with gather_overrun and log a WARN at the first answer taking a gather closing a partial aggregate past its limit" in {
     // e1, the gather of stage 1's partials into the final stage, priced at 1 MB in a statement
     // reading 4 GiB: its limit is the 1 GiB floor. Stage 1's first task sends e1 2 GiB, its others
     // never answer. e0, a broadcast, stays within broadcastMaxBytes. A short run timeout ends a run
@@ -1149,7 +1156,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n1", "n2")
       h.allReleased shouldBe true
       h.callers.busy("acme", "alice") shouldBe false
-      h.cooled shouldBe true
+      // A first attempt priced with no learned size taught the shape: no cool-down.
+      h.cooled shouldBe false
       val warned =
         appender.list.asScala.toList.filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
       warned.map(_.getFormattedMessage) shouldBe List(
@@ -1215,7 +1223,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       h.run() match
         case SplitRunResult.Rerun(EngineReasons.GatherOverrun, _) => ()
         case other => fail(s"not a gather overrun: $other")
-      h.cooled shouldBe true
+      // A first attempt priced with no learned size taught the shape: no cool-down.
+      h.cooled shouldBe false
       appender.list.asScala.toList
         .filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
         .map(_.getFormattedMessage) shouldBe List(
@@ -1235,7 +1244,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.run() shouldBe a[SplitRunResult.Answered[?]]
   }
 
-  it should "end with broadcast_overrun, cooling the shape and logging a WARN, at the first answer taking a broadcast past broadcastMaxBytes" in {
+  it should "end with broadcast_overrun and log a WARN at the first answer taking a broadcast past broadcastMaxBytes" in {
     // q03's e0, a broadcast from stage 0 (5 tasks): its first task sends 2 GiB, past the 1 GiB of
     // QOD_ENGINE_BROADCAST_MAX_BYTES; its others never answer. No reader starts. A short run timeout
     // ends a run the guard misses with run_timeout, which fails the match.
@@ -1258,7 +1267,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       h.nodes.taskCalls.asScala.toList.map(_._3).filter(_.startsWith("S1")) shouldBe empty
       h.finalSent shouldBe empty
       h.allReleased shouldBe true
-      h.cooled shouldBe true
+      // A first attempt priced with no learned size taught the shape: no cool-down.
+      h.cooled shouldBe false
       appender.list.asScala.toList
         .filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
         .map(_.getFormattedMessage) shouldBe List(
@@ -1268,6 +1278,52 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     finally
       logger.detachAppender(appender)
       logger.setLevel(level)
+  }
+
+  it should "cool the shape after an overrun only when its run taught it nothing, as a policy holder's" in {
+    // The same broadcast overrun as above, by a principal holding column or row policies: the run
+    // teaches nothing, so its next run would overrun again, and the shape cools down.
+    val h = partials(
+      task = (_, p, sql) => if sql == "S0T0" then IO.pure(sending(p, 2L << 30)) else IO.never,
+      engine = EngineConfig(runTimeoutSec = 2),
+      shapeShown = false
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => succeed
+      case other => fail(s"not a broadcast overrun: $other")
+    h.learned.of(Key, "shape", PartialsFacts) shouldBe empty
+    h.cooled shouldBe true
+  }
+
+  it should "cool the shape after an overrun of a plan already priced with learned sizes" in {
+    // The same broadcast overrun, of a plan an earlier run of the shape corrected: learning did not
+    // cure it, so the shape cools down.
+    val h = new Harness(
+      writer = IO.pure(SystemRows.Answered(written(Partials))),
+      task = (_, p, sql) => if sql == "S0T0" then IO.pure(sending(p, 2L << 30)) else IO.never,
+      engine = EngineConfig(runTimeoutSec = 2),
+      graph = Partials,
+      facts = PartialsFacts,
+      sizes = Some(Sizes(PartialsFacts, corrections = Map(0 -> Correction(rows = Some(2.0)))))
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => succeed
+      case other => fail(s"not a broadcast overrun: $other")
+    h.cooled shouldBe true
+  }
+
+  it should "let a broadcast run past broadcastMaxBytes within eight times its planned bytes" in {
+    // e0 priced at 512 MiB: its limit is 4 GiB, so a first task sending 2 GiB, past the 1 GiB of
+    // QOD_ENGINE_BROADCAST_MAX_BYTES, ends nothing, and the run answers.
+    val h = partials(
+      task = (_, p, sql) => IO.pure(if sql == "S0T0" then sending(p, 2L << 30) else sentAll(p)),
+      plannedBytes = Map(0 -> (512L << 20).toDouble)
+    )
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, _) => close()
+      case other                                      => fail(s"not answered: $other")
+    h.runs(EngineInstruments.Completed) shouldBe 1.0
+    h.meters(SplitInstruments.Fallbacks) shouldBe empty
   }
 
   it should "start no reader once a broadcast overruns, even when every producer answered" in {

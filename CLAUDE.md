@@ -1364,7 +1364,9 @@ claimed node runs one producer task at a time as the
 caller holding the task's stage directive (`NodePrincipal.forStage`, `NodeHandles` `stage`), a stage
 starting once every producer of each exchange it reads answered, its directive counting each
 partition it reads by sending node (`StageSender`, the sum of that node's tasks' answers, which the
-node's `qod_input` holds each sender's rows to); each task runs once in a run, so no node sends a
+node's `qod_input` holds each sender's rows to, and whose total it gives DuckDB as the partition's
+exact row estimate, so a task orders its joins over exchange inputs by their sizes, not as a table
+function's one row); each task runs once in a run, so no node sends a
 partition the same rows twice; the final stage runs on the
 coordinator through the door's own node call, so its bytes reach the client as the node wrote them;
 every node is closed with `qod_exchange_close('<run>')` as the system principal on every end. Each
@@ -1377,13 +1379,20 @@ one node (`engine_rerun`) under its reason (`task_failed`, `task_refused`, `exch
 refused task does not: it says something about the caller. Nor does `timeout`, a call past its own
 bound (the writer's or an open's, `max(planTimeoutMs, 10 s)`; an open that a node refused or
 failed reads `exchange_open_failed`, which cools): owner ruling, load is not the shape's fault.
-`run_timeout` does, and so do `broadcast_overrun` and `gather_overrun`, the exchange guard's reasons
+`run_timeout` does. `broadcast_overrun` and `gather_overrun`, the exchange guard's reasons
 (`ExchangeGuard`, over `EnginePlan.plannedBytes`, `EnginePlan.readBytes` after key ranges and
-shares, and the planner's own `broadcastMaxBytes`). The guard judges every broadcast, whatever runs
-its producer's root, a CTE's definition included, against the larger of
-`QOD_ENGINE_BROADCAST_MAX_BYTES` and 64 MiB (`ExchangeGuard.BroadcastFloorBytes`: the planner never
-broadcasts past the setting, so only a misestimate gets there, and under 64 MiB a rerun never pays,
-since DuckDB counts a chunk at its allocation), and every gather closing a partial aggregate (its
+shares, and the planner's own `broadcastMaxBytes`), cool it only when the run taught nothing new
+(`SplitFeedback.OverrunReasons`, `EngineRunner`'s `taughtAnew`): a policy holder's run, which
+teaches nothing, a second attempt, priced with what the first measured, and an attempt whose plan
+carried learned corrections, since learning then did not cure it. A first attempt priced without
+them taught its shape what the exchange held, and the shape's next plan prices it at that, so that
+plan moves those rows another way or is judged against that price. The guard judges every broadcast, whatever runs its producer's root, a
+CTE's definition included, against the largest of `QOD_ENGINE_BROADCAST_MAX_BYTES`, 64 MiB
+(`ExchangeGuard.BroadcastFloorBytes`: under it a rerun never pays, since DuckDB counts a chunk at its
+allocation) and eight times the bytes the planner priced it at (`ExchangeGuard.broadcastLimit`; a
+CTE's definition has no price): the planner broadcasts only what it prices under the setting, but
+DuckDB holds bytes its price does not count, and ending the attempt costs its producers' work and a
+re-plan, so only a misestimate by more than that margin ends it; and every gather closing a partial aggregate (its
 producing stage's root in `OpMode.Partial`, so a split aggregate's partials) against the most of
 1 GiB, eight times the bytes the planner priced it at and a quarter of the bytes the chosen plan
 reads; a hash or range exchange, and a gather of a result its producer runs whole, is never judged.

@@ -102,13 +102,11 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
         engine.EngineReasons.ExchangeSendFailed,
         engine.EngineReasons.ExchangeOpen,
         engine.EngineReasons.ExchangeType,
-        engine.EngineReasons.RunTimeout,
-        engine.EngineReasons.GatherOverrun,
-        engine.EngineReasons.BroadcastOverrun
+        engine.EngineReasons.RunTimeout
       )
     do
       val stats = fresh
-      new SplitFeedback(stats, Cfg, () => now).ended(Key, Some("s"), reason)
+      new SplitFeedback(stats, Cfg, () => now).ended(Key, Some("s"), reason, taught = true)
       withClue(reason)(stats.coolingDown(Key, "s") shouldBe true)
       now += CooldownMs - 1
       withClue(reason)(stats.coolingDown(Key, "s") shouldBe true)
@@ -124,15 +122,32 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
       )
     do
       val stats = fresh
-      new SplitFeedback(stats, Cfg, () => now).ended(Key, Some("s"), reason)
+      new SplitFeedback(stats, Cfg, () => now).ended(Key, Some("s"), reason, taught = false)
       withClue(reason)(stats.coolingDown(Key, "s") shouldBe false)
+  }
+
+  it should "cool an overrun's shape only when its run taught it nothing" in {
+    for reason <- List(engine.EngineReasons.GatherOverrun, engine.EngineReasons.BroadcastOverrun)
+    do
+      // The run taught the shape's learned sizes what the exchange held: its next plan prices the
+      // exchange at that, so the shape is decided again.
+      val taught = fresh
+      new SplitFeedback(taught, Cfg, () => now).ended(Key, Some("s"), reason, taught = true)
+      withClue(reason)(taught.coolingDown(Key, "s") shouldBe false)
+      // A policy holder's run teaches nothing: its next run would overrun again.
+      val untaught = fresh
+      new SplitFeedback(untaught, Cfg, () => now).ended(Key, Some("s"), reason, taught = false)
+      withClue(reason)(untaught.coolingDown(Key, "s") shouldBe true)
+      now += CooldownMs
+      withClue(reason)(untaught.coolingDown(Key, "s") shouldBe false)
   }
 
   it should "do nothing for a statement with no shape, or with no cool-down configured" in {
     val stats = fresh
-    new SplitFeedback(stats, Cfg, () => now).ended(Key, None, engine.EngineReasons.TaskFailed)
+    new SplitFeedback(stats, Cfg, () => now)
+      .ended(Key, None, engine.EngineReasons.TaskFailed, taught = false)
     new SplitFeedback(stats, Cfg.copy(cooldownMin = 0), () => now)
-      .ended(Key, Some("s"), engine.EngineReasons.TaskFailed)
+      .ended(Key, Some("s"), engine.EngineReasons.TaskFailed, taught = false)
     stats.coolingDown(Key, "s") shouldBe false
   }
 

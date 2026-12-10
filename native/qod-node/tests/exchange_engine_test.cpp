@@ -421,6 +421,16 @@ int main(int argc, char **argv) {
 	Install(user, Consumer(kRun, 1, 1, 500), "a consumer");
 	auto read = ExpectOk(user, Input(kRun, 1, 1), "a consumer of partition 1");
 	Expect(read.rows.size() == 1 && read.rows[0][0] == "500", "a partition holds what was sent to it");
+	// The planner reads the partition at the rows its directive counts, not as a table function's one row, so
+	// a task orders its joins over exchange inputs by their real sizes.
+	auto explained = ExpectOk(user, "EXPLAIN " + Input(kRun, 1, 1), "the plan of a consumer of partition 1");
+	std::string plan;
+	for (auto &row : explained.rows) {
+		for (auto &cell : row) {
+			plan += cell + "\n";
+		}
+	}
+	Expect(plan.find("Function: QOD_INPUT") != std::string::npos && plan.find("~500 rows") != std::string::npos, "qod_input estimates the rows its directive counts:\n" + plan);
 
 	// ---- each sender of a partition is held to its own count: this node's task sends 30 rows to partition 0 and
 	// another node's stream 20 (each counted under its credential's sender), and that node's stream of 20 rows

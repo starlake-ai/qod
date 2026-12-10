@@ -51,9 +51,16 @@ final class SplitFeedback(
     }
     gain
 
-  /** A run that ended before the result's first byte, or never launched, for `reason`. */
-  def ended(pool: PoolKey, shape: Option[String], reason: String): Unit =
-    if SplitFeedback.CoolingReasons.contains(reason) then shape.foreach(coolDown(pool, _))
+  /** A run that ended before the result's first byte, or never launched, for `reason`. `taught`:
+    * whether the run taught the shape's learned sizes what no plan of it knew (false for a policy
+    * holder's run, which teaches nothing, for a second attempt, for a plan already priced with
+    * learned sizes and for a run that never launched); an overrun cools the shape only when it did
+    * not ([[SplitFeedback.OverrunReasons]]).
+    */
+  def ended(pool: PoolKey, shape: Option[String], reason: String, taught: Boolean): Unit =
+    val cools = SplitFeedback.CoolingReasons.contains(reason) ||
+      (SplitFeedback.OverrunReasons.contains(reason) && !taught)
+    if cools then shape.foreach(coolDown(pool, _))
 
   private def coolDown(pool: PoolKey, shape: String): Unit =
     if cfg.cooldownMin > 0 then stats.coolDown(pool, shape, clock() + cfg.cooldownMin * 60000L)
@@ -73,8 +80,7 @@ object SplitFeedback:
     * refused task (`task_refused`) is not one: it says something about the caller, not the shape.
     * Nor is `timeout` (owner ruling): a call past its bound says the host is loaded, so the shape's
     * next statement is decided again. A run past its time limit (`run_timeout`) is one: its next
-    * run would spend that time again before its rerun. So is a gather or a broadcast past its limit
-    * (`gather_overrun`, `broadcast_overrun`): its next run would pay its producers' time again.
+    * run would spend that time again before its rerun. An overrun is not ([[OverrunReasons]]).
     */
   val CoolingReasons: Set[String] = Set(
     engine.EngineReasons.TaskFailed,
@@ -84,7 +90,17 @@ object SplitFeedback:
     engine.EngineReasons.ExchangeSendFailed,
     engine.EngineReasons.ExchangeOpen,
     engine.EngineReasons.ExchangeType,
-    engine.EngineReasons.RunTimeout,
-    engine.EngineReasons.GatherOverrun,
-    engine.EngineReasons.BroadcastOverrun
+    engine.EngineReasons.RunTimeout
   )
+
+  /** A gather or a broadcast past its limit (`gather_overrun`, `broadcast_overrun`): it cools the
+    * shape only when its run taught nothing new, whose next run would pay its producers' time
+    * again: a policy holder's run, which teaches nothing, and an attempt already priced with
+    * learned sizes (a second attempt, or a plan of a shape earlier runs taught), which shows that
+    * learning does not cure it. A first attempt priced without them does not: the shape's next plan
+    * prices that exchange at what it measured, so it either moves those rows another way (the
+    * planner broadcasts nothing it prices past `broadcastMaxBytes`) or is judged against that
+    * price, and cooling would keep it on one node for `QOD_SPLIT_COOLDOWN_MIN` for nothing.
+    */
+  val OverrunReasons: Set[String] =
+    Set(engine.EngineReasons.GatherOverrun, engine.EngineReasons.BroadcastOverrun)
