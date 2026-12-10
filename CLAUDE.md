@@ -1383,10 +1383,12 @@ failed reads `exchange_open_failed`, which cools): owner ruling, load is not the
 (`ExchangeGuard`, over `EnginePlan.plannedBytes`, `EnginePlan.readBytes` after key ranges and
 shares, and the planner's own `broadcastMaxBytes`), cool it only when the run taught nothing new
 (`SplitFeedback.OverrunReasons`, `EngineRunner`'s `taughtAnew`): a policy holder's run, which
-teaches nothing, a second attempt, priced with what the first measured, and an attempt whose plan
-carried learned corrections, since learning then did not cure it. A first attempt priced without
-them taught its shape what the exchange held, and the shape's next plan prices it at that, so that
-plan moves those rows another way or is judged against that price. The guard judges every broadcast, whatever runs its producer's root, a
+teaches nothing, and an overrun of an operator (the root feeding the exchange, or the operator whose
+rows it counts) that the attempt's plan priced from a learned correction, since learning then did not
+cure it. An overrun of an operator priced without one, in either attempt, taught its shape what the
+exchange held, and the shape's next plan prices it at that, so that plan moves those rows another way
+or is judged against that price: a shape whose plan misjudges several operators learns each, an
+overrun at a time. The guard judges every broadcast, whatever runs its producer's root, a
 CTE's definition included, against the largest of `QOD_ENGINE_BROADCAST_MAX_BYTES`, 64 MiB
 (`ExchangeGuard.BroadcastFloorBytes`: under it a rerun never pays, since DuckDB counts a chunk at its
 allocation) and eight times the bytes the planner priced it at (`ExchangeGuard.broadcastLimit`; a

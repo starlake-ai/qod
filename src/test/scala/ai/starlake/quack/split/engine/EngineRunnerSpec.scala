@@ -472,8 +472,36 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     replans.measured.size shouldBe 1
     h.runs(EngineInstruments.Replanned) shouldBe 1.0
     h.runs(EngineInstruments.Rerun) shouldBe 1.0
-    // The second attempt, priced with what the first measured, overran too: learning did not
-    // cure it, so the shape cools.
+    // The second attempt's plan priced the operator it overran on with no learned correction: the
+    // overrun taught it, so the shape is decided again.
+    h.cooled shouldBe false
+    h.allReleased shouldBe true
+    eventually(h.pins.runIds shouldBe empty)
+  }
+
+  it should "cool the shape when the second attempt overruns on an operator its plan priced from a learned correction" in {
+    val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+    // The re-plan's plan priced the root feeding Q07's overrun exchange from a learned correction.
+    val root  = Q07.stage(0).root
+    val sizes = Sizes(Q07Facts, corrections = Map(root -> Correction(rows = Some(2.0))))
+    val again = Replanned.Planned(
+      EnginePlanned(Q07Facts, EnginePlan(Q07, 1.0, Map.empty, 4L << 30, Some(sizes)), Some(7L), 3)
+    )
+    val replans = new Replans(again)
+    val h       = new Harness(
+      writer = writerThen(writes, Q07),
+      task = overrunIn(writes, Set(1, 2)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    warnings {
+      h.run() match
+        case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => ()
+        case other => fail(s"not a broadcast overrun: $other")
+    }.size shouldBe 2
+    writes.get() shouldBe 2
+    // Learning did not cure that operator: its next run would overrun again.
     h.cooled shouldBe true
     h.allReleased shouldBe true
     eventually(h.pins.runIds shouldBe empty)
@@ -1295,21 +1323,31 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.cooled shouldBe true
   }
 
-  it should "cool the shape after an overrun of a plan already priced with learned sizes" in {
-    // The same broadcast overrun, of a plan an earlier run of the shape corrected: learning did not
-    // cure it, so the shape cools down.
-    val h = new Harness(
-      writer = IO.pure(SystemRows.Answered(written(Partials))),
-      task = (_, p, sql) => if sql == "S0T0" then IO.pure(sending(p, 2L << 30)) else IO.never,
-      engine = EngineConfig(runTimeoutSec = 2),
-      graph = Partials,
-      facts = PartialsFacts,
-      sizes = Some(Sizes(PartialsFacts, corrections = Map(0 -> Correction(rows = Some(2.0)))))
-    )
-    h.run() match
-      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => succeed
-      case other => fail(s"not a broadcast overrun: $other")
-    h.cooled shouldBe true
+  it should "cool the shape after an overrun only of an operator its plan priced from a learned correction" in {
+    // The same broadcast overrun of e0, with a plan an earlier run of the shape corrected. On the
+    // root feeding e0, learning did not cure it, so the shape cools down; on another operator only,
+    // the overrun taught e0's root, and it does not.
+    val root  = Partials.stage(Partials.exchange(0).from).root
+    val other =
+      PartialsFacts.operators
+        .map(_.id)
+        .find(id => id != root && id != Measured.counted(PartialsFacts, root))
+        .get
+    def overrunWith(learned: Int): Harness =
+      val h = new Harness(
+        writer = IO.pure(SystemRows.Answered(written(Partials))),
+        task = (_, p, sql) => if sql == "S0T0" then IO.pure(sending(p, 2L << 30)) else IO.never,
+        engine = EngineConfig(runTimeoutSec = 2),
+        graph = Partials,
+        facts = PartialsFacts,
+        sizes =
+          Some(Sizes(PartialsFacts, corrections = Map(learned -> Correction(rows = Some(2.0)))))
+      )
+      h.run() match
+        case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => h
+        case other => fail(s"not a broadcast overrun: $other")
+    overrunWith(root).cooled shouldBe true
+    overrunWith(other).cooled shouldBe false
   }
 
   it should "let a broadcast run past broadcastMaxBytes within eight times its planned bytes" in {

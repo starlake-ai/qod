@@ -52,10 +52,10 @@ final class SplitFeedback(
     gain
 
   /** A run that ended before the result's first byte, or never launched, for `reason`. `taught`:
-    * whether the run taught the shape's learned sizes what no plan of it knew (false for a policy
-    * holder's run, which teaches nothing, for a second attempt, for a plan already priced with
-    * learned sizes and for a run that never launched); an overrun cools the shape only when it did
-    * not ([[SplitFeedback.OverrunReasons]]).
+    * whether the overrun that ended the run taught the shape's learned sizes what no plan of it
+    * knew (false for a policy holder's run, which teaches nothing, for an overrun of an operator
+    * the plan priced from a learned correction and for a run that never launched); an overrun cools
+    * the shape only when it did not ([[SplitFeedback.OverrunReasons]]).
     */
   def ended(pool: PoolKey, shape: Option[String], reason: String, taught: Boolean): Unit =
     val cools = SplitFeedback.CoolingReasons.contains(reason) ||
@@ -95,12 +95,13 @@ object SplitFeedback:
 
   /** A gather or a broadcast past its limit (`gather_overrun`, `broadcast_overrun`): it cools the
     * shape only when its run taught nothing new, whose next run would pay its producers' time
-    * again: a policy holder's run, which teaches nothing, and an attempt already priced with
-    * learned sizes (a second attempt, or a plan of a shape earlier runs taught), which shows that
-    * learning does not cure it. A first attempt priced without them does not: the shape's next plan
-    * prices that exchange at what it measured, so it either moves those rows another way (the
-    * planner broadcasts nothing it prices past `broadcastMaxBytes`) or is judged against that
-    * price, and cooling would keep it on one node for `QOD_SPLIT_COOLDOWN_MIN` for nothing.
+    * again: a policy holder's run, which teaches nothing, and an overrun of an operator the plan
+    * priced from a learned correction, which shows that learning does not cure it. An overrun of an
+    * operator priced without one does not, whichever attempt ran it: the shape's next plan prices
+    * that operator at what it measured, so it either moves those rows another way (the planner
+    * broadcasts nothing it prices past `broadcastMaxBytes`) or is judged against that price, and
+    * cooling would keep it on one node for `QOD_SPLIT_COOLDOWN_MIN` for nothing. A shape whose plan
+    * misjudges several operators so learns each one, an overrun at a time.
     */
   val OverrunReasons: Set[String] =
     Set(engine.EngineReasons.GatherOverrun, engine.EngineReasons.BroadcastOverrun)
