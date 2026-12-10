@@ -43,8 +43,8 @@ final class SplitFeedback(
       fragmentMs: Long,
       fragmentBytes: Long
   ): Option[Double] =
-    val base = baselineSec.filter(_ > 0).orElse(Option.when(fragmentMs > 0)(fragmentMs / 1000.0))
-    val gain = base.map(b => b * 1000.0 / math.max(runMs, 1L).toDouble)
+    val base = SplitFeedback.base(baselineSec, fragmentMs)
+    val gain = SplitFeedback.gain(runMs, baselineSec, fragmentMs)
     shape.foreach { s =>
       stats.learn(pool, s, fragmentMs, fragmentBytes)
       if gain.exists(_ < cfg.minGain) || base.exists(_ < cfg.minSeconds) then coolDown(pool, s)
@@ -59,6 +59,15 @@ final class SplitFeedback(
     if cfg.cooldownMin > 0 then stats.coolDown(pool, shape, clock() + cfg.cooldownMin * 60000L)
 
 object SplitFeedback:
+
+  /** The gain of a run that answered `runMs` after it started: `baselineSec` or, with none, the
+    * fragments' summed durations (`fragmentMs`), over `runMs`; None with neither.
+    */
+  def gain(runMs: Long, baselineSec: Option[Double], fragmentMs: Long): Option[Double] =
+    base(baselineSec, fragmentMs).map(b => b * 1000.0 / math.max(runMs, 1L).toDouble)
+
+  private def base(baselineSec: Option[Double], fragmentMs: Long): Option[Double] =
+    baselineSec.filter(_ > 0).orElse(Option.when(fragmentMs > 0)(fragmentMs / 1000.0))
 
   /** The reasons that cool a shape down: failures, the writer's refusal, an exchange that failed. A
     * refused task (`task_refused`) is not one: it says something about the caller, not the shape.
