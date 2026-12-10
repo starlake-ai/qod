@@ -128,7 +128,8 @@ final class Search(
     settings: EngineSettings,
     cost: CostModel,
     nodes: Int,
-    shared: Set[Int]
+    shared: Set[Int],
+    sizes: Option[Sizes] = None
 ):
   import Search.*
 
@@ -136,6 +137,11 @@ final class Search(
     shared.forall(id => facts.share(id).isDefined),
     s"shares the facts do not offer: ${shared.filterNot(facts.share(_).isDefined).toList.sorted}"
   )
+
+  /** The rows, partial rows and bytes per row the search prices each operator at ([[Sizes]]):
+    * DuckDB's estimates when none are given.
+    */
+  private val sized: Sizes = sizes.getOrElse(Sizes(facts))
 
   private val table = mutable.Map[Int, List[Alt]]()
   private val ctes  = mutable.Map[Int, CteDef]()
@@ -230,14 +236,15 @@ final class Search(
     val perNode = a.work + a.replicated * math.ceil(tasksOf(a.dist).toDouble / nodes)
     perNode / ShapeStats.Gib * cost.secPerGib + cost.stageOverheadSec
 
-  private def rows(op: FactOp): Double = math.max(op.estimate, 1L).toDouble
+  private def rows(op: FactOp): Double = sized.rows(op.id)
 
   private def typeOf(col: Int): String = facts.column(col).typeName
 
   private def width(cols: List[Int]): Double =
     math.max(1, cols.map(c => Widths.of(typeOf(c))).sum).toDouble
 
-  private def bytes(op: FactOp): Double = rows(op) * width(op.output)
+  private def bytes(op: FactOp): Double =
+    rows(op) * sized.rowBytes(op.id).getOrElse(width(op.output))
 
   private def transferSec(b: Double): Double = b / cost.exchangeBytesPerSec
 
@@ -890,7 +897,7 @@ final class Search(
       hashedToo: Boolean,
       fewer: List[List[GroupKey]] = Nil
   ): List[Alt] =
-    val partialBytes         = CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
+    val partialBytes         = sized.partialRows(op.id, c.id, tasks) * width(op.output)
     val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
     def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
     val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))

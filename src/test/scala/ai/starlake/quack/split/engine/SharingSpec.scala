@@ -333,19 +333,6 @@ object SharingSpec:
       Share(id, id, cover.op, consumers)
     b.buildShared(root, List(share(0, first), share(1, second)))
 
-  def prepared(facts: PlanFacts): Prepared =
-    EnginePlanner.prepare(
-      Right(FactsAnswer.Described(facts)),
-      Catalog,
-      "memory",
-      1L,
-      8,
-      EngineSettings.Default,
-      Cost
-    ) match
-      case EngineStep.Measured(p, _) => p
-      case other                     => throw new IllegalStateException(s"not measured: $other")
-
   def searchWith(facts: PlanFacts, shared: Set[Int]): Search =
     val p = prepared(facts)
     new Search(p.facts, p.leaves, p.settings, p.cost, p.nodes, shared)

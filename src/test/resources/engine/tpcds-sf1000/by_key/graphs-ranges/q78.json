@@ -114,15 +114,15 @@
       "id" : 3,
       "keys" : [
         {
-          "col" : 69,
+          "col" : 68,
           "type" : "BIGINT"
         },
         {
-          "col" : 70,
+          "col" : 61,
           "type" : "BIGINT"
         },
         {
-          "col" : 71,
+          "col" : 63,
           "type" : "BIGINT"
         }
       ],
@@ -543,10 +543,6 @@
         {
           "mode" : "whole",
           "op" : 21
-        },
-        {
-          "mode" : "partial",
-          "op" : 22
         }
       ],
       "outputs" : [
@@ -605,7 +601,7 @@
           "op" : 17
         }
       ],
-      "root" : 22,
+      "root" : 21,
       "tasks" : 8
     },
     {
@@ -657,7 +653,7 @@
           "op" : 16
         },
         {
-          "mode" : "final",
+          "mode" : "whole",
           "op" : 22
         },
         {

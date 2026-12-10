@@ -1681,18 +1681,21 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     EnginePlanner.runsWhole(facts, moved).get should startWith("cte_ref ")
 
   /** The graph of the search's best plan over `prepared`'s leaves narrowed to `ranges`, its reads
-    * keeping them, and its predicted seconds: what [[EnginePlanner.finish]] judges.
+    * keeping them, and its predicted seconds, priced at the sizes [[EnginePlanner.finish]] prices
+    * ([[EnginePlanner.sizesOver]]): what it judges.
     */
   private def bestOf(prepared: Prepared, ranges: Map[Int, KeyRange]): (StageGraph, Double) =
     val p      = prepared
+    val leaves = EnginePlanner.narrowedLeaves(p, ranges)
     val search =
       new Search(
         p.facts,
-        EnginePlanner.narrowedLeaves(p, ranges),
+        leaves,
         p.settings,
         p.cost,
         p.nodes,
-        Set.empty
+        Set.empty,
+        Some(EnginePlanner.sizesOver(p, leaves))
       )
     val keeps = KeyRanges.keepsOf(KeyRanges.byFact(p.asks, ranges))
     search.run() match
@@ -1871,10 +1874,11 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       EnginePlanner.prepare(answer, KeyRangeFixture.Catalog, "memory", 7L, 8, settings, Cost) match
         case EngineStep.Measured(p, _) => p
         case other                     => fail(s"not measured: $other")
-    // Four files of the fact: its best plan, one stage of one task, costs less than one node
+    // One file of the fact: its best plan, one stage of one task, costs less than one node
     // reading the whole fact, but no node reads a graph of one stage: judged one_node_cheaper.
+    // One file, not four: the work above a narrowed read is priced at its kept share (D2).
     val ranges = Map(
-      0 -> KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1365), "1365"))
+      0 -> KeyRange.Within(Bound(BigDecimal(1001), "1001"), Bound(BigDecimal(1100), "1100"))
     )
     val (best, predicted) = bestOf(prepared, ranges)
     best.stages.map(_.tasks) shouldBe List(1)
@@ -2014,6 +2018,71 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     text should include("hash ")
     text should not include "big"
     shared.seconds shouldBe plan(facts).outcome.fold(r => fail(r), _.predictedSec)
+
+  "the assumed sizes" should "be DuckDB's estimates in a plan no range narrowed and nothing learned" in:
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val small  = b.get("small", SmallCols, SmallRows)
+    val joined = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), BigRows)
+    val facts  = b.build(summed(b, joined, big.cols(2)))
+    plan(facts).outcome match
+      case Right(p) =>
+        val sizes = p.sizes.getOrElse(fail("no sizes"))
+        facts.operators.foreach(op => sizes.rows(op.id) shouldBe math.max(op.estimate, 1L).toDouble)
+      case Left(reason) => fail(reason)
+
+  it should "scale the operators above a get by the share of its files a key range keeps" in:
+    val b        = new FactsBuilder
+    val big      = b.get("big", BigCols, BigRows)
+    val small    = b.get("small", SmallCols, SmallRows)
+    val joined   = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), BigRows)
+    val p        = prepared(b.build(summed(b, joined, big.cols(2))))
+    val leaf     = p.leaves.byOp(big.op)
+    val narrowed =
+      p.leaves.copy(byOp = p.leaves.byOp.updated(big.op, leaf.copy(bytes = leaf.bytes / 8)))
+    EnginePlanner.sizesOver(p, narrowed).rows(joined.op) shouldBe BigRows / 8.0
+    EnginePlanner.sizesOver(p, p.leaves).rows(joined.op) shouldBe BigRows.toDouble
+
+  it should "broadcast a side no more once what was learned of it passes broadcastMaxBytes" in:
+    // As "broadcast a small table's needed columns ...": wide's one BIGINT column, 1,000,000 rows (8
+    // MB), is broadcast. Learned at 200 times as many rows, it is 1.6 GB.
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val big3   = b.get("big3", Big3Cols, BigRows)
+    val first  = b.join("inner", big, big3, List(big.cols(1) -> big3.cols(1)), BigRows)
+    val wide   = b.get("wide", List("id" -> "BIGINT"), WideRows)
+    val joined = b.join("inner", first, wide, List(big.cols(3) -> wide.cols(0)), BigRows)
+    val facts  = b.build(summed(b, joined, big.cols(2)))
+    def broadcastsWide(corrections: Map[Int, Correction]): Boolean =
+      EnginePlanner.finish(prepared(facts).copy(corrections = corrections), Map.empty).outcome match
+        case Right(p) =>
+          p.graph.exchanges.exists(e =>
+            e.kind == ExchangeKind.Broadcast && p.graph.stage(e.from).ops.exists(_.op == wide.op)
+          )
+        case Left(reason) => fail(reason)
+    broadcastsWide(Map.empty) shouldBe true
+    broadcastsWide(Map(wide.op -> Correction(rows = Some(200.0)))) shouldBe false
+
+  it should "price an aggregate's gathered partials at their learned factor" in:
+    // big grouped on g into 1,000 groups (DuckDB's count): each task's partial sends 1,000 rows into
+    // the final's gather. Learned at twice that, the gather is planned at twice the bytes.
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val agg   = b.aggregate(big, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), 1000L)
+    val facts = b.build(b.projection(agg, agg.cols))
+    def gathered(corrections: Map[Int, Correction]): Double =
+      EnginePlanner.finish(prepared(facts).copy(corrections = corrections), Map.empty).outcome match
+        case Right(p) =>
+          val e = p.graph.exchanges
+            .find(e =>
+              e.kind == ExchangeKind.Gather &&
+                p.graph.stage(e.from).ops.contains(StageOp(agg.op, OpMode.Partial))
+            )
+            .getOrElse(fail("no gather of the partials"))
+          p.plannedBytes(e.id)
+        case Left(reason) => fail(reason)
+    gathered(Map(agg.op -> Correction(partial = Some(2.0)))) shouldBe
+      (gathered(Map.empty) * 2 +- 1e-6)
 
 object EnginePlannerSpec:
   import org.scalatest.Assertions.fail
@@ -2172,6 +2241,20 @@ object EnginePlannerSpec:
       settings,
       Cost
     )
+
+  /** The planner's first step for `facts` on eight nodes over [[Catalog]]: its gets measured. */
+  def prepared(facts: PlanFacts): Prepared =
+    EnginePlanner.prepare(
+      Right(FactsAnswer.Described(facts)),
+      Catalog,
+      "memory",
+      1L,
+      8,
+      EngineSettings.Default,
+      Cost
+    ) match
+      case EngineStep.Measured(p, _) => p
+      case other                     => fail(s"not measured: $other")
 
   /** `input`'s `col` summed and projected: an analytic query's small result. */
   def summed(b: FactsBuilder, input: Node, col: Int): Node =
