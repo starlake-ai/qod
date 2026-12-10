@@ -9,7 +9,8 @@ import java.security.MessageDigest
   * whatever their literals; an operator that computes differently signs apart, and so does every
   * operator above it. [[LearnedSizes]] keeps what runs measured by it. A column is named by where
   * it comes from: its position in input i's output (`i.k`) or in the operator's own (`o.k`). A get
-  * names the columns it reads, in output order, by name and type.
+  * names its schema, its table and the columns it reads, in output order, by name and type, every
+  * name quoted, so that names holding a dot or a separator never sign like others.
   */
 object OperatorSignature:
 
@@ -46,14 +47,14 @@ object OperatorSignature:
       named.collect { case (n, true) => n }.mkString(" ")
     val body = op.body match
       case OpBody.Get(_, schema, table, kind, masked, filters, keyColumns, rowFiltered) =>
-        val pushed = filters.map(f => s"${f.column} ${f.op} ${f.typeName}").sorted
+        val pushed = filters.map(f => s"${quoted(f.column)} ${f.op} ${f.typeName}").sorted
         val read   = op.output.map { c =>
           val column = facts.column(c)
           s"${column.name.filter(_.nonEmpty).fold(Unnamed)(quoted)}:${column.typeName}"
         }
-        s"get $kind $schema.$table columns${read.mkString("[", ",", "]")} " +
-          s"${keyColumns.mkString("[", ",", "]")} " +
-          s"masked${masked.sorted.mkString("[", ",", "]")} rowFiltered=$rowFiltered " +
+        s"get $kind ${quoted(schema)}.${quoted(table)} columns${read.mkString("[", ",", "]")} " +
+          s"${keyColumns.map(quoted).mkString("[", ",", "]")} " +
+          s"masked${masked.sorted.map(quoted).mkString("[", ",", "]")} rowFiltered=$rowFiltered " +
           s"filters${pushed.mkString("[", ";", "]")}"
       case OpBody.Filter(terms) =>
         s"filter${terms.map(t => s"${col(t.column)} ${t.op} ${t.typeName}").mkString("[", ";", "]")}"

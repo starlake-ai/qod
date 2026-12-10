@@ -11,10 +11,12 @@ package ai.starlake.quack.split.engine
   * gather of a result its producer runs whole (a join, a filter, a projection, a final already
   * spread) is never judged. TPC-DS q67 at scale factor 1000: its rollup, split at its finest
   * grouping and priced at [[CostModel.AssumedGroups]] (before the expected rows of
-  * [[CostModel.partialRows]]), planned 0.12 GiB for the gather and sent about 80 GiB, and its one
-  * final task outlasted the whole statement on one node. The run ends at the first producer answer
-  * that takes a broadcast or such a gather past its limit, logged at WARN, and the statement runs
-  * on one node (`broadcast_overrun` or `gather_overrun`, which cool the shape).
+  * [[CostModel.expectedPartialRows]]), planned 0.12 GiB for the gather and sent about 80 GiB, and
+  * its one final task outlasted the whole statement on one node. The attempt ends at the first
+  * producer answer that takes a broadcast or such a gather past its limit, logged at WARN
+  * (`broadcast_overrun` or `gather_overrun`): a plan that carries a [[Replanner]] plans once more
+  * with what the attempt measured, and the statement runs on one node, cooling the shape, when it
+  * has none, when that plan is not a second attempt, or when the second attempt overruns too.
   */
 object ExchangeGuard:
 

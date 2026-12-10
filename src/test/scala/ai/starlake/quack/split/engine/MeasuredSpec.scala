@@ -153,6 +153,9 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     // however many rows it sent, and still teaches the rows.
     taught(1L << 30, None).rowBytes shouldBe None
     taught(1L << 30, None).rows shouldBe defined
+    // Nor does a count of no collection beside rows, which no producer that sent a row can report.
+    taught(1L << 30, Some(0L)).rowBytes shouldBe None
+    taught(1L << 30, Some(0L)).rows shouldBe defined
   }
 
   it should "teach no bytes per row from a run that measured no byte, keeping the figure learned" in {

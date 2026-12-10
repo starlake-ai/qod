@@ -61,8 +61,10 @@ object Measured:
     * thread and partition a task sends to, and one more after each flush, and reports them. So an
     * exchange of fewer rows than its collections' chunks measures the allocation, not the rows'
     * width (TPC-DS q25 at SF1000: 166 rows from 8 tasks held 33 MB, about 200 KB a row); past them
-    * a partly filled last chunk per collection at most doubles the width. Below it, or with no
-    * count, the plan keeps its type widths.
+    * a partly filled last chunk per collection at most doubles the width. Below it, with no count
+    * or with a count of none, the plan keeps its type widths. Rows sent to another node much wider
+    * than 2 KiB may teach no width: qod-node streams a collection once it holds 4 MiB, which can be
+    * before it holds a chunk of such rows.
     */
   val RowsPerChunk: Int = 2048
 
@@ -116,7 +118,7 @@ object Measured:
     // Rows measured whole, over the sizes so bounded: the next plan bounds the aggregates below.
     val rows = whole.flatMap { o =>
       val c     = counted(facts, o.op)
-      val chunk = o.collections.exists(n => o.rows >= n * RowsPerChunk)
+      val chunk = o.collections.exists(n => n > 0 && o.rows >= n * RowsPerChunk)
       val width = Option.when(o.bytes > 0 && chunk)(o.bytes.toDouble / o.rows)
       (c -> Correction(rows = Some(o.rows / within.base(c)))) ::
         width.map(w => o.op -> Correction(rowBytes = Some(w))).toList

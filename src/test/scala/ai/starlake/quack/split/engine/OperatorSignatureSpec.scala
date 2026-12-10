@@ -131,3 +131,23 @@ class OperatorSignatureSpec extends AnyFlatSpec with Matchers:
     val unnamed = read(None)
     List("x", "-", "?", "\"-\"", "<none>").foreach(n => read(Some(n)) should not be unnamed)
   }
+
+  it should "sign apart gets whose names write alike once joined: schema and table, keys, masked columns, pushed filters" in {
+    def signed(change: OpBody.Get => OpBody.Get): String =
+      val b     = new FactsBuilder
+      val g     = b.get("big", List("k" -> "BIGINT", "x" -> "BIGINT"), 1000L)
+      val facts = b.unchecked(g)
+      val ops   = facts.operators.map { op =>
+        op.body match
+          case get: OpBody.Get => op.copy(body = change(get))
+          case _               => op
+      }
+      OperatorSignature.of(facts.copy(operators = ops))(g.op)
+    def filter(column: String) = GetFilter(column, "=", "BIGINT", List("1"))
+    signed(_.copy(schema = "a.b", table = "c")) should not be
+      signed(_.copy(schema = "a", table = "b.c"))
+    signed(_.copy(keys = List("k,x"))) should not be signed(_.copy(keys = List("k", "x")))
+    signed(_.copy(masked = List("k,x"))) should not be signed(_.copy(masked = List("k", "x")))
+    signed(_.copy(filters = List(filter("k = BIGINT;x")))) should not be
+      signed(_.copy(filters = List(filter("k"), filter("x"))))
+  }

@@ -72,10 +72,10 @@ object CostModel:
 
   /** The most groups an aggregate is assumed to hold when DuckDB's estimate of its groups is
     * unknown ([[groupsUnknown]]): the bound each task's partial is expected to send, weighted by
-    * [[UnknownGroupsWeight]] against the most its input allows ([[partialRows]]), so the exchange
-    * and the final stage are priced mostly as if the partials shrank the data. A key that is nearly
-    * unique has as many groups as rows: its partials shrink nothing, every row crosses the
-    * exchange, and the run may take longer than one node would.
+    * [[UnknownGroupsWeight]] against the most its input allows ([[expectedPartialRows]]), so the
+    * exchange and the final stage are priced mostly as if the partials shrank the data. A key that
+    * is nearly unique has as many groups as rows: its partials shrink nothing, every row crosses
+    * the exchange, and the run may take longer than one node would.
     */
   val AssumedGroups: Double = 100000
 
@@ -818,9 +818,9 @@ final class Search(
     * its calls decompose, split at its finest grouping, every task's partial results gathered into
     * one final task that makes the sets (never hashed: a coarser set needs every task's rows). The
     * split is priced as any GROUP BY at its finest grouping: DuckDB estimates a rolled aggregate at
-    * about its input rows, so at the expected rows of [[CostModel.partialRows]]. The final's work
-    * over every set is not priced, so a rollup over a nearly unique key tuple (TPC-DS q67) gathers
-    * about every row into one task and may be slower than one node.
+    * about its input rows, so at the expected rows of [[CostModel.expectedPartialRows]]. The
+    * final's work over every set is not priced, so a rollup over a nearly unique key tuple (TPC-DS
+    * q67) gathers about every row into one task and may be slower than one node.
     */
   private def rolledUp(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
     val c          = facts.op(op.children.head)

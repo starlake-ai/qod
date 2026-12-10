@@ -97,11 +97,11 @@ object EngineRunning:
   *      each partition it reads, the rows each node sent there; each task runs once, so no node
   *      sends a partition the same rows twice in a run, the first task that does not answer cancels
   *      the others, and the first answer that takes a broadcast past `broadcastMaxBytes` (at least
-  *      64 MiB), or a gather closing a partial aggregate past its limit ([[ExchangeGuard]]), ends
-  *      the run with `broadcast_overrun` or `gather_overrun`, logged at WARN. When the plan carries
-  *      a replanner, an overrun re-plans once with what the attempt measured and runs a second
-  *      attempt on the same nodes within the same run time, unless the new plan repeats the move or
-  *      answers one node (design: Phase 5);
+  *      [[ExchangeGuard.BroadcastFloorBytes]]), or a gather closing a partial aggregate past its
+  *      limit ([[ExchangeGuard]]), ends the run with `broadcast_overrun` or `gather_overrun`,
+  *      logged at WARN. When the plan carries a replanner, an overrun re-plans once with what the
+  *      attempt measured and runs a second attempt on the same nodes within the same run time,
+  *      unless the new plan repeats the move or answers one node (design: Phase 5);
   *   6. the final stage on the coordinator through the door, as the caller under its directive.
   * `QOD_ENGINE_RUN_TIMEOUT_SEC` bounds the run from its start (before the writer): every text it
   * signs expires then, and past it the run ends with `run_timeout` (a rerun on one node, which

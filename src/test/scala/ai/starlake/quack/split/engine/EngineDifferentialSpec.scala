@@ -692,6 +692,9 @@ object EngineDifferentialSpec:
   /** Corrections making every operator's rows, and every aggregate's partial rows, wrong by a
     * factor drawn between a hundredth and a hundred (log-uniform) from `seed` and the facts' hash:
     * the same for a statement at every run, different across statements (design: Phase 5, D10).
+    * Each factor scales an operator's rows as assumed from its inputs, which carry their own, so an
+    * operator's assumed rows can be wrong by the product of every factor below it, far past a
+    * hundred either way.
     */
   def skewOf(facts: PlanFacts, seed: Long): Map[Int, Correction] =
     val random           = new scala.util.Random(seed ^ facts.hash.hashCode.toLong)

@@ -92,7 +92,26 @@ class ExchangeGuardSpec extends AnyFlatSpec with Matchers:
       Some(ExchangeGuard.Overrun(0, ExchangeKind.Broadcast, 64 * Mib + 1, (64 * Mib).toDouble))
   }
 
-  "the guard" should "answer the first exchange past its limit, in exchange order" in {
+  /** `graph` with exchanges `a` and `b` numbered as each other. */
+  private def swapped(graph: StageGraph, a: Int, b: Int): StageGraph =
+    def id(e: Int): Int = if e == a then b else if e == b then a else e
+    graph.copy(
+      exchanges = graph.exchanges.map(e => e.copy(id = id(e.id))).sortBy(_.id),
+      stages = graph.stages.map(s =>
+        s.copy(
+          inputs = s.inputs.map(i => i.copy(exchange = id(i.exchange))),
+          outputs = s.outputs.map(id)
+        )
+      )
+    )
+
+  "the guard" should "answer the first exchange past its limit, in exchange order, whatever its kind" in {
     guard(Graph, Map(1 -> 1000.0), Gib, Map(0 -> 2 * Gib, 1 -> 2 * Gib)).map(_.exchange) shouldBe
       Some(0)
+    // The gather closing a partial numbered below the broadcast: the gather is the first.
+    val gatherFirst = swapped(Graph, 0, 1)
+    gatherFirst.exchange(0).kind shouldBe ExchangeKind.Gather
+    gatherFirst.exchange(1).kind shouldBe ExchangeKind.Broadcast
+    guard(gatherFirst, Map(0 -> 1000.0), Gib, Map(0 -> 2 * Gib, 1 -> 2 * Gib)) shouldBe
+      Some(ExchangeGuard.Overrun(0, ExchangeKind.Gather, 2 * Gib, Gib.toDouble))
   }

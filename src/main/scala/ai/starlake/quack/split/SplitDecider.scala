@@ -558,8 +558,10 @@ final class SplitDecider(
 
   /** The [[Replanner]] of a split decided over `p` and the key ranges `ran` its finish ran with
     * (design: Phase 5, D8): `p` with a run's measurements merged over its corrections, finished
-    * again with `ran` and judged by [[judged]], so the second plan takes the first one's path and
-    * is priced as it was but for those measurements. With ranges it waits for the catalog's permit
+    * again with `ran` as the decision's finish was and judged by [[judged]], so the second plan
+    * takes the first one's path and is priced as it was but for those measurements: a ranged plan
+    * the planner refused then, the decision answering the plan with no range, is tried ranged again
+    * and, refused again, falls back the same way. With ranges it waits for the catalog's permit
     * (narrowing reads statistics) within the bound, where a decision tries it once and plans
     * without them; past the bound it answers `timeout`. No facts call and no key range read;
     * bounded by `QOD_SPLIT_PLAN_TIMEOUT_MS`. A failure is `plan_failed`, logged under its own step

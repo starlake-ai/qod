@@ -1192,7 +1192,7 @@ does not know (owner ruling): DuckDB counts a key's distinct values only on its 
 DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
 column), and over any table when the key is an aggregate's result. An estimate of at least half the
 input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): the partials are then
-priced at their expected rows (`CostModel.partialRows`, the least expected cost of Chu, Halpern and
+priced at their expected rows (`CostModel.expectedPartialRows`, the least expected cost of Chu, Halpern and
 Seshadri, PODS 1999): the assumed bound, each task's partial at no more than its rows and
 `CostModel.AssumedGroups` (100,000), plus `CostModel.UnknownGroupsWeight` (1%) of the gap up to the
 most the input allows (DuckDB's estimate of the groups per task, at most the input's rows), and the
@@ -1394,7 +1394,7 @@ second step (none when the read found none, was skipped or failed, or the catalo
 busy). After an overrun the replanner plans the statement once more, with what the attempt measured
 (`Measured`) merged over what the decision planned with: no facts call and no key range read, the
 second step run again with those key ranges, so a ranged plan the planner refused once, the decision
-then running the plan with none, is tried with them again and falls back the same way. With ranges
+then running the plan with none, is tried with them again and, refused again, falls back the same way. With ranges
 it waits for the catalog's permit within its bound and answers one node past it. It is bounded by
 `QOD_SPLIT_PLAN_TIMEOUT_MS` and what is left of the run's time, and its plan is judged as a decision
 is, without the cool-down or the quiet period; a failure answers one node, logged under the step

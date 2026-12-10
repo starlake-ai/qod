@@ -66,9 +66,9 @@ object EngineReasons:
     */
   val GatherOverrun = "gather_overrun"
 
-  /** A broadcast past `broadcastMaxBytes`, and past 64 MiB ([[ExchangeGuard]]): every reader task
-    * would hold more than the planner ever broadcasts. Cools the shape when the statement reruns on
-    * one node, as [[GatherOverrun]] does.
+  /** A broadcast past `broadcastMaxBytes`, and past [[ExchangeGuard.BroadcastFloorBytes]]: every
+    * reader task would hold more than the planner ever broadcasts. Cools the shape when the
+    * statement reruns on one node, as [[GatherOverrun]] does.
     */
   val BroadcastOverrun = "broadcast_overrun"
 

@@ -175,11 +175,11 @@ object EnginePlanner:
     * the plan with no range splits, it answers the plan with no range, exactly as
     * `finish(prepared, Map.empty)` answers it (no read keeping anything, its `readBytes` read in
     * the unnarrowed leaves), since a range that keeps few files can make one task cheapest, a graph
-    * no node runs, even with the work above the narrowed read priced at its kept share
-    * ([[sizesOver]]). That answer carries the narrowed plan's refusal as its `rangedRefusal`, so
-    * that the caller still reports an `invalid_graph` only the ranges' keeps bring. When both are
-    * refused it answers the narrowed plan's refusal. A failure of the catalog while narrowing is
-    * not an answer: it throws out of [[Leaves.narrowed]], for the caller to map.
+    * no node runs, even with the narrowed get and the operators under its key range's join priced
+    * at its kept share ([[sizesOver]]). That answer carries the narrowed plan's refusal as its
+    * `rangedRefusal`, so that the caller still reports an `invalid_graph` only the ranges' keeps
+    * bring. When both are refused it answers the narrowed plan's refusal. A failure of the catalog
+    * while narrowing is not an answer: it throws out of [[Leaves.narrowed]], for the caller to map.
     */
   def finish(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
     val ranged = finishWith(prepared, ranges)

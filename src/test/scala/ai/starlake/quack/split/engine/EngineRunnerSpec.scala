@@ -1270,6 +1270,26 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       logger.setLevel(level)
   }
 
+  it should "start no reader once a broadcast overruns, even when every producer answered" in {
+    // Every task of stage 0 answers at once, the first with 2 GiB and the others with 1 MiB each:
+    // whichever answer takes e0 past the limit, the guard ends the run before stage 1, its reader,
+    // starts. Without the guard stage 1 would start, and the short run timeout would end it.
+    val h = partials(
+      task = (_, p, sql) =>
+        if sql == "S0T0" then IO.pure(sending(p, 2L << 30))
+        else if sql.startsWith("S0") then IO.pure(sending(p, 1L << 20))
+        else IO.never,
+      plannedBytes = Map.empty,
+      engine = EngineConfig(runTimeoutSec = 2)
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => succeed
+      case other => fail(s"not a broadcast overrun: $other")
+    h.nodes.taskCalls.asScala.toList.map(_._3).filter(_.startsWith("S1")) shouldBe empty
+    h.finalSent shouldBe empty
+    h.allReleased shouldBe true
+  }
+
   it should "teach what an answered run measured of its stages' roots, for its shape" in {
     // Every task sends 2048 rows of 1 MiB to each partition, from one chunk collection: 2048 rows
     // per collection, enough for a width.
