@@ -161,23 +161,25 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       shape: Option[String] = Some("shape"),
       /** The sizes the plan was searched with ([[EnginePlan.sizes]]); None: a plan built by hand.
         */
-      sizes: Option[Sizes] = None
+      sizes: Option[Sizes] = None,
+      replanner: Option[Replanner] = None
   ):
-    val tracker       = new NodeLoadTracker
-    val nodes         = new Nodes(tracker, writer, open, task)
-    val callers       = new SplitCallers
-    val pins          = new InMemorySplitPinStore()
-    val stats         = new ShapeStats()
-    val registry      = new SimpleMeterRegistry
-    val rates         = new ExchangeRates()
-    val learned       = new LearnedSizes
-    val lessons       = new ConcurrentLinkedQueue[(String, Map[Int, Correction])]()
-    val finalSent     = new ConcurrentLinkedQueue[(String, String, NodePrincipal)]()
-    val pinned        = new ConcurrentLinkedQueue[String]()
-    val pinsAtFinal   = new java.util.concurrent.atomic.AtomicReference[Set[String]](Set.empty)
-    val expiries      = new ConcurrentLinkedQueue[java.lang.Long]()
-    private val ticks = new AtomicLong(0L)
-    val runner        = new EngineRunner(
+    val tracker        = new NodeLoadTracker
+    val nodes          = new Nodes(tracker, writer, open, task)
+    val callers        = new SplitCallers
+    val pins           = new InMemorySplitPinStore()
+    val stats          = new ShapeStats()
+    val registry       = new SimpleMeterRegistry
+    val rates          = new ExchangeRates()
+    val learned        = new LearnedSizes
+    val lessons        = new ConcurrentLinkedQueue[(String, Map[Int, Correction])]()
+    val finalSent      = new ConcurrentLinkedQueue[(String, String, NodePrincipal)]()
+    val pinned         = new ConcurrentLinkedQueue[String]()
+    val pinsAtFinal    = new java.util.concurrent.atomic.AtomicReference[Set[String]](Set.empty)
+    val expiries       = new ConcurrentLinkedQueue[java.lang.Long]()
+    private val ticks  = new AtomicLong(0L)
+    private val runIds = new java.util.concurrent.atomic.AtomicInteger(0)
+    val runner         = new EngineRunner(
       split = SplitConfig(),
       engine = engine,
       nodes = nodes,
@@ -198,7 +200,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       splitInstruments = new SplitInstruments(registry),
       // Every reading a second after the last, so each task lasts a second.
       clock = () => ticks.addAndGet(1000L),
-      newRunId = () => RunId,
+      newRunId = () => {
+        val i = runIds.getAndIncrement(); if i == 0 then RunId else f"$i%032x"
+      },
       // `learned`, recording in `lessons` every learn the run asks, by shape, before it is kept.
       learned = new LearnedSizes.Store:
         def of(pool: PoolKey, shape: String, facts: PlanFacts): Map[Int, Correction] =
@@ -239,7 +243,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
                 sizes
               ),
               snapshot,
-              plannedNodes.getOrElse(nodeCount)
+              plannedNodes.getOrElse(nodeCount),
+              replanner
             ),
             killed,
             shapeShown
@@ -277,6 +282,223 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
           last = e
           Thread.sleep(20)
     if !ok then throw last
+
+  // q07: stage 0 (5 tasks, root op 11 run whole) -> broadcast e0 -> stage 1 -> gather e1 -> final.
+  private val Q07      = ScheduleSpec.golden("q07")
+  private val Q07Facts = TpchStageGraphsSpec.facts("q07")
+
+  /** The WARN lines the runner logs while `body` runs. */
+  private def warnings(body: => Unit): List[String] =
+    val appender = new ListAppender[ILoggingEvent]
+    val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
+    val level    = logger.getLevel
+    appender.start()
+    logger.addAppender(appender)
+    logger.setLevel(ch.qos.logback.classic.Level.WARN)
+    try
+      body
+      appender.list.asScala.toList
+        .filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
+        .map(_.getFormattedMessage)
+    finally
+      logger.detachAppender(appender)
+      logger.setLevel(level)
+
+  /** A replanner answering `plans` in turn (the last one again past them), keeping what each call
+    * measured.
+    */
+  private final class Replans(plans: Replanned*):
+    val measured             = new ConcurrentLinkedQueue[Map[Int, Correction]]()
+    private val calls        = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replanner: Replanner = m =>
+      IO(measured.add(m)) *> IO(plans(math.min(calls.getAndIncrement(), plans.size - 1)))
+
+  /** The plan of `graph` over `facts`, as a replanner answers it. */
+  private def replanned(graph: StageGraph, facts: PlanFacts): Replanned =
+    Replanned.Planned(
+      EnginePlanned(facts, EnginePlan(graph, 1.0, Map.empty, 4L << 30), Some(7L), 3)
+    )
+
+  /** A writer answering q03's tasks at its first call and `second`'s after; `writes` counts calls.
+    */
+  private def writerThen(writes: java.util.concurrent.atomic.AtomicInteger, second: StageGraph) =
+    IO(writes.incrementAndGet()).map(i =>
+      SystemRows.Answered(written(if i == 1 then Partials else second))
+    )
+
+  /** What a task answers in the attempt `writes` counts: 2 GiB from each task of stage 0 in the
+    * attempts `big` holds, else one row of 1 MiB per partition.
+    */
+  private def overrunIn(writes: java.util.concurrent.atomic.AtomicInteger, big: Set[Int]) =
+    (_: String, p: NodePrincipal, sql: String) =>
+      IO.pure(
+        if big(writes.get()) && sql.startsWith("S0") then sending(p, 2L << 30) else sentAll(p)
+      )
+
+  "a run whose broadcast overran" should "re-plan with what it measured and answer from a second attempt on the same nodes" in {
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Graph, Facts))
+    val h       = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    warnings {
+      h.run() match
+        case SplitRunResult.Answered(_, close, _, _, record) =>
+          // Both attempts' tasks: more than q01's stage tasks alone.
+          record.tasks.count(_.mode == EngineRun.StageTask) should be >
+            Graph.taskCount - Graph.stage(Graph.finalStage).tasks
+          h.pinsAtFinal.get should not contain RunId
+          close()
+        case other => fail(s"not answered: $other")
+    } shouldBe List(
+      s"engine run $RunId: broadcast 0 received ${2L << 30} bytes, past its limit of ${1L << 30}" +
+        " bytes; the statement re-plans with the measured sizes"
+    )
+    writes.get() shouldBe 2
+    replans.measured.asScala.toList.map(_.get(2).flatMap(_.rows).isDefined) shouldBe List(true)
+    h.finalSent.size shouldBe 1
+    h.runs(EngineInstruments.Replanned) shouldBe 1.0
+    h.runs(EngineInstruments.Completed) shouldBe 1.0
+    h.runs(EngineInstruments.Rerun) shouldBe 0.0
+    // Each reading of the harness's clock is a second after the last, so any answered run's gain
+    // falls under QOD_SPLIT_MIN_GAIN and cools its shape: the overrun's reason, which would cool
+    // it too, is read from the fallbacks instead, none of them counted.
+    h.meters(SplitInstruments.Fallbacks) shouldBe empty
+    h.learned.of(Key, "shape", PartialsFacts).get(2).flatMap(_.rows) shouldBe defined
+    h.learned.of(Key, "shape", Facts) should not be empty
+    h.pinned.asScala.toList.distinct.size shouldBe 2
+    eventually {
+      h.allReleased shouldBe true
+      h.pins.runIds shouldBe empty
+    }
+  }
+
+  it should "rerun on one node when the re-plan repeats the move the run ended on" in {
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Partials, PartialsFacts))
+    val h       = new Harness(
+      writer = writerThen(writes, Partials),
+      task = overrunIn(writes, Set(1, 2)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    warnings {
+      h.run() match
+        case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => ()
+        case other => fail(s"not a broadcast overrun: $other")
+    } shouldBe List(
+      s"engine run $RunId: broadcast 0 received ${2L << 30} bytes, past its limit of ${1L << 30}" +
+        " bytes; the statement reruns on one node"
+    )
+    writes.get() shouldBe 1
+    replans.measured.size shouldBe 1
+    h.finalSent shouldBe empty
+    h.cooled shouldBe true
+    h.runs(EngineInstruments.Replanned) shouldBe 0.0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+    eventually(h.pins.runIds shouldBe empty)
+  }
+
+  it should "rerun on one node when the replanner answers one node" in {
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(Replanned.OneNode(SplitDecider.NotWorthIt))
+    val h       = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => ()
+      case other => fail(s"not a broadcast overrun: $other")
+    writes.get() shouldBe 1
+    h.cooled shouldBe true
+    h.allReleased shouldBe true
+    eventually(h.pins.runIds shouldBe empty)
+  }
+
+  it should "rerun on one node when the second attempt overruns too, re-planning at most once" in {
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Q07, Q07Facts))
+    val h       = new Harness(
+      writer = writerThen(writes, Q07),
+      task = overrunIn(writes, Set(1, 2)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    val lines = warnings {
+      h.run() match
+        case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => ()
+        case other => fail(s"not a broadcast overrun: $other")
+    }
+    lines.size shouldBe 2
+    lines.head should endWith("the statement re-plans with the measured sizes")
+    lines(1) should endWith("the statement reruns on one node")
+    lines(1) should not startWith s"engine run $RunId"
+    writes.get() shouldBe 2
+    replans.measured.size shouldBe 1
+    h.runs(EngineInstruments.Replanned) shouldBe 1.0
+    h.runs(EngineInstruments.Rerun) shouldBe 1.0
+    h.cooled shouldBe true
+    h.allReleased shouldBe true
+    eventually(h.pins.runIds shouldBe empty)
+  }
+
+  it should "give the second attempt only what is left of the run's time" in {
+    // The first attempt's producers answer after two seconds, the second attempt's tasks never: with
+    // one deadline for both the run ends at four seconds, not six.
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Graph, Facts))
+    val h       = new Harness(
+      writer = writerThen(writes, Graph),
+      task = (_, p, sql) =>
+        if writes.get() == 1 && sql.startsWith("S0") then
+          IO.sleep(2.seconds).as(sending(p, 2L << 30))
+        else IO.never,
+      engine = EngineConfig(runTimeoutSec = 4),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    val start = System.nanoTime()
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.RunTimeout, _) => ()
+      case other                                             => fail(s"not a run timeout: $other")
+    (System.nanoTime() - start).nanos should be < 5500.millis
+    writes.get() shouldBe 2
+  }
+
+  it should "end as killed when the statement is killed during the second attempt" in {
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Graph, Facts))
+    val h       = new Harness(
+      writer = writerThen(writes, Graph),
+      task = (_, p, sql) =>
+        if writes.get() == 1 && sql.startsWith("S0") then IO.pure(sending(p, 2L << 30))
+        else IO.never,
+      killed = (IO.sleep(20.millis) *> IO(writes.get())).iterateUntil(_ >= 2).void,
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner)
+    )
+    h.run() match
+      case SplitRunResult.Killed(record) => record.tasks should not be empty
+      case other                         => fail(s"not killed: $other")
+    h.finalSent shouldBe empty
+    h.cooled shouldBe false
+    h.allReleased shouldBe true
+    h.callers.busy("acme", "alice") shouldBe false
+    eventually(h.pins.runIds shouldBe empty)
+  }
 
   "EngineRunner" should "write, open, run every task as the caller, relay the final stage and close every node" in {
     val h = new Harness()
