@@ -216,6 +216,16 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
               }
             case _ => ()
           }
+          // The lone count of distinct values keeps its own split: its input hashed on the value.
+          val lone = split.collectFirst { case (s, g) if s.name == "dedup10" => g }
+          withClue(s"dedup10's graph ${lone.map(StageGraph.json)}: ") {
+            lone.exists(countDistinctSplit) shouldBe true
+          }
+        // Each of them that split answers what it answers alone.
+        split
+          .map(_._1.name)
+          .filter(distincts.contains)
+          .filterNot(d => lines.exists(_.startsWith(s"$d: same, "))) shouldBe empty
         // The gate is only as good as what it splits: most queries, every exchange kind the profile
         // allows (`eager` broadcasts nothing past 4 KiB) and both halves of an aggregate.
         split.size should be >= queries.size * 8 / 10
