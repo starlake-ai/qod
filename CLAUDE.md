@@ -1218,7 +1218,9 @@ attempt that answered or ended on an overrun, every producing stage whose tasks 
 the overrun's, scaled to its tasks) teaches (`Measured`). An aggregate run as a partial bounds its
 own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a grouping-sets
 aggregate's within `s / t`, or one row when none of its sets is the finest grouping, and `s` times
-its sets), the aggregates bounded bottom-up; and it teaches its partials' rows over what the plan
+its sets), the aggregates bounded bottom-up; partials scaled from the tasks that answered an
+overrun (`Observed.extrapolated`) bound them from below only, since the tasks still running may
+hold groups the answered ones did not; and it teaches its partials' rows over what the plan
 priced them at before any learned factor (`Sizes.pricedPartials`). A root run whole or as a final
 teaches its rows (below a projection, an order or a window, which keep their input's rows, those of
 the first operator that is none of them) over what the plan assumed from its inputs, with every

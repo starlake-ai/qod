@@ -3,7 +3,9 @@ package ai.starlake.quack.split.engine
 /** What one producing stage sent into an exchange (design: Phase 5, D6): its root `op` run in
   * `mode` in `tasks` tasks, the `rows` rows and `bytes` bytes (as DuckDB held them) its tasks sent,
   * and the chunk collections they opened for it, summed over the tasks (None when a task's node did
-  * not say: an earlier qod-node).
+  * not say: an earlier qod-node). `extrapolated` when the stage had not finished: the figures are
+  * what its answered tasks sent, scaled to its tasks, an estimate the unanswered tasks may not
+  * follow (on skewed data the first tasks to answer can be the small ones), never a bound.
   */
 final case class Observed(
     op: Int,
@@ -11,7 +13,8 @@ final case class Observed(
     tasks: Int,
     rows: Long,
     bytes: Long,
-    collections: Option[Long] = None
+    collections: Option[Long] = None,
+    extrapolated: Boolean = false
 )
 
 /** What a run measured of its plan, and what that teaches (design: Phase 5, D3, D6, D8). */
@@ -21,8 +24,8 @@ object Measured:
     * output exchange (a CTE definition sends each of its exchanges the same rows); and for the
     * exchange `overrun` names, when its stage has not finished, what its answered tasks sent times
     * the stage's tasks over the tasks that answered, never less than they sent (the collections
-    * rounded up, so a scaled exchange never teaches a width its answers would not). The final stage
-    * feeds no exchange and is never observed.
+    * rounded up, so a scaled exchange never teaches a width its answers would not), marked
+    * `extrapolated`. The final stage feeds no exchange and is never observed.
     */
   def observed(graph: StageGraph, state: RunState, overrun: Option[Int]): List[Observed] =
     val rowsOf: Map[Int, Long] = state.sent.toList.groupMapReduce(_._1._1)(_._2)(_ + _)
@@ -43,7 +46,8 @@ object Measured:
               s.tasks,
               math.max(rows, (rows * scale).toLong),
               math.max(bytes, (bytes * scale).toLong),
-              collections.map(c => math.max(c, math.ceil(c * scale).toLong))
+              collections.map(c => math.max(c, math.ceil(c * scale).toLong)),
+              extrapolated = true
             )
           }
         else None
@@ -63,10 +67,11 @@ object Measured:
   val RowsPerChunk: Int = 2048
 
   /** The corrections `observed` teaches over `sizes`, the sizes the run's plan assumed:
-    *   - for an aggregate run as a partial, the rows its groups lie within ([[groupsWithin]]):
-    *     where the sizes assume rows outside them and no root run whole measured the aggregate, a
-    *     rows correction to the nearer end, over its base. The aggregates are bounded bottom-up,
-    *     each over the sizes with the bounds below it in place;
+    *   - for an aggregate run as a partial, the rows its groups lie within ([[groupsWithin]]; from
+    *     below only when its partials are extrapolated): where the sizes assume rows outside them
+    *     and no root run whole measured the aggregate, a rows correction to the nearer end, over
+    *     its base. The aggregates are bounded bottom-up, each over the sizes with the bounds below
+    *     it in place;
     *   - for a root run whole or as a final, the rows of the operator they count ([[counted]]) over
     *     that operator's [[Sizes.base]] in those bounded sizes, with every such operator known at
     *     its observed rows; and its bytes per row, when its tasks said what chunk collections they
@@ -133,14 +138,22 @@ object Measured:
     * grouping (a ROLLUP or a CUBE), else no fewer than one row, since sets that leave out different
     * groups can hold far fewer rows than the finest groups (100 values of g and 100 of x make up to
     * 10,000 groups of (g, x), and 200 rows for GROUPING SETS ((g), (x))).
+    *
+    * Partials `extrapolated` from the tasks that answered bound the groups from below only: the
+    * least, `o.rows / o.tasks`, is then at most the mean of the answered tasks' partials (`a` of
+    * `t` tasks sent `r` rows, scaled to `r * t / a`, rounded down), so at most the largest of them,
+    * groups that all exist; but the unanswered tasks may hold groups the answered ones did not, so
+    * the scaled rows set no upper bound.
     */
   private def groupsWithin(a: OpBody.Aggregate, o: Observed): (Double, Double) =
-    val sent  = o.rows.toDouble
-    val least = sent / math.max(o.tasks, 1)
-    if !a.rolled then (least, sent)
-    else
-      val finest = a.sets.exists(_.toSet == a.groups.indices.toSet)
-      (if finest then least else 1.0, sent * a.sets.size)
+    val sent     = o.rows.toDouble
+    val least    = sent / math.max(o.tasks, 1)
+    val (lo, hi) =
+      if !a.rolled then (least, sent)
+      else
+        val finest = a.sets.exists(_.toSet == a.groups.indices.toSet)
+        (if finest then least else 1.0, sent * a.sets.size)
+    (lo, if o.extrapolated then Double.PositiveInfinity else hi)
 
   /** The operator whose rows are `op`'s (design: Phase 5, D6; owner decision 8): `op`, or, below a
     * projection, an order or a window (each keeps its input's rows), the first operator that is

@@ -101,13 +101,13 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       List(Observed(2, OpMode.Whole, 5, 50L, 500L, None))
   }
 
-  it should "scale the exchange that overran to its stage's tasks" in {
+  it should "scale the exchange that overran to its stage's tasks, marked extrapolated" in {
     val two = (0 until 2).foldLeft(producersDone)((st, t) =>
       answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L)))
     )
     Measured.observed(Graph, two, Some(1)) shouldBe List(
       Observed(2, OpMode.Whole, 5, 50L, 500L),
-      Observed(7, OpMode.Partial, 8, 8000L, 80000L)
+      Observed(7, OpMode.Partial, 8, 8000L, 80000L, extrapolated = true)
     )
     Measured.observed(Graph, two, None) shouldBe List(Observed(2, OpMode.Whole, 5, 50L, 500L))
     // The collections scale as the rows do, rounded up: 3 from 2 of 8 tasks count as 12, 5 from 3
@@ -116,7 +116,7 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L, 0L, Some(1L + t))))
     )
     Measured.observed(Graph, counted, Some(1)).last shouldBe
-      Observed(7, OpMode.Partial, 8, 8000L, 80000L, Some(12L))
+      Observed(7, OpMode.Partial, 8, 8000L, 80000L, Some(12L), extrapolated = true)
     val odd = (0 until 3).foldLeft(producersDone)((st, t) =>
       answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L, 0L, Some(if t == 0 then 3L else 1L))))
     )
@@ -218,17 +218,18 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val learnt = Map(big.op -> Correction(rows = Some(bigFactor))).filter(_ => bigFactor != 1.0)
     (facts, big, agg, Sizes(facts, corrections = learnt))
 
-  /** What one run teaches of `agg` from its partials, `sent` rows from 8 tasks, and the sizes the
-    * next plan of the shape assumes with it.
+  /** What one run teaches of `agg` from its partials, `sent` rows from 8 tasks (scaled from fewer
+    * when `extrapolated`), and the sizes the next plan of the shape assumes with it.
     */
   private def partialsSent(
       facts: PlanFacts,
       agg: Node,
       sizes: Sizes,
-      sent: Long
+      sent: Long,
+      extrapolated: Boolean = false
   ): (Correction, Sizes) =
-    val c =
-      Measured.corrections(facts, sizes, List(Observed(agg.op, OpMode.Partial, 8, sent, sent * 32)))
+    val o = Observed(agg.op, OpMode.Partial, 8, sent, sent * 32, extrapolated = extrapolated)
+    val c = Measured.corrections(facts, sizes, List(o))
     (c(agg.op), sizes.copy(corrections = Correction.merge(sizes.corrections, c)))
 
   it should "bound an aggregate by what its partials sent: at most that, at least one task's share" in {
@@ -256,6 +257,29 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val (raised, raisedNext) = partialsSent(counted, countedAgg, countedSizes, 80000L)
     raised.rows.get * 500.0 shouldBe (10000.0 +- 1e-6)
     raisedNext.rows(countedAgg.op) shouldBe (10000.0 +- 1e-6)
+  }
+
+  it should "bound an aggregate from below only by partials scaled from the tasks that answered" in {
+    // 40,000 partial rows scaled from the tasks that answered an overrun: the tasks still running
+    // may hold groups the answered ones did not, so DuckDB's 600,000 stands (a complete stage's
+    // 40,000 brings it down, above). Its partials' rows over what they were priced at are taught.
+    val (facts, _, agg, sizes) = grouping(600000L)
+    val (kept, keptNext)       = partialsSent(facts, agg, sizes, 40000L, extrapolated = true)
+    kept.rows shouldBe None
+    kept.partial shouldBe defined
+    keptNext.rows(agg.op) shouldBe 600000.0
+    // 80,000 scaled from the answered tasks prove at least 10,000 groups (each task's partials
+    // are groups that exist, and 10,000 is their mean): 600 assumed groups are raised to 10,000,
+    // as for a complete stage.
+    val (fewer, _, fewerAgg, small) = grouping(600000L, bigFactor = 0.001)
+    val (up, upNext) = partialsSent(fewer, fewerAgg, small, 80000L, extrapolated = true)
+    up.rows.get * 600.0 shouldBe (10000.0 +- 1e-6)
+    upNext.rows(fewerAgg.op) shouldBe (10000.0 +- 1e-6)
+    // A rollup whose 1,000,000 assumed rows pass its sets' 90,000 from 30,000 scaled partial rows:
+    // no most either.
+    val rollup                     = Some(List(List(0, 1), List(0), Nil))
+    val (rolled, _, rolledAgg, rs) = grouping(1000000L, rollup)
+    partialsSent(rolled, rolledAgg, rs, 30000L, extrapolated = true)._1.rows shouldBe None
   }
 
   it should "price the next plan's partials at what they sent, with the aggregate bounded" in {
