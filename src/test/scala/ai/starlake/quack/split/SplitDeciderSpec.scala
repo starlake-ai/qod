@@ -88,6 +88,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     SystemRows.Answered(
       List(List(EngineCell.Num(0), EngineCell.Text("10"), EngineCell.Text("20"), EngineCell.Num(5)))
     )
+  private val Found10To20 =
+    Map(0 -> KeyRange.Within(Bound(BigDecimal(10), "10"), Bound(BigDecimal(20), "20")))
 
   /** A catalog whose only reads are the gate's sizes and the current snapshot. `cached`: its size
     * cache holds every name, so the gate opens no connection.
@@ -178,7 +180,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       None
     val finishedWith        = new CopyOnWriteArrayList[Map[Int, KeyRange]]()
     val finishedCorrections = new CopyOnWriteArrayList[Map[Int, Correction]]()
-    val decider             = new SplitDecider(
+
+    /** Run by the next finish to start, and by it only, once set: a test holds that finish there
+      * (with the catalog's permit, when it narrows), or makes it throw.
+      */
+    val nextFinish = new AtomicReference[Option[() => Unit]](None)
+    val decider    = new SplitDecider(
       cfg = cfg.copy(gateTimeoutMs = gateTimeoutMs),
       engine = EngineConfig(),
       settingsOf = settingsOf.getOrElse((k: PoolKey) => Option.when(k == Key)(split)),
@@ -206,7 +213,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         if measured then
           EngineStep.Measured(
             Prepared(
-              Facts,
+              // The facts the decider handed the planner, as the planner keeps them.
+              answer.toOption.collect { case FactsAnswer.Described(f) => f }.getOrElse(Facts),
               // One get of the bytes the planning answers: one node's seconds as finish prices
               // them, which the decider reads before the key range read.
               Leaves(
@@ -232,6 +240,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         finishedWith.add(ranges)
         finishedCorrections.add(p.corrections)
         finishEntered.countDown()
+        nextFinish.getAndSet(None).foreach(_())
         if finisherDelayMs > 0 then Thread.sleep(finisherDelayMs)
         if finisherThrows then throw new IllegalStateException("secret_finisher_text")
         if finisherOverflows then throw new StackOverflowError()
@@ -1209,23 +1218,210 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   private def replannerOf(h: Harness): Replanner =
     h.decide().flatMap(_.plan).flatMap(_.replanner).getOrElse(fail("no replanner"))
 
+  /** Holds `h`'s next finish (and the catalog's permit, when that finish narrows) until `release`
+    * opens: the latch it opens once it holds.
+    */
+  private def holdNextFinish(h: Harness, release: CountDownLatch): CountDownLatch =
+    val held = new CountDownLatch(1)
+    h.nextFinish.set(Some { () =>
+      held.countDown()
+      release.await(10, TimeUnit.SECONDS)
+    })
+    held
+
   "a split's replanner" should "plan again with what the run measured over what was learned, with no facts call" in {
     val learned = new LearnedSizes
-    learned.learn(Key, "s1", Facts, Map(0 -> Correction(rows = Some(3.0))))
+    learned.learn(Key, "s1", Facts, Map(0 -> Correction(rows = Some(3.0), rowBytes = Some(16.0))))
     val h = new Harness(measured = true, learned = learned)
     val r = replannerOf(h)
-    r.replan(Map(0 -> Correction(partial = Some(2.0)), 1 -> Correction(rows = Some(5.0))))
-      .unsafeRunSync() match
+    r.replan(
+      Map(
+        0 -> Correction(rows = Some(4.0), partial = Some(2.0)),
+        1 -> Correction(rows = Some(5.0))
+      )
+    ).unsafeRunSync() match
       case Replanned.Planned(p) =>
         p.plan shouldBe Plan
         p.snapshot shouldBe Some(7L)
         p.replanner shouldBe None
       case other => fail(s"not planned: $other")
+    // the measured rows in place of the learned, the learned row width kept
     h.finishedCorrections.asScala.toList.last shouldBe Map(
-      0 -> Correction(rows = Some(3.0), partial = Some(2.0)),
+      0 -> Correction(rows = Some(4.0), partial = Some(2.0), rowBytes = Some(16.0)),
       1 -> Correction(rows = Some(5.0))
     )
     h.planningCalls.get() shouldBe 1
+  }
+
+  it should "finish again with the ranges its decision ran with, reading no key range" in {
+    val reads = new AtomicInteger()
+    val h     = new Harness(
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO(reads.incrementAndGet()).as(Answered10To20)
+    )
+    val r = replannerOf(h)
+    r.replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe a[Replanned.Planned]
+    h.finishedWith.asScala.toList shouldBe List(Found10To20, Found10To20)
+    h.finishedCorrections.asScala.toList.last shouldBe Map(0 -> Correction(rows = Some(2.0)))
+    reads.get() shouldBe 1
+  }
+
+  it should "plan again with no range after a decision that ran without the ranges it found" in {
+    val first           = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val release         = new CountDownLatch(1)
+    val other           = new AtomicReference[FiberIO[Option[SplitDecision]]]()
+    lazy val h: Harness = new Harness(
+      cfg = SplitConfig(planTimeoutMs = 10000),
+      measured = true,
+      rangeSql = Some(RangeSql),
+      // The first read starts another decision of the catalog and answers once that decision's
+      // finish holds the permit, which it keeps until released: this one finishes without it.
+      keyRows = IO.defer {
+        if first.getAndSet(false) then
+          val held = holdNextFinish(h, release)
+          h.decider.decide(request(shape = Some("other"))).start.flatMap { f =>
+            IO(other.set(f)) *>
+              IO.blocking(held.await(5, TimeUnit.SECONDS)).as(Answered10To20)
+          }
+        else IO.pure(Answered10To20)
+      }
+    )
+    val r = replannerOf(h)
+    release.countDown()
+    other.get.joinWithNever.unsafeRunSync().map(_.reason) shouldBe Some("would_split")
+    r.replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe a[Replanned.Planned]
+    // the other decision's finish, this one's without its ranges, then the re-plan's, likewise
+    h.finishedWith.asScala.toList shouldBe List(Found10To20, Map.empty, Map.empty)
+  }
+
+  it should "wait for the catalog's permit within its bound, then plan again with its ranges" in {
+    val h = new Harness(
+      cfg = SplitConfig(planTimeoutMs = 10000),
+      measured = true,
+      rangeSql = Some(RangeSql),
+      keyRows = IO.pure(Answered10To20)
+    )
+    val r       = replannerOf(h)
+    val release = new CountDownLatch(1)
+    val held    = holdNextFinish(h, release)
+    val other   = h.decider.decide(request(shape = Some("other"))).start.unsafeRunSync()
+    held.await(5, TimeUnit.SECONDS) shouldBe true
+    val replan = r.replan(Map(0 -> Correction(rows = Some(2.0)))).start.unsafeRunSync()
+    Thread.sleep(300)
+    // still waiting, no finish of its own, while the other decision holds the permit
+    h.finishedWith.size shouldBe 2
+    release.countDown()
+    replan.joinWithNever.unsafeRunSync() shouldBe a[Replanned.Planned]
+    h.finishedWith.asScala.toList shouldBe List(Found10To20, Found10To20, Found10To20)
+    other.joinWithNever.unsafeRunSync().map(_.reason) shouldBe Some("would_split")
+  }
+
+  it should "answer timeout when the catalog's permit stays held past its bound" in {
+    val h =
+      new Harness(measured = true, rangeSql = Some(RangeSql), keyRows = IO.pure(Answered10To20))
+    val r       = replannerOf(h)
+    val release = new CountDownLatch(1)
+    val held    = holdNextFinish(h, release)
+    val other   = h.decider.decide(request(shape = Some("other"))).start.unsafeRunSync()
+    try
+      held.await(5, TimeUnit.SECONDS) shouldBe true
+      r.replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
+        Replanned.OneNode(SplitDecider.Timeout)
+      h.finishedWith.size shouldBe 2
+    finally release.countDown()
+    other.joinWithNever.unsafeRunSync()
+  }
+
+  it should "answer timeout for a finish that runs past QOD_SPLIT_PLAN_TIMEOUT_MS" in {
+    val h       = new Harness(measured = true)
+    val r       = replannerOf(h)
+    val release = new CountDownLatch(1)
+    holdNextFinish(h, release)
+    try
+      r.replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
+        Replanned.OneNode(SplitDecider.Timeout)
+    finally release.countDown()
+  }
+
+  it should "answer plan_failed for a finish that throws, logged under its own step" in {
+    val (log, out) = recording("test.split.replan.failure")
+    val h          = new Harness(
+      measured = true,
+      failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    )
+    val r = replannerOf(h)
+    // A decision's finish failing with the same class first: it silences no re-plan's.
+    h.nextFinish.set(Some(() => throw new IllegalStateException("secret_decision_text")))
+    h.decide(request(shape = Some("other"))).map(_.reason) shouldBe Some("plan_failed")
+    h.nextFinish.set(Some(() => throw new IllegalStateException("secret_replan_text")))
+    r.replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
+      Replanned.OneNode(SplitDecider.PlanFailed)
+    val logged = out.list.asScala.map(_.getFormattedMessage).toList
+    logged.size shouldBe 2
+    logged(0) should include("planner failed with java.lang.IllegalStateException")
+    logged(1) should include("replan failed with java.lang.IllegalStateException")
+    logged.foreach(_ should not include "secret")
+  }
+
+  it should "note at ERROR each invalid_graph of its plan, as a decision does" in {
+    val (log, out)                 = recording("test.split.replan.graph")
+    def harness(p: EnginePlanning) = new Harness(
+      measured = true,
+      replanned = Some(p),
+      failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
+    )
+    replannerOf(harness(EnginePlanning(Some(100.0), Left("invalid_graph"), Some(3 * Gib))))
+      .replan(Map(0 -> Correction(rows = Some(2.0))))
+      .unsafeRunSync() shouldBe Replanned.OneNode("invalid_graph")
+    val fallen = EnginePlanning(
+      Some(100.0),
+      Right(Plan),
+      Some(3 * Gib),
+      rangedRefusal = Some("invalid_graph"),
+      sharedRefusal = Some("invalid_graph")
+    )
+    replannerOf(harness(fallen))
+      .replan(Map(0 -> Correction(rows = Some(2.0))))
+      .unsafeRunSync() shouldBe a[Replanned.Planned]
+    out.list.asScala.map(_.getLevel).toSet shouldBe Set(ch.qos.logback.classic.Level.ERROR)
+    out.list.asScala.map(_.getFormattedMessage).toList shouldBe List(
+      "split decision: planner answered invalid_graph (a bug of the manager's); " +
+        "the statement runs on one node",
+      "split decision: planner with key ranges answered invalid_graph (a bug of the manager's); " +
+        "the plan with no key range answers",
+      "split decision: planner with shared scans answered invalid_graph (a bug of the manager's); " +
+        "the plan with no share answers"
+    )
+  }
+
+  it should "answer exchange_type for a plan whose producing stage would send an ENUM" in {
+    // The get's first column an ENUM: the decision's producing stage (the partial aggregate over
+    // the get) sends none, the re-plan's, rooted at the get, would.
+    val doc   = io.circe.parser.parse(Accepted).fold(e => throw e, identity)
+    val enums = doc.hcursor
+      .downField("columns")
+      .withFocus(_.mapArray(_.map { c =>
+        if c.hcursor.get[Int]("id").contains(0) then
+          c.deepMerge(io.circe.Json.obj("type" -> io.circe.Json.fromString("ENUM('A', 'N', 'R')")))
+        else c
+      }))
+      .top
+      .get
+      .noSpaces
+    val producer = Plan.graph.exchanges.head.from
+    val sendsGet = Plan.copy(graph =
+      Plan.graph.copy(stages =
+        Plan.graph.stages.map(s => if s.id == producer then s.copy(root = 0) else s)
+      )
+    )
+    val h = new Harness(
+      answer = IO.pure(PlanningAnswer.Answered(enums)),
+      measured = true,
+      replanned = Some(EnginePlanning(Some(100.0), Right(sendsGet), Some(3 * Gib)))
+    )
+    replannerOf(h).replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
+      Replanned.OneNode(SplitDecider.ExchangeType)
   }
 
   it should "answer one node for a plan the rule would not split, never quieting the shape" in {
