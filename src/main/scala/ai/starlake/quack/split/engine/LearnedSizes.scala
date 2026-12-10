@@ -32,7 +32,9 @@ final class LearnedSizes:
           .toMap
 
   /** Learns `measured`, by operator id of `facts`, for `shape` in `pool`: each figure replaces the
-    * one before ([[Correction.merge]]).
+    * one before ([[Correction.merge]]). A figure of no operator of `facts` is dropped; when none
+    * remains, nothing is stored and no shape's use moves, so a run that teaches nothing never takes
+    * a slot nor forgets a shape that taught something.
     */
   def learn(pool: PoolKey, shape: String, facts: PlanFacts, measured: Map[Int, Correction]): Unit =
     if measured.nonEmpty then
@@ -40,7 +42,8 @@ final class LearnedSizes:
       val bySignature = measured.collect {
         case (id, c) if id >= 0 && id < signs.size => signs(id) -> c
       }
-      shapes(pool).update(shape, before => Correction.merge(before, bySignature))
+      if bySignature.nonEmpty then
+        shapes(pool).update(shape, before => Correction.merge(before, bySignature))
 
 object LearnedSizes:
 

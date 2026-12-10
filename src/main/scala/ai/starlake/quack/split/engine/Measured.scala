@@ -40,22 +40,22 @@ object Measured:
     }
 
   /** The corrections `observed` teaches over `sizes`, the sizes the run's plan assumed: for a root
-    * run whole or as a final, its bytes per row, and the rows of the operator they count
-    * ([[counted]]) over that operator's [[Sizes.base]], with every such operator known at its
-    * observed rows; for an aggregate run as a partial, its rows over what the sizes price them at
-    * before any learned factor ([[Sizes.pricedPartials]], its groups and input as known). An
-    * observation of no row, or of a partial that is not an aggregate's, teaches nothing.
+    * run whole or as a final, its bytes per row when it measured any byte (a width of zero would
+    * replace one learned before), and the rows of the operator they count ([[counted]]) over that
+    * operator's [[Sizes.base]], with every such operator known at its observed rows; for an
+    * aggregate run as a partial, its rows over what the sizes price them at before any learned
+    * factor ([[Sizes.pricedPartials]], its groups and input as known). An observation of no row, or
+    * of a partial that is not an aggregate's, teaches nothing.
     */
   def corrections(facts: PlanFacts, sizes: Sizes, observed: List[Observed]): Map[Int, Correction] =
     val seen  = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
     val whole = seen.filter(_.mode != OpMode.Partial)
     val known = sizes.withKnown(whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap)
     val rows  = whole.flatMap { o =>
-      val c = counted(facts, o.op)
-      List(
-        c    -> Correction(rows = Some(o.rows / known.base(c))),
-        o.op -> Correction(rowBytes = Some(o.bytes.toDouble / o.rows))
-      )
+      val c     = counted(facts, o.op)
+      val width = Option.when(o.bytes > 0)(o.bytes.toDouble / o.rows)
+      (c -> Correction(rows = Some(o.rows / known.base(c)))) ::
+        width.map(w => o.op -> Correction(rowBytes = Some(w))).toList
     }
     val partials = seen.filter(_.mode == OpMode.Partial).flatMap { o =>
       val op = facts.op(o.op)

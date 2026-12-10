@@ -446,3 +446,42 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     upper.rows(n.first.op) shouldBe 12500.0
     upper.rows(n.second.op) shouldBe 40000.0
   }
+
+  it should "carry rows measured over two narrowed reads at nested joins, each at the factor it measured" in {
+    // big (1,000,000, a quarter kept) under f1 (800,000) and big2 (200,000, half kept) under f2
+    // (100,000), joined by j1 into 400,000 where big's share stops; j1 joined to small (1,000) by
+    // j2 into 40,000 where big2's share stops. j1 lies on big2's narrowed path.
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, 1000000L)
+    val f1    = b.filter(big, 800000L)
+    val big2  = b.get("big2", Big2Cols, 200000L)
+    val f2    = b.filter(big2, 100000L)
+    val j1    = b.join("inner", f1, f2, List(big.cols(0) -> big2.cols(0)), 400000L)
+    val small = b.get("small", SmallCols, 1000L)
+    val j2    = b.join("inner", j1, small, List(big.cols(1) -> small.cols(0)), 40000L)
+    val facts = b.build(b.projection(j2, j2.cols))
+    val kept  = Map(big.op -> 0.25, big2.op -> 0.5)
+    val until = Map(big.op -> j1.op, big2.op -> j2.op)
+    val known = Sizes(facts, kept = kept, keptUntil = until)
+      .withKnown(Map(f1.op -> 150000.0, f2.op -> 30000.0, j1.op -> 60000.0))
+    // f1 measured 0.75 of its narrowed base (800,000 x 0.25), f2 0.6 of its (100,000 x 0.5).
+    known.base(f1.op) shouldBe 200000.0
+    known.base(f2.op) shouldBe 50000.0
+    // j1 reads f1 at 0.75 of the read kept whole, 600,000, and f2 as measured (big2's share stops
+    // above): 400,000 x 0.75 x 0.3 = 90,000, measured at 60,000, two thirds of it.
+    known.base(j1.op) shouldBe (90000.0 +- 1e-6)
+    known.rows(j1.op) shouldBe 60000.0
+    // j2 reads j1 with both shares out: f1 at 600,000 and f2 at 0.6 of 100,000, 60,000, make j1's
+    // base 400,000 x 0.75 x 0.6 = 180,000, and j1 at the two thirds it measured, 120,000. So j2
+    // is 40,000 x 120,000 / 400,000 = 12,000.
+    known.base(j2.op) shouldBe (12000.0 +- 1e-6)
+    known.rows(j2.op) shouldBe (12000.0 +- 1e-6)
+    // The same factors taught as corrections: the next plan assumes back every figure.
+    val taught = List(f1, f2, j1)
+      .map(o => o.op -> Correction(rows = Some(known.rows(o.op) / known.base(o.op))))
+      .toMap
+    val next = Sizes(facts, kept = kept, corrections = taught, keptUntil = until)
+    facts.operators.foreach(op =>
+      withClue(s"op ${op.id}: ")(next.rows(op.id) shouldBe (known.rows(op.id) +- 1e-6))
+    )
+  }

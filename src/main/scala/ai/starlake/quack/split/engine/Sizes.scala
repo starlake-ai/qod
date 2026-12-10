@@ -93,11 +93,15 @@ final case class Sizes(
     * but that rows measured at a get of `removed`, or between it and its join, counted the narrowed
     * read: such an operator's rows are its base here times its figure in `factors`, the rows it
     * measured over its base with the share kept. A join where kept shares stop reads its inputs
-    * from `others(removed ++ stopping, measured)`, `measured` holding each operator known below it
-    * at its rows over its base in this pass, unless `factors` holds it already (measured where a
-    * share this pass takes out was kept). An operator's figure is taken at the join that takes its
-    * share out, which every pass reaches after the operator, so the pass memoized for a set of
-    * shares holds the same figures whichever join asked for it first.
+    * from `others(removed ++ stopping, measured)`, `measured` holding each known operator of a
+    * smaller id than the join's at its rows over its base in this pass, unless `factors` holds it
+    * already (measured where a share this pass takes out was kept). Those below the join are the
+    * figures the next pass needs; the others are harmless, since a pass reads a figure only for an
+    * operator on a narrowed path, and such an operator lies below the join that takes its share
+    * out: below this one, or below one before, whose figure `factors` keeps. An operator's figure
+    * is so taken at the join that takes its share out, which every pass reaches after the operator,
+    * and the pass memoized for a set of shares holds the same figures whichever join asked for it
+    * first.
     */
   private def pass(
       removed: Set[Int],
@@ -126,8 +130,9 @@ final case class Sizes(
         case (get, join) if join == op.id && kept.contains(get) && !removed(get) => get
       }.toSet
       val full = Option.when(stopping.nonEmpty) {
-        // Every operator known below this join, at the factor it measured here, with the stopping
-        // shares kept; one this pass reads narrowed keeps the factor it was given.
+        // Every known operator of a smaller id, at its rows over its base here, with the stopping
+        // shares kept; one this pass reads narrowed keeps the factor it was given. Those below
+        // this join are what the next pass reads; it never reads the others (see `pass`).
         val measured = known.keysIterator
           .filter(id => id >= 0 && id < op.id)
           .map(id => id -> out(id) / base(id))

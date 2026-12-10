@@ -45,13 +45,32 @@ class LearnedSizesSpec extends AnyFlatSpec with Matchers:
     )
   }
 
-  it should "keep pools and shapes apart, and learn nothing from no measurement" in {
+  it should "keep pools and shapes apart" in {
     val learned     = new LearnedSizes
     val (facts, op) = statement("5")
     learned.learn(Pool, "s1", facts, Map(op -> Correction(rows = Some(40.0))))
     learned.learn(Pool, "s2", facts, Map.empty)
     learned.of(Other, "s1", facts) shouldBe Map.empty
     learned.of(Pool, "s2", facts) shouldBe Map.empty
+  }
+
+  it should "learn nothing from no measurement, taking no slot and touching no shape's use" in {
+    val learned     = new LearnedSizes
+    val (facts, op) = statement("5")
+    val taught      = Map(op -> Correction(rows = Some(3.0)))
+    val outside     = Map(facts.operators.size -> Correction(rows = Some(2.0)))
+    (0 until LearnedSizes.MaxShapesPerPool).foreach(i => learned.learn(Pool, s"s$i", facts, taught))
+    // A full pool: neither no measurement nor figures of no operator of the facts takes a slot.
+    learned.learn(Pool, "empty", facts, Map.empty)
+    learned.learn(Pool, "outside", facts, outside)
+    learned.of(Pool, "s0", facts) shouldBe taught // the oldest still held; now the most recent
+    learned.of(Pool, "empty", facts) shouldBe Map.empty
+    learned.of(Pool, "outside", facts) shouldBe Map.empty
+    // s1 is now the least recently used, and a run that teaches it nothing leaves it so.
+    learned.learn(Pool, "s1", facts, outside)
+    learned.learn(Pool, "new", facts, taught)
+    learned.of(Pool, "s1", facts) shouldBe Map.empty
+    learned.of(Pool, "s2", facts) shouldBe taught
   }
 
   it should "forget the least recently used shape past MaxShapesPerPool" in {

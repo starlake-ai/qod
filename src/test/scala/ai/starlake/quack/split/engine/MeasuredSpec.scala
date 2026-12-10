@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.model.PoolKey
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -102,6 +103,17 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     c(2).rows.get * sizes.base(2) shouldBe (50.0 +- 1e-9)
     c(2).rowBytes shouldBe Some(10.0)
     c(2).partial shouldBe None
+  }
+
+  it should "teach no bytes per row from a run that measured no byte, keeping the figure learned" in {
+    val c = Measured.corrections(Facts, Sizes(Facts), List(Observed(2, OpMode.Whole, 5, 50L, 0L)))
+    c(2).rows shouldBe defined
+    c(2).rowBytes shouldBe None
+    val learned = new LearnedSizes
+    val pool    = PoolKey("acme", "acme_lake", "bi")
+    learned.learn(pool, "q03", Facts, Map(2 -> Correction(rowBytes = Some(10.0))))
+    learned.learn(pool, "q03", Facts, c)
+    learned.of(pool, "q03", Facts)(2) shouldBe Correction(rows = c(2).rows, rowBytes = Some(10.0))
   }
 
   it should "teach a projection's rows to the operator below it, and its bytes per row to the projection" in {
