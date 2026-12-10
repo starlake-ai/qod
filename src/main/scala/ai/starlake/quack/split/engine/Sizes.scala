@@ -44,7 +44,9 @@ object Correction:
   * them above it when it has none), and stops there (owner decision 5, as amended): its range drops
   * only rows that join drops anyway, and DuckDB's estimate of the join counts them. At that join
   * both inputs are read from these sizes with the shares stopping there taken out, as if their gets
-  * kept every file; a correction still reaches the join and above.
+  * kept every file. A correction still reaches the join and above; rows measured at such a get or
+  * between it and its join stand where they were measured but do not reach the join, since they
+  * counted the narrowed read.
   *
   * With no kept share and no correction every operator's rows are DuckDB's estimate, counted as at
   * least one row and at most [[Sizes.MaxRows]]: each cap below is the larger of its bound and the
@@ -82,8 +84,10 @@ final case class Sizes(
     memo(Set.empty)
 
   /** Each operator's base and rows, by id, with the shares of the gets in `removed` taken out:
-    * these sizes as `copy(kept = kept -- removed, keptUntil = keptUntil -- removed)` gives them. A
-    * join where kept shares stop reads its inputs from `others(removed ++ stopping)`.
+    * these sizes as `copy(kept = kept -- removed, keptUntil = keptUntil -- removed)` gives them,
+    * but that rows measured at a get of `removed`, or between it and its join, are not taken as
+    * known (they counted the narrowed read). A join where kept shares stop reads its inputs from
+    * `others(removed ++ stopping)`.
     */
   private def pass(
       removed: Set[Int],
@@ -94,6 +98,17 @@ final case class Sizes(
     val out                     = new Array[Double](n)
     def rowsOf(id: Int): Double = if out(id) > 0 then out(id) else est(id)
     def factor(id: Int): Double = rowsOf(id) / est(id)
+    // By operator, the gets of `removed` it reads whose join is above it: its measured rows, if
+    // any, counted their narrowed reads.
+    val narrowedBelow                       = Array.fill(n)(Set.empty[Int])
+    def readsNarrowed(op: FactOp): Set[Int] =
+      if removed.isEmpty then Set.empty
+      else
+        val inputs = op.body match
+          case OpBody.CteRef(cteId) => facts.cteDefinition(cteId).toList
+          case _                    => op.children
+        (inputs.flatMap(narrowedBelow(_)).toSet ++ Option.when(removed(op.id))(op.id))
+          .filterNot(get => keptUntil.get(get).contains(op.id))
     def joined(op: FactOp, joinType: String, e: Double): Double =
       // The gets whose kept share stops at this join: its inputs are read without their shares.
       val stopping = keptUntil.collect {
@@ -141,9 +156,11 @@ final case class Sizes(
         case OpBody.MaterializedCte(_) if op.children.size > 1 => e * factor(op.children(1))
         case _ => op.children.headOption.fold(e)(c => e * factor(c))
       base(op.id) = bounded(b)
+      narrowedBelow(op.id) = readsNarrowed(op)
       // The correction is over the base as reported, which a run's measurement is taught against.
+      val corrected = base(op.id) * corrections.get(op.id).flatMap(_.rows).getOrElse(1.0)
       out(op.id) = bounded(
-        known.getOrElse(op.id, base(op.id) * corrections.get(op.id).flatMap(_.rows).getOrElse(1.0))
+        if narrowedBelow(op.id).nonEmpty then corrected else known.getOrElse(op.id, corrected)
       )
     }
     (base, out)
