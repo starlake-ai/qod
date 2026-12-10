@@ -1,19 +1,20 @@
 package ai.starlake.quack.split.engine
 
-/** Holds a run's broadcasts to `broadcastMaxBytes` and its gathers that close a partial aggregate
-  * to what the plan priced them at. A broadcast past `broadcastMaxBytes` is always a misestimate,
-  * since the planner never broadcasts past it (design: Phase 5, D7): every reader task would hold
-  * all of it. A broadcast is judged whatever its producer's root runs, a CTE's definition included.
-  * A gather that closes a partial aggregate holds the aggregate's partials, split at its finest
-  * grouping, gathered into the one task that runs the final. That reader is one task, so such a
-  * gather far past its price means the plan was chosen for work it does not have: that task would
-  * do alone what the plan meant to spread. A gather of a result its producer runs whole (a join, a
-  * filter, a projection, a final already spread) is never judged. TPC-DS q67 at scale factor 1000:
-  * its rollup, split at its finest grouping and priced at [[CostModel.AssumedGroups]] (before the
-  * expected rows of [[CostModel.partialRows]]), planned 0.12 GiB for the gather and sent about 80
-  * GiB, and its one final task outlasted the whole statement on one node. The run ends at the first
-  * producer answer that takes a broadcast or such a gather past its limit, logged at WARN, and the
-  * statement runs on one node (`broadcast_overrun` or `gather_overrun`, which cool the shape).
+/** Holds a run's broadcasts to `broadcastMaxBytes` (never under [[BroadcastFloorBytes]]) and its
+  * gathers that close a partial aggregate to what the plan priced them at. A broadcast past
+  * `broadcastMaxBytes` is always a misestimate, since the planner never broadcasts past it (design:
+  * Phase 5, D7): every reader task would hold all of it. A broadcast is judged whatever its
+  * producer's root runs, a CTE's definition included. A gather that closes a partial aggregate
+  * holds the aggregate's partials, split at its finest grouping, gathered into the one task that
+  * runs the final. That reader is one task, so such a gather far past its price means the plan was
+  * chosen for work it does not have: that task would do alone what the plan meant to spread. A
+  * gather of a result its producer runs whole (a join, a filter, a projection, a final already
+  * spread) is never judged. TPC-DS q67 at scale factor 1000: its rollup, split at its finest
+  * grouping and priced at [[CostModel.AssumedGroups]] (before the expected rows of
+  * [[CostModel.partialRows]]), planned 0.12 GiB for the gather and sent about 80 GiB, and its one
+  * final task outlasted the whole statement on one node. The run ends at the first producer answer
+  * that takes a broadcast or such a gather past its limit, logged at WARN, and the statement runs
+  * on one node (`broadcast_overrun` or `gather_overrun`, which cool the shape).
   */
 object ExchangeGuard:
 
@@ -26,6 +27,12 @@ object ExchangeGuard:
     * `broadcastMaxBytes` (its default), so a profile that shrinks broadcasts does not shrink it.
     */
   val FloorBytes: Long = 1L << 30
+
+  /** What any broadcast may hold, whatever `broadcastMaxBytes` says: a broadcast under it is never
+    * worth a rerun. What DuckDB holds counts a chunk at its allocation, so a few rows can pass a
+    * small setting. A constant, so a profile that shrinks the setting keeps its broadcasts.
+    */
+  val BroadcastFloorBytes: Long = 64L << 20
 
   /** The share of the bytes the distributed plan reads (its files' bytes after pruning and after
     * its key ranges, [[EnginePlan.readBytes]]) any gather may hold: past it, the one task reading
@@ -47,10 +54,11 @@ object ExchangeGuard:
 
   /** The first exchange of `graph`, by id, whose producers sent past its limit, with what they sent
     * and that limit; `sent` is what they reported so far, by exchange ([[RunState.exchangeBytes]]).
-    * Judged: every broadcast, against `broadcastMaxBytes` (the planner's own setting); and every
-    * gather whose producing stage's root runs in [[OpMode.Partial]] that `planned` holds a figure
-    * for, against [[limit]] of it and `readBytes` (what the plan reads, after its key ranges,
-    * [[EnginePlan.readBytes]]). Never a hash or a range exchange, nor a gather of a root run whole.
+    * Judged: every broadcast, against the larger of `broadcastMaxBytes` (the planner's own setting)
+    * and [[BroadcastFloorBytes]]; and every gather whose producing stage's root runs in
+    * [[OpMode.Partial]] that `planned` holds a figure for, against [[limit]] of it and `readBytes`
+    * (what the plan reads, after its key ranges, [[EnginePlan.readBytes]]). Never a hash or a range
+    * exchange, nor a gather of a root run whole.
     */
   def overrun(
       graph: StageGraph,
@@ -59,11 +67,10 @@ object ExchangeGuard:
       sent: Map[Int, Long],
       broadcastMaxBytes: Long
   ): Option[Overrun] =
-    val broadcasts = graph
+    val broadcastLimit = math.max(broadcastMaxBytes, BroadcastFloorBytes).toDouble
+    val broadcasts     = graph
       .exchangesOf(ExchangeKind.Broadcast)
-      .map(e =>
-        Overrun(e.id, ExchangeKind.Broadcast, sent.getOrElse(e.id, 0L), broadcastMaxBytes.toDouble)
-      )
+      .map(e => Overrun(e.id, ExchangeKind.Broadcast, sent.getOrElse(e.id, 0L), broadcastLimit))
     val gathers = graph
       .exchangesOf(ExchangeKind.Gather)
       .filter(closesPartial(graph, _))

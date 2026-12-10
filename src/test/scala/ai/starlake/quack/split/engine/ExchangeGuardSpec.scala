@@ -12,6 +12,7 @@ class ExchangeGuardSpec extends AnyFlatSpec with Matchers:
   // aggregate's final under a projection and an order, run whole -> gather e1 -> the final stage.
   private val Spread = ScheduleSpec.golden("q01")
   private val Gib    = 1L << 30
+  private val Mib    = 1L << 20
 
   private def guard(
       graph: StageGraph,
@@ -68,6 +69,7 @@ class ExchangeGuardSpec extends AnyFlatSpec with Matchers:
   }
 
   "a broadcast" should "overrun once its producers sent past broadcastMaxBytes, whatever its plan" in {
+    // The default setting, 1 GiB.
     guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> Gib)) shouldBe None
     guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> (Gib + 1))) shouldBe
       Some(ExchangeGuard.Overrun(0, ExchangeKind.Broadcast, Gib + 1, Gib.toDouble))
@@ -75,9 +77,19 @@ class ExchangeGuardSpec extends AnyFlatSpec with Matchers:
     // past it.
     guard(Graph, Map.empty, 64 * Gib, Map(0 -> (Gib + 1))).map(_.kind) shouldBe
       Some(ExchangeKind.Broadcast)
-    guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> 4096L), broadcastMaxBytes = 4096) shouldBe None
-    guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> 4097L), broadcastMaxBytes = 4096)
-      .map(_.limit) shouldBe Some(4096.0)
+    // A setting of 64 MiB or more is the limit as it stands.
+    guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> 128 * Mib), broadcastMaxBytes = 128 * Mib) shouldBe
+      None
+    guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> (128 * Mib + 1)), broadcastMaxBytes = 128 * Mib)
+      .map(_.limit) shouldBe Some((128 * Mib).toDouble)
+  }
+
+  it should "never overrun at 64 MiB or under, however small the setting" in {
+    // DuckDB counts a chunk at its allocation: a few rows pass a 4 KiB setting.
+    guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> Mib), broadcastMaxBytes = 4096) shouldBe None
+    guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> 64 * Mib), broadcastMaxBytes = 4096) shouldBe None
+    guard(Graph, Map(0 -> 1000.0), Gib, Map(0 -> (64 * Mib + 1)), broadcastMaxBytes = 4096) shouldBe
+      Some(ExchangeGuard.Overrun(0, ExchangeKind.Broadcast, 64 * Mib + 1, (64 * Mib).toDouble))
   }
 
   "the guard" should "answer the first exchange past its limit, in exchange order" in {

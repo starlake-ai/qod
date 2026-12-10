@@ -94,9 +94,9 @@ object EngineRunning:
   *      starting once every producer of each exchange it reads answered, its directive naming, for
   *      each partition it reads, the rows each node sent there; each task runs once, so no node
   *      sends a partition the same rows twice in a run, the first task that does not answer cancels
-  *      the others, and the first answer that takes a broadcast past `broadcastMaxBytes`, or a
-  *      gather closing a partial aggregate past its limit ([[ExchangeGuard]]), ends the run with
-  *      `broadcast_overrun` or `gather_overrun`, logged at WARN;
+  *      the others, and the first answer that takes a broadcast past `broadcastMaxBytes` (at least
+  *      64 MiB), or a gather closing a partial aggregate past its limit ([[ExchangeGuard]]), ends
+  *      the run with `broadcast_overrun` or `gather_overrun`, logged at WARN;
   *   6. the final stage on the coordinator through the door, as the caller under its directive.
   * `QOD_ENGINE_RUN_TIMEOUT_SEC` bounds the run from its start (before the writer): every text it
   * signs expires then, and past it the run ends with `run_timeout` (a rerun on one node, which
@@ -138,7 +138,9 @@ final class EngineRunner(
 
   private val runTimeout: FiniteDuration = engine.runTimeoutSec.seconds
 
-  /** The most bytes a broadcast may carry: the planner's own setting ([[ExchangeGuard]]). */
+  /** The planner's own broadcast setting, which [[ExchangeGuard]] holds broadcasts to (at least
+    * [[ExchangeGuard.BroadcastFloorBytes]]).
+    */
   private val broadcastMaxBytes: Long = EngineSettings.of(engine, split).broadcastMaxBytes
 
   /** How every stage task compresses its sends: EngineConfig refused any other value. */
