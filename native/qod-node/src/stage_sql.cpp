@@ -1305,6 +1305,9 @@ private:
 		};
 		auto bits = ExactAverageBits(call);
 		if (bits) {
+			if (type.id() != LogicalTypeId::DOUBLE) {
+				throw StageRefusal("unrenderable", "a split avg that is not DOUBLE");
+			}
 			return Builtin(kAvgFinalizeFunction) + "(" + over("sum") + ", " + over("count") + ", " +
 			       std::to_string(bits) + ")";
 		}

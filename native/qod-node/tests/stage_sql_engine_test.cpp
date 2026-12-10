@@ -820,6 +820,34 @@ int main() {
 	         "SELECT count(DISTINCT CAST(n AS VARCHAR)) AS c, count(*) AS d FROM t", split_in_two, false);
 	Composes(node, "distinct values over no row",
 	         "SELECT count(DISTINCT n) AS c, sum(v) AS s, count(*) AS d FROM t WHERE k > 5000", split_in_two, false);
+	// Over values that repeat within a group and across the cut's ranges (n, 0 to 12 and NULLs): each task keeps every
+	// value of a group, so a final that summed or counted the tasks' partials, or dropped DISTINCT over them, would
+	// answer about three times the sum and the count. An average of distinct values over ranges keeping other values
+	// (each task's set differs, under a WHERE or a FILTER; one keeping no row of most groups) differs from the
+	// average of every kept value and from the tasks' averages combined, exactly.
+	ComposesExactly(node, "a sum, an average and a count of distinct repeated DECIMALs",
+	                "SELECT g, sum(DISTINCT CAST(n AS DECIMAL(15,2))) AS s, avg(DISTINCT CAST(n AS DECIMAL(15,2))) "
+	                "AS a, count(DISTINCT CAST(n AS DECIMAL(15,2))) FILTER (WHERE k % 3 = 0) AS c FROM t GROUP BY g "
+	                "ORDER BY g",
+	                split_in_two, true);
+	ComposesExactly(node, "an average of distinct repeated BIGINTs beside other calls",
+	                "SELECT avg(DISTINCT n) AS a, count(*) AS c, sum(v) AS s FROM t WHERE k < 310", split_in_two,
+	                false);
+	ComposesExactly(node, "an average of distinct repeated BIGINTs under a FILTER keeping no row of most groups",
+	                "SELECT g, avg(DISTINCT n) FILTER (WHERE k % 5 = 1 AND k < 310) AS a, count(*) AS c FROM t "
+	                "GROUP BY g ORDER BY g",
+	                split_in_two, true);
+	// A grouping-sets aggregate holding a count of distinct values beside another call is never deduplicated: split,
+	// it is refused; whole, it composes.
+	Refused(node, "a split rollup holding a count of distinct values beside another call",
+	        "SELECT g, count(DISTINCT n) AS c, count(*) AS d FROM avn GROUP BY ROLLUP (g)", split_avn,
+	        "QoD: bad stage graph: a split aggregate of distinct values not over one column");
+	Composes(node, "a whole rollup holding a count of distinct values beside another call",
+	         "SELECT g, count(DISTINCT n) AS c, count(*) AS d FROM avn GROUP BY ROLLUP (g)", whole_avn, false);
+	// One column read two ways is two arguments: not deduplicated.
+	Refused(node, "distinct values of one column read two ways",
+	        "SELECT count(DISTINCT n) AS c, count(DISTINCT CAST(n AS VARCHAR)) AS d FROM t", split_in_two,
+	        "QoD: bad stage graph: a split aggregate of distinct values not over one column");
 
 	// A cut on a column holding NULLs: the first range reads them too.
 	Composes(
