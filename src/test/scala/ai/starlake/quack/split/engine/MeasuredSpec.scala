@@ -30,10 +30,18 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
 
   /** big (1,000,000 rows) read narrowed by a key range keeping a quarter of its files, filtered
     * into 800,000 rows, joined to small (1,000) into 50,000 at the join the range stops at, and a
-    * projection above: the facts, the filter, the join, and the sizes a plan assumed of them, runs
-    * having taught big twice its estimate.
+    * projection above: the facts, the filter, the join, the projection, the sizes a plan assumed of
+    * them (runs having taught big twice its estimate), and what one run of it observed: the filter
+    * run whole at 150,000 rows of 16 bytes, the join run whole at 30,000 rows of 32 bytes.
     */
-  private final case class NarrowedRead(facts: PlanFacts, filter: Node, join: Node, sizes: Sizes)
+  private final case class NarrowedRead(
+      facts: PlanFacts,
+      filter: Node,
+      join: Node,
+      above: Node,
+      sizes: Sizes,
+      observed: List[Observed]
+  )
 
   private def narrowedRead: NarrowedRead =
     val b      = new FactsBuilder
@@ -41,14 +49,19 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val filter = b.filter(big, 800000L)
     val small  = b.get("small", SmallCols, 1000L)
     val join   = b.join("inner", filter, small, List(big.cols(1) -> small.cols(0)), 50000L)
-    val facts  = b.build(b.projection(join, join.cols))
+    val above  = b.projection(join, join.cols)
+    val facts  = b.build(above)
     val sizes  = Sizes(
       facts,
       kept = Map(big.op -> 0.25),
       corrections = Map(big.op -> Correction(rows = Some(2.0))),
       keptUntil = Map(big.op -> join.op)
     )
-    NarrowedRead(facts, filter, join, sizes)
+    val observed = List(
+      Observed(filter.op, OpMode.Whole, 8, 150000L, 2400000L),
+      Observed(join.op, OpMode.Whole, 8, 30000L, 960000L)
+    )
+    NarrowedRead(facts, filter, join, above, sizes, observed)
 
   "the golden graphs" should "hold the producers these cases rely on" in {
     Graph.stage(0).root shouldBe 2
@@ -131,25 +144,33 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
 
   it should "be over the narrowed read under a key range's join, and over the read kept whole at the join" in {
     val n = narrowedRead
-    val c = Measured.corrections(
-      n.facts,
-      n.sizes,
-      List(
-        Observed(n.filter.op, OpMode.Whole, 8, 150000L, 2400000L),
-        Observed(n.join.op, OpMode.Whole, 8, 30000L, 960000L)
-      )
-    )
+    val c = Measured.corrections(n.facts, n.sizes, n.observed)
     c.keySet shouldBe Set(n.filter.op, n.join.op)
     // The filter's base counts the share: its 800,000 rows times big's 0.25 x 2, 400,000 rows,
     // measured at 150,000.
     n.sizes.base(n.filter.op) shouldBe 400000.0
     c(n.filter.op) shouldBe Correction(rows = Some(0.375), rowBytes = Some(16.0))
-    // The join's base is its estimate times the correction below it, without the share: 50,000 x 2,
-    // 100,000 rows, measured at 30,000. The filter's 150,000 rows counted the narrowed read and do
-    // not reach it (they would make its base 9,375 rows; the share, 25,000).
-    c(n.join.op).rows.get shouldBe (0.3 +- 1e-12)
+    // The join reads the filter without the share, at the factor it measured: 0.375 of 1,600,000
+    // (800,000 x 2), 600,000 rows. Its base is 50,000 x 600,000 / 800,000, 37,500 rows, measured
+    // at 30,000. The filter's narrowed 150,000 rows would make that base 9,375; leaving the
+    // filter's measurement out, 100,000.
+    c(n.join.op).rows.get shouldBe (0.8 +- 1e-12)
     c(n.join.op).rowBytes shouldBe Some(32.0)
     c(n.join.op).partial shouldBe None
+  }
+
+  it should "teach over a narrowed read what the next plan, with the same share, assumes back" in {
+    val n    = narrowedRead
+    val c    = Measured.corrections(n.facts, n.sizes, n.observed)
+    val next = Sizes(
+      n.facts,
+      n.sizes.kept,
+      Correction.merge(n.sizes.corrections, c),
+      keptUntil = n.sizes.keptUntil
+    )
+    next.rows(n.filter.op) shouldBe (150000.0 +- 1e-6)
+    next.rows(n.join.op) shouldBe (30000.0 +- 1e-6)
+    next.rows(n.above.op) shouldBe (30000.0 +- 1e-6)
   }
 
   "a re-plan" should "repeat the move an overrun ended on only when it moves the same root, in the same mode, by the same kind" in {

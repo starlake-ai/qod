@@ -37,16 +37,21 @@ object Correction:
   * estimate scaled bottom-up by what is known below it, then by the operator's own correction.
   *   - `kept`: by get, the share of its files the plan's key ranges keep ([[Sizes.keptShares]]);
   *   - `corrections`: by operator, what runs of the statement's shape measured ([[Correction]]);
-  *   - `known`: by operator, rows a run measured, taken as they are ([[withKnown]]);
-  *   - `keptUntil`: by get, the join its key range stops at ([[Sizes.keptUntil]]).
+  *   - `known`: by operator, rows a run measured, taken as they are where they were measured
+  *     ([[withKnown]]); rows measured over a narrowed read reach its key range's join as the factor
+  *     they measured;
+  *   - `keptUntil`: by get, the join its key range stops at ([[Sizes.keptUntil]]): there its share,
+  *     and the rows measured over it, are read as if it kept every file.
   *
   * A get's kept share scales the get and the operators between it and its `keptUntil` join (all of
   * them above it when it has none), and stops there (owner decision 5, as amended): its range drops
   * only rows that join drops anyway, and DuckDB's estimate of the join counts them. At that join
   * both inputs are read from these sizes with the shares stopping there taken out, as if their gets
-  * kept every file. A correction still reaches the join and above; rows measured at such a get or
-  * between it and its join stand where they were measured but do not reach the join, since they
-  * counted the narrowed read.
+  * kept every file. A correction still reaches the join and above. Rows measured at such a get or
+  * between it and its join stand where they were measured, and reach the join as the factor they
+  * measured: their rows over their base with the share, times their base without it. So what a run
+  * teaches ([[Measured.corrections]], over these sizes with its measured rows known) is what the
+  * next plan with the same shares assumes back.
   *
   * With no kept share and no correction every operator's rows are DuckDB's estimate, counted as at
   * least one row and at most [[Sizes.MaxRows]]: each cap below is the larger of its bound and the
@@ -74,24 +79,30 @@ final case class Sizes(
     */
   private lazy val computed: (Array[Double], Array[Double]) =
     val passes = scala.collection.mutable.Map[Set[Int], (Array[Double], Array[Double])]()
-    def memo(removed: Set[Int]): (Array[Double], Array[Double]) =
+    def memo(removed: Set[Int], factors: Map[Int, Double]): (Array[Double], Array[Double]) =
       passes.get(removed) match
         case Some(found) => found
         case None        =>
-          val found = pass(removed, memo)
+          val found = pass(removed, factors, memo)
           passes(removed) = found
           found
-    memo(Set.empty)
+    memo(Set.empty, Map.empty)
 
   /** Each operator's base and rows, by id, with the shares of the gets in `removed` taken out:
     * these sizes as `copy(kept = kept -- removed, keptUntil = keptUntil -- removed)` gives them,
-    * but that rows measured at a get of `removed`, or between it and its join, are not taken as
-    * known (they counted the narrowed read). A join where kept shares stop reads its inputs from
-    * `others(removed ++ stopping)`.
+    * but that rows measured at a get of `removed`, or between it and its join, counted the narrowed
+    * read: such an operator's rows are its base here times its figure in `factors`, the rows it
+    * measured over its base with the share kept. A join where kept shares stop reads its inputs
+    * from `others(removed ++ stopping, measured)`, `measured` holding each operator known below it
+    * at its rows over its base in this pass, unless `factors` holds it already (measured where a
+    * share this pass takes out was kept). An operator's figure is taken at the join that takes its
+    * share out, which every pass reaches after the operator, so the pass memoized for a set of
+    * shares holds the same figures whichever join asked for it first.
     */
   private def pass(
       removed: Set[Int],
-      others: Set[Int] => (Array[Double], Array[Double])
+      factors: Map[Int, Double],
+      others: (Set[Int], Map[Int, Double]) => (Array[Double], Array[Double])
   ): (Array[Double], Array[Double]) =
     val n                       = facts.operators.size
     val base                    = new Array[Double](n)
@@ -99,7 +110,7 @@ final case class Sizes(
     def rowsOf(id: Int): Double = if out(id) > 0 then out(id) else est(id)
     def factor(id: Int): Double = rowsOf(id) / est(id)
     // By operator, the gets of `removed` it reads whose join is above it: its measured rows, if
-    // any, counted their narrowed reads.
+    // any, counted their narrowed reads, and it is read at the factor they measured.
     val narrowedBelow                       = Array.fill(n)(Set.empty[Int])
     def readsNarrowed(op: FactOp): Set[Int] =
       if removed.isEmpty then Set.empty
@@ -114,7 +125,15 @@ final case class Sizes(
       val stopping = keptUntil.collect {
         case (get, join) if join == op.id && kept.contains(get) && !removed(get) => get
       }.toSet
-      val full                      = Option.when(stopping.nonEmpty)(others(removed ++ stopping)._2)
+      val full = Option.when(stopping.nonEmpty) {
+        // Every operator known below this join, at the factor it measured here, with the stopping
+        // shares kept; one this pass reads narrowed keeps the factor it was given.
+        val measured = known.keysIterator
+          .filter(id => id >= 0 && id < op.id)
+          .map(id => id -> out(id) / base(id))
+          .toMap
+        others(removed ++ stopping, measured ++ factors)._2
+      }
       def in(id: Int): Double       = full.fold(rowsOf(id))(_(id))
       def inFactor(id: Int): Double = in(id) / est(id)
       val l                         = op.children(0)
@@ -159,8 +178,11 @@ final case class Sizes(
       narrowedBelow(op.id) = readsNarrowed(op)
       // The correction is over the base as reported, which a run's measurement is taught against.
       val corrected = base(op.id) * corrections.get(op.id).flatMap(_.rows).getOrElse(1.0)
+      // Measured over a narrowed read this pass reads whole: the factor it measured, over its base
+      // here (both bases at least one row, so a share of zero needs no case of its own).
       out(op.id) = bounded(
-        if narrowedBelow(op.id).nonEmpty then corrected else known.getOrElse(op.id, corrected)
+        if narrowedBelow(op.id).isEmpty then known.getOrElse(op.id, corrected)
+        else factors.get(op.id).fold(corrected)(base(op.id) * _)
       )
     }
     (base, out)
@@ -201,7 +223,9 @@ final case class Sizes(
       else CostModel.expectedPartialRows(rows(op), rows(child), tasks)
     )
 
-  /** These sizes with `measured` rows taken as they are. */
+  /** These sizes with `measured` rows taken as they are where they were measured; over a narrowed
+    * read, its key range's join reads them as the factor they measured.
+    */
   def withKnown(measured: Map[Int, Double]): Sizes = copy(known = known ++ measured)
 
 object Sizes:
@@ -214,7 +238,9 @@ object Sizes:
 
   /** By get, the join its key range stops at ([[KeyAsk.join]]): of the asks `ranges` answers (by
     * position in `asks`, as [[KeyRangeSql.read]] answers), each get's lowest join, the smallest id
-    * (ids are post-order, and every join of a get's asks lies on its way to the root).
+    * (ids are post-order, and every join of a get's asks lies on its way to the root). There the
+    * get's share stops, and rows measured over its narrowed read reach it as the factor they
+    * measured ([[Sizes]]).
     */
   def keptUntil(asks: List[KeyAsk], ranges: Map[Int, KeyRange]): Map[Int, Int] =
     asks.zipWithIndex

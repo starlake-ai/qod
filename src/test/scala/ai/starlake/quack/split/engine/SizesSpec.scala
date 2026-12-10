@@ -395,7 +395,7 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     sizes.rows(n.top.op) shouldBe 40000.0
   }
 
-  it should "never carry rows measured under a key range's join, at its narrowed read, past the join" in {
+  it should "carry rows measured under a key range's join, at its narrowed read, to the join as the factor they measured" in {
     val n                                                                        = narrowed()
     def sizes(corrections: Map[Int, Correction], known: Map[Int, Double]): Sizes =
       Sizes(
@@ -404,19 +404,22 @@ class SizesSpec extends AnyFlatSpec with Matchers:
         corrections = corrections,
         keptUntil = Map(n.big.op -> n.first.op)
       ).withKnown(known)
-    // The filter measured at 150,000 rows over the narrowed read: they stand there, while the join
-    // keeps its estimate, as if the read kept every file.
+    // The filter measured at 150,000 rows over the narrowed read, 0.75 of its base there (800,000
+    // x 0.25): they stand there, and the join reads the filter at 0.75 of the read kept whole,
+    // 600,000 rows, so 50,000 x 0.75 = 37,500.
     val measured = sizes(Map.empty, Map(n.filter.op -> 150000.0))
     measured.rows(n.filter.op) shouldBe 150000.0
-    measured.rows(n.first.op) shouldBe 50000.0
-    // A correction of the get still reaches the join.
+    measured.rows(n.first.op) shouldBe 37500.0
+    // A correction of the get counts once: the filter's base held it when it measured 0.375 of
+    // 400,000 (800,000 x 0.25 x 2), and 0.375 of the read kept whole (1,600,000) is 600,000 again.
     val corrected =
       sizes(Map(n.big.op -> Correction(rows = Some(2.0))), Map(n.filter.op -> 150000.0))
     corrected.rows(n.filter.op) shouldBe 150000.0
-    corrected.rows(n.first.op) shouldBe 100000.0
-    // The dimension side's measured rows (4,000 of small's 1,000 estimated) reach it.
+    corrected.rows(n.first.op) shouldBe 37500.0
+    // The dimension side's measured rows (4,000 of small's 1,000 estimated) reach it:
+    // 50,000 x 0.75 x 4.
     val dimension = sizes(Map.empty, Map(n.filter.op -> 150000.0, n.small.op -> 4000.0))
-    dimension.rows(n.first.op) shouldBe 200000.0
+    dimension.rows(n.first.op) shouldBe 150000.0
   }
 
   it should "stop at the lowest join when several asks narrow one get" in {
