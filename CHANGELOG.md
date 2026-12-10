@@ -215,14 +215,26 @@
   an attempt ends at the first producer answer that takes a gather closing a partial aggregate past
   the most of 1 GiB, eight times the bytes it was planned at and a quarter of the bytes the
   distributed plan reads, logged at WARN, and the statement re-plans once (see Added) or runs on one
-  node (`gather_overrun`, which then cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a
-  result its producer runs whole is never judged.
-- **A broadcast past `QOD_ENGINE_BROADCAST_MAX_BYTES` ends its attempt** (`broadcast_overrun`,
-  which cools the shape when the statement reruns on one node): the planner never broadcasts past
-  it, so only a misestimate gets there, and every reader would hold all of it. The statement then
-  re-plans once (see Added) or runs on one node. Whatever the setting, a broadcast ends its attempt
-  only past 64 MiB: a smaller one is never worth a rerun, and DuckDB counts a chunk at its
-  allocation, so a few rows can pass a small setting.
+  node (`gather_overrun`). A gather of a result its producer runs whole is never judged.
+- **A broadcast far past its price ends its attempt** (`broadcast_overrun`): past the largest of
+  `QOD_ENGINE_BROADCAST_MAX_BYTES`, 64 MiB and eight times the bytes the planner priced it at. The
+  planner broadcasts only what it prices under the setting, and every reader holds all of it, but
+  DuckDB holds bytes the price does not count, and ending the attempt costs its producers' work, so
+  only a misestimate by more than that margin ends it. The statement then re-plans once (see Added)
+  or runs on one node. A broadcast ends its attempt only past 64 MiB: a smaller one is never worth a
+  rerun, and DuckDB counts a chunk at its allocation, so a few rows can pass a small setting.
+- **An overrun cools its shape only when its run taught nothing new.** An attempt that ends on
+  `broadcast_overrun` or `gather_overrun` of an operator its plan priced with no learned size has
+  taught the shape's learned sizes what the exchange held, so the shape's next plan prices it at
+  that: it moves those rows another way, or is judged against that price. A statement whose plan
+  misjudges several operators so learns each, an overrun at a time, where its shape used to stay on
+  one node for `QOD_SPLIT_COOLDOWN_MIN` after its first. A policy holder's run, which teaches nothing,
+  and an overrun of an operator its plan priced from a learned size still cool the shape, as learning
+  did not cure them.
+- **A task orders its joins over exchange inputs by their sizes.** qod-node gives DuckDB each
+  exchange partition's row count, which the task's directive already counts, where DuckDB read every
+  input of a stage as one row and could order a task's joins as if each were tiny. A node of an
+  earlier build runs the same statements without the estimate.
 - Restart every node after upgrading: node protocol 14.
 - **The statement history applies its filters with Apply or Enter.** The user and SQL filters
   waited for the Refresh button at the top of the page. The Nodes page links to the statement

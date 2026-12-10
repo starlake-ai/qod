@@ -996,8 +996,23 @@ final class EngineRunner(
       )
       SplitRunResult.Killed(rec)
 
+    /** Whether the overrun that ended this attempt taught its shape what no plan of it knew: a
+      * shown shape learns what every attempt measured ([[teach]]), and this attempt's plan priced
+      * the operator that fed the overrun exchange (its stage's root, and the operator whose rows it
+      * counts, [[Measured.counted]]) with no learned correction. One the plan priced from a learned
+      * correction overran anyway: learning did not cure it ([[SplitFeedback.OverrunReasons]]). So a
+      * shape whose plan misjudges several operators learns each one, one overrun at a time. False
+      * when no exchange overran.
+      */
+    private def taughtAnew: Boolean =
+      val corrections = planned.plan.sizes.fold(Map.empty[Int, Correction])(_.corrections)
+      r.shapeShown && r.shape.isDefined && overran.get.exists { (o, _) =>
+        val root = graph.stage(graph.exchange(o.exchange).from).root
+        !corrections.contains(root) && !corrections.contains(Measured.counted(planned.facts, root))
+      }
+
     private def ended[A](reason: String, rec: SplitRecord): SplitRunResult[A] =
-      quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason))
+      quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason, taught = taughtAnew))
       quietly("metrics") {
         splitInstruments.fallback(tenant, pool, reason)
         instruments.run(tenant, pool, EngineInstruments.Rerun, stagesShown, 0L)
@@ -1016,7 +1031,7 @@ final class EngineRunner(
     if code == PlanWrite.PlanDrift then EngineReasons.PlanDrift else SplitDecider.PlanRefused
 
   private def notStarted[A](r: EngineRunRequest, reason: String): SplitRunResult[A] =
-    quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason))
+    quietly("feedback")(feedback.ended(r.poolKey, r.shape, reason, taught = false))
     quietly("metrics")(splitInstruments.fallback(r.poolKey.tenant, r.poolKey.pool, reason))
     SplitRunResult.NotStarted(reason)
 
