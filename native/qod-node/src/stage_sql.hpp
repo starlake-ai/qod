@@ -181,9 +181,9 @@ struct StageTask {
 //! input the stage does not reach, an input whose producer stage is not rooted at the operator it replaces (for a
 //! cte_ref, its CTE's definition; for a final half, the operator itself), a cut or a keep of another type than its
 //! column's or with bounds not of that type or out of order, and a partial half the planner would not send so: a count
-//! of distinct values split but not alone, not over rows hashed right below it on exactly its value, or not gathered;
-//! another partial aggregate hashed on other than exactly its groups; a partial top-n or limit not gathered. Needs an
-//! active transaction on `context`. Throws StageRefusal.
+//! of distinct values split but neither alone nor over one column, not over rows hashed right below it on exactly its
+//! value, or not gathered; another partial aggregate hashed on other than exactly its groups; a partial top-n or limit
+//! not gathered. Needs an active transaction on `context`. Throws StageRefusal.
 std::vector<StageTask> RenderStages(duckdb::ClientContext &context, FactsPlan &facts, const FactsIds &ids,
                                     const StageGraph &graph, const std::string &run,
                                     std::optional<int64_t> snapshot);
