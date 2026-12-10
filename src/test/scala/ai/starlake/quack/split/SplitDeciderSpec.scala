@@ -26,6 +26,8 @@ import ai.starlake.quack.split.engine.{
   PlanFacts,
   Prepared,
   ReadTerm,
+  Replanned,
+  Replanner,
   ScheduleSpec,
   TpchStageGraphsSpec
 }
@@ -150,7 +152,8 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         () => System.currentTimeMillis(),
         60000L
       ),
-      learned: LearnedSizes.Store = new LearnedSizes
+      learned: LearnedSizes.Store = new LearnedSizes,
+      replanned: Option[EnginePlanning] = None
   ):
     val stats          = new ShapeStats()
     val rates          = new ExchangeRates()
@@ -232,9 +235,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         if finisherDelayMs > 0 then Thread.sleep(finisherDelayMs)
         if finisherThrows then throw new IllegalStateException("secret_finisher_text")
         if finisherOverflows then throw new StackOverflowError()
-        planned.getOrElse(
-          EnginePlanning(bytes.map(_ / ShapeStats.Gib * p.cost.secPerGib), outcome, bytes)
-        )
+        replanned
+          .filter(_ => p.corrections.nonEmpty)
+          .orElse(planned)
+          .getOrElse(
+            EnginePlanning(bytes.map(_ / ShapeStats.Gib * p.cost.secPerGib), outcome, bytes)
+          )
       },
       rangeLog = rangeLog,
       learned = learned
@@ -1197,6 +1203,56 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     // the other decision's finish, under the permit, then this one's, without it and its ranges
     h.finishedWith.asScala.toList shouldBe List(found, Map.empty)
     other.get.joinWithNever.unsafeRunSync().map(_.reason) shouldBe Some("would_split")
+  }
+
+  /** The replanner the decider handed its split. */
+  private def replannerOf(h: Harness): Replanner =
+    h.decide().flatMap(_.plan).flatMap(_.replanner).getOrElse(fail("no replanner"))
+
+  "a split's replanner" should "plan again with what the run measured over what was learned, with no facts call" in {
+    val learned = new LearnedSizes
+    learned.learn(Key, "s1", Facts, Map(0 -> Correction(rows = Some(3.0))))
+    val h = new Harness(measured = true, learned = learned)
+    val r = replannerOf(h)
+    r.replan(Map(0 -> Correction(partial = Some(2.0)), 1 -> Correction(rows = Some(5.0))))
+      .unsafeRunSync() match
+      case Replanned.Planned(p) =>
+        p.plan shouldBe Plan
+        p.snapshot shouldBe Some(7L)
+        p.replanner shouldBe None
+      case other => fail(s"not planned: $other")
+    h.finishedCorrections.asScala.toList.last shouldBe Map(
+      0 -> Correction(rows = Some(3.0), partial = Some(2.0)),
+      1 -> Correction(rows = Some(5.0))
+    )
+    h.planningCalls.get() shouldBe 1
+  }
+
+  it should "answer one node for a plan the rule would not split, never quieting the shape" in {
+    val slow = EnginePlanning(Some(100.0), Right(Plan.copy(predictedSec = 90.0)), Some(3 * Gib))
+    val h    = new Harness(measured = true, replanned = Some(slow))
+    replannerOf(h).replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
+      Replanned.OneNode(SplitDecider.NotWorthIt)
+    h.stats.quieted(Key, "s1") shouldBe false
+  }
+
+  it should "answer the planner's refusal" in {
+    val refused = EnginePlanning(Some(100.0), Left("one_node_cheaper"), Some(3 * Gib))
+    val h       = new Harness(measured = true, replanned = Some(refused))
+    replannerOf(h).replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
+      Replanned.OneNode("one_node_cheaper")
+  }
+
+  it should "plan again for a shape that started cooling down after the decision" in {
+    val h = new Harness(measured = true)
+    val r = replannerOf(h)
+    h.stats.coolDown(Key, "s1", Long.MaxValue)
+    r.replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe a[Replanned.Planned]
+  }
+
+  it should "be none for a plan the planner answered without measuring the facts" in {
+    val h = new Harness()
+    h.decide().flatMap(_.plan).flatMap(_.replanner) shouldBe None
   }
 
   "SplitDecider.tablesIn" should "keep the reads of the session's catalog, as (schema, table)" in {

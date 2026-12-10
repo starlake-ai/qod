@@ -19,13 +19,15 @@ import scala.concurrent.duration.*
 
 /** What the decider hands a run: the facts the coordinator answered, the plan, the DuckLake
   * snapshot the catalog was read at (the run's pin; None for a pool with none) and the nodes it
-  * planned for.
+  * planned for. `replanner`: how a run plans the statement again after an overrun ([[Replanner]]);
+  * None for a plan the decider made without measuring the facts, and for a second attempt.
   */
 final case class EnginePlanned(
     facts: PlanFacts,
     plan: EnginePlan,
     snapshot: Option[Long],
-    nodes: Int
+    nodes: Int,
+    replanner: Option[Replanner] = None
 )
 
 /** What the router hands a run: the pool and its snapshot, the node it picked (the coordinator when

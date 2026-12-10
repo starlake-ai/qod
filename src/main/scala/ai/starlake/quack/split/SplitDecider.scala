@@ -23,7 +23,9 @@ import ai.starlake.quack.split.engine.{
   LearnedSizes,
   OpBody,
   PlanFacts,
-  Prepared
+  Prepared,
+  Replanned,
+  Replanner
 }
 import ai.starlake.sql.{IdentifierFold, TooDeep}
 import cats.effect.IO
@@ -371,35 +373,41 @@ final class SplitDecider(
     val idle   = idleNodes(r.snapshot)
     val cost   = rates.model(r.poolKey, rate.secPerGib)
     val answer = Right(FactsAnswer.Described(facts))
+    // The planning, and the prepared step and ranges it was finished with (none for a refusal of
+    // the first step): what a replanner plans again from.
+    type Step    = Either[(EnginePlanning, Option[Prepared]), (Prepared, String)]
+    type Decided = Either[String, (Long, EnginePlanning, Option[(Prepared, Map[Int, KeyRange])])]
     IO.blocking {
-      withPermit[Either[String, (Long, Either[EnginePlanning, (Prepared, String)])]](r.poolKey) {
+      withPermit[Either[String, (Long, Step)]](r.poolKey) {
         cat.currentSnapshot() match
           case None           => Left(UnknownSize)
           case Some(snapshot) =>
-            Right(snapshot -> deep {
+            Right(snapshot -> deep[Step] {
               planner(answer, cat, alias, snapshot, idle, settings, cost) match
-                case EngineStep.Done(planning)          => Left(planning)
+                case EngineStep.Done(planning)          => Left(planning -> None)
                 case EngineStep.Measured(measured, sql) =>
                   val p = measured.copy(corrections = learnedOf(r, measured.facts))
                   sql match
                     case Some(read) if !rangesMoot(r, p) => Right(p -> read)
-                    case _                               => Left(finisher(p, Map.empty))
-            }(Left(EnginePlanning(None, Left(PlanFacts.TooDeep)))))
+                    case _                               => Left(finisher(p, Map.empty) -> Some(p))
+            }(Left(EnginePlanning(None, Left(PlanFacts.TooDeep)) -> None)))
       }.getOrElse(Left(PlannerBusy))
     }.handleError { e =>
       failureLog("planner", e)
       Left(PlanFailed)
-    }.flatMap {
-      case Left(reason)                       => IO.pure(Left(reason))
-      case Right((snapshot, Left(planning)))  => IO.pure(Right(snapshot -> planning))
+    }.flatMap[Decided] {
+      case Left(reason)                           => IO.pure(Left(reason))
+      case Right((snapshot, Left((planning, p)))) =>
+        IO.pure(Right((snapshot, planning, p.map(_ -> Map.empty[Int, KeyRange]))))
       case Right((snapshot, Right((p, sql)))) =>
-        ranges(r, p, sql, deadline)
-          .flatMap(found => finished(r, p, found))
-          .map(_.map(snapshot -> _))
+        ranges(r, p, sql, deadline).flatMap(found =>
+          finished(r, p, found).map(_.map(planning => (snapshot, planning, Some(p -> found))))
+        )
     }.map {
-      case Left(reason)            => oneNode(reason)
-      case Right((snapshot, plan)) =>
-        rule(r, rate, facts, snapshot, idle, plan, pipelineBreaker(facts))
+      case Left(reason)                         => oneNode(reason)
+      case Right((snapshot, planning, decided)) =>
+        val replan = decided.map((p, found) => replanner(r, p, found, snapshot, idle))
+        rule(r, rate, facts, snapshot, idle, planning, pipelineBreaker(facts), replan)
     }
 
   /** Whether [[rule]] answers one node whatever key ranges the read would find, so the read is not
@@ -481,7 +489,8 @@ final class SplitDecider(
     * planner's; then a type the exchange cannot carry; then the predicted single-node time against
     * `QOD_SPLIT_MIN_SECONDS` and the predicted distributed time against it over
     * `QOD_SPLIT_MIN_GAIN`; then split. Each answer carries the bytes the planner measured and
-    * whether the statement's first answer follows its whole run.
+    * whether the statement's first answer follows its whole run. `replan`: the split's replanner,
+    * None when the planner did not measure the facts.
     */
   private def rule(
       r: SplitRequest,
@@ -490,7 +499,8 @@ final class SplitDecider(
       snapshot: Long,
       idle: Int,
       p: EnginePlanning,
-      breaker: Boolean
+      breaker: Boolean,
+      replan: Option[Replanner]
   ): SplitDecision =
     val bytes = p.bytesRead.filter(_ > 0)
     val basis = Some(rate.basis.label)
@@ -532,9 +542,51 @@ final class SplitDecider(
               SplitDecision.WouldSplit,
               basis,
               bytes,
-              Some(EnginePlanned(facts, plan, Some(snapshot), idle)),
+              Some(EnginePlanned(facts, plan, Some(snapshot), idle, replan)),
               breaker
             )
+
+  /** The [[Replanner]] of a split decided over `p` and the key ranges `found` (design: Phase 5,
+    * D8): `p` with a run's measurements merged over its corrections, finished again with `found`
+    * (under the catalog's permit, as [[finished]]) and judged by [[judged]]. No facts call and no
+    * key range read; bounded by `QOD_SPLIT_PLAN_TIMEOUT_MS`. Never fails.
+    */
+  private def replanner(
+      r: SplitRequest,
+      p: Prepared,
+      found: Map[Int, KeyRange],
+      snapshot: Long,
+      idle: Int
+  ): Replanner =
+    measured =>
+      val again = p.copy(corrections = Correction.merge(p.corrections, measured))
+      bounded[Replanned](
+        finished(r, again, found).map {
+          case Left(reason)    => Replanned.OneNode(reason)
+          case Right(planning) => judged(again.facts, snapshot, idle, planning)
+        },
+        within,
+        e => {
+          failureLog("replan", e)
+          Replanned.OneNode(PlanFailed)
+        },
+        Replanned.OneNode(Timeout)
+      )
+
+  /** A re-planned statement's plan judged as [[rule]] judges a decision's, without the cool-down
+    * and without the quiet period (D8): a refusal, a type the exchange cannot carry, or a plan
+    * under `QOD_SPLIT_MIN_SECONDS` or `QOD_SPLIT_MIN_GAIN` is one node under its reason; otherwise
+    * the plan, with no replanner of its own (at most one re-plan per statement).
+    */
+  private def judged(facts: PlanFacts, snapshot: Long, idle: Int, p: EnginePlanning): Replanned =
+    p.outcome match
+      case Left(reason) => Replanned.OneNode(reason)
+      case Right(plan)  =>
+        val oneNodeSec = p.oneNodeSec.getOrElse(0.0)
+        if ExchangeTypes.uncarried(facts, plan.graph).isDefined then Replanned.OneNode(ExchangeType)
+        else if oneNodeSec < cfg.minSeconds || oneNodeSec < plan.predictedSec * cfg.minGain then
+          Replanned.OneNode(NotWorthIt)
+        else Replanned.Planned(EnginePlanned(facts, plan, Some(snapshot), idle))
 
   /** `f` under the catalog's permit, or None when another decision holds it. */
   private def withPermit[A](key: PoolKey)(f: => A): Option[A] =
