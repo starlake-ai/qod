@@ -1,5 +1,6 @@
 package ai.starlake.quack.split.engine
 
+import ai.starlake.quack.split.{Bound, CatalogColumn, SplitType}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -332,4 +333,88 @@ class SizesSpec extends AnyFlatSpec with Matchers:
       leaves(Map(0 -> 800L, 1 -> 100L, 2 -> 0L)),
       leaves(Map(0 -> 200L, 1 -> 100L, 2 -> 0L))
     ) shouldBe Map(0 -> 0.25)
+  }
+
+  /** big (1,000,000 rows) under a filter (800,000) joined to small (1,000) by `first` into 50,000
+    * rows, joined to big2 (2,000) by `second` into 40,000, and projected.
+    */
+  private final case class Narrowed(
+      facts: PlanFacts,
+      big: Node,
+      filter: Node,
+      first: Node,
+      second: Node,
+      top: Node
+  )
+
+  private def narrowed(): Narrowed =
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, 1000000L)
+    val filter = b.filter(big, 800000L)
+    val small  = b.get("small", SmallCols, 1000L)
+    val first  = b.join("inner", filter, small, List(big.cols(1) -> small.cols(0)), 50000L)
+    val big2   = b.get("big2", Big2Cols, 2000L)
+    val second = b.join("inner", first, big2, List(big.cols(0) -> big2.cols(0)), 40000L)
+    val top    = b.projection(second, second.cols)
+    Narrowed(b.build(top), big, filter, first, second, top)
+
+  it should "scale a get and what lies under its key range's join, never the join nor what is above it" in {
+    val n     = narrowed()
+    val sizes =
+      Sizes(n.facts, kept = Map(n.big.op -> 0.25), keptUntil = Map(n.big.op -> n.first.op))
+    sizes.rows(n.big.op) shouldBe 250000.0
+    sizes.rows(n.filter.op) shouldBe 200000.0
+    // The range drops only rows the join drops anyway: DuckDB's estimate of it counts them.
+    sizes.rows(n.first.op) shouldBe 50000.0
+    sizes.base(n.first.op) shouldBe 50000.0
+    sizes.rows(n.second.op) shouldBe 40000.0
+    sizes.rows(n.top.op) shouldBe 40000.0
+  }
+
+  it should "still carry a get's correction to its key range's join and above" in {
+    val n     = narrowed()
+    val sizes = Sizes(
+      n.facts,
+      kept = Map(n.big.op -> 0.25),
+      corrections = Map(n.big.op -> Correction(rows = Some(2.0))),
+      keptUntil = Map(n.big.op -> n.first.op)
+    )
+    sizes.rows(n.filter.op) shouldBe 400000.0
+    sizes.rows(n.first.op) shouldBe 100000.0
+    sizes.rows(n.top.op) shouldBe 80000.0
+  }
+
+  it should "give its key range's join its estimate when the range keeps no file" in {
+    val n     = narrowed()
+    val sizes =
+      Sizes(n.facts, kept = Map(n.big.op -> 0.0), keptUntil = Map(n.big.op -> n.first.op))
+    sizes.rows(n.big.op) shouldBe 1.0
+    sizes.rows(n.filter.op) shouldBe 1.0
+    sizes.rows(n.first.op) shouldBe 50000.0
+    sizes.rows(n.top.op) shouldBe 40000.0
+  }
+
+  it should "stop at the lowest join when several asks narrow one get" in {
+    val n     = narrowed()
+    val range = KeyRange.Within(Bound(BigDecimal(1), "1"), Bound(BigDecimal(9), "9"))
+    def ask(join: Int): KeyAsk =
+      KeyAsk(
+        n.big.op,
+        CatalogColumn(100, "k", "int64"),
+        SplitType.of("int64").get,
+        join,
+        GetColumn(join - 1, "id"),
+        List(join - 1),
+        Nil,
+        Nil
+      )
+    val asks = List(ask(n.second.op), ask(n.first.op))
+    Sizes.keptUntil(asks, Map(0 -> range, 1 -> range)) shouldBe Map(n.big.op -> n.first.op)
+    // Only the answered asks count.
+    Sizes.keptUntil(asks, Map(0 -> range)) shouldBe Map(n.big.op -> n.second.op)
+    Sizes.keptUntil(asks, Map.empty) shouldBe Map.empty
+    val upper =
+      Sizes(n.facts, kept = Map(n.big.op -> 0.25), keptUntil = Map(n.big.op -> n.second.op))
+    upper.rows(n.first.op) shouldBe 12500.0
+    upper.rows(n.second.op) shouldBe 40000.0
   }

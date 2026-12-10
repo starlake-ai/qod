@@ -19,7 +19,7 @@
         }
       ],
       "kind" : "hash",
-      "partitions" : 8,
+      "partitions" : 12,
       "readers" : [
         1
       ]
@@ -195,7 +195,7 @@
       "reads" : [
       ],
       "root" : 10,
-      "tasks" : 8
+      "tasks" : 12
     },
     {
       "id" : 2,

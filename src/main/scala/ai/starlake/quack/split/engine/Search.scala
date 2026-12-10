@@ -137,6 +137,7 @@ final class Search(
     shared.forall(id => facts.share(id).isDefined),
     s"shares the facts do not offer: ${shared.filterNot(facts.share(_).isDefined).toList.sorted}"
   )
+  require(sizes.forall(_.facts eq facts), "sizes of other facts")
 
   /** The rows, partial rows and bytes per row the search prices each operator at ([[Sizes]]):
     * DuckDB's estimates when none are given.

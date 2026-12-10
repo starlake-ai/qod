@@ -211,7 +211,8 @@ object EnginePlanner:
     val keeps   = KeyRanges.keepsOf(byFact)
     val leaves  =
       Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.nodes, p.settings)
-    val sizes                                         = sizesOver(p, leaves)
+    val sizes = sizesOver(p, leaves, ranges)
+
     def judged(s: Shared): Either[String, EnginePlan] =
       judge(
         p.facts,
@@ -222,7 +223,7 @@ object EnginePlanner:
         Assembly.plannedBytes(s.best.plan, s.ctes, keeps),
         readBytes(p.facts, leaves, s.shared)
       ).map(_.copy(sizes = Some(sizes)))
-    val (outcome, sharedRefusal) = searchOver(p, leaves) match
+    val (outcome, sharedRefusal) = searchOver(p, leaves, sizes) match
       case Left(reason) => (Left(reason), None)
       case Right(c)     =>
         val chosen = judged(c.chosen)
@@ -251,25 +252,34 @@ object EnginePlanner:
       p.settings
     )
 
-  /** The statement's search over `leaves`, priced at [[sizesOver]]: the shares it runs, chosen as
-    * the settings say ([[Sharing.choose]]), each set priced by a search of its own, with the plan
-    * running no share beside them. [[finish]] plans with it, and the planner trace (tests) reads
-    * the same searches.
+  /** The statement's search over `leaves`, priced at `sizes` ([[sizesOver]]): the shares it runs,
+    * chosen as the settings say ([[Sharing.choose]]), each set priced by a search of its own, with
+    * the plan running no share beside them. [[finish]] plans with it, and the planner trace (tests)
+    * reads the same searches.
     */
-  private[engine] def searchOver(p: Prepared, leaves: Leaves): Either[String, Choice] =
-    val sizes = sizesOver(p, leaves)
+  private[engine] def searchOver(
+      p: Prepared,
+      leaves: Leaves,
+      sizes: Sizes
+  ): Either[String, Choice] =
     Sharing.choose(
       p.facts,
       p.settings.shareChoice,
       shared => new Search(p.facts, leaves, p.settings, p.cost, p.nodes, shared, Some(sizes))
     )
 
-  /** The sizes a search over `leaves` prices ([[Sizes]]): DuckDB's estimates, each get scaled by
-    * the share of its files `leaves` keeps of what `p` measured, and `p`'s corrections. One node's
-    * seconds do not read them ([[oneNodeSec]]).
+  /** The sizes a search over `leaves`, narrowed to `ranges` (by the ask's position in `p.asks`),
+    * prices ([[Sizes]]): DuckDB's estimates, each get scaled by the share of its files `leaves`
+    * keeps of what `p` measured up to the join of its key range ([[Sizes.keptUntil]]), and `p`'s
+    * corrections. One node's seconds do not read them ([[oneNodeSec]]).
     */
-  private[engine] def sizesOver(p: Prepared, leaves: Leaves): Sizes =
-    Sizes(p.facts, Sizes.keptShares(p.leaves, leaves), p.corrections)
+  private[engine] def sizesOver(p: Prepared, leaves: Leaves, ranges: Map[Int, KeyRange]): Sizes =
+    Sizes(
+      p.facts,
+      Sizes.keptShares(p.leaves, leaves),
+      p.corrections,
+      keptUntil = Sizes.keptUntil(p.asks, ranges)
+    )
 
   /** What follows assembly, in this order: too many stages; a graph of fewer than two stages
     * ([[StageGraph.tooFewStages]], which qod-node refuses), `one_node_cheaper` whatever it costs (a

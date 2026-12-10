@@ -37,7 +37,14 @@ object Correction:
   * estimate scaled bottom-up by what is known below it, then by the operator's own correction.
   *   - `kept`: by get, the share of its files the plan's key ranges keep ([[Sizes.keptShares]]);
   *   - `corrections`: by operator, what runs of the statement's shape measured ([[Correction]]);
-  *   - `known`: by operator, rows a run measured, taken as they are ([[withKnown]]).
+  *   - `known`: by operator, rows a run measured, taken as they are ([[withKnown]]);
+  *   - `keptUntil`: by get, the join its key range stops at ([[Sizes.keptUntil]]).
+  *
+  * A get's kept share scales the get and the operators between it and its `keptUntil` join (all of
+  * them above it when it has none), and stops there (owner decision 5, as amended): its range drops
+  * only rows that join drops anyway, and DuckDB's estimate of the join counts them. At that join
+  * both inputs are read from these sizes with the shares stopping there taken out, as if their gets
+  * kept every file; a correction still reaches the join and above.
   *
   * With no kept share and no correction every operator's rows are DuckDB's estimate, counted as at
   * least one row and at most [[Sizes.MaxRows]]: each cap below is the larger of its bound and the
@@ -49,7 +56,8 @@ final case class Sizes(
     facts: PlanFacts,
     kept: Map[Int, Double] = Map.empty,
     corrections: Map[Int, Correction] = Map.empty,
-    known: Map[Int, Double] = Map.empty
+    known: Map[Int, Double] = Map.empty,
+    keptUntil: Map[Int, Int] = Map.empty
 ):
   import Sizes.bounded
 
@@ -59,26 +67,53 @@ final case class Sizes(
   private def est(id: Int): Double =
     math.min(math.max(facts.op(id).estimate, 1L).toDouble, Sizes.MaxRows)
 
-  /** Each operator's base (its rows before its own correction) and its rows, by id. */
+  /** Each operator's base (its rows before its own correction) and its rows, by id. Every pass a
+    * join's stopped shares need ([[pass]]) runs here, so nothing is computed past this value.
+    */
   private lazy val computed: (Array[Double], Array[Double]) =
+    val passes = scala.collection.mutable.Map[Set[Int], (Array[Double], Array[Double])]()
+    def memo(removed: Set[Int]): (Array[Double], Array[Double]) =
+      passes.get(removed) match
+        case Some(found) => found
+        case None        =>
+          val found = pass(removed, memo)
+          passes(removed) = found
+          found
+    memo(Set.empty)
+
+  /** Each operator's base and rows, by id, with the shares of the gets in `removed` taken out:
+    * these sizes as `copy(kept = kept -- removed, keptUntil = keptUntil -- removed)` gives them. A
+    * join where kept shares stop reads its inputs from `others(removed ++ stopping)`.
+    */
+  private def pass(
+      removed: Set[Int],
+      others: Set[Int] => (Array[Double], Array[Double])
+  ): (Array[Double], Array[Double]) =
     val n                       = facts.operators.size
     val base                    = new Array[Double](n)
     val out                     = new Array[Double](n)
     def rowsOf(id: Int): Double = if out(id) > 0 then out(id) else est(id)
     def factor(id: Int): Double = rowsOf(id) / est(id)
     def joined(op: FactOp, joinType: String, e: Double): Double =
-      val l     = op.children(0)
-      val r     = op.children(1)
-      val inner = math.min(e * factor(l) * factor(r), math.max(rowsOf(l) * rowsOf(r), e))
+      // The gets whose kept share stops at this join: its inputs are read without their shares.
+      val stopping = keptUntil.collect {
+        case (get, join) if join == op.id && kept.contains(get) && !removed(get) => get
+      }.toSet
+      val full                      = Option.when(stopping.nonEmpty)(others(removed ++ stopping)._2)
+      def in(id: Int): Double       = full.fold(rowsOf(id))(_(id))
+      def inFactor(id: Int): Double = in(id) / est(id)
+      val l                         = op.children(0)
+      val r                         = op.children(1)
+      val inner = math.min(e * inFactor(l) * inFactor(r), math.max(in(l) * in(r), e))
       joinType match
-        case "semi" | "anti" | "mark" | "single" => math.min(e * factor(l), math.max(rowsOf(l), e))
-        case "right_semi" | "right_anti"         => math.min(e * factor(r), math.max(rowsOf(r), e))
-        case "left"  => math.max(inner, math.min(rowsOf(l), e * factor(l)))
-        case "right" => math.max(inner, math.min(rowsOf(r), e * factor(r)))
+        case "semi" | "anti" | "mark" | "single" => math.min(e * inFactor(l), math.max(in(l), e))
+        case "right_semi" | "right_anti"         => math.min(e * inFactor(r), math.max(in(r), e))
+        case "left"  => math.max(inner, math.min(in(l), e * inFactor(l)))
+        case "right" => math.max(inner, math.min(in(r), e * inFactor(r)))
         case "full"  =>
           math.max(
             inner,
-            math.min(math.max(rowsOf(l), rowsOf(r)), e * math.max(factor(l), factor(r)))
+            math.min(math.max(in(l), in(r)), e * math.max(inFactor(l), inFactor(r)))
           )
         case _ => inner
     def grouped(op: FactOp, e: Double): Double =
@@ -90,7 +125,7 @@ final case class Sizes(
     facts.operators.foreach { op =>
       val e = est(op.id)
       val b = op.body match
-        case _: OpBody.Get                            => e * kept.getOrElse(op.id, 1.0)
+        case _: OpBody.Get => e * (if removed(op.id) then 1.0 else kept.getOrElse(op.id, 1.0))
         case OpBody.Join(t, _, _, _)                  => joined(op, t, e)
         case OpBody.DelimJoin(t, _, _, _, _)          => joined(op, t, e)
         case OpBody.AnyJoin(t, _)                     => joined(op, t, e)
@@ -159,6 +194,15 @@ object Sizes:
 
   private def bounded(x: Double): Double =
     if x.isNaN || x < 1 then 1.0 else math.min(x, MaxRows)
+
+  /** By get, the join its key range stops at ([[KeyAsk.join]]): of the asks `ranges` answers (by
+    * position in `asks`, as [[KeyRangeSql.read]] answers), each get's lowest join, the smallest id
+    * (ids are post-order, and every join of a get's asks lies on its way to the root).
+    */
+  def keptUntil(asks: List[KeyAsk], ranges: Map[Int, KeyRange]): Map[Int, Int] =
+    asks.zipWithIndex
+      .collect { case (ask, i) if ranges.contains(i) => ask.fact -> ask.join }
+      .groupMapReduce(_._1)(_._2)(math.min)
 
   /** By get, the share of its files `narrowed` keeps of what `measured` reads (its narrowed bytes
     * over its measured bytes), for each get the key ranges narrowed; none for a get they did not,

@@ -390,7 +390,8 @@ object TpchLakePlans:
     * no cheaper than one node and so does not return: the same narrowed leaves and search.
     */
   private def searched(prepared: Prepared, found: Map[Int, KeyRange]): Option[Double] =
+    val leaves = EnginePlanner.narrowedLeaves(prepared, found)
     EnginePlanner
-      .searchOver(prepared, EnginePlanner.narrowedLeaves(prepared, found))
+      .searchOver(prepared, leaves, EnginePlanner.sizesOver(prepared, leaves, found))
       .toOption
       .map(_.chosen.seconds)
