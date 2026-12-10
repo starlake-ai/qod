@@ -90,3 +90,44 @@ class OperatorSignatureSpec extends AnyFlatSpec with Matchers:
     signs.foreach(_ should fullyMatch regex "[0-9a-f]{64}")
     OperatorSignature.of(facts) shouldBe signs
   }
+
+  /** `facts` with every get's key columns set to `keys`, whatever columns it reads. */
+  private def keyedOn(facts: PlanFacts, keys: List[String]): PlanFacts =
+    facts.copy(operators = facts.operators.map { op =>
+      op.body match
+        case g: OpBody.Get => op.copy(body = g.copy(keys = keys))
+        case _             => op
+    })
+
+  it should "differ for two gets of one table, with the same keys and types, that read different columns, and for every operator above them" in {
+    val b     = new FactsBuilder
+    val g1    = b.get("big", List("k" -> "BIGINT", "x" -> "BIGINT"), 1000L)
+    val a1    = b.aggregate(g1, List(g1.cols(0)), List(("sum", Some(g1.cols(1)), false)), 100L)
+    val g2    = b.get("big", List("k" -> "BIGINT", "g" -> "BIGINT"), 1000L)
+    val a2    = b.aggregate(g2, List(g2.cols(0)), List(("sum", Some(g2.cols(1)), false)), 100L)
+    val union = b.setOperation("union", all = true, List(a1, a2), 200L)
+    val signs = OperatorSignature.of(keyedOn(b.unchecked(union), List("k")))
+    signs(g1.op) should not be signs(g2.op)
+    signs(a1.op) should not be signs(a2.op)
+  }
+
+  it should "be the same for two gets of one table that read the same columns" in {
+    val b     = new FactsBuilder
+    val g1    = b.get("big", List("k" -> "BIGINT", "x" -> "BIGINT"), 1000L)
+    val g2    = b.get("big", List("k" -> "BIGINT", "x" -> "BIGINT"), 3000L)
+    val union = b.setOperation("union", all = true, List(g1, g2), 4000L)
+    val signs = OperatorSignature.of(keyedOn(b.unchecked(union), List("k")))
+    signs(g1.op) shouldBe signs(g2.op)
+  }
+
+  it should "sign a get's column with no name apart from every named one" in {
+    def read(name: Option[String]): String =
+      val b     = new FactsBuilder
+      val g     = b.get("big", List("k" -> "BIGINT", "x" -> "BIGINT"), 1000L)
+      val facts = keyedOn(b.unchecked(g), List("k"))
+      val c     = g.cols(1)
+      val named = facts.columns.updated(c, facts.column(c).copy(name = name))
+      OperatorSignature.of(facts.copy(columns = named))(g.op)
+    val unnamed = read(None)
+    List("x", "-", "?", "\"-\"", "<none>").foreach(n => read(Some(n)) should not be unnamed)
+  }

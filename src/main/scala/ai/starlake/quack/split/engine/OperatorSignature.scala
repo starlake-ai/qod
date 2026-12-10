@@ -8,9 +8,17 @@ import java.security.MessageDigest
   * count, estimate or column id. The same operator of two statements of one shape signs alike
   * whatever their literals; an operator that computes differently signs apart, and so does every
   * operator above it. [[LearnedSizes]] keeps what runs measured by it. A column is named by where
-  * it comes from: its position in input i's output (`i.k`) or in the operator's own (`o.k`).
+  * it comes from: its position in input i's output (`i.k`) or in the operator's own (`o.k`). A get
+  * names the columns it reads, in output order, by name and type.
   */
 object OperatorSignature:
+
+  /** A get's column with no name: every name is written quoted, so none writes like it. */
+  private val Unnamed = "-"
+
+  /** `name` in double quotes, its quotes and backslashes escaped: two names never write alike. */
+  private def quoted(name: String): String =
+    "\"" + name.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
   /** The signature of every operator of `facts`, by id. */
   def of(facts: PlanFacts): Vector[String] =
@@ -39,7 +47,12 @@ object OperatorSignature:
     val body = op.body match
       case OpBody.Get(_, schema, table, kind, masked, filters, keyColumns, rowFiltered) =>
         val pushed = filters.map(f => s"${f.column} ${f.op} ${f.typeName}").sorted
-        s"get $kind $schema.$table ${keyColumns.mkString("[", ",", "]")} " +
+        val read   = op.output.map { c =>
+          val column = facts.column(c)
+          s"${column.name.filter(_.nonEmpty).fold(Unnamed)(quoted)}:${column.typeName}"
+        }
+        s"get $kind $schema.$table columns${read.mkString("[", ",", "]")} " +
+          s"${keyColumns.mkString("[", ",", "]")} " +
           s"masked${masked.sorted.mkString("[", ",", "]")} rowFiltered=$rowFiltered " +
           s"filters${pushed.mkString("[", ";", "]")}"
       case OpBody.Filter(terms) =>
