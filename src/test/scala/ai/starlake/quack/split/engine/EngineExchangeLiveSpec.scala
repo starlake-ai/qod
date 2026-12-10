@@ -243,6 +243,10 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     answer shouldBe live.head.query(client, Statement, Alice)
     answer.map(_.size) shouldBe Right(50)
     state.bytes should be > 0L
+    // Each exchange's producers said what chunk collections they opened for it, which a width
+    // needs.
+    state.exchangeCollections.keySet shouldBe p.graph.exchanges.map(_.id).toSet
+    state.exchangeCollections.values.forall(_.exists(_ > 0)) shouldBe true
     // Each node sends the other its partitions, compressed.
     p.wire should be > 0L
     p.close()

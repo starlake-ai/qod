@@ -187,7 +187,7 @@ unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput
 		}
 	}
 	data->exchange = info.exchange;
-	for (auto name : {"exchange", "partition", "rows", "bytes", "wire"}) {
+	for (auto name : {"exchange", "partition", "rows", "bytes", "wire", "collections"}) {
 		return_types.push_back(LogicalType::BIGINT);
 		names.emplace_back(name);
 	}
@@ -207,6 +207,10 @@ struct SendLocalState : public LocalTableFunctionState {
 	std::vector<std::vector<int64_t>> sent;
 	std::vector<std::vector<int64_t>> bytes;
 	std::vector<std::vector<int64_t>> wire;
+	//! The collections this thread opened for each partition: one on the partition's first row, and one more on the
+	//! first row after each of its flushes. Each allocates a whole vector of rows on its first row, which `bytes`
+	//! counts, so rows past these collections' allocations are what tells the bytes of a row (the manager's widths).
+	std::vector<std::vector<int64_t>> collections;
 	//! A partition with receivers streams once it holds this many bytes and a whole vector of rows: its share of
 	//! kExchangeThreadFlushBytes, at most kExchangeFlushBytes.
 	idx_t flush_bytes = kExchangeFlushBytes;
@@ -321,6 +325,7 @@ unique_ptr<LocalTableFunctionState> SendInitLocal(ExecutionContext &context, Tab
 		local->sent.emplace_back(static_cast<size_t>(partitions), 0);
 		local->bytes.emplace_back(static_cast<size_t>(partitions), 0);
 		local->wire.emplace_back(static_cast<size_t>(partitions), 0);
+		local->collections.emplace_back(static_cast<size_t>(partitions), 0);
 	}
 	for (idx_t c = 0; c < data.row_types.size(); c++) {
 		local->row_columns.push_back(c);
@@ -352,6 +357,7 @@ void SendTo(ClientContext &context, const SendBindData &data, SendLocalState &lo
 			    data.exchange->Store().Allocator(data.run, data.exchanges[e], static_cast<int64_t>(partition));
 			target = make_uniq<ColumnDataCollection>(std::move(allocator), data.row_types);
 		}
+		local.collections[e][partition]++;
 		local.appends[e][partition] = make_uniq<ColumnDataAppendState>();
 		target->InitializeAppend(*local.appends[e][partition]);
 	}
@@ -433,6 +439,7 @@ OperatorFinalizeResultType SendFinal(ExecutionContext &context, TableFunctionInp
 			output.data[2].Append(Value::BIGINT(local.sent[e][p]));
 			output.data[3].Append(Value::BIGINT(local.bytes[e][p]));
 			output.data[4].Append(Value::BIGINT(local.wire[e][p]));
+			output.data[5].Append(Value::BIGINT(local.collections[e][p]));
 			row++;
 		}
 	}

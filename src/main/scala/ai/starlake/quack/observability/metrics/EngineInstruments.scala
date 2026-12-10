@@ -6,7 +6,8 @@ import io.micrometer.core.instrument.{DistributionSummary, MeterRegistry}
   * history"): `qod_engine_runs_total{outcome}` for each run whose writer answered (`completed`: its
   * final stage answered; `rerun`: it ended before the answer's first byte and the statement ran on
   * one node; `failed`: it ended without an answer and the statement did not run again, a kill or a
-  * token revocation), `qod_engine_stages` (the run's stage count),
+  * token revocation; `replanned`: an attempt an overrun ended that planned the statement again,
+  * counted beside the statement's own outcome), `qod_engine_stages` (the run's stage count),
   * `qod_engine_tasks_total{outcome}` (`ok`, `failed`, `refused`, `cancelled`) and
   * `qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition past one
   * flow-control window, [[EngineInstruments.StreamFloorBytes]]: its bytes over the task's whole
@@ -68,6 +69,11 @@ object EngineInstruments:
   val Completed = "completed"
   val Rerun     = "rerun"
   val Failed    = "failed"
+
+  /** An attempt an overrun ended and that re-planned (design: Phase 5, D8): counted once per
+    * re-plan, beside the statement's own outcome.
+    */
+  val Replanned = "replanned"
 
   /** No-op twin backed by an empty CompositeMeterRegistry, as SplitInstruments.noop. */
   val noop: EngineInstruments =

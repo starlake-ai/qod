@@ -2,14 +2,24 @@ package ai.starlake.quack.split.engine
 
 /** What a producer task said it sent: `rows` rows, `bytes` bytes (as DuckDB held them) to partition
   * `partition` of exchange `exchange`, `wire` of them on the wire (after compression; 0 for rows
-  * that stayed on the node). One row of its answer, summed over its threads by the task's own SQL.
+  * that stayed on the node), from `collections` chunk collections it opened there (None from a node
+  * that does not say). One row of its answer, summed over its threads by the task's own SQL.
   */
-final case class SentRows(exchange: Int, partition: Int, rows: Long, bytes: Long, wire: Long = 0L)
+final case class SentRows(
+    exchange: Int,
+    partition: Int,
+    rows: Long,
+    bytes: Long,
+    wire: Long = 0L,
+    collections: Option[Long] = None
+)
 
 /** A run's progress over its [[Schedule]] (design: "Scheduling" and "The barrier"): the tasks done,
   * running and waiting, and the rows each node sent each partition (`sent`, by exchange, partition
-  * and node) and the bytes each exchange received (`exchangeBytes`, as DuckDB held them, which the
-  * run holds every gather closing a partial aggregate to: [[GatherGuard]]). A stage is ready once
+  * and node) and the bytes each exchange received (`exchangeBytes`, as DuckDB held them: the run
+  * holds its broadcasts and its gathers closing a partial aggregate to their limits,
+  * [[ExchangeGuard]], and teaches what they carried, [[Measured]]), with the chunk collections its
+  * producers opened (`exchangeCollections`; None once an answer did not say). A stage is ready once
   * every producer task of each exchange it reads has answered; the final stage is never handed out
   * here, the run relays it through the caller's door once [[remaining]] is empty. Each task runs
   * once: one that is running or done is never handed out again, so no node sends a partition the
@@ -23,7 +33,8 @@ final case class RunState(
     busy: Set[Int],
     sent: Map[(Int, Int, Int), Long],
     bytes: Long,
-    exchangeBytes: Map[Int, Long]
+    exchangeBytes: Map[Int, Long],
+    exchangeCollections: Map[Int, Option[Long]]
 ):
   private def graph = schedule.graph
 
@@ -67,7 +78,7 @@ final case class RunState(
     val bad     = answer.exists(r =>
       !outputs(r.exchange) || r.partition < 0 ||
         r.partition >= graph.exchange(r.exchange).partitions ||
-        r.rows < 0 || r.bytes < 0 || r.wire < 0
+        r.rows < 0 || r.bytes < 0 || r.wire < 0 || r.collections.exists(_ < 0)
     )
     if bad || keys.distinct.size != keys.size then Left("a producer's answer")
     else
@@ -85,6 +96,15 @@ final case class RunState(
           bytes = bytes + answer.map(_.bytes).sum,
           exchangeBytes = answer.foldLeft(exchangeBytes)((m, r) =>
             m.updated(r.exchange, m.getOrElse(r.exchange, 0L) + r.bytes)
+          ),
+          exchangeCollections = answer.foldLeft(exchangeCollections)((m, r) =>
+            m.updated(
+              r.exchange,
+              for
+                so  <- m.getOrElse(r.exchange, Some(0L))
+                now <- r.collections
+              yield so + now
+            )
           )
         )
       )
@@ -113,4 +133,4 @@ final case class RunState(
 
 object RunState:
   def start(schedule: Schedule): RunState =
-    RunState(schedule, Set.empty, Set.empty, Set.empty, Map.empty, 0L, Map.empty)
+    RunState(schedule, Set.empty, Set.empty, Set.empty, Map.empty, 0L, Map.empty, Map.empty)

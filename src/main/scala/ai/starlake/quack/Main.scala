@@ -1743,6 +1743,9 @@ object Main extends IOApp with LazyLogging:
         backend.exchangePort(n).map(p => ai.starlake.quack.split.engine.RunNode.address(n.host, p))
       val exchangeRates =
         new ai.starlake.quack.split.engine.ExchangeRates(learning = mgrCfg.split.learn)
+      // What runs of each shape measured of its operators, which the decider plans the shape's next
+      // run with and every run teaches (design: Phase 5). In memory, per replica, always on.
+      val learnedSizes = new ai.starlake.quack.split.engine.LearnedSizes
       val splitDecider = new ai.starlake.quack.split.SplitDecider(
         cfg = mgrCfg.split,
         engine = mgrCfg.engine,
@@ -1754,7 +1757,8 @@ object Main extends IOApp with LazyLogging:
         rates = exchangeRates,
         stats = shapeStats,
         callers = splitCallers,
-        instruments = splitInstruments
+        instruments = splitInstruments,
+        learned = learnedSizes
       )
       // The engine's run: the writer, the exchange opens and closes as the system principal, each
       // stage task as the caller under its stage directive over the manager's own cancelable Quack
@@ -1797,7 +1801,8 @@ object Main extends IOApp with LazyLogging:
         rates = exchangeRates,
         instruments =
           new ai.starlake.quack.observability.metrics.EngineInstruments(metricsReg.composite),
-        splitInstruments = splitInstruments
+        splitInstruments = splitInstruments,
+        learned = learnedSizes
       )
       val fsRouter = new FlightSqlRouter(
         sup,
