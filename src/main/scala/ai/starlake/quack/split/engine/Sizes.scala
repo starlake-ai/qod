@@ -1,0 +1,147 @@
+package ai.starlake.quack.split.engine
+
+/** What runs measured of one operator, as factors over what the plan assumed (design: Phase 5,
+  * learned sizes, D3; the adjustments of LEO, Stillger, Lohman, Markl and Kandil, VLDB 2001).
+  * `rows`: its output rows over the rows the plan assumed from its inputs ([[Sizes.base]]).
+  * `partial`: an aggregate's partial rows over what the cost model prices for them
+  * ([[CostModel.partialRows]]). `rowBytes`: its bytes per row as DuckDB held them in an exchange.
+  * None: not measured.
+  */
+final case class Correction(
+    rows: Option[Double] = None,
+    partial: Option[Double] = None,
+    rowBytes: Option[Double] = None
+):
+
+  /** This correction with each figure `later` holds in place of its own: the latest measurement of
+    * each figure wins.
+    */
+  def updated(later: Correction): Correction =
+    Correction(
+      later.rows.orElse(rows),
+      later.partial.orElse(partial),
+      later.rowBytes.orElse(rowBytes)
+    )
+
+object Correction:
+
+  /** `earlier` with each of `later`'s corrections over it, figure by figure
+    * ([[Correction.updated]]).
+    */
+  def merge[K](earlier: Map[K, Correction], later: Map[K, Correction]): Map[K, Correction] =
+    later.foldLeft(earlier) { case (acc, (k, c)) =>
+      acc.updated(k, acc.get(k).fold(c)(_.updated(c)))
+    }
+
+/** The rows the planner assumes each operator of `facts` outputs (design: Phase 5, D1): DuckDB's
+  * estimate scaled bottom-up by what is known below it, then by the operator's own correction.
+  *   - `kept`: by get, the share of its files the plan's key ranges keep ([[Sizes.keptShares]]);
+  *   - `corrections`: by operator, what runs of the statement's shape measured ([[Correction]]);
+  *   - `known`: by operator, rows a run measured, taken as they are ([[withKnown]]).
+  *
+  * With no kept share and no correction every operator's rows are DuckDB's estimate (at least one
+  * row): each cap below is the larger of its bound and the estimate. Operator ids are post-order
+  * and a CTE's definition comes before its references, so one pass in id order sees every input
+  * first; an input not seen yet counts as its estimate.
+  */
+final case class Sizes(
+    facts: PlanFacts,
+    kept: Map[Int, Double] = Map.empty,
+    corrections: Map[Int, Correction] = Map.empty,
+    known: Map[Int, Double] = Map.empty
+):
+  import Sizes.bounded
+
+  /** Each operator's base (its rows before its own correction) and its rows, by id. */
+  private lazy val computed: (Array[Double], Array[Double]) =
+    val n                       = facts.operators.size
+    val base                    = new Array[Double](n)
+    val out                     = new Array[Double](n)
+    def est(id: Int): Double    = math.max(facts.op(id).estimate, 1L).toDouble
+    def rowsOf(id: Int): Double = if out(id) > 0 then out(id) else est(id)
+    def factor(id: Int): Double = rowsOf(id) / est(id)
+    def joined(op: FactOp, joinType: String, e: Double): Double =
+      val l     = op.children(0)
+      val r     = op.children(1)
+      val inner = math.min(e * factor(l) * factor(r), math.max(rowsOf(l) * rowsOf(r), e))
+      joinType match
+        case "semi" | "anti" | "mark" | "single" => math.min(e * factor(l), math.max(rowsOf(l), e))
+        case "right_semi" | "right_anti"         => math.min(e * factor(r), math.max(rowsOf(r), e))
+        case "left"  => math.max(inner, math.min(rowsOf(l), e * factor(l)))
+        case "right" => math.max(inner, math.min(rowsOf(r), e * factor(r)))
+        case "full"  =>
+          math.max(
+            inner,
+            math.min(math.max(rowsOf(l), rowsOf(r)), e * math.max(factor(l), factor(r)))
+          )
+        case _ => inner
+    def grouped(op: FactOp, e: Double): Double =
+      op.children.headOption.fold(e) { c =>
+        if CostModel.groupsUnknown(e, est(c)) then e * factor(c) else math.min(e, rowsOf(c))
+      }
+    def capped(op: FactOp, e: Double, limit: Double): Double =
+      op.children.headOption.fold(e)(c => math.min(e * factor(c), math.max(limit, e)))
+    facts.operators.foreach { op =>
+      val e = est(op.id)
+      val b = op.body match
+        case _: OpBody.Get                            => e * kept.getOrElse(op.id, 1.0)
+        case OpBody.Join(t, _, _, _)                  => joined(op, t, e)
+        case OpBody.DelimJoin(t, _, _, _, _)          => joined(op, t, e)
+        case OpBody.AnyJoin(t, _)                     => joined(op, t, e)
+        case OpBody.CrossProduct                      => joined(op, "inner", e)
+        case _: OpBody.Aggregate | _: OpBody.Distinct => grouped(op, e)
+        case OpBody.TopN(_, limit, _)                 => capped(op, e, limit.toDouble)
+        case OpBody.Limit(limit, _)                   => capped(op, e, limit.fold(e)(_.toDouble))
+        case OpBody.SetOperation(_, _) if op.children.nonEmpty =>
+          e * op.children.map(rowsOf).sum / op.children.map(est).sum
+        case OpBody.CteRef(cteId) => facts.cteDefinition(cteId).fold(e)(d => e * factor(d))
+        case OpBody.MaterializedCte(_) if op.children.size > 1 => e * factor(op.children(1))
+        case _ => op.children.headOption.fold(e)(c => e * factor(c))
+      base(op.id) = bounded(b)
+      out(op.id) = bounded(
+        known.getOrElse(op.id, b * corrections.get(op.id).flatMap(_.rows).getOrElse(1.0))
+      )
+    }
+    (base, out)
+
+  /** The rows `op` outputs as assumed from its inputs, before its own correction. */
+  def base(op: Int): Double = computed._1(op)
+
+  /** The rows `op` outputs, as the plan assumes them. */
+  def rows(op: Int): Double = computed._2(op)
+
+  /** The bytes per row a run measured of `op`, which the search prices its bytes with in place of
+    * its columns' type widths. None when no run measured it.
+    */
+  def rowBytes(op: Int): Option[Double] =
+    corrections.get(op).flatMap(_.rowBytes).filter(b => b > 0 && !b.isInfinite)
+
+  /** The rows the partials of aggregate `op` over its input `child` send from `tasks` tasks:
+    * [[CostModel.partialRows]] of the assumed groups and input, times the learned partial factor,
+    * never past the input's rows.
+    */
+  def partialRows(op: Int, child: Int, tasks: Int): Double =
+    val priced = CostModel.partialRows(rows(op), rows(child), tasks)
+    val factor = corrections.get(op).flatMap(_.partial).getOrElse(1.0)
+    bounded(math.min(rows(child), priced * factor))
+
+  /** These sizes with `measured` rows taken as they are. */
+  def withKnown(measured: Map[Int, Double]): Sizes = copy(known = known ++ measured)
+
+object Sizes:
+
+  /** The most rows any operator is assumed to output: keeps every product finite. */
+  val MaxRows: Double = 1e18
+
+  private def bounded(x: Double): Double =
+    if x.isNaN || x < 1 then 1.0 else math.min(x, MaxRows)
+
+  /** By get, the share of its files `narrowed` keeps of what `measured` reads (its narrowed bytes
+    * over its measured bytes), for each get the key ranges narrowed; none for a get they did not,
+    * nor for one measured at no byte.
+    */
+  def keptShares(measured: Leaves, narrowed: Leaves): Map[Int, Double] =
+    narrowed.byOp.collect {
+      case (op, leaf) if measured.byOp.get(op).exists(m => m.bytes > 0 && leaf.bytes < m.bytes) =>
+        op -> leaf.bytes.toDouble / measured.byOp(op).bytes
+    }
