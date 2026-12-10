@@ -189,6 +189,8 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     g.exchanges.map(e => e.kind -> e.keys.map(_.col)) shouldBe List(ExchangeKind.Gather -> Nil)
 
   it should "split a grouped aggregate of distinct values without moving its input on the value" in:
+    // Its partials keep a row per group and value, which no statistic bounds: never gathered, the
+    // final is hashed on exactly the groups, even with few groups.
     val b     = new FactsBuilder
     val big   = b.get("big", BigCols, BigRows)
     val calls = List(("count", Some(big.cols(3)), true), ("avg", Some(big.cols(2)), false))
@@ -197,6 +199,25 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     g.stages.flatMap(_.ops.filter(_.op == agg.op).map(_.mode)) shouldBe
       List(OpMode.Partial, OpMode.Final)
     g.exchanges.flatMap(_.keys.map(_.col)) should not contain big.cols(3)
+    val partial = g.stages
+      .find(_.ops.contains(StageOp(agg.op, OpMode.Partial)))
+      .getOrElse(fail("no partial"))
+    partial.outputs.map(g.exchange).map(e => e.kind -> e.keys.map(_.col)) shouldBe
+      List(ExchangeKind.Hash -> List(agg.cols.head))
+    g.stages.find(_.ops.contains(StageOp(agg.op, OpMode.Final))).map(_.tasks).getOrElse(0) should
+      be > 1
+
+  it should "keep whole a grouped aggregate of distinct values whose groups do not hash" in:
+    // A collated group has no hashed final, and a grouped deduplicating split is never gathered.
+    val b     = new FactsBuilder
+    val words = b.get("words", WordCols, BigRows)
+    val calls = List(("count", Some(words.cols(1)), true), ("sum", Some(words.cols(1)), false))
+    val agg   = b.aggregate(words, List(words.cols(0)), calls, 1000)
+    plan(b.build(b.projection(agg, agg.cols))).outcome match
+      case Left(reason) => reason shouldBe "one_node_cheaper"
+      case Right(p)     =>
+        p.graph.stages.flatMap(_.ops.filter(_.op == agg.op).map(_.mode)) shouldBe
+          List(OpMode.Whole)
 
   it should "keep whole an aggregate of distinct values over two columns" in:
     // With no group, a whole aggregate gathers every row: the statement then stays on one node.

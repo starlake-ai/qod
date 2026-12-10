@@ -658,9 +658,9 @@ final class Search(
 
   /** An aggregate: whole where its input already keeps each group in one task; partial per task,
     * then hashed on the groups or gathered, then final, when every call decomposes or its DISTINCT
-    * calls read one column ([[dedupArgument]]: the partial deduplicates the column); the input
-    * hashed on the group keys; a lone `count(DISTINCT x)` with no group hashed on x, its counts
-    * summed on the gather; else gathered.
+    * calls read one column ([[dedupArgument]]: the partial deduplicates the column, and then only a
+    * global one gathers, see [[split]]); the input hashed on the group keys; a lone
+    * `count(DISTINCT x)` with no group hashed on x, its counts summed on the gather; else gathered.
     */
   private def grouped(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
     val c          = facts.op(op.children.head)
@@ -715,10 +715,14 @@ final class Search(
   /** `op` split over `a`'s `tasks` tasks: partial results gathered into one final task and, when
     * `hashedToo` and every group hashes, partial results hashed on the groups into final tasks.
     * With `dedup`, the type of the column its DISTINCT calls read ([[dedupArgument]]), the partial
-    * also groups by that column: it sends at least a row per group and, no statistics counting the
-    * column's values, as a group DuckDB cannot estimate, at most [[CostModel.AssumedGroups]] rows a
-    * task, each the wider by the column. A nearly unique column (an order number) sends about every
-    * row, which the gather guard bounds.
+    * also groups by that column, keeping a row per group and value. It is priced at the larger of
+    * the aggregate's own partial rows and the column's values read as a group DuckDB cannot
+    * estimate (no statistics count them: no more than a task's rows and
+    * [[CostModel.AssumedGroups]]), each row the wider by the column. No statistic bounds its rows
+    * per group and value, so a grouped one's final is only hashed on its groups, never gathered
+    * into one task, and none is offered when a group does not hash; a global one is only gathered,
+    * and over a nearly unique column (an order number) sends about every row to its final, which
+    * the gather guard judges.
     */
   private def split(
       op: FactOp,
@@ -740,8 +744,10 @@ final class Search(
         partialRows * (width(op.output) + Widths.of(t))
     val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
     def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
-    val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
-    val hashedOut            =
+    val gathered             = Option.when(dedup.isEmpty || groups.isEmpty)(
+      finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
+    )
+    val hashedOut =
       Option.when(
         hashedToo && groups.nonEmpty && outputKeys.forall(k => Placement.hashable(k.typeName))
       )(
@@ -749,7 +755,7 @@ final class Search(
           move(partial, partialBytes, ExchangeKind.Hash, outputKeys, partitions(partialBytes))
         )
       )
-    gathered :: hashedOut.toList
+    gathered.toList ++ hashedOut.toList
 
   /** The keys as exchange keys (each column cast to the key's type), when every key is a column
     * hashed as a type with no collation.
