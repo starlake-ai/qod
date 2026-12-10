@@ -177,6 +177,51 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       OpMode.Final
     )
 
+  it should "split an aggregate of distinct values beside other calls where its input is cut" in:
+    // The partial groups by x too and runs where big is read: nothing but its rows is gathered.
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val calls = List(("count", Some(big.cols(3)), true), ("sum", Some(big.cols(2)), false))
+    val agg   = b.aggregate(big, Nil, calls, 1)
+    val g     = graph(b.build(b.projection(agg, agg.cols)))
+    g.stages.flatMap(_.ops.filter(_.op == agg.op).map(_.mode)) shouldBe
+      List(OpMode.Partial, OpMode.Final)
+    g.exchanges.map(e => e.kind -> e.keys.map(_.col)) shouldBe List(ExchangeKind.Gather -> Nil)
+
+  it should "split a grouped aggregate of distinct values without moving its input on the value" in:
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val calls = List(("count", Some(big.cols(3)), true), ("avg", Some(big.cols(2)), false))
+    val agg   = b.aggregate(big, List(big.cols(1)), calls, 1000)
+    val g     = graph(b.build(b.projection(agg, agg.cols)))
+    g.stages.flatMap(_.ops.filter(_.op == agg.op).map(_.mode)) shouldBe
+      List(OpMode.Partial, OpMode.Final)
+    g.exchanges.flatMap(_.keys.map(_.col)) should not contain big.cols(3)
+
+  it should "keep whole an aggregate of distinct values over two columns" in:
+    // With no group, a whole aggregate gathers every row: the statement then stays on one node.
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, BigRows)
+    val calls = List(("count", Some(big.cols(3)), true), ("count", Some(big.cols(1)), true))
+    val agg   = b.aggregate(big, Nil, calls, 1)
+    plan(b.build(b.projection(agg, agg.cols))).outcome match
+      case Left(reason) => reason shouldBe "one_node_cheaper"
+      case Right(p)     =>
+        p.graph.stages.flatMap(_.ops.filter(_.op == agg.op).map(_.mode)) shouldBe
+          List(OpMode.Whole)
+
+  it should "keep whole an aggregate of distinct values of a column the exchange cannot carry" in:
+    val b      = new FactsBuilder
+    val enumed = BigCols.map((n, t) => if n == "x" then n -> "ENUM('a', 'b')" else n -> t)
+    val big    = b.get("big", enumed, BigRows)
+    val calls  = List(("count", Some(big.cols(3)), true), ("sum", Some(big.cols(2)), false))
+    val agg    = b.aggregate(big, Nil, calls, 1)
+    plan(b.build(b.projection(agg, agg.cols))).outcome match
+      case Left(reason) => reason shouldBe "one_node_cheaper"
+      case Right(p)     =>
+        p.graph.stages.flatMap(_.ops.filter(_.op == agg.op).map(_.mode)) shouldBe
+          List(OpMode.Whole)
+
   it should "hash on its group keys an aggregate that does not split" in:
     val b      = new FactsBuilder
     val big    = b.get("big", BigCols, BigRows)
@@ -1624,6 +1669,46 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     reads.filter(_.op == other.op).foreach(_.keep shouldBe Nil)
     // The exchanges' planned bytes are keyed by the graph's own exchange ids.
     plan.plannedBytes.keySet shouldBe plan.graph.exchanges.map(_.id).toSet
+
+  "Search.dedupArgument" should "name the one column an aggregate's DISTINCT calls read" in:
+    val x = FactKey.Col(3, None)
+    def call(
+        f: String,
+        distinct: Boolean,
+        args: List[FactKey] = List(x),
+        filter: Boolean = false,
+        orderBy: Boolean = false
+    ) = AggregateCall(10, f, distinct, filter, orderBy, args)
+    val g   = List(GroupKey(11, FactKey.Col(1, None)))
+    val sum = call("sum", false, List(FactKey.Col(2, None)))
+    Search.dedupArgument(Nil, List(call("count", true), sum)) shouldBe Some(x)
+    Search.dedupArgument(g, List(call("count", true))) shouldBe Some(x)
+    Search.dedupArgument(Nil, List(call("count", true, filter = true))) shouldBe Some(x)
+    Search.dedupArgument(
+      Nil,
+      List(call("sum", true), call("avg", true), call("count", true, filter = true))
+    ) shouldBe Some(x)
+    // A lone count of distinct values: its input is hashed on the value instead.
+    Search.dedupArgument(Nil, List(call("count", true))) shouldBe None
+    Search.dedupArgument(g, List(sum)) shouldBe None
+    Search.dedupArgument(
+      Nil,
+      List(call("count", true), call("count", true, List(FactKey.Col(4, None))))
+    ) shouldBe None
+    Search.dedupArgument(
+      Nil,
+      List(call("count", true), call("count", true, List(FactKey.Col(3, Some("VARCHAR")))))
+    ) shouldBe None
+    Search.dedupArgument(
+      Nil,
+      List(call("count", true, List(FactKey.Expr(List(3, 1), "BIGINT"))), sum)
+    ) shouldBe None
+    Search.dedupArgument(g, List(call("median", true))) shouldBe None
+    Search.dedupArgument(
+      g,
+      List(call("count", true), call("sum", false, orderBy = true))
+    ) shouldBe None
+    Search.dedupArgument(g, List(call("count", true), call("median", false))) shouldBe None
 
 object EnginePlannerSpec:
   import org.scalatest.Assertions.fail

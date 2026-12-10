@@ -651,12 +651,14 @@ final class Search(
       a.dist match
         case Dist.Single | Dist.Replicated => List(whole(op, a, a.dist))
         case Dist.Spread(t, _)             =>
-          if decomposes then split(op, c, agg.groups, a, t, hashedToo = false) else Nil
+          if decomposes then split(op, c, agg.groups, a, t, hashedToo = false, dedup = None)
+          else Nil
     }
     fromInput ++ single(c).map(whole(op, _, Dist.Single)).toList
 
   /** An aggregate: whole where its input already keeps each group in one task; partial per task,
-    * then hashed on the groups or gathered, then final, when every call decomposes; the input
+    * then hashed on the groups or gathered, then final, when every call decomposes or its DISTINCT
+    * calls read one column ([[dedupArgument]]: the partial deduplicates the column); the input
     * hashed on the group keys; a lone `count(DISTINCT x)` with no group hashed on x, its counts
     * summed on the gather; else gathered.
     */
@@ -669,6 +671,11 @@ final class Search(
     val edges      = groups.collect { case GroupKey(out, FactKey.Col(col, None)) => col -> out }
     val inputKeys  = keysOf(groups.map(_.key))
     val decomposes = calls.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
+    val dedup      = dedupArgument(groups, calls).flatMap { key =>
+      // One guard with keysOf (no collated column), and a type the exchange carries.
+      val t = key.cast.getOrElse(typeOf(key.col))
+      Option.when(Placement.hashable(t) && !ExchangeTypes.namesEnum(t))(t)
+    }
     def within(p: Placement): Boolean = covers(p, plainInput)
     val fromInput                     = table(c.id).flatMap { a =>
       a.dist match
@@ -678,8 +685,12 @@ final class Search(
             whole(op, a, Dist.Spread(t, Placement.carry(p, op.output.toSet, edges)))
           )
           kept.toList ++
-            (if decomposes && kept.isEmpty then split(op, c, groups, a, t, hashedToo = true)
-             else Nil)
+            (if kept.nonEmpty then Nil
+             else if decomposes then split(op, c, groups, a, t, hashedToo = true, dedup = None)
+             else
+               dedup.toList.flatMap(d =>
+                 split(op, c, groups, a, t, hashedToo = true, dedup = Some(d))
+               ))
     }
     val rehashed = inputKeys.filter(_ => groups.nonEmpty).toList.flatMap { keys =>
       hashed(c, keys, partitions(bytes(c))).map { a =>
@@ -703,6 +714,11 @@ final class Search(
 
   /** `op` split over `a`'s `tasks` tasks: partial results gathered into one final task and, when
     * `hashedToo` and every group hashes, partial results hashed on the groups into final tasks.
+    * With `dedup`, the type of the column its DISTINCT calls read ([[dedupArgument]]), the partial
+    * also groups by that column: it sends at least a row per group and, no statistics counting the
+    * column's values, as a group DuckDB cannot estimate, at most [[CostModel.AssumedGroups]] rows a
+    * task, each the wider by the column. A nearly unique column (an order number) sends about every
+    * row, which the gather guard bounds.
     */
   private def split(
       op: FactOp,
@@ -710,10 +726,18 @@ final class Search(
       groups: List[GroupKey],
       a: Alt,
       tasks: Int,
-      hashedToo: Boolean
+      hashedToo: Boolean,
+      dedup: Option[String]
   ): List[Alt] =
-    val outputKeys           = groups.map(g => ExchangeKey(g.column, typeOf(g.column)))
-    val partialBytes         = CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
+    val outputKeys   = groups.map(g => ExchangeKey(g.column, typeOf(g.column)))
+    val partialBytes = dedup match
+      case None    => CostModel.partialRows(rows(op), rows(c), tasks) * width(op.output)
+      case Some(t) =>
+        val partialRows = math.max(
+          CostModel.partialRows(rows(op), rows(c), tasks),
+          CostModel.partialRows(rows(c), rows(c), tasks)
+        )
+        partialRows * (width(op.output) + Widths.of(t))
     val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
     def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
     val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
@@ -933,6 +957,30 @@ object Search:
       case "count_star" => call.args.isEmpty
       case "count"      => call.args.size <= 1
       case f            => Decomposable(f) && call.args.size == 1
+
+  /** Functions whose DISTINCT call a deduplicating split applies, in its final half, to the values
+    * its partials kept (stage_sql.cpp's DedupFunction).
+    */
+  val DedupFunctions: Set[String] = Set("count", "sum", "avg")
+
+  /** The column an aggregate's split also groups its partial half by, to deduplicate its DISTINCT
+    * calls (stage_sql.cpp's DedupArgument): some call DISTINCT; not a lone count of distinct values
+    * (no group, that one call, no FILTER, over a column: the countDistinct alternative hashes its
+    * input on the value); every DISTINCT call a count, sum or avg of one column, cast or not, the
+    * same in each; every other call decomposable; none ordered. Grouping sets are rolledUp's, which
+    * splits no DISTINCT call.
+    */
+  def dedupArgument(groups: List[GroupKey], calls: List[AggregateCall]): Option[FactKey.Col] =
+    val (distinct, plain) = calls.partition(_.distinct)
+    val lone              = groups.isEmpty && (calls match
+      case List(AggregateCall(_, "count", true, false, false, List(FactKey.Col(_, _)))) => true
+      case _                                                                            => false)
+    distinct.map(_.args).distinct match
+      case List(List(key: FactKey.Col))
+          if !lone && distinct.forall(a => DedupFunctions(a.function) && !a.orderBy) &&
+            plain.forall(a => decomposable(a) && !a.orderBy) =>
+        Some(key)
+      case _ => None
 
   /** `a + b` for a row count and an offset, at most Long.MaxValue (qod-node writes each in
     * 0..Long.MaxValue, so their sum can pass it).
