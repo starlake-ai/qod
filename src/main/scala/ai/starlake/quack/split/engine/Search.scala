@@ -829,15 +829,19 @@ final class Search(
       a.dist match
         case Dist.Single | Dist.Replicated => List(whole(op, a, a.dist))
         case Dist.Spread(t, _)             =>
-          if decomposes then split(op, c, agg.groups, a, t, hashedToo = false) else Nil
+          if decomposes then split(op, c, agg.groups, a, t, hashedToo = false, dedup = None)
+          else Nil
     }
     fromInput ++ single(c).map(whole(op, _, Dist.Single)).toList
 
   /** An aggregate: whole where its input already keeps each group in one task; partial per task,
-    * then hashed on the groups or gathered, then final, when every call decomposes; the input
-    * hashed on the group keys; a lone `count(DISTINCT x)` with no group hashed on x, its counts
-    * summed on the gather; else gathered. The partials and the input are also hashed on each subset
-    * of its groups another operator partitions on ([[subsets]]).
+    * then hashed on the groups or gathered, then final, when every call decomposes or its DISTINCT
+    * calls read one column ([[dedupArgument]]: the partial deduplicates the column, and then only a
+    * global one gathers, see [[split]]); the input hashed on the group keys; a lone
+    * `count(DISTINCT x)` with no group hashed on x, its counts summed on the gather; else gathered.
+    * The input, and the partials of a split whose calls decompose, are also hashed on each subset
+    * of its groups another operator partitions on ([[subsets]]); a deduplicating split's partials
+    * are hashed on all its groups only.
     */
   private def grouped(op: FactOp, groups: List[GroupKey], calls: List[AggregateCall]): List[Alt] =
     val c          = facts.op(op.children.head)
@@ -847,7 +851,12 @@ final class Search(
     }.toSet
     val edges      = groups.collect { case GroupKey(out, FactKey.Col(col, None)) => col -> out }
     val decomposes = calls.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
-    val fewer      = subsets(op.id, groups, (g: GroupKey) => List(g.column))
+    val dedup      = dedupArgument(groups, calls).flatMap { key =>
+      // One guard with keysOf (no collated column), and a type the exchange carries.
+      val t = key.cast.getOrElse(typeOf(key.col))
+      Option.when(Placement.hashable(t) && !ExchangeTypes.namesEnum(t))(t)
+    }
+    val fewer                         = subsets(op.id, groups, (g: GroupKey) => List(g.column))
     def within(p: Placement): Boolean = covers(p, plainInput)
     val fromInput                     = table(c.id).flatMap { a =>
       a.dist match
@@ -857,8 +866,13 @@ final class Search(
             whole(op, a, Dist.Spread(t, Placement.carry(p, op.output.toSet, edges)))
           )
           kept.toList ++
-            (if decomposes && kept.isEmpty then split(op, c, groups, a, t, hashedToo = true, fewer)
-             else Nil)
+            (if kept.nonEmpty then Nil
+             else if decomposes then
+               split(op, c, groups, a, t, hashedToo = true, dedup = None, fewer = fewer)
+             else
+               dedup.toList.flatMap(d =>
+                 split(op, c, groups, a, t, hashedToo = true, dedup = Some(d))
+               ))
     }
     def rehashedOn(gs: List[GroupKey], subset: Boolean): Option[Alt] =
       keysOf(gs.map(_.key)).flatMap { keys =>
@@ -887,7 +901,16 @@ final class Search(
   /** `op` split over `a`'s `tasks` tasks: partial results gathered into one final task and, when
     * `hashedToo` and every group hashes, partial results hashed on the groups into final tasks,
     * and, with `hashedToo`, on each of `fewer`, subsets of the groups an operator above partitions
-    * on, in the groups' order.
+    * on, in the groups' order (a deduplicating split's caller passes none). With `dedup`, the type
+    * of the column its DISTINCT calls read ([[dedupArgument]]), the partial also groups by that
+    * column, keeping a row per group and value. It is priced at the larger of the aggregate's own
+    * partial rows and the column's values read as a group DuckDB cannot estimate (no statistics
+    * count them: their expected rows, [[CostModel.expectedPartialRows]]), each row the wider by the
+    * column; once a run measured its partials ([[Sizes.partialLearned]]), at what it measured. No
+    * statistic bounds its rows per group and value, so a grouped one's final is only hashed on its
+    * groups, never gathered into one task, and none is offered when a group does not hash; a global
+    * one is only gathered, and over a nearly unique column (an order number) sends about every row
+    * to its final, which the gather guard judges.
     */
   private def split(
       op: FactOp,
@@ -896,12 +919,25 @@ final class Search(
       a: Alt,
       tasks: Int,
       hashedToo: Boolean,
+      dedup: Option[String],
       fewer: List[List[GroupKey]] = Nil
   ): List[Alt] =
-    val partialBytes         = sized.partialRows(op.id, c.id, tasks) * width(op.output)
+    val partialBytes = dedup match
+      case None    => sized.partialRows(op.id, c.id, tasks) * width(op.output)
+      case Some(t) =>
+        val partialRows =
+          if sized.partialLearned(op.id) then sized.partialRows(op.id, c.id, tasks)
+          else
+            math.max(
+              sized.partialRows(op.id, c.id, tasks),
+              CostModel.expectedPartialRows(rows(c), rows(c), tasks)
+            )
+        partialRows * (width(op.output) + Widths.of(t))
     val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
     def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
-    val gathered             = finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
+    val gathered             = Option.when(dedup.isEmpty || groups.isEmpty)(
+      finalOf(move(partial, partialBytes, ExchangeKind.Gather, Nil, 1))
+    )
     def outputKeys(gs: List[GroupKey]): List[ExchangeKey] =
       gs.map(g => ExchangeKey(g.column, typeOf(g.column)))
     val hashedOut =
@@ -914,7 +950,7 @@ final class Search(
             val p = partitions(partialBytes)
             finalOf(move(partial, partialBytes, ExchangeKind.Hash, keys, p, subset = subset))
           }
-    gathered :: hashedOut
+    gathered.toList ++ hashedOut
 
   /** The keys as exchange keys (each column cast to the key's type), when every key is a column
     * hashed as a type with no collation.
@@ -1142,6 +1178,30 @@ object Search:
       case "count_star" => call.args.isEmpty
       case "count"      => call.args.size <= 1
       case f            => Decomposable(f) && call.args.size == 1
+
+  /** Functions whose DISTINCT call a deduplicating split applies, in its final half, to the values
+    * its partials kept (stage_sql.cpp's DedupFunction).
+    */
+  val DedupFunctions: Set[String] = Set("count", "sum", "avg")
+
+  /** The column an aggregate's split also groups its partial half by, to deduplicate its DISTINCT
+    * calls (stage_sql.cpp's DedupArgument): some call DISTINCT; not a lone count of distinct values
+    * (no group, that one call, no FILTER, over a column: the countDistinct alternative hashes its
+    * input on the value); every DISTINCT call a count, sum or avg of one column, cast or not, the
+    * same in each; every other call decomposable; none ordered. Grouping sets are rolledUp's, which
+    * splits no DISTINCT call.
+    */
+  def dedupArgument(groups: List[GroupKey], calls: List[AggregateCall]): Option[FactKey.Col] =
+    val (distinct, plain) = calls.partition(_.distinct)
+    val lone              = groups.isEmpty && (calls match
+      case List(AggregateCall(_, "count", true, false, false, List(FactKey.Col(_, _)))) => true
+      case _                                                                            => false)
+    distinct.map(_.args).distinct match
+      case List(List(key: FactKey.Col))
+          if !lone && distinct.forall(a => DedupFunctions(a.function) && !a.orderBy) &&
+            plain.forall(a => decomposable(a) && !a.orderBy) =>
+        Some(key)
+      case _ => None
 
   /** `a + b` for a row count and an offset, at most Long.MaxValue (qod-node writes each in
     * 0..Long.MaxValue, so their sum can pass it).

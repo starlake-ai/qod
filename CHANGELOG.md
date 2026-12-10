@@ -125,6 +125,12 @@
   finish within `QOD_SPLIT_PLAN_TIMEOUT_MS` (waiting for the catalog included), when the run's time
   is spent, or when the second attempt overruns too. `qod_engine_runs_total` gains
   `outcome="replanned"`.
+- **Distributed queries split an aggregate whose DISTINCT calls (count, sum or avg) read one
+  column**, beside other calls that split and under FILTER: each task keeps each value of that
+  column once per group before the rows move, where such an aggregate used to run whole, over its
+  input gathered into one task or hashed on its groups. A grouped one's final is hashed on its
+  groups. A lone count of distinct values still moves its input hashed on the value; DISTINCT calls
+  over several columns still run whole.
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
   Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
   "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)

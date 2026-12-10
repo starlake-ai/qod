@@ -275,6 +275,42 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
             split.map(_._1.name) should contain allElementsOf rollups
             rollups
         checked.filterNot(r => lines.exists(_.startsWith(s"$r: same, "))) shouldBe empty
+        // An aggregate whose DISTINCT calls read one column splits by deduplicating it: under
+        // `eager`, each query of DifferentialQueries.Distincts marked so splits deduplicated, each
+        // marked otherwise does not (each answers what it answers alone, checked above).
+        val distincts = DifferentialQueries.Distincts.map(_._1.name)
+        planned
+          .collect {
+            case (q, planning) if distincts.contains(q.name) => (q.name, planning.outcome)
+          }
+          .foreach((name, outcome) =>
+            info(
+              s"$profile: $name " + outcome.fold(
+                r => s"not split, $r",
+                (_, g) =>
+                  if dedupSplit(describedFacts(dir, name), g) then "deduplicated" else "split"
+              )
+            )
+          )
+        if profile == "eager" then
+          DifferentialQueries.Distincts.foreach {
+            case (q, Some(dedups)) =>
+              val graph = split.collectFirst { case (s, g) if s.name == q.name => g }
+              withClue(s"${q.name}'s graph ${graph.map(StageGraph.json)}: ") {
+                graph.exists(dedupSplit(describedFacts(dir, q.name), _)) shouldBe dedups
+              }
+            case _ => ()
+          }
+          // The lone count of distinct values keeps its own split: its input hashed on the value.
+          val lone = split.collectFirst { case (s, g) if s.name == "dedup10" => g }
+          withClue(s"dedup10's graph ${lone.map(StageGraph.json)}: ") {
+            lone.exists(countDistinctSplit) shouldBe true
+          }
+        // Each of them that split answers what it answers alone.
+        split
+          .map(_._1.name)
+          .filter(distincts.contains)
+          .filterNot(d => lines.exists(_.startsWith(s"$d: same, "))) shouldBe empty
         // The gate is only as good as what it splits: most queries, every exchange kind the profile
         // allows (`eager` broadcasts nothing past 4 KiB) and both halves of an aggregate.
         split.size should be >= queries.size * 8 / 10
@@ -656,6 +692,12 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
       case Left(missing)     => cancel(s"the differential test needs $missing")
       case Right((tsv, dir)) => test(tsv, dir)
 
+  /** The facts qod-node described for query `name`, as written in `dir`. */
+  private def describedFacts(dir: Path, name: String): PlanFacts =
+    PlanFacts.read(Files.readString(dir.resolve(s"$name.facts"))) match
+      case Right(FactsAnswer.Described(f)) => f
+      case other                           => fail(s"$name: no facts: $other")
+
 object EngineDifferentialSpec:
 
   /** The [[DifferentialQueries.Merged]] queries whose operator over the merged column is an
@@ -783,6 +825,19 @@ object EngineDifferentialSpec:
       .exists(op =>
         fed(op, OpMode.Partial, ExchangeKind.Hash) && fed(op, OpMode.Final, ExchangeKind.Gather)
       )
+
+  /** Whether `graph` splits an aggregate of `facts` whose DISTINCT calls one column holds
+    * ([[Search.dedupArgument]]), deduplicated: partial in one stage, final in another.
+    */
+  def dedupSplit(facts: PlanFacts, graph: StageGraph): Boolean =
+    val modes = graph.stages.flatMap(_.ops).groupMap(_.op)(_.mode)
+    facts.operators.exists(o =>
+      o.body match
+        case OpBody.Aggregate(groups, calls, _, _) =>
+          Search.dedupArgument(groups, calls).isDefined &&
+          modes.get(o.id).exists(m => m.contains(OpMode.Partial) && m.contains(OpMode.Final))
+        case _ => false
+    )
 
   /** `stage_sql_diff_test`'s data set options for [[EventsData]]: its setup file, in `dir`. */
   def eventsData(dir: Path): Seq[String] = Seq("--setup", dir.resolve("setup.sql").toString)

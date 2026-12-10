@@ -262,6 +262,28 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     raisedNext.rows(countedAgg.op) shouldBe (10000.0 +- 1e-6)
   }
 
+  it should "bound a deduplicating aggregate by its partials from above only" in {
+    // count(DISTINCT x) grouped by g: each task's partial sends a row per group and value of x
+    // (Search.dedupArgument), so 960,000 partial rows from 8 tasks prove at most 960,000 groups
+    // and no fewer than one: DuckDB's 500 counted groups stand, where a plain aggregate's would be
+    // raised to 120,000.
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, 1000000L)
+    val agg   = b.aggregate(big, List(big.cols(1)), List(("count", Some(big.cols(2)), true)), 500L)
+    val facts = b.build(b.projection(agg, agg.cols))
+    val sizes = Sizes(facts)
+    val (kept, keptNext) = partialsSent(facts, agg, sizes, 960000L)
+    kept.rows shouldBe None
+    keptNext.rows(agg.op) shouldBe 500.0
+    // The partials are learned as they were sent: the next deduplicating split is priced at them.
+    sizes.partialLearned(agg.op) shouldBe false
+    keptNext.partialLearned(agg.op) shouldBe true
+    keptNext.partialRows(agg.op, big.op, 8) shouldBe (960000.0 +- 1e-6)
+    // 400 partial rows prove at most 400 groups: 500 is brought down to them.
+    val (_, downNext) = partialsSent(facts, agg, sizes, 400L)
+    downNext.rows(agg.op) shouldBe (400.0 +- 1e-6)
+  }
+
   it should "bound an aggregate from below only by partials scaled from the tasks that answered" in {
     // 40,000 partial rows scaled from the tasks that answered an overrun: the tasks still running
     // may hold groups the answered ones did not, so DuckDB's 600,000 stands (a complete stage's

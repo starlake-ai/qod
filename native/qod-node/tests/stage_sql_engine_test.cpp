@@ -790,6 +790,64 @@ int main() {
 	         false);
 	Composes(node, "a count of distinct values cast", "SELECT count(DISTINCT CAST(n AS VARCHAR)) AS c FROM t",
 	         count_distinct("n", "VARCHAR"), false);
+	// An aggregate whose DISTINCT calls (count, sum or avg) all read one column, cast or not, splits by deduplicating
+	// it: each task's partial groups by the groups and the column, a DISTINCT call's FILTER kept as a count per group,
+	// and the final applies the calls to the values the partials kept. Beside other calls (an average among them),
+	// grouped and hashed on the groups, each call under its own FILTER (one keeping no row), a sum, an average and a
+	// count of distinct values of one DECIMAL (exactly), a cast column, and no row at all.
+	auto split_in_two = [](const Planned &p) {
+		return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700}));
+	};
+	Composes(node, "distinct values beside other calls",
+	         "SELECT count(DISTINCT n) AS c, count(*) AS d, sum(v) AS s, avg(d) AS a FROM t", split_in_two, false);
+	Composes(
+	    node, "distinct values grouped, hashed on the groups",
+	    "SELECT g, count(DISTINCT n) AS c, max(k) AS m FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) {
+		    return SplitHashed(p, p.Of("aggregate")[0], Cut(p.Get("t"), "k", {300, 700}), "VARCHAR");
+	    },
+	    true);
+	Composes(node, "distinct values each under a FILTER",
+	         "SELECT count(DISTINCT n) FILTER (WHERE k < 300) AS c1, count(DISTINCT n) FILTER (WHERE k >= 300 AND "
+	         "k < 600) AS c2, count(DISTINCT n) FILTER (WHERE k > 5000) AS c3, count(n) FILTER (WHERE k < 300) AS n1, "
+	         "sum(v) FILTER (WHERE k >= 300) AS s1 FROM t",
+	         split_in_two, false);
+	ComposesExactly(node, "a sum, an average and a count of distinct values of one DECIMAL",
+	                "SELECT g, sum(DISTINCT v) AS s, avg(DISTINCT v) AS a, count(DISTINCT v) FILTER (WHERE k % 2 = 0) "
+	                "AS c FROM t GROUP BY g ORDER BY g",
+	                split_in_two, true);
+	Composes(node, "distinct values of a cast column",
+	         "SELECT count(DISTINCT CAST(n AS VARCHAR)) AS c, count(*) AS d FROM t", split_in_two, false);
+	Composes(node, "distinct values over no row",
+	         "SELECT count(DISTINCT n) AS c, sum(v) AS s, count(*) AS d FROM t WHERE k > 5000", split_in_two, false);
+	// Over values that repeat within a group and across the cut's ranges (n, 0 to 12 and NULLs): each task keeps every
+	// value of a group, so a final that summed or counted the tasks' partials, or dropped DISTINCT over them, would
+	// answer about three times the sum and the count. An average of distinct values over ranges keeping other values
+	// (each task's set differs, under a WHERE or a FILTER; one keeping no row of most groups) differs from the
+	// average of every kept value and from the tasks' averages combined, exactly.
+	ComposesExactly(node, "a sum, an average and a count of distinct repeated DECIMALs",
+	                "SELECT g, sum(DISTINCT CAST(n AS DECIMAL(15,2))) AS s, avg(DISTINCT CAST(n AS DECIMAL(15,2))) "
+	                "AS a, count(DISTINCT CAST(n AS DECIMAL(15,2))) FILTER (WHERE k % 3 = 0) AS c FROM t GROUP BY g "
+	                "ORDER BY g",
+	                split_in_two, true);
+	ComposesExactly(node, "an average of distinct repeated BIGINTs beside other calls",
+	                "SELECT avg(DISTINCT n) AS a, count(*) AS c, sum(v) AS s FROM t WHERE k < 310", split_in_two,
+	                false);
+	ComposesExactly(node, "an average of distinct repeated BIGINTs under a FILTER keeping no row of most groups",
+	                "SELECT g, avg(DISTINCT n) FILTER (WHERE k % 5 = 1 AND k < 310) AS a, count(*) AS c FROM t "
+	                "GROUP BY g ORDER BY g",
+	                split_in_two, true);
+	// A grouping-sets aggregate holding a count of distinct values beside another call is never deduplicated: split,
+	// it is refused; whole, it composes.
+	Refused(node, "a split rollup holding a count of distinct values beside another call",
+	        "SELECT g, count(DISTINCT n) AS c, count(*) AS d FROM avn GROUP BY ROLLUP (g)", split_avn,
+	        "QoD: bad stage graph: a split aggregate of distinct values not over one column");
+	Composes(node, "a whole rollup holding a count of distinct values beside another call",
+	         "SELECT g, count(DISTINCT n) AS c, count(*) AS d FROM avn GROUP BY ROLLUP (g)", whole_avn, false);
+	// One column read two ways is two arguments: not deduplicated.
+	Refused(node, "distinct values of one column read two ways",
+	        "SELECT count(DISTINCT n) AS c, count(DISTINCT CAST(n AS VARCHAR)) AS d FROM t", split_in_two,
+	        "QoD: bad stage graph: a split aggregate of distinct values not over one column");
 
 	// A cut on a column holding NULLs: the first range reads them too.
 	Composes(
@@ -1274,16 +1332,20 @@ int main() {
 	    node, "min(x, n)", "SELECT g, min(v, 2) AS n FROM t GROUP BY g ORDER BY g",
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
 	    "QoD: unrenderable: a split aggregate min");
-	// A DISTINCT or an ORDER BY that DuckDB keeps (it changes the value) is not split.
+	// A DISTINCT that DuckDB keeps on a sum or an average splits deduplicated, its value the one one node answers; an
+	// ORDER BY that DuckDB keeps (it changes the value) is not split.
 	for (auto &c : std::vector<std::vector<std::string>> {
-	         {"sum(DISTINCT v)", "SELECT g, sum(DISTINCT v) AS s FROM t GROUP BY g ORDER BY g", "sum"},
-	         {"avg(DISTINCT k)", "SELECT g, avg(DISTINCT k) AS a FROM t GROUP BY g ORDER BY g", "avg"},
-	         {"sum(d ORDER BY k)", "SELECT g, sum(d ORDER BY k) AS s FROM t GROUP BY g ORDER BY g", "sum"}}) {
-		Refused(
-		    node, c[0], c[1],
+	         {"sum(DISTINCT v)", "SELECT g, sum(DISTINCT v) AS s FROM t GROUP BY g ORDER BY g"},
+	         {"avg(DISTINCT k)", "SELECT g, avg(DISTINCT k) AS a FROM t GROUP BY g ORDER BY g"}}) {
+		ComposesExactly(
+		    node, c[0] + " deduplicated", c[1],
 		    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
-		    "QoD: unrenderable: a split aggregate " + c[2]);
+		    true);
 	}
+	Refused(
+	    node, "sum(d ORDER BY k)", "SELECT g, sum(d ORDER BY k) AS s FROM t GROUP BY g ORDER BY g",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    "QoD: unrenderable: a split aggregate sum");
 	// EXPORT_STATE answers the aggregate's state, which no final half merges: DuckDB's exporter does not render the
 	// call (a min or max, typed otherwise than its argument, is refused before it).
 	Refused(
@@ -1746,15 +1808,23 @@ int main() {
 		        "QoD: bad stage graph: a partial top-n or limit that does not gather");
 	}
 
-	// A count of distinct values splits only alone (no group, no other aggregate, no filter, over a column), over
-	// rows hashed on that column as the count reads it, and its partial counts are gathered.
+	// Beside another call, grouped or under a FILTER, a count of distinct values splits deduplicated, over rows hashed
+	// on its value as over a cut; over anything but one column, an aggregate of distinct values does not split.
 	for (auto &c : std::vector<std::vector<std::string>> {
 	         {"beside another aggregate", "SELECT count(DISTINCT n) AS c, count(*) AS d FROM t"},
-	         {"grouped", "SELECT g, count(DISTINCT n) AS c FROM t GROUP BY g"},
-	         {"filtered", "SELECT count(DISTINCT n) FILTER (WHERE k > 5) AS c FROM t"},
-	         {"over an expression", "SELECT count(DISTINCT n + k) AS c FROM t"}}) {
-		Refused(node, "a count of distinct values " + c[0], c[1], count_distinct("n", "BIGINT"),
-		        "QoD: bad stage graph: a split count of distinct values not alone");
+	         {"grouped", "SELECT g, count(DISTINCT n) AS c FROM t GROUP BY g ORDER BY g"},
+	         {"filtered", "SELECT count(DISTINCT n) FILTER (WHERE k > 5) AS c FROM t"}}) {
+		Composes(node, "a count of distinct values " + c[0] + " over rows hashed on its value", c[1],
+		         count_distinct("n", "BIGINT"), c[0] == "grouped");
+	}
+	for (auto &c : std::vector<std::vector<std::string>> {
+	         {"over an expression", "SELECT count(DISTINCT n + k) AS c FROM t"},
+	         {"over two columns", "SELECT count(DISTINCT n) AS c, count(DISTINCT k) AS d FROM t"}}) {
+		Refused(node, "a count of distinct values " + c[0], c[1],
+		        [](const Planned &p) {
+			        return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700}));
+		        },
+		        "QoD: bad stage graph: a split aggregate of distinct values not over one column");
 	}
 	auto not_hashed = "QoD: bad stage graph: a split count of distinct values over rows not hashed on its value";
 	Refused(
