@@ -1186,44 +1186,8 @@ partitioned or ordered call, a set operation other than UNION ALL; under a LIMIT
 grouping with no aggregate call streams) (`ShapeStats`, per replica, loaded
 from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
 `QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
-from history: every decision then reads the configured rate and 256 MiB/s.
-Sizes are learned too, always, with no switch (`LearnedSizes`, a `LearnedSizes.Store` read by `of`
-and taught by `learn`; in memory per replica, so a restart forgets them and a replica learns only
-from its own runs): by pool, then statement shape (at most `LearnedSizes.MaxShapesPerPool`, 1000
-shapes per pool, the least recently used forgotten first), then `OperatorSignature` (an operator's
-kind, what it computes, its output types and its inputs' signatures; never a constant, an IN list's
-length, a LIMIT count, an estimate or a column id), each figure of a `Correction` the latest
-measurement of it. At the end of each attempt that answered or ended on an overrun, every producing
-stage whose tasks all answered (and the overrun's, scaled to its tasks) teaches (`Measured`): a root
-run whole or as a final, its rows over what the plan assumed from its inputs (below a projection, an
-order or a window, which keep their input's rows, those of the first operator that is none of them),
-and its bytes per row, only from an exchange that carried at least 2048 rows
-(`Measured.RowsPerChunk`) per chunk collection its producers opened, since DuckDB counts a whole
-chunk at its allocation; each producer task's answer reports those collections in its last column
-(qod-node's `qod_exchange_send`, one per thread and partition it sends to and one more after each
-flush), and an answer without it, an earlier node's, teaches rows but no width. An aggregate run as
-a partial teaches its partials' rows over what the plan priced them at before any learned factor
-(`Sizes.pricedPartials`), and bounds its own rows: partials of `s` rows from `t` tasks put them
-within `s / t` and `s` (a grouping-sets aggregate's within `s / t`, or one row when none of its sets
-is the finest grouping, and `s` times its sets), the aggregates bounded bottom-up. Each figure is
-taught over the sizes the attempt was planned with (`EnginePlan.sizes`, its kept shares included),
-with those bounds in place, so the shape's next plan with the same shares assumes back what the run
-measured. A run killed, failed or timed out teaches nothing. The decider reads what was learned once
-the planner's first step has measured the facts and sets it on that step's answer
-(`Prepared.corrections`); the second step prices every operator through `Sizes`: DuckDB's estimate
-scaled by what its inputs learned or a key range kept, then by its own correction, each cap the
-larger of its bound and the estimate, a limit or a top-n never under the smaller of its estimate and
-its input's rows past its offset, so a plan with nothing learned and no key range plans on the
-estimates. A key range's kept share scales only its get and the operators between it and its join
-(`Sizes.keptUntil`): that join and everything above it read the fact as if the get kept every file,
-since the range drops only rows that join drops anyway and DuckDB's estimate of the join already
-counts the dimension's filter. The search multiplies an aggregate's priced partials by its learned
-factor, never past its input's rows (an aggregate whose rows a run measured or corrected prices its
-partials as counted groups), and prices an operator's bytes at its learned bytes per row in place of
-its type widths; one node's seconds read none of it. A statement with no shape reads and teaches
-nothing; a policy holder's run teaches nothing, and a get its policies mask or filter signs apart,
-as does every operator above it. A read of the store that fails plans the statement without what was
-learned, logged at ERROR. Groups DuckDB
+from history: every decision then reads the configured rate and 256 MiB/s. Sizes are learned
+whatever it says ("Learned sizes" below). Groups DuckDB
 does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
 DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
 column), and over any table when the key is an aggregate's result. An estimate of at least half the
@@ -1241,6 +1205,50 @@ its finest grouping and its final's work over the sets is not, so a rollup over 
 tuple (TPC-DS q67) gathers about every row into its one final task, which may take longer than one
 node would. A cut whose every file holds NULLs saves nothing, so such a statement stays on one node
 (`one_node_cheaper`).
+
+**Learned sizes** (`split.engine.LearnedSizes`, `Measured`, `Sizes`, `OperatorSignature`). What runs
+measure of a statement's operators is learned always, with no switch (`QOD_SPLIT_LEARN` gates the
+rates only), in a `LearnedSizes.Store` (`of` reads it, `learn` teaches it) kept in memory per
+replica, so a restart forgets it and a replica learns only from its own runs: by pool, then
+statement shape (at most `LearnedSizes.MaxShapesPerPool`, 1000 shapes per pool, the least recently
+used forgotten first), then `OperatorSignature` (an operator's kind, what it computes, its output
+types and its inputs' signatures; never a constant, an IN list's length, a LIMIT count, an estimate
+or a column id), each figure of a `Correction` the latest measurement of it. At the end of each
+attempt that answered or ended on an overrun, every producing stage whose tasks all answered (and
+the overrun's, scaled to its tasks) teaches (`Measured`). An aggregate run as a partial bounds its
+own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a grouping-sets
+aggregate's within `s / t`, or one row when none of its sets is the finest grouping, and `s` times
+its sets), the aggregates bounded bottom-up; and it teaches its partials' rows over what the plan
+priced them at before any learned factor (`Sizes.pricedPartials`). A root run whole or as a final
+teaches its rows (below a projection, an order or a window, which keep their input's rows, those of
+the first operator that is none of them) over what the plan assumed from its inputs, with every
+operator the run measured counted at its measured rows and the aggregates' bounds in place; and its
+bytes per row, only from an exchange that carried at least 2048 rows (`Measured.RowsPerChunk`) per
+chunk collection its producers opened, since DuckDB counts a whole chunk at its allocation. Each
+producer task's answer reports those collections in its last column (qod-node's `qod_exchange_send`,
+one per thread and partition it sends to and one more after each flush); when a node of an earlier
+build writes the run's stages, its tasks answer without the count, which teaches rows but no width
+(a node of an earlier build running this release's task fails at bind instead). Each figure is
+taught over the sizes the attempt was planned with (`EnginePlan.sizes`, its kept shares included),
+so the shape's next plan with the same shares assumes back what the run measured. An attempt killed,
+failed or timed out teaches nothing; a re-planned run's first attempt has taught from its overrun
+already. The decider reads what was learned once the planner's first step has measured the facts and
+sets it on that step's answer (`Prepared.corrections`); the second step prices every operator
+through `Sizes`: DuckDB's estimate scaled by what its inputs learned or a key range kept, then by
+its own correction, each cap the larger of its bound and the estimate, a limit or a top-n never
+under the smaller of its estimate and its input's rows past its offset, so a plan with nothing
+learned and no key range plans on the estimates. A key range's kept share ("Key ranges" below)
+scales only its get and the operators between it and its join (`Sizes.keptUntil`): that join and
+everything above it read the fact as if the get kept every file, since the range drops only rows
+that join drops anyway and DuckDB's estimate of the join already counts the dimension's filter. The
+search multiplies an aggregate's priced partials by its learned factor, never past its input's rows,
+and an aggregate whose rows a run measured or corrected has its partials priced as groups DuckDB
+knows (each task at most its rows and the groups), never at the expected rows of groups it does not
+("The cost model" above); it prices an operator's bytes at its learned bytes per row in place of its
+type widths. One node's seconds read none of it. A statement with no shape reads and teaches
+nothing; a policy holder's run teaches nothing, and a get its policies mask or filter signs apart,
+as does every operator above it. A read of the store that fails plans the statement without what was
+learned, logged at ERROR.
 
 **Key ranges** (`split.engine.KeyRanges`, `KeyRangeSql`, `Leaves.narrowed`). For each equality join
 that restricts a large fact get (above `QOD_SPLIT_SMALL_TABLE_BYTES`, its key a plain unmasked
@@ -1269,7 +1277,7 @@ splitting a narrowed statement; the exchange guard judges the narrowed bytes of 
 plan runs (`EnginePlan.readBytes`: the gets it reaches, a chosen share's cover in place of the parts
 it covers). The search prices a narrowed get, and the operators between it and its key range's join,
 at the share of files the range keeps, and that join and what lies above it as if the get kept every
-file (`Sizes.keptUntil`, "The cost model" above); a fact narrowed to few files may still be read
+file (`Sizes.keptUntil`, "Learned sizes" above); a fact narrowed to few files may still be read
 whole by one task rather than cut (TPC-DS q17's catalog_sales). The decider's read is pinned to the
 run's snapshot, so a range holds every key the run's tasks meet. `0` turns the reads off.
 
@@ -1367,36 +1375,41 @@ one node (`engine_rerun`) under its reason (`task_failed`, `task_refused`, `exch
 refused task does not: it says something about the caller. Nor does `timeout`, a call past its own
 bound (the writer's or an open's, `max(planTimeoutMs, 10 s)`; an open that a node refused or
 failed reads `exchange_open_failed`, which cools): owner ruling, load is not the shape's fault.
-`run_timeout` does, and so do `broadcast_overrun` and `gather_overrun` (`ExchangeGuard`, over
-`EnginePlan.plannedBytes`, `EnginePlan.readBytes` after key ranges and shares, and the planner's own
-`broadcastMaxBytes`): a producer's answer that takes a broadcast past the larger of
-`QOD_ENGINE_BROADCAST_MAX_BYTES` and 64 MiB (`ExchangeGuard.BroadcastFloorBytes`; the planner never
+`run_timeout` does, and so do `broadcast_overrun` and `gather_overrun`, the exchange guard's reasons
+(`ExchangeGuard`, over `EnginePlan.plannedBytes`, `EnginePlan.readBytes` after key ranges and
+shares, and the planner's own `broadcastMaxBytes`). The guard judges every broadcast, whatever runs
+its producer's root, a CTE's definition included, against the larger of
+`QOD_ENGINE_BROADCAST_MAX_BYTES` and 64 MiB (`ExchangeGuard.BroadcastFloorBytes`: the planner never
 broadcasts past the setting, so only a misestimate gets there, and under 64 MiB a rerun never pays,
-since DuckDB counts a chunk at its allocation), whatever runs its producer's root, a CTE's
-definition included, or a gather closing a partial aggregate (its producing stage's root in
-`OpMode.Partial`, so a split aggregate's partials) past the most of 1 GiB, eight times the bytes the
-planner priced it at and a quarter of the bytes the chosen plan reads, ends the attempt before that
-exchange's readers start, the first exchange past its limit by id; a hash or range exchange, and a
-gather of a result its producer runs whole, is never judged. Every split the decider makes carries a
-`Replanner` over its facts, snapshot and nodes and the key ranges its plan ran with: after an
-overrun the statement is planned once more with what the attempt measured (`Measured`) merged over
-what the decision planned with, along the first plan's path (no facts call and no key range read; a
-ranged re-plan waits for the catalog's permit within its bound, and answers one node past it),
-within `QOD_SPLIT_PLAN_TIMEOUT_MS` and what is left of the run's time, and judged as a decision is,
-without the cool-down or the quiet period (a failure answers one node, logged under the step
-`replan`). A second attempt then runs it on the same nodes and caller slot under a new run id, with
-its own writer call, opens and stages, its pin holding the snapshot before the first attempt's is
-released, within `QOD_ENGINE_RUN_TIMEOUT_SEC` from the first attempt's start (its writer and pin
-bounded by what is left of it). The statement reruns on one node under the overrun's reason instead
-when the replanner answers one node, when its plan moves the overrun's producing operator in the
-same mode by the same exchange kind (`Measured.sameMove`), when the run's time is spent, or when the
-second attempt overruns too: at most one re-plan per statement. An answered re-plan's feedback
-judges the second attempt alone, its own time and tasks, so the first attempt's work cools nothing
-(the shape's next run plans with what the overrun taught), while `qod_split_gain` reports the whole
-run. Its record holds both attempts' tasks, so metering counts both, and the answering attempt's
-stage count and profile; a second attempt that ran no task keeps the first attempt's record and
-profile. Each overrun logs one WARN line naming the run, the exchange's kind and id, the bytes and
-the limit, and whether the statement re-plans or reruns on one node;
+since DuckDB counts a chunk at its allocation), and every gather closing a partial aggregate (its
+producing stage's root in `OpMode.Partial`, so a split aggregate's partials) against the most of
+1 GiB, eight times the bytes the planner priced it at and a quarter of the bytes the chosen plan
+reads; a hash or range exchange, and a gather of a result its producer runs whole, is never judged.
+The first producer answer that takes a judged exchange past its limit ends the attempt before that
+exchange's readers start (the first such exchange by id). Every split the decider makes carries a
+`Replanner` over its facts, snapshot and nodes and the key ranges its decision handed the planner's
+second step (none when the read found none, was skipped or failed, or the catalog's permit was
+busy). After an overrun the replanner plans the statement once more, with what the attempt measured
+(`Measured`) merged over what the decision planned with: no facts call and no key range read, the
+second step run again with those key ranges, so a ranged plan the planner refused once, the decision
+then running the plan with none, is tried with them again and falls back the same way. With ranges
+it waits for the catalog's permit within its bound and answers one node past it. It is bounded by
+`QOD_SPLIT_PLAN_TIMEOUT_MS` and what is left of the run's time, and its plan is judged as a decision
+is, without the cool-down or the quiet period; a failure answers one node, logged under the step
+`replan`. A second attempt then runs that plan on the same nodes, caller and slot under a new run
+id, with its own writer call, opens and stages, its pin holding the snapshot before the first
+attempt's is released, within `QOD_ENGINE_RUN_TIMEOUT_SEC` from the first attempt's start (its
+writer and pin bounded by what is left of it). The statement reruns on one node under the overrun's
+reason instead when the replanner answers one node, when its plan moves the overrun's producing
+operator in the same mode by the same exchange kind (`Measured.sameMove`), when the run's time is
+spent, or when the second attempt overruns too: at most one re-plan per statement. An answered
+re-plan's feedback judges the second attempt alone, its own time and tasks, so the first attempt's
+work cools nothing (the shape's next run plans with what the overrun taught), while `qod_split_gain`
+reports the whole run. Its record holds both attempts' tasks, so metering counts both, and the
+answering attempt's stage count and profile; a second attempt that ran no task keeps the first
+attempt's record and profile. Each overrun logs one WARN line once what follows it is known, naming
+the run, the exchange's kind and id, the bytes and the limit, and whether the statement re-plans or
+reruns on one node; none when the statement is killed during the re-plan.
 `qod_engine_runs_total{outcome="replanned"}` counts each second attempt, beside the statement's own
 outcome. A
 kill during the writer, the opens or the stages ends the run there. A kill or the run's limit while
@@ -1482,8 +1495,11 @@ Each query is planned under four profiles (`EngineDifferentialSpec.Profiles`): t
 which splits whatever the planner can cut, `shared`, which runs every share the facts offer, and
 `skewed`, under which every operator's rows and every aggregate's partials are wrong by a factor
 between a hundredth and a hundred, drawn per statement (`skewOf`). Under `skewed` too every answer
-must equal the query's own, and most queries must still split over every exchange kind and op mode,
-but the TPC-H rollups need not all split: wrong sizes are meant to move decisions.
+must equal the query's own, and every profile's floors hold: at least 80% of the generated TPC-H
+queries split, their graphs taken together holding every exchange kind the profile allows and every
+op mode (over the events, three fifths split, their graphs holding every op mode and a hash
+exchange). Only the TPC-H rollups need not all split under `skewed`: wrong sizes are meant to move
+decisions.
 `TpchLakePlanSpec` plans recorded DuckLake TPC-H facts and catalogs without nodes, on idle pools,
 under the product's settings and the forcing ones, and pins each answer with the planner's predicted
 times (`one_node_sec`, `split_sec`, `gain`): `TpchLake`'s layout at SF1 on four nodes

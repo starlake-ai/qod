@@ -21,8 +21,8 @@
   column, and `QOD_NODE_PROTOCOL` stays 14. While builds are mixed, a producer task that a node of
   an earlier build runs from this release's writer, or whose answer a manager of an earlier build
   reads, fails as `task_failed`: the statement reruns on one node, which cools its shape, and never
-  gives a wrong answer. Tasks an earlier node's writer rendered answer without the count, and such
-  answers teach no width.
+  gives a wrong answer. When a node of an earlier build writes the run's stages, its tasks answer
+  without the count, and such answers teach no width.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -111,15 +111,16 @@
   its bytes per row, and an aggregate's partial rows, which also bound how many groups the
   aggregate holds. The shape's next run plans with them, so a join or an aggregate DuckDB
   misestimates is planned at its measured size from the second run on. A width is learned only from
-  an exchange that carried a whole chunk of rows for each chunk its producers opened, since DuckDB
-  counts a chunk at its allocation. In memory per replica, with no setting: a restart forgets it,
-  and a policy holder's run teaches nothing.
+  an exchange that carried a whole chunk of rows for each chunk collection its producers opened,
+  since DuckDB counts a chunk at its allocation. In memory per replica, with no setting: a restart
+  forgets it, and a policy holder's run teaches nothing.
 - **A run re-plans once when an exchange overruns.** When a broadcast passes its limit (see
   Changed) or a gather of an aggregate's partials passes its own, the attempt ends; the statement is
   then planned again with what the attempt measured and runs a second attempt on the same nodes,
-  within the same `QOD_ENGINE_RUN_TIMEOUT_SEC`. It reruns on one node, as before, when the new plan
-  would move the same rows the same way, when one node is the better plan, when the run's time is
-  spent, or when the second attempt overruns too. `qod_engine_runs_total` gains
+  within the same `QOD_ENGINE_RUN_TIMEOUT_SEC`. It reruns on one node when the new plan would move
+  the same rows the same way, when one node is the better plan, when re-planning fails or cannot
+  finish within `QOD_SPLIT_PLAN_TIMEOUT_MS` (waiting for the catalog included), when the run's time
+  is spent, or when the second attempt overruns too. `qod_engine_runs_total` gains
   `outcome="replanned"`.
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
   Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
@@ -202,7 +203,7 @@
   task above a distributed input, or is split at its finest grouping, each task's partial gathered
   into one final task that makes the sets. Since nothing tells the planner how many groups a key
   holds, a split rollup whose partials do not shrink sends nearly all its rows to that one task:
-  a run now ends at the first producer answer that takes a gather closing a partial aggregate past
+  an attempt ends at the first producer answer that takes a gather closing a partial aggregate past
   the most of 1 GiB, eight times the bytes it was planned at and a quarter of the bytes the
   distributed plan reads, logged at WARN, and the statement re-plans once (see Added) or runs on one
   node (`gather_overrun`, which then cools its shape for `QOD_SPLIT_COOLDOWN_MIN`). A gather of a
