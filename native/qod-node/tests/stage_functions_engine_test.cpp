@@ -212,13 +212,35 @@ int64_t ColumnDataBytes(duckdb::DuckDB &db) {
 	return 0;
 }
 
+const std::string kCollectionsRun = "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf";
+
+// The chunk collections a send opened, which its answer reports: on one thread, a task writing 10,000 rows into
+// three of its four partitions opened one collection for each of the three (each holds two chunks of 2048 rows, still
+// one collection) and none for the fourth.
+void CollectionsOpened(duckdb::Connection &superuser, duckdb::Connection &user) {
+	Install(superuser, HandleFor("root", true), "a superuser for one sending thread");
+	ExpectOk(superuser, "SET threads = 1", "one thread");
+	Install(user, HandleFor("u-1", false, false, "stage", Directive(kCollectionsRun, {{14, 4}}, {})),
+	        "a producer of four partitions");
+	auto opened = ExpectOk(user,
+	                       "SELECT \"partition\", sum(rows)::BIGINT, sum(collections)::BIGINT FROM "
+	                       "system.main.qod_exchange_send((SELECT i::BIGINT AS c0, 'c' AS c1, (i % 3)::BIGINT AS p "
+	                       "FROM range(10000) t(i)), " +
+	                           Quoted(kCollectionsRun) + ", [14]) GROUP BY 1 ORDER BY 1",
+	                       "a send on one thread into three of four partitions");
+	ExpectOk(superuser, "RESET threads", "the node's threads back");
+	std::vector<std::vector<std::string>> expected {
+	    {"0", "3334", "1"}, {"1", "3333", "1"}, {"2", "3333", "1"}, {"3", "0", "0"}};
+	Expect(opened.rows == expected, "one collection per partition the thread sent rows to, none for the others");
+}
+
 const std::string kParallelRun = "0123456789abcdef0123456789abcdef";
 
 // Parallel sends: a table of 32 row groups (enough that a small runner still reads it on several threads) read by
 // four threads through a hash exchange of 256 partitions. Every row reaches its partition once, the answers add up to
 // what each partition holds, and the store holds about two blocks per partition, which its rows fill one and a half
 // of, while at least three threads sent to each: the threads' rows share each partition's blocks, never a block per
-// thread and partition.
+// thread and partition. The answers report one chunk collection per thread and partition it sent rows to.
 void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Connection &user) {
 	const int64_t rows = 32 * 122880;
 	const int64_t partitions = 256;
@@ -233,8 +255,8 @@ void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Co
 	        "a parallel producer");
 	auto before = ColumnDataBytes(db);
 	auto sent = ExpectOk(user,
-	                     "SELECT \"partition\", sum(rows)::BIGINT, count(*) FILTER (WHERE rows > 0) "
-	                     "FROM system.main.qod_exchange_send((SELECT c0, c1, " +
+	                     "SELECT \"partition\", sum(rows)::BIGINT, count(*) FILTER (WHERE rows > 0), "
+	                     "sum(collections)::BIGINT FROM system.main.qod_exchange_send((SELECT c0, c1, " +
 	                         partition_of + " FROM parallel_rows), " + Quoted(kParallelRun) +
 	                         ", [30]) GROUP BY 1 ORDER BY 1",
 	                     "a send on four threads");
@@ -244,15 +266,19 @@ void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Co
 	int64_t total = 0;
 	int64_t pairs = 0;
 	int64_t filled = 0;
+	int64_t uncounted = 0;
 	std::vector<std::vector<int64_t>> reads;
 	for (auto &row : sent.rows) {
 		auto count = std::stoll(row[1]);
 		total += count;
 		pairs += std::stoll(row[2]);
 		filled += count > 0 ? 1 : 0;
+		uncounted += row[3] == row[2] ? 0 : 1;
 		reads.push_back({30, std::stoll(row[0]), count});
 	}
 	Expect(total == rows, "the answers count every row once: " + std::to_string(total));
+	Expect(uncounted == 0, "each partition's answer counts one collection per thread that sent to it: " +
+	                           std::to_string(uncounted) + " partitions counted otherwise");
 	// At least three threads per partition: with two, a block per thread and partition would hold two blocks per
 	// partition too, within the bound below.
 	Expect(filled > 0 && pairs >= 3 * filled,
@@ -891,6 +917,7 @@ int main() {
 		                              prepared.who, prepared.run);
 	}
 
+	CollectionsOpened(superuser, user);
 	ParallelSends(node.db, superuser, user);
 
 	// Every statement of a stage task runs under its directive's clock: now() at the facts call's instant, casts

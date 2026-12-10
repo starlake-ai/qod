@@ -62,7 +62,11 @@ inline Answer RunStages(duckdb::Connection &con, const qod::StageGraph &graph, c
 			last = std::move(answer);
 			continue;
 		}
+		// A producer answers, per exchange and partition, the rows, bytes and wire bytes it sent and the chunk
+		// collections it opened: at least one where it sent a row, none where it sent nothing.
 		for (auto &row : answer.rows) {
+			Expect(row.size() == 6 && (std::stoll(row[2]) > 0) == (std::stoll(row[5]) > 0),
+			       name + ": a producer's answer counts the collections it opened");
 			sent[{std::stoll(row[0]), std::stoll(row[1])}] += std::stoll(row[2]);
 		}
 	}

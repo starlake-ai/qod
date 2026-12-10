@@ -79,14 +79,22 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   private val Written: List[List[EngineCell]] = written(Graph)
 
   /** What a task answers when it sends `rows` rows (one by default) of `bytes` bytes to every
-    * partition of each exchange its directive sends to, a quarter of them on the wire.
+    * partition of each exchange its directive sends to, a quarter of them on the wire, having
+    * opened `collections` chunk collections for each (an earlier node's answer says nothing of
+    * them).
     */
-  private def sending(p: NodePrincipal, bytes: Long, rows: Long = 1L): TaskAnswer =
+  private def sending(
+      p: NodePrincipal,
+      bytes: Long,
+      rows: Long = 1L,
+      collections: Option[Long] = None
+  ): TaskAnswer =
     TaskAnswer.Sent(
       p.stage.toList
         .flatMap(_.sends)
         .flatMap(s =>
-          (0 until s.partitions).map(part => SentRows(s.exchange, part, rows, bytes, bytes / 4))
+          (0 until s.partitions)
+            .map(part => SentRows(s.exchange, part, rows, bytes, bytes / 4, collections))
         )
     )
 
@@ -1263,8 +1271,11 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "teach what an answered run measured of its stages' roots, for its shape" in {
-    // Every task sends 2048 rows of 1 MiB to each partition: a chunk per task, enough for a width.
-    val h = new Harness(task = (_, p, _) => IO.pure(sending(p, 1L << 20, rows = 2048L)))
+    // Every task sends 2048 rows of 1 MiB to each partition, from one chunk collection: 2048 rows
+    // per collection, enough for a width.
+    val h = new Harness(task =
+      (_, p, _) => IO.pure(sending(p, 1L << 20, rows = 2048L, collections = Some(1L)))
+    )
     h.run() shouldBe a[SplitRunResult.Answered[?]]
     val roots   = Graph.stages.filter(_.outputs.nonEmpty).map(_.root).toSet
     val learned = h.learned.of(Key, "shape", Facts)
@@ -1272,6 +1283,17 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     // Stage 1's root, the projection op 3, run whole: only its observation teaches op 3, its 8 MiB
     // over 16,384 rows.
     learned.get(3).flatMap(_.rowBytes) shouldBe Some(512.0)
+  }
+
+  it should "teach no width from producers that did not say what chunk collections they opened" in {
+    // The same answers from earlier nodes, with no count: the rows are taught, no width.
+    val h = new Harness(task = (_, p, _) => IO.pure(sending(p, 1L << 20, rows = 2048L)))
+    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    val learned = h.learned.of(Key, "shape", Facts)
+    learned.values.flatMap(_.rowBytes) shouldBe empty
+    // Op 3 had nothing but its width to learn; op 1 still learns the rows it was counted at.
+    learned.get(3) shouldBe None
+    learned.get(1).flatMap(_.rows) shouldBe defined
   }
 
   it should "teach nothing from a policy holder's run" in {

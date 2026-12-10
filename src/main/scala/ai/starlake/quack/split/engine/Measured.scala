@@ -1,10 +1,18 @@
 package ai.starlake.quack.split.engine
 
 /** What one producing stage sent into an exchange (design: Phase 5, D6): its root `op` run in
-  * `mode` in `tasks` tasks, and the `rows` rows and `bytes` bytes (as DuckDB held them) its tasks
-  * sent.
+  * `mode` in `tasks` tasks, the `rows` rows and `bytes` bytes (as DuckDB held them) its tasks sent,
+  * and the chunk collections they opened for it, summed over the tasks (None when a task's node did
+  * not say: an earlier qod-node).
   */
-final case class Observed(op: Int, mode: OpMode, tasks: Int, rows: Long, bytes: Long)
+final case class Observed(
+    op: Int,
+    mode: OpMode,
+    tasks: Int,
+    rows: Long,
+    bytes: Long,
+    collections: Option[Long] = None
+)
 
 /** What a run measured of its plan, and what that teaches (design: Phase 5, D3, D6, D8). */
 object Measured:
@@ -12,17 +20,19 @@ object Measured:
   /** One [[Observed]] per stage of `graph` that `state` holds every answer of, read from its first
     * output exchange (a CTE definition sends each of its exchanges the same rows); and for the
     * exchange `overrun` names, when its stage has not finished, what its answered tasks sent times
-    * the stage's tasks over the tasks that answered, never less than they sent. The final stage
+    * the stage's tasks over the tasks that answered, never less than they sent (the collections
+    * rounded up, so a scaled exchange never teaches a width its answers would not). The final stage
     * feeds no exchange and is never observed.
     */
   def observed(graph: StageGraph, state: RunState, overrun: Option[Int]): List[Observed] =
     val rowsOf: Map[Int, Long] = state.sent.toList.groupMapReduce(_._1._1)(_._2)(_ + _)
     graph.stages.toList.flatMap { s =>
       overrun.filter(s.outputs.contains).orElse(s.outputs.headOption).flatMap { e =>
-        val mode  = s.ops.find(_.op == s.root).fold(OpMode.Whole)(_.mode)
-        val rows  = rowsOf.getOrElse(e, 0L)
-        val bytes = state.exchangeBytes.getOrElse(e, 0L)
-        if state.complete(s.id) then Some(Observed(s.root, mode, s.tasks, rows, bytes))
+        val mode        = s.ops.find(_.op == s.root).fold(OpMode.Whole)(_.mode)
+        val rows        = rowsOf.getOrElse(e, 0L)
+        val bytes       = state.exchangeBytes.getOrElse(e, 0L)
+        val collections = state.exchangeCollections.getOrElse(e, None)
+        if state.complete(s.id) then Some(Observed(s.root, mode, s.tasks, rows, bytes, collections))
         else if overrun.contains(e) then
           val answered = (0 until s.tasks).count(t => state.done((s.id, t)))
           Option.when(answered > 0) {
@@ -32,20 +42,25 @@ object Measured:
               mode,
               s.tasks,
               math.max(rows, (rows * scale).toLong),
-              math.max(bytes, (bytes * scale).toLong)
+              math.max(bytes, (bytes * scale).toLong),
+              collections.map(c => math.max(c, math.ceil(c * scale).toLong))
             )
           }
         else None
       }
     }
 
-  /** The fewest rows per task an exchange must carry to teach its producer's bytes per row (design:
-    * Phase 5, D3 as amended): one DuckDB chunk. What DuckDB holds counts a chunk at its allocation,
-    * whatever rows it holds, so an exchange of fewer rows measures the allocation, not the rows'
-    * width (TPC-DS q25 at SF1000: 166 rows from 8 tasks held 33 MB, about 200 KB a row). Below it
-    * the plan keeps its type widths.
+  /** The rows of one DuckDB chunk (a vector), which an exchange must carry per chunk collection its
+    * producers opened to teach their root's bytes per row (design: Phase 5, D3, the owner's final
+    * width rule). What DuckDB holds counts a chunk per collection at its allocation, a whole vector
+    * of rows on the collection's first row, whatever rows it then holds; qod-node opens one per
+    * thread and partition a task sends to, and one more after each flush, and reports them. So an
+    * exchange of fewer rows than its collections' chunks measures the allocation, not the rows'
+    * width (TPC-DS q25 at SF1000: 166 rows from 8 tasks held 33 MB, about 200 KB a row); past them
+    * a partly filled last chunk per collection at most doubles the width. Below it, or with no
+    * count, the plan keeps its type widths.
     */
-  val MinRowsPerTaskForWidth: Int = 2048
+  val RowsPerChunk: Int = 2048
 
   /** The corrections `observed` teaches over `sizes`, the sizes the run's plan assumed:
     *   - for an aggregate run as a partial, the rows its groups lie within ([[groupsWithin]]):
@@ -54,9 +69,9 @@ object Measured:
     *     each over the sizes with the bounds below it in place;
     *   - for a root run whole or as a final, the rows of the operator they count ([[counted]]) over
     *     that operator's [[Sizes.base]] in those bounded sizes, with every such operator known at
-    *     its observed rows; and its bytes per row, when its tasks sent at least
-    *     [[MinRowsPerTaskForWidth]] rows each and any byte (a width of zero would replace one
-    *     learned before);
+    *     its observed rows; and its bytes per row, when its tasks said what chunk collections they
+    *     opened and sent at least [[RowsPerChunk]] rows per collection, and any byte (a width of
+    *     zero would replace one learned before);
     *   - for an aggregate run as a partial, its partials' rows over what the bounded sizes price
     *     them at before any learned factor ([[Sizes.pricedPartials]], counted once the aggregate's
     *     rows are corrected).
@@ -96,7 +111,7 @@ object Measured:
     // Rows measured whole, over the sizes so bounded: the next plan bounds the aggregates below.
     val rows = whole.flatMap { o =>
       val c     = counted(facts, o.op)
-      val chunk = o.rows >= o.tasks.toLong * MinRowsPerTaskForWidth
+      val chunk = o.collections.exists(n => o.rows >= n * RowsPerChunk)
       val width = Option.when(o.bytes > 0 && chunk)(o.bytes.toDouble / o.rows)
       (c -> Correction(rows = Some(o.rows / within.base(c)))) ::
         width.map(w => o.op -> Correction(rowBytes = Some(w))).toList

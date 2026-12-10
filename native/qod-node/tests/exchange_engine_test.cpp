@@ -560,7 +560,8 @@ int main(int argc, char **argv) {
 	ExpectOk(plain, "SET threads = 1", "one sending thread");
 	Install(user, Producer(kFlushRun, 1, 256, {Target(kOtherNode, all, unchecked)}), "a producer of 256 partitions");
 	auto flushed = ExpectOk(user,
-	                        "SELECT sum(rows)::BIGINT, count(*), sum(wire)::BIGINT FROM system.main.qod_exchange_send(("
+	                        "SELECT sum(rows)::BIGINT, count(*), sum(wire)::BIGINT, sum(collections)::BIGINT FROM "
+	                        "system.main.qod_exchange_send(("
 	                        "SELECT i::BIGINT AS c0, repeat('v', 40) AS c1, (i % 256)::BIGINT AS p FROM "
 	                        "range(1572864) t(i)), " +
 	                            Quoted(kFlushRun) + ", [1])",
@@ -574,6 +575,7 @@ int main(int argc, char **argv) {
 	ExpectOk(plain, "RESET threads", "the node's threads again");
 	auto streams = transport->Streams();
 	bool bounded = streams.size() == 256;
+	int64_t streamed = 0;
 	for (auto &partition : streams) {
 		int64_t rows = 0;
 		for (size_t s = 0; s < partition.second.size(); s++) {
@@ -583,11 +585,18 @@ int main(int argc, char **argv) {
 			}
 		}
 		bounded = bounded && partition.second.size() >= 3 && rows == 6144;
+		streamed += static_cast<int64_t>(partition.second.size());
 	}
 	Expect(bounded, "each partition streamed at least three times, each stream but its last of a whole vector: " +
 	                    std::to_string(streams.size()) + " partitions streamed" +
 	                    (streams.empty() ? std::string() : ", partition 0 " + std::to_string(streams[0].size()) +
 	                                                           " times"));
+	// Each stream went out of a collection of its own, and the thread opened another for the rows after it: the send
+	// answers one collection per stream.
+	Expect(flushed.rows.size() == 1 && flushed.rows[0][3] == std::to_string(streamed),
+	       "the send answers a collection for every stream it made: " +
+	           (flushed.rows.empty() ? std::string("no row") : flushed.rows[0][3]) + " collections, " +
+	           std::to_string(streamed) + " streams");
 
 	// ---- the directive's codec reaches the transport with every stream to another node; rows a node delivers to
 	// itself never reach the transport, so they are never compressed.

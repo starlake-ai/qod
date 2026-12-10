@@ -8,12 +8,14 @@ import scala.jdk.CollectionConverters.*
 
 /** What the 2026-12-07 SF1000 run measured of q25, q35, q72 and q89 (`measured-2026-12-07.tsv`),
   * taught to their recorded facts and planned again as [[TpcdsKeyRangesSpec]] plans them (design:
-  * Phase 5, D10): the defaults on the benchmark's eight nodes. With no key range, as that run read,
-  * every plan splits, every exchange fed by a root measured whole or as a final whose run taught it
-  * a width is priced at the bytes it carried (the exchanges so checked are pinned, so the case
-  * cannot pass with none checked), and no broadcast is fed by a root measured past
-  * `broadcastMaxBytes`. The plans with the key ranges of `key-ranges.tsv` are written beside them,
-  * `target/learned-sizes/<query>.txt`, for review.
+  * Phase 5, D10): the defaults on the benchmark's eight nodes. That run's profiles predate the
+  * count of chunk collections its producers opened, so they teach rows only, never a width
+  * ([[Measured.RowsPerChunk]]; exact widths are covered by [[MeasuredSpec]] and the runner's
+  * specs). With no key range, as that run read, every plan splits, every exchange fed by a root
+  * measured whole or as a final is planned at the rows it carried (the exchanges so checked are
+  * pinned, so the case cannot pass with none checked), and no broadcast is fed by a root measured
+  * past `broadcastMaxBytes`. The plans with the key ranges of `key-ranges.tsv` are written beside
+  * them, `target/learned-sizes/<query>.txt`, for review.
   */
 class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
 
@@ -111,7 +113,7 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
     }
   }
 
-  "a plan taught what the run measured" should "split, price each exchange fed by a root measured whole at the bytes it carried, and broadcast none measured past broadcastMaxBytes" in {
+  "a plan taught what the run measured" should "split, learn no width from answers without a count, plan each exchange fed by a root measured whole at the rows it carried, and broadcast none measured past broadcastMaxBytes" in {
     val out     = Files.createDirectories(Paths.get("target", "learned-sizes"))
     val checked = scala.collection.mutable.Set[(String, Int, Int)]()
     measurements.groupBy(_.query).toList.sortBy(_._1).foreach { (q, ms) =>
@@ -119,21 +121,21 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
       val observed    = ms.map(_.observed)
       val corrections = Measured.corrections(facts, Sizes(facts), observed)
       corrections should not be empty
+      // The fixture's answers carry no count of the chunk collections their producers opened.
+      withClue(s"$q: ")(corrections.values.flatMap(_.rowBytes) shouldBe empty)
       val (p, ranges) = prepared(q, corrections)
       val plain       = EnginePlanner.finish(p, Map.empty)
       val narrowed    = EnginePlanner.finish(p, ranges)
       val whole       = observed.filter(o => o.mode != OpMode.Partial && o.rows > 0)
-      // A root whose run taught it a width: the plan prices its bytes at what it carried.
-      val widths = whole.filter(o => corrections.get(o.op).flatMap(_.rowBytes).isDefined)
-      val plan   = plain.outcome.fold(r => fail(s"$q with no range plans one node: $r"), identity)
+      val plan  = plain.outcome.fold(r => fail(s"$q with no range plans one node: $r"), identity)
+      val sizes = plan.sizes.getOrElse(fail(s"$q's plan carries no sizes"))
+      // A root the run measured whole: the plan assumes the rows it carried.
       producers(plan).foreach { (e, root, mode) =>
-        widths.find(o => o.op == root && o.mode == mode).foreach { o =>
-          plan.plannedBytes.get(e.id).foreach { planned =>
-            withClue(s"$q e${e.id} <- op $root: ")(
-              planned shouldBe (o.bytes.toDouble +- o.bytes * 0.01)
-            )
-            checked += ((q, e.id, root))
-          }
+        whole.find(o => o.op == root && o.mode == mode).foreach { o =>
+          withClue(s"$q e${e.id} <- op $root: ")(
+            sizes.rows(root) shouldBe (o.rows.toDouble +- o.rows * 1e-9)
+          )
+          checked += ((q, e.id, root))
         }
         if e.kind == ExchangeKind.Broadcast then
           withClue(s"$q e${e.id} broadcasts op $root: ")(
@@ -146,6 +148,15 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
       )
       info(s"$q: ${out.resolve(s"$q.txt")}")
     }
-    // The exchanges priced at what they carried: q35's three range exchanges and q72's gather.
-    checked.toSet shouldBe Set(("q35", 0, 6), ("q35", 1, 13), ("q35", 2, 18), ("q72", 0, 10))
+    // The exchanges planned at the rows they carried: q25's hash exchange of op 7, its range
+    // exchange and its gather, q35's three range exchanges and q72's gather.
+    checked.toSet shouldBe Set(
+      ("q25", 1, 7),
+      ("q25", 2, 8),
+      ("q25", 3, 11),
+      ("q35", 0, 6),
+      ("q35", 1, 13),
+      ("q35", 2, 18),
+      ("q72", 0, 10)
+    )
   }

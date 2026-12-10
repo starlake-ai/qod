@@ -33,7 +33,8 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     * into 800,000 rows, joined to small (1,000) into 50,000 at the join the range stops at, and a
     * projection above: the facts, the filter, the join, the projection, the sizes a plan assumed of
     * them (runs having taught big twice its estimate), and what one run of it observed: the filter
-    * run whole at 150,000 rows of 16 bytes, the join run whole at 30,000 rows of 32 bytes.
+    * run whole at 150,000 rows of 16 bytes, the join run whole at 30,000 rows of 32 bytes, each
+    * from 8 tasks that opened a chunk collection each.
     */
   private final case class NarrowedRead(
       facts: PlanFacts,
@@ -59,8 +60,8 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       keptUntil = Map(big.op -> join.op)
     )
     val observed = List(
-      Observed(filter.op, OpMode.Whole, 8, 150000L, 2400000L),
-      Observed(join.op, OpMode.Whole, 8, 30000L, 960000L)
+      Observed(filter.op, OpMode.Whole, 8, 150000L, 2400000L, Some(8L)),
+      Observed(join.op, OpMode.Whole, 8, 30000L, 960000L, Some(8L))
     )
     NarrowedRead(facts, filter, join, above, sizes, observed)
 
@@ -86,6 +87,20 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       List(Observed(2, OpMode.Whole, 5, 50L, 500L))
   }
 
+  it should "carry the chunk collections the stage's tasks opened, summed, and none when one did not say" in {
+    val counted = (0 until 5).foldLeft(RunState.start(Schedule(Graph, 3)))((st, t) =>
+      answered(st, 0, t, List(SentRows(0, 0, 10L, 100L, 0L, Some(t + 1L))))
+    )
+    Measured.observed(Graph, counted, None) shouldBe
+      List(Observed(2, OpMode.Whole, 5, 50L, 500L, Some(15L)))
+    // Four tasks of a node that counts, one of an earlier node.
+    val mixed = (0 until 5).foldLeft(RunState.start(Schedule(Graph, 3)))((st, t) =>
+      answered(st, 0, t, List(SentRows(0, 0, 10L, 100L, 0L, Option.when(t != 3)(2L))))
+    )
+    Measured.observed(Graph, mixed, None) shouldBe
+      List(Observed(2, OpMode.Whole, 5, 50L, 500L, None))
+  }
+
   it should "scale the exchange that overran to its stage's tasks" in {
     val two = (0 until 2).foldLeft(producersDone)((st, t) =>
       answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L)))
@@ -95,34 +110,57 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       Observed(7, OpMode.Partial, 8, 8000L, 80000L)
     )
     Measured.observed(Graph, two, None) shouldBe List(Observed(2, OpMode.Whole, 5, 50L, 500L))
+    // The collections scale as the rows do, rounded up: 3 from 2 of 8 tasks count as 12, 5 from 3
+    // as 14.
+    val counted = (0 until 2).foldLeft(producersDone)((st, t) =>
+      answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L, 0L, Some(1L + t))))
+    )
+    Measured.observed(Graph, counted, Some(1)).last shouldBe
+      Observed(7, OpMode.Partial, 8, 8000L, 80000L, Some(12L))
+    val odd = (0 until 3).foldLeft(producersDone)((st, t) =>
+      answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L, 0L, Some(if t == 0 then 3L else 1L))))
+    )
+    Measured.observed(Graph, odd, Some(1)).last.collections shouldBe Some(14L)
   }
 
   "what a run teaches" should "be a root's rows over what the plan assumed from its inputs, and its bytes per row" in {
     val sizes = Sizes(Facts)
     val c     =
-      Measured.corrections(Facts, sizes, List(Observed(2, OpMode.Whole, 5, 10240L, 102400L)))
+      Measured.corrections(
+        Facts,
+        sizes,
+        List(Observed(2, OpMode.Whole, 5, 10240L, 102400L, Some(5L)))
+      )
     c(2).rows.get * sizes.base(2) shouldBe (10240.0 +- 1e-9)
     c(2).rowBytes shouldBe Some(10.0)
     c(2).partial shouldBe None
   }
 
-  it should "teach bytes per row only from an exchange that sent a chunk of 2048 rows per task" in {
-    // Stage 0 runs 5 tasks: 10,240 rows teach a width, one row fewer teaches none (what DuckDB
-    // holds counts a chunk at its allocation), though it still teaches the rows.
-    def taught(rows: Long): Correction =
+  it should "teach bytes per row only from an exchange that sent 2048 rows per chunk collection its producers opened" in {
+    // Stage 0's 5 tasks opened 7 collections: 14,336 rows teach a width, one row fewer teaches none
+    // (what DuckDB holds counts a chunk per collection at its allocation), though it still teaches
+    // the rows.
+    def taught(rows: Long, collections: Option[Long]): Correction =
       Measured.corrections(
         Facts,
         Sizes(Facts),
-        List(Observed(2, OpMode.Whole, 5, rows, rows * 40))
+        List(Observed(2, OpMode.Whole, 5, rows, rows * 40, collections))
       )(2)
-    taught(10240L).rowBytes shouldBe Some(40.0)
-    taught(10239L).rowBytes shouldBe None
-    taught(10239L).rows shouldBe defined
+    taught(14336L, Some(7L)).rowBytes shouldBe Some(40.0)
+    taught(14335L, Some(7L)).rowBytes shouldBe None
+    taught(14335L, Some(7L)).rows shouldBe defined
+    // An exchange whose producers did not say what they opened (an earlier node) teaches no width,
+    // however many rows it sent, and still teaches the rows.
+    taught(1L << 30, None).rowBytes shouldBe None
+    taught(1L << 30, None).rows shouldBe defined
   }
 
   it should "teach no bytes per row from a run that measured no byte, keeping the figure learned" in {
-    val c =
-      Measured.corrections(Facts, Sizes(Facts), List(Observed(2, OpMode.Whole, 5, 10240L, 0L)))
+    val c = Measured.corrections(
+      Facts,
+      Sizes(Facts),
+      List(Observed(2, OpMode.Whole, 5, 10240L, 0L, Some(5L)))
+    )
     c(2).rows shouldBe defined
     c(2).rowBytes shouldBe None
     val learned = new LearnedSizes
@@ -134,8 +172,11 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
 
   it should "teach a projection's rows to the operator below it, and its bytes per row to the projection" in {
     val sizes = Sizes(Q01Facts)
-    val c     =
-      Measured.corrections(Q01Facts, sizes, List(Observed(3, OpMode.Whole, 8, 16384L, 1638400L)))
+    val c     = Measured.corrections(
+      Q01Facts,
+      sizes,
+      List(Observed(3, OpMode.Whole, 8, 16384L, 1638400L, Some(8L)))
+    )
     c.keySet shouldBe Set(1, 3)
     c(1).rows.get * sizes.base(1) shouldBe (16384.0 +- 1e-9)
     c(1).rowBytes shouldBe None
