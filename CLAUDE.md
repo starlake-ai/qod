@@ -1136,7 +1136,13 @@ and the planner prices a broadcast against a small table's whole read in every t
 aggregate (ROLLUP, CUBE, GROUPING SETS: `Search.rolledUp`) runs whole over one task's rows or over rows
 every task holds, or, when its calls decompose, is split at its finest grouping, each task's partial
 gathered into one final task that makes the sets; it is never hashed, as a coarser set needs every
-task's rows, and the stage writer refuses a whole one over rows a stage's tasks split. Design:
+task's rows, and the stage writer refuses a whole one over rows a stage's tasks split.
+An aggregate whose DISTINCT calls are count, sum or avg of one column, cast or not (`Search.dedupArgument`,
+qod-node's `DedupArgument`), splits by deduplicating it: each task's partial groups by the groups and that
+column, a DISTINCT call's FILTER kept as a count per group, and the final, gathered or hashed on the groups,
+runs the calls over the values the partials kept; the stage graph says only partial and final, the writer
+telling the split from the aggregate. A lone count of distinct values (no group, no FILTER) keeps its own
+split, its input hashed on the value; DISTINCT calls over several columns run whole. Design:
 docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
 
 **The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a
@@ -1192,7 +1198,10 @@ input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): each
 then priced at no more than its rows and `CostModel.AssumedGroups` (100,000), and the exchange and
 the final stage from that; a lower estimate is used as it is. No setting changes it. The risk: a
 GROUP BY on a nearly unique key, an id over a large table, is distributed and shuffles every row,
-which may take longer than one node would. A split grouping-sets aggregate is priced as a GROUP BY at
+which may take longer than one node would.
+A deduplicating split's partial is priced the same way, as at most `AssumedGroups` rows a task, so DISTINCT
+calls over a nearly unique column (an order number) send about every row to the final.
+A split grouping-sets aggregate is priced as a GROUP BY at
 its finest grouping and its final's work over the sets is not, so a rollup over a nearly unique key
 tuple (TPC-DS q67) gathers about every row into its one final task, which may take longer than one
 node would. A cut whose every file holds NULLs saves nothing, so such a statement stays on one node

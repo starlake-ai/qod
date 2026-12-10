@@ -90,6 +90,11 @@
 - **Distributed queries read a table once for parts of one statement that read it under other
   predicates, other calls or other columns (shared scans).** The planner decides by cost which
   parts to share. A shared part runs once, in a stage of its own, and every part reads its answer.
+- **Distributed queries split an aggregate whose DISTINCT calls (count, sum or avg) read one
+  column**, beside other calls and under FILTER: each node keeps each value of that column once
+  before the rows move, where the whole input used to gather into one task. A lone count of
+  distinct values still moves its input hashed on the value; DISTINCT calls over several columns
+  still run in one task.
 - **How a statement ran, in the console.** A click on a statement in Audit > Statements or Profile >
   Recent statements opens a detail drawer: who ran it, its timings and error, its SQL as sent (a
   "show as sent" box, checked by default, lays it out on several lines when cleared; a copy button)
