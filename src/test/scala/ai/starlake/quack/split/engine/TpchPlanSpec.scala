@@ -54,7 +54,7 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
     "q17" -> ("4,8,8,8,8,1", "broadcast,hash,broadcast,hash,gather"),
     "q18" -> ("8,5,8,1", "range,range,gather"),
     "q19" -> ("4,8,1", "broadcast,gather"),
-    "q20" -> ("4,8,8,8,8,1,8,1", "broadcast,hash,hash,broadcast,hash,hash,hash,gather"),
+    "q20" -> ("4,8,8,8,1,8,1", "broadcast,hash,broadcast,hash,hash,gather"),
     "q21" -> ("8,1", "gather"),
     "q22" -> ("5,1,5,8,8,8,1", "gather,broadcast,hash,broadcast,hash,gather")
   )
