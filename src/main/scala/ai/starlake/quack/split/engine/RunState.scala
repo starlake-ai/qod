@@ -10,7 +10,7 @@ final case class SentRows(exchange: Int, partition: Int, rows: Long, bytes: Long
   * running and waiting, and the rows each node sent each partition (`sent`, by exchange, partition
   * and node) and the bytes each exchange received (`exchangeBytes`, as DuckDB held them: the run
   * holds its broadcasts and its gathers closing a partial aggregate to their limits,
-  * [[GatherGuard]], and teaches what they carried, [[Measured]]). A stage is ready once every
+  * [[ExchangeGuard]], and teaches what they carried, [[Measured]]). A stage is ready once every
   * producer task of each exchange it reads has answered; the final stage is never handed out here,
   * the run relays it through the caller's door once [[remaining]] is empty. Each task runs once:
   * one that is running or done is never handed out again, so no node sends a partition the same

@@ -60,11 +60,21 @@ object EngineReasons:
     */
   val RunTimeout = "run_timeout"
 
-  /** A gather past its limit ([[GatherGuard]]): its one-task reader would do far more than the plan
-    * was chosen for. Cools the shape, since its next run would pay its producers' time again before
-    * its rerun.
+  /** A gather past its limit ([[ExchangeGuard]]): its one-task reader would do far more than the
+    * plan was chosen for. Cools the shape, since its next run would pay its producers' time again
+    * before its rerun.
     */
   val GatherOverrun = "gather_overrun"
+
+  /** A broadcast past `broadcastMaxBytes` ([[ExchangeGuard]]): every reader task would hold more
+    * than the planner ever broadcasts. Cools the shape when the statement reruns on one node, as
+    * [[GatherOverrun]] does.
+    */
+  val BroadcastOverrun = "broadcast_overrun"
+
+  /** The reason an overrun of an exchange of `kind` ends a run with. */
+  def overrunOf(kind: ExchangeKind): String =
+    if kind == ExchangeKind.Broadcast then BroadcastOverrun else GatherOverrun
 
   /** Whether a node's error text is DuckDB's interrupt: a cancel of the statement on its node,
     * which a send blocked on a peer surfaces too (plan 4: a cancelled send stays an interrupt,

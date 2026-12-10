@@ -103,7 +103,8 @@ class SplitFeedbackSpec extends AnyFlatSpec with Matchers:
         engine.EngineReasons.ExchangeOpen,
         engine.EngineReasons.ExchangeType,
         engine.EngineReasons.RunTimeout,
-        engine.EngineReasons.GatherOverrun
+        engine.EngineReasons.GatherOverrun,
+        engine.EngineReasons.BroadcastOverrun
       )
     do
       val stats = fresh

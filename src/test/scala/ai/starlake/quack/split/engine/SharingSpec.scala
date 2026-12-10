@@ -148,11 +148,18 @@ class SharingSpec extends AnyFlatSpec with Matchers:
     // Half of what the plan reads: past the quarter the guard allows of it, within a quarter of
     // the statement's own gets, which one node reads.
     val sent = chosen.readBytes / 2
-    sent.toDouble should be > GatherGuard.FloorBytes.toDouble
+    sent.toDouble should be > ExchangeGuard.FloorBytes.toDouble
     val all = chosen.graph.exchanges.map(_.id -> sent).toMap
-    GatherGuard.overrun(chosen.graph, chosen.plannedBytes, chosen.readBytes, all) should not be None
-    GatherGuard.overrun(chosen.graph, chosen.plannedBytes, planning.bytesRead.get, all) shouldBe
-      None
+    // Under the settings the plan was made with.
+    def guard(readBytes: Long) = ExchangeGuard.overrun(
+      chosen.graph,
+      chosen.plannedBytes,
+      readBytes,
+      all,
+      EngineSettings.Default.broadcastMaxBytes
+    )
+    guard(chosen.readBytes) should not be None
+    guard(planning.bytesRead.get) shouldBe None
 
   it should "judge the plan with no share when the shared plan is refused" in:
     // The share is chosen by cost, and its cover's stage makes three stages where the plan with no

@@ -51,7 +51,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
 
   // q03: stage 0 (5 tasks) -> broadcast e0 -> stage 1 (8 tasks), whose root is its aggregate's
   // partial -> gather e1 -> stage 2, the aggregate's final, on the coordinator. q01's gather e1 is
-  // fed by a stage run whole, which the gather guard never judges.
+  // fed by a stage run whole, which the exchange guard never judges.
   private val Partials      = ScheduleSpec.golden("q03")
   private val PartialsFacts = TpchStageGraphsSpec.facts("q03")
 
@@ -520,8 +520,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "end with gather_overrun, cooling the shape and logging a WARN, at the first answer taking a gather closing a partial aggregate past its limit" in {
     // e1, the gather of stage 1's partials into the final stage, priced at 1 MB in a statement
     // reading 4 GiB: its limit is the 1 GiB floor. Stage 1's first task sends e1 2 GiB, its others
-    // never answer. e0, a broadcast, is never judged. A short run timeout ends a run the guard
-    // misses with run_timeout, which fails the match.
+    // never answer. e0, a broadcast, stays within broadcastMaxBytes. A short run timeout ends a run
+    // the guard misses with run_timeout, which fails the match.
     val appender = new ListAppender[ILoggingEvent]
     val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
     val level    = logger.getLevel
@@ -580,7 +580,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "answer when a gather holds less than a quarter of the bytes the plan reads" in {
     // 8 x 2 GiB = 16 GiB into e1 against the 128 GiB the plan reads: within its 32 GiB limit.
     val h = partials(
-      task = (_, p, _) => IO.pure(sending(p, 2L << 30)),
+      task =
+        (_, p, sql) => IO.pure(if sql.startsWith("S0") then sentAll(p) else sending(p, 2L << 30)),
       plannedBytes = Map(1 -> 1.0e6),
       readBytes = Some(128L << 30)
     )
@@ -625,8 +626,46 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "never judge a gather the plan holds no figure for" in {
-    val h = partials(task = (_, p, _) => IO.pure(sending(p, 2L << 30)))
+    // Stage 1 sends e1 8 x 2 GiB; stage 0 keeps its broadcast e0 within broadcastMaxBytes.
+    val h = partials(task =
+      (_, p, sql) => IO.pure(if sql.startsWith("S0") then sentAll(p) else sending(p, 2L << 30))
+    )
     h.run() shouldBe a[SplitRunResult.Answered[?]]
+  }
+
+  it should "end with broadcast_overrun, cooling the shape and logging a WARN, at the first answer taking a broadcast past broadcastMaxBytes" in {
+    // q03's e0, a broadcast from stage 0 (5 tasks): its first task sends 2 GiB, past the 1 GiB of
+    // QOD_ENGINE_BROADCAST_MAX_BYTES; its others never answer. No reader starts. A short run timeout
+    // ends a run the guard misses with run_timeout, which fails the match.
+    val appender = new ListAppender[ILoggingEvent]
+    val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
+    val level    = logger.getLevel
+    appender.start()
+    logger.addAppender(appender)
+    logger.setLevel(ch.qos.logback.classic.Level.WARN)
+    try
+      val h = partials(
+        task = (_, p, sql) => if sql == "S0T0" then IO.pure(sending(p, 2L << 30)) else IO.never,
+        plannedBytes = Map.empty,
+        engine = EngineConfig(runTimeoutSec = 2)
+      )
+      h.run() match
+        case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, record) =>
+          record.tasks.count(_.status == StatementTask.Ok) shouldBe 1
+        case other => fail(s"not a broadcast overrun: $other")
+      h.nodes.taskCalls.asScala.toList.map(_._3).filter(_.startsWith("S1")) shouldBe empty
+      h.finalSent shouldBe empty
+      h.allReleased shouldBe true
+      h.cooled shouldBe true
+      appender.list.asScala.toList
+        .filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
+        .map(_.getFormattedMessage) shouldBe List(
+        s"engine run $RunId: broadcast 0 received ${2L << 30} bytes, past its limit of ${1L << 30}" +
+          " bytes; the statement reruns on one node"
+      )
+    finally
+      logger.detachAppender(appender)
+      logger.setLevel(level)
   }
 
   it should "read a send that fails at the run's limit as run_timeout, and one well before it as itself" in {

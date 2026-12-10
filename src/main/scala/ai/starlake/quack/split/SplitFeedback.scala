@@ -64,8 +64,8 @@ object SplitFeedback:
     * refused task (`task_refused`) is not one: it says something about the caller, not the shape.
     * Nor is `timeout` (owner ruling): a call past its bound says the host is loaded, so the shape's
     * next statement is decided again. A run past its time limit (`run_timeout`) is one: its next
-    * run would spend that time again before its rerun. So is a gather past its limit
-    * (`gather_overrun`): its next run would pay its producers' time again.
+    * run would spend that time again before its rerun. So is a gather or a broadcast past its limit
+    * (`gather_overrun`, `broadcast_overrun`): its next run would pay its producers' time again.
     */
   val CoolingReasons: Set[String] = Set(
     engine.EngineReasons.TaskFailed,
@@ -76,5 +76,6 @@ object SplitFeedback:
     engine.EngineReasons.ExchangeOpen,
     engine.EngineReasons.ExchangeType,
     engine.EngineReasons.RunTimeout,
-    engine.EngineReasons.GatherOverrun
+    engine.EngineReasons.GatherOverrun,
+    engine.EngineReasons.BroadcastOverrun
   )

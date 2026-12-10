@@ -94,8 +94,9 @@ object EngineRunning:
   *      starting once every producer of each exchange it reads answered, its directive naming, for
   *      each partition it reads, the rows each node sent there; each task runs once, so no node
   *      sends a partition the same rows twice in a run, the first task that does not answer cancels
-  *      the others, and the first answer that takes a gather closing a partial aggregate past its
-  *      limit ([[GatherGuard]]) ends the run with `gather_overrun`, logged at WARN;
+  *      the others, and the first answer that takes a broadcast past `broadcastMaxBytes`, or a
+  *      gather closing a partial aggregate past its limit ([[ExchangeGuard]]), ends the run with
+  *      `broadcast_overrun` or `gather_overrun`, logged at WARN;
   *   6. the final stage on the coordinator through the door, as the caller under its directive.
   * `QOD_ENGINE_RUN_TIMEOUT_SEC` bounds the run from its start (before the writer): every text it
   * signs expires then, and past it the run ends with `run_timeout` (a rerun on one node, which
@@ -136,6 +137,9 @@ final class EngineRunner(
     split.planTimeoutMs.millis.max(EngineRunner.SystemFloor)
 
   private val runTimeout: FiniteDuration = engine.runTimeoutSec.seconds
+
+  /** The most bytes a broadcast may carry: the planner's own setting ([[ExchangeGuard]]). */
+  private val broadcastMaxBytes: Long = EngineSettings.of(engine, split).broadcastMaxBytes
 
   /** How every stage task compresses its sends: EngineConfig refused any other value. */
   private val compression: ExchangeCompression =
@@ -309,6 +313,18 @@ final class EngineRunner(
 
     private def taskMeter(status: String): Unit =
       if r.shapeShown then quietly("metrics")(instruments.task(tenant, pool, status))
+
+    /** The WARN line of an overrun: the run, the exchange, the bytes, its limit and what follows.
+      */
+    private def warnOverrun(o: ExchangeGuard.Overrun, replanning: Boolean): Unit =
+      quietly("overrun")(
+        EngineRunner.log.warn(
+          s"engine run $runId: ${o.kind.wire} ${o.exchange} received ${o.sent} bytes, past its" +
+            s" limit of ${o.limit.toLong} bytes; " +
+            (if replanning then "the statement re-plans with the measured sizes"
+             else "the statement reruns on one node")
+        )
+      )
 
     private def addTask(t: StatementTask, run: RunTask): Unit =
       tasks.updateAndGet(_ :+ t): Unit
@@ -586,22 +602,16 @@ final class EngineRunner(
                         } *> (st.finish(d.stage, d.task, d.node, rows) match
                           case Left(_)     => IO.pure(Left(EngineReasons.TaskFailed))
                           case Right(next) =>
-                            GatherGuard.overrun(
+                            ExchangeGuard.overrun(
                               graph,
                               r.planned.plan.plannedBytes,
                               r.planned.plan.readBytes,
-                              next.exchangeBytes
+                              next.exchangeBytes,
+                              broadcastMaxBytes
                             ) match
                               case Some(o) =>
-                                IO(
-                                  quietly("overrun")(
-                                    EngineRunner.log.warn(
-                                      s"engine run $runId: gather ${o.exchange} received ${o.sent}" +
-                                        s" bytes, past its limit of ${o.limit.toLong} bytes;" +
-                                        " the statement reruns on one node"
-                                    )
-                                  )
-                                ).as(Left(EngineReasons.GatherOverrun))
+                                IO(warnOverrun(o, replanning = false))
+                                  .as(Left(EngineReasons.overrunOf(o.kind)))
                               case None => loop(next))
                       case TaskAnswer.Interrupted =>
                         IO(

@@ -5,7 +5,7 @@ import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 /** A distributed plan: its stage graph, the seconds the cost model predicts for it, the bytes it
   * priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
   * definition feeds), which the run holds every gather closing a partial aggregate to
-  * ([[GatherGuard]]), and `readBytes`, the bytes of files the distributed run reads: those of the
+  * ([[ExchangeGuard]]), and `readBytes`, the bytes of files the distributed run reads: those of the
   * gets its plan reaches ([[EnginePlanner.readBytes]]: the statement's own, a chosen share's cover
   * in place of its consumers) in the leaves its search ran over, after pruning and after its key
   * ranges, which the guard judges those gathers' share against. With no share and no range, that is
