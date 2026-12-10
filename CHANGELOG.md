@@ -22,7 +22,10 @@
   an earlier build runs from this release's writer, or whose answer a manager of an earlier build
   reads, fails as `task_failed`: the statement reruns on one node, which cools its shape, and never
   gives a wrong answer. When a node of an earlier build writes the run's stages, its tasks answer
-  without the count, and such answers teach no width.
+  without the count, and such answers teach no width. Builds are not meant to serve distributed
+  queries together: to keep those reruns and the cooling they cause out of the rollout, turn the
+  split off on each split pool first (`qod pool set-split --no-split`, or `QOD_SPLIT_ENABLED=false`
+  on every replica), and on again once every manager and node runs this release.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
