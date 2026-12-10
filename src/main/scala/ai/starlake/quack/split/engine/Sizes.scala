@@ -52,12 +52,14 @@ final case class Sizes(
 ):
   import Sizes.bounded
 
+  /** DuckDB's estimate of `id`'s rows, at least one. */
+  private def est(id: Int): Double = math.max(facts.op(id).estimate, 1L).toDouble
+
   /** Each operator's base (its rows before its own correction) and its rows, by id. */
   private lazy val computed: (Array[Double], Array[Double]) =
     val n                       = facts.operators.size
     val base                    = new Array[Double](n)
     val out                     = new Array[Double](n)
-    def est(id: Int): Double    = math.max(facts.op(id).estimate, 1L).toDouble
     def rowsOf(id: Int): Double = if out(id) > 0 then out(id) else est(id)
     def factor(id: Int): Double = rowsOf(id) / est(id)
     def joined(op: FactOp, joinType: String, e: Double): Double =
@@ -117,13 +119,27 @@ final case class Sizes(
     corrections.get(op).flatMap(_.rowBytes).filter(b => b > 0 && !b.isInfinite)
 
   /** The rows the partials of aggregate `op` over its input `child` send from `tasks` tasks:
-    * [[CostModel.partialRows]] of the assumed groups and input, times the learned partial factor,
-    * never past the input's rows.
+    * [[pricedPartials]] times the learned partial factor, never past the input's rows.
     */
   def partialRows(op: Int, child: Int, tasks: Int): Double =
-    val priced = CostModel.partialRows(rows(op), rows(child), tasks)
     val factor = corrections.get(op).flatMap(_.partial).getOrElse(1.0)
-    bounded(math.min(rows(child), priced * factor))
+    bounded(math.min(rows(child), pricedPartials(op, child, tasks) * factor))
+
+  /** The rows the partials of aggregate `op` over its input `child` send from `tasks` tasks, as
+    * priced before any learned partial factor. Its groups are counted when DuckDB's estimate counts
+    * them ([[CostModel.groupsUnknown]] false on `op`'s and `child`'s estimates, never on sizes a
+    * key range or a correction scaled) or when a run measured them (`op` known, or its rows
+    * corrected): then each task sends at most its rows and at most the groups. Otherwise the groups
+    * are DuckDB's guess and the partials are priced as [[CostModel.partialRows]] of the assumed
+    * groups and input.
+    */
+  def pricedPartials(op: Int, child: Int, tasks: Int): Double =
+    val counted = !CostModel.groupsUnknown(est(op), est(child)) || known.contains(op) ||
+      corrections.get(op).exists(_.rows.isDefined)
+    bounded(
+      if counted then math.min(rows(child), rows(op) * tasks)
+      else CostModel.partialRows(rows(op), rows(child), tasks)
+    )
 
   /** These sizes with `measured` rows taken as they are. */
   def withKnown(measured: Map[Int, Double]): Sizes = copy(known = known ++ measured)

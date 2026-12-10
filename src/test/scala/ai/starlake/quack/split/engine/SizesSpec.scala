@@ -113,6 +113,53 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     partial(1000.0) shouldBe 40000.0
   }
 
+  /** big (`input` rows) grouped on g into `groups` groups, and a projection: the facts, the get and
+    * the aggregate.
+    */
+  private def grouping(input: Long, groups: Long): (PlanFacts, Node, Node) =
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, input)
+    val agg = b.aggregate(big, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), groups)
+    (b.build(b.projection(agg, agg.cols)), big, agg)
+
+  it should "price the partials of groups DuckDB counted as counted, however a key range shrinks the input" in {
+    // 1,000,000 groups counted over 10,000,000 rows; the range keeps 1,500,000, under twice the groups.
+    val (facts, big, agg) = grouping(10000000L, 1000000L)
+    val sizes             = Sizes(facts, kept = Map(big.op -> 0.15))
+    sizes.rows(big.op) shouldBe 1500000.0
+    sizes.rows(agg.op) shouldBe 1000000.0
+    sizes.pricedPartials(agg.op, big.op, 8) shouldBe 1500000.0
+    sizes.partialRows(agg.op, big.op, 8) shouldBe 1500000.0
+  }
+
+  it should "price the partials of groups DuckDB does not know as the cost model does, over the scaled sizes" in {
+    // 5,000,000 groups over 10,000,000 rows: DuckDB's guess, not a count.
+    val (facts, big, agg) = grouping(10000000L, 5000000L)
+    val sizes             = Sizes(facts, kept = Map(big.op -> 0.5))
+    sizes.rows(agg.op) shouldBe 2500000.0
+    sizes.partialRows(agg.op, big.op, 8) shouldBe CostModel.partialRows(2500000, 5000000, 8)
+    sizes.partialRows(agg.op, big.op, 8) should be < 5000000.0
+  }
+
+  it should "price the partials of groups a run measured as counted" in {
+    val (facts, big, agg) = grouping(10000000L, 5000000L)
+    val corrected         = Sizes(facts, corrections = Map(agg.op -> Correction(rows = Some(1.5))))
+    corrected.rows(agg.op) shouldBe 7500000.0
+    corrected.partialRows(agg.op, big.op, 8) shouldBe 10000000.0
+    Sizes(facts)
+      .withKnown(Map(agg.op -> 7500000.0))
+      .partialRows(agg.op, big.op, 8) shouldBe 10000000.0
+  }
+
+  it should "price partials as the cost model does over DuckDB's estimates when nothing is kept or learned" in
+    List(1000000L, 5000000L).foreach { groups =>
+      val (facts, big, agg) = grouping(10000000L, groups)
+      withClue(s"$groups groups: ") {
+        Sizes(facts).partialRows(agg.op, big.op, 8) shouldBe
+          CostModel.partialRows(groups.toDouble, 10000000.0, 8)
+      }
+    }
+
   it should "read a set operation's rows from its inputs, and a CTE reference's from its definition" in {
     val b     = new FactsBuilder
     val g1    = b.get("big", BigCols, 1000L)
