@@ -78,15 +78,15 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   /** The writer's rows for [[Graph]]. */
   private val Written: List[List[EngineCell]] = written(Graph)
 
-  /** What a task answers when it sends one row of `bytes` bytes to every partition of each exchange
-    * its directive sends to, a quarter of them on the wire.
+  /** What a task answers when it sends `rows` rows (one by default) of `bytes` bytes to every
+    * partition of each exchange its directive sends to, a quarter of them on the wire.
     */
-  private def sending(p: NodePrincipal, bytes: Long): TaskAnswer =
+  private def sending(p: NodePrincipal, bytes: Long, rows: Long = 1L): TaskAnswer =
     TaskAnswer.Sent(
       p.stage.toList
         .flatMap(_.sends)
         .flatMap(s =>
-          (0 until s.partitions).map(part => SentRows(s.exchange, part, 1L, bytes, bytes / 4))
+          (0 until s.partitions).map(part => SentRows(s.exchange, part, rows, bytes, bytes / 4))
         )
     )
 
@@ -1263,12 +1263,15 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "teach what an answered run measured of its stages' roots, for its shape" in {
-    val h = new Harness()
+    // Every task sends 2048 rows of 1 MiB to each partition: a chunk per task, enough for a width.
+    val h = new Harness(task = (_, p, _) => IO.pure(sending(p, 1L << 20, rows = 2048L)))
     h.run() shouldBe a[SplitRunResult.Answered[?]]
-    // Each root's rows are taught to the operator they count (a projection's to the operator
-    // below it); its width only from a chunk of rows per task, which these answers do not send.
-    val roots = Graph.stages.filter(_.outputs.nonEmpty).map(s => Measured.counted(Facts, s.root))
-    roots.toSet.subsetOf(h.learned.of(Key, "shape", Facts).keySet) shouldBe true
+    val roots   = Graph.stages.filter(_.outputs.nonEmpty).map(_.root).toSet
+    val learned = h.learned.of(Key, "shape", Facts)
+    roots.subsetOf(learned.keySet) shouldBe true
+    // Stage 1's root, the projection op 3, run whole: only its observation teaches op 3, its 8 MiB
+    // over 16,384 rows.
+    learned.get(3).flatMap(_.rowBytes) shouldBe Some(512.0)
   }
 
   it should "teach nothing from a policy holder's run" in {
@@ -1281,16 +1284,19 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "teach over the sizes its plan was searched with, not DuckDB's estimates" in {
     // A run of the shape learned that op 0, the get, outputs 4 rows (DuckDB: 12035): the plan
     // assumes op 1, the aggregate of 5 groups DuckDB counts, at min(5, 4) = 4 rows, and its
-    // partials from stage 0's 8 tasks at min(4, rows x 8) = 4. The run measures op 1 at 8 rows
-    // (stage 1's 8 answers, through two projections) and its partials at 64 (stage 0's 8 tasks, 8
-    // partitions each): factors 8 / 4 = 2 and 64 / 4 = 16. DuckDB's estimates would teach 8 / 5 =
-    // 1.6 and 64 / min(12035, 8 x 8) = 1.
+    // partials from stage 0's 8 tasks at min(4, rows x 8) = 4. The run measures op 1 at 24 rows
+    // (stage 1's 8 answers of 3 rows, through two projections) and its partials at 64 (stage 0's 8
+    // tasks, 8 partitions each): factors 24 / 4 = 6 and 64 / 4 = 16. DuckDB's estimates would
+    // teach 24 / 5 = 4.8 and 64 / min(12035, 8 x 8) = 1; without stage 1's observation, its
+    // partials alone would bound op 1 at 64 / 8 = 8 rows, a factor of 2.
     val h = new Harness(
+      task = (_, p, sql) =>
+        IO.pure(if sql.startsWith("S1") then sending(p, 1L << 20, rows = 3L) else sentAll(p)),
       sizes = Some(Sizes(Facts, corrections = Map(0 -> Correction(rows = Some(4.0 / 12035)))))
     )
     h.run() shouldBe a[SplitRunResult.Answered[?]]
     val op1 = h.learned.of(Key, "shape", Facts).getOrElse(1, fail("op 1 not taught"))
-    op1.rows.getOrElse(fail("no rows")) shouldBe 2.0 +- 1e-9
+    op1.rows.getOrElse(fail("no rows")) shouldBe 6.0 +- 1e-9
     op1.partial.getOrElse(fail("no partial")) shouldBe 16.0 +- 1e-9
   }
 

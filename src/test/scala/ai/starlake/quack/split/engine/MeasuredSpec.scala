@@ -268,6 +268,67 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     lowered.rows.get * 1000000.0 shouldBe (160000.0 +- 1e-6)
   }
 
+  it should "teach a root measured whole above a bounded aggregate over the aggregate so bounded" in {
+    // big (1,000,000 rows) grouped on g, DuckDB guessing 600,000 groups, joined to small (1,000)
+    // into 300,000. The aggregate's partials sent 40,000 rows from 8 tasks, so it is bounded at
+    // 40,000, and the join, run whole, sent 30,000.
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, 1000000L)
+    val agg =
+      b.aggregate(big, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), 600000L)
+    val small = b.get("small", SmallCols, 1000L)
+    val join  = b.join("inner", agg, small, List(agg.cols(0) -> small.cols(0)), 300000L)
+    val facts = b.build(b.projection(join, join.cols))
+    val c     = Measured.corrections(
+      facts,
+      Sizes(facts),
+      List(
+        Observed(agg.op, OpMode.Partial, 8, 40000L, 1280000L),
+        Observed(join.op, OpMode.Whole, 8, 30000L, 960000L)
+      )
+    )
+    // The join's base reads the aggregate bounded, 300,000 x 40,000 / 600,000 = 20,000 rows,
+    // measured at 30,000 (over its unbounded 300,000, the next plan would assume 2,000).
+    c(join.op).rows.get shouldBe (1.5 +- 1e-12)
+    val next = Sizes(facts, corrections = c)
+    next.rows(agg.op) shouldBe (40000.0 +- 1e-6)
+    next.rows(join.op) shouldBe (30000.0 +- 1e-6)
+    next.partialRows(agg.op, big.op, 8) shouldBe (40000.0 +- 1e-6)
+  }
+
+  it should "bound nested aggregates bottom-up, each over the bounds below it" in {
+    // big grouped on (g, x), DuckDB guessing 900,000 groups, then on g, guessing 500,000 (both
+    // unknown); their partials sent 80,000 and 16,000 rows from 8 tasks. The first is bounded at
+    // 80,000, so the second assumes 500,000 x 80,000 / 900,000, about 44,444 rows, past its
+    // 16,000: bounded there, over that base (over its unbounded 500,000, the next plan would
+    // assume about 1,422).
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, 1000000L)
+    val inner = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      900000L
+    )
+    val outer =
+      b.aggregate(inner, List(inner.cols(0)), List(("sum", Some(inner.cols(2)), false)), 500000L)
+    val facts = b.build(b.projection(outer, outer.cols))
+    // The outer aggregate's stage listed first: the bounds go by operator, from the bottom.
+    val c = Measured.corrections(
+      facts,
+      Sizes(facts),
+      List(
+        Observed(outer.op, OpMode.Partial, 8, 16000L, 512000L),
+        Observed(inner.op, OpMode.Partial, 8, 80000L, 2560000L)
+      )
+    )
+    val next = Sizes(facts, corrections = c)
+    next.rows(inner.op) shouldBe (80000.0 +- 1e-6)
+    next.rows(outer.op) shouldBe (16000.0 +- 1e-6)
+    next.partialRows(inner.op, big.op, 8) shouldBe (80000.0 +- 1e-6)
+    next.partialRows(outer.op, inner.op, 8) shouldBe (16000.0 +- 1e-6)
+  }
+
   it should "be nothing for a stage that sent no row, nor for a partial that is not an aggregate's" in {
     Measured.corrections(Facts, Sizes(Facts), List(Observed(2, OpMode.Whole, 5, 0L, 0L))) shouldBe
       Map.empty

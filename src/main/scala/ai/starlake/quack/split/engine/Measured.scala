@@ -48,44 +48,59 @@ object Measured:
   val MinRowsPerTaskForWidth: Int = 2048
 
   /** The corrections `observed` teaches over `sizes`, the sizes the run's plan assumed:
-    *   - for a root run whole or as a final, the rows of the operator they count ([[counted]]) over
-    *     that operator's [[Sizes.base]], with every such operator known at its observed rows; and
-    *     its bytes per row, when its tasks sent at least [[MinRowsPerTaskForWidth]] rows each and
-    *     any byte (a width of zero would replace one learned before);
     *   - for an aggregate run as a partial, the rows its groups lie within ([[groupsWithin]]):
     *     where the sizes assume rows outside them and no root run whole measured the aggregate, a
-    *     rows correction to the nearer end, over its base; then the partials' rows over what the
-    *     sizes, so bounded, price them at before any learned factor ([[Sizes.pricedPartials]],
-    *     counted once the aggregate's rows are corrected).
+    *     rows correction to the nearer end, over its base. The aggregates are bounded bottom-up,
+    *     each over the sizes with the bounds below it in place;
+    *   - for a root run whole or as a final, the rows of the operator they count ([[counted]]) over
+    *     that operator's [[Sizes.base]] in those bounded sizes, with every such operator known at
+    *     its observed rows; and its bytes per row, when its tasks sent at least
+    *     [[MinRowsPerTaskForWidth]] rows each and any byte (a width of zero would replace one
+    *     learned before);
+    *   - for an aggregate run as a partial, its partials' rows over what the bounded sizes price
+    *     them at before any learned factor ([[Sizes.pricedPartials]], counted once the aggregate's
+    *     rows are corrected).
+    *
+    * Every figure is taught over the sizes the next plan of the shape reads back, so that plan
+    * assumes what the run measured ([[Sizes]]).
     *
     * An observation of no row, or of a partial that is not an aggregate's, teaches nothing.
     */
   def corrections(facts: PlanFacts, sizes: Sizes, observed: List[Observed]): Map[Int, Correction] =
-    val seen     = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
-    val whole    = seen.filter(_.mode != OpMode.Partial)
-    val measured = whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap
-    val known    = sizes.withKnown(measured)
-    val rows     = whole.flatMap { o =>
+    val seen       = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
+    val whole      = seen.filter(_.mode != OpMode.Partial)
+    val measured   = whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap
+    val known      = sizes.withKnown(measured)
+    val aggregates = seen
+      .filter(_.mode == OpMode.Partial)
+      .flatMap { o =>
+        val op = facts.op(o.op)
+        (op.body, op.children.headOption) match
+          case (a: OpBody.Aggregate, Some(child)) => Some((o, a, child))
+          case _                                  => None
+      }
+      .sortBy(_._1.op)
+    // Bottom-up (ids are post-order): each aggregate's bound over the sizes with the bounds below
+    // it in place, as the next plan reads them.
+    val (within, bounds) = aggregates.foldLeft((known, Map.empty[Int, Correction])) {
+      case ((at, taught), (o, a, _)) =>
+        val (lo, hi) = groupsWithin(a, o)
+        val assumed  = at.rows(o.op)
+        if measured.contains(o.op) || (assumed >= lo && assumed <= hi) then (at, taught)
+        else
+          val bound = Map(
+            o.op -> Correction(rows = Some(math.min(math.max(assumed, lo), hi) / at.base(o.op)))
+          )
+          (at.copy(corrections = Correction.merge(at.corrections, bound)), taught ++ bound)
+    }
+    // Rows measured whole, over the sizes so bounded: the next plan bounds the aggregates below.
+    val rows = whole.flatMap { o =>
       val c     = counted(facts, o.op)
       val chunk = o.rows >= o.tasks.toLong * MinRowsPerTaskForWidth
       val width = Option.when(o.bytes > 0 && chunk)(o.bytes.toDouble / o.rows)
-      (c -> Correction(rows = Some(o.rows / known.base(c)))) ::
+      (c -> Correction(rows = Some(o.rows / within.base(c)))) ::
         width.map(w => o.op -> Correction(rowBytes = Some(w))).toList
     }
-    val aggregates = seen.filter(_.mode == OpMode.Partial).flatMap { o =>
-      val op = facts.op(o.op)
-      (op.body, op.children.headOption) match
-        case (a: OpBody.Aggregate, Some(child)) => Some((o, a, child))
-        case _                                  => None
-    }
-    val bounds = aggregates.flatMap { (o, a, _) =>
-      val (lo, hi) = groupsWithin(a, o)
-      val assumed  = known.rows(o.op)
-      Option.when(!measured.contains(o.op) && (assumed < lo || assumed > hi)) {
-        o.op -> Correction(rows = Some(math.min(math.max(assumed, lo), hi) / known.base(o.op)))
-      }
-    }.toMap
-    val within   = known.copy(corrections = Correction.merge(known.corrections, bounds))
     val partials = aggregates.map { (o, _, child) =>
       o.op -> Correction(partial = Some(o.rows / within.pricedPartials(o.op, child, o.tasks)))
     }
