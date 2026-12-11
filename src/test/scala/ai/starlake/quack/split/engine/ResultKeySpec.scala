@@ -1,0 +1,404 @@
+package ai.starlake.quack.split.engine
+
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import scala.util.Try
+
+class ResultKeySpec extends AnyFlatSpec with Matchers:
+  import EnginePlannerSpec.{BigCols, SmallCols}
+  import ResultKey.*
+
+  /** A one-stage graph, the final, reading `gets` whole and running `ops`. */
+  private def oneStage(root: Node, ops: List[Node], gets: List[Node]): (Stage, StageGraph) =
+    val stage = Stage(
+      0,
+      root.op,
+      1,
+      ops.map(n => StageOp(n.op, OpMode.Whole)),
+      gets.map(g => StageRead(g.op, None)),
+      Nil,
+      Nil
+    )
+    stage -> StageGraph(List(stage), Nil, 0, Nil)
+
+  private def scanOf(table: String, rows: Long = 10L): ReportedOp =
+    ReportedOp("get", "TABLE_SCAN", 0, rows, table = Some(s"memory.main.$table"))
+
+  "a region" should "key by its leaves, whatever the join order" in {
+    def three(leftDeep: Boolean): PlanFacts =
+      val b    = new FactsBuilder
+      val x    = b.get("x", SmallCols, 100L)
+      val y    = b.get("y", SmallCols, 100L)
+      val z    = b.get("z", SmallCols, 100L)
+      val root =
+        if leftDeep then
+          b.join(
+            "inner",
+            b.join("inner", x, y, List(x.cols(0) -> y.cols(0)), 50L),
+            z,
+            List(x.cols(0) -> z.cols(0)),
+            20L
+          )
+        else
+          b.join(
+            "inner",
+            x,
+            b.join("inner", y, z, List(y.cols(0) -> z.cols(0)), 50L),
+            List(x.cols(0) -> y.cols(0)),
+            20L
+          )
+      b.build(root)
+    val left  = three(leftDeep = true)
+    val right = three(leftDeep = false)
+    val whole = Region(Map(Get(0) -> 1, Get(1) -> 1, Get(2) -> 1))
+    ofFacts(left)(left.operators.size - 1).key shouldBe whole
+    ofFacts(right)(right.operators.size - 1).key shouldBe whole
+  }
+
+  it should "read a leaf set's figure at its topmost operator that is not a projection" in {
+    val b      = new FactsBuilder
+    val g      = b.get("x", SmallCols, 100L)
+    val filter = b.filter(g, 40L)
+    val above  = b.projection(filter, filter.cols)
+    val keyed  = ofFacts(b.build(above))
+    keyed(filter.op) shouldBe Keyed(Region(Map(Get(g.op) -> 1)), target = true)
+    keyed(g.op).target shouldBe false
+    keyed(above.op).target shouldBe false
+  }
+
+  "a filter over an operator that is no region" should "key apart from that operator" in {
+    val b       = new FactsBuilder
+    val g       = b.get("x", SmallCols, 100L)
+    val agg     = b.aggregate(g, List(g.cols(1)), List(("count_star", None, false)), 10L)
+    val having  = b.filter(agg, 4L)
+    val keyed   = ofFacts(b.build(having))
+    val grouped = Aggregate(1, 1, Region(Map(Get(g.op) -> 1)))
+    keyed(agg.op) shouldBe Keyed(grouped, target = true)
+    keyed(having.op) shouldBe Keyed(Region(Map(grouped -> 1)), target = true)
+  }
+
+  "a join that is not inner" should "normalize its kind and sides" in {
+    joinKind("LEFT") shouldBe Some("left" -> false)
+    joinKind("RIGHT") shouldBe Some("left" -> true)
+    joinKind("RIGHT_SEMI") shouldBe Some("semi" -> true)
+    joinKind("RIGHT_ANTI") shouldBe Some("anti" -> true)
+    joinKind("OUTER") shouldBe Some("full" -> false)
+    joinKind("full") shouldBe Some("full" -> false)
+    joinKind("SINGLE") shouldBe None
+    joinKind("INVALID") shouldBe None
+  }
+
+  it should "key a swapped task join as the facts' join" in {
+    def keys(joinType: String, swapped: String) =
+      val b           = new FactsBuilder
+      val x           = b.get("x", SmallCols, 100L)
+      val y           = b.get("y", SmallCols, 100L)
+      val j           = b.join(joinType, x, y, List(x.cols(0) -> y.cols(0)), 50L)
+      val facts       = b.build(j)
+      val (stage, gr) = oneStage(j, List(x, y, j), List(x, y))
+      // DuckDB put y on the probe side: the type as DuckDB names it, and the children swapped.
+      val ops = Vector(
+        ReportedOp("join", "HASH_JOIN", 2, 10L, join = Some(swapped)),
+        scanOf("y"),
+        scanOf("x")
+      )
+      (ofFacts(facts)(j.op).key, ofTask(facts, gr, stage, ops)(0).key)
+    val (left, right) = keys("left", "RIGHT")
+    right shouldBe left
+    left shouldBe Join("left", Region(Map(Get(0) -> 1)), Region(Map(Get(1) -> 1)))
+    val (full, outer) = keys("full", "OUTER")
+    outer shouldBe full
+    val (semi, rightSemi) = keys("semi", "RIGHT_SEMI")
+    rightSemi shouldBe semi
+  }
+
+  "a CTE reference" should "take its definition's key and leave the definition its target" in {
+    val b       = new FactsBuilder
+    val x       = b.get("x", SmallCols, 100L)
+    val f       = b.filter(x, 40L)
+    val r1      = b.cteRef(0, f)
+    val r2      = b.cteRef(0, f)
+    val j       = b.join("inner", r1, r2, List(r1.cols(0) -> r2.cols(0)), 30L)
+    val cte     = b.materializedCte(0, f, j)
+    val keyed   = ofFacts(b.build(cte))
+    val defined = Region(Map(Get(x.op) -> 1))
+    keyed(r1.op) shouldBe Keyed(defined, target = false)
+    keyed(r2.op) shouldBe Keyed(defined, target = false)
+    keyed(f.op) shouldBe Keyed(defined, target = true)
+    keyed(j.op) shouldBe Keyed(Region(Map(Get(x.op) -> 2)), target = true)
+    keyed(cte.op) shouldBe Keyed(Region(Map(Get(x.op) -> 2)), target = false)
+  }
+
+  "a union all" should "key alike however DuckDB nests it" in {
+    val b           = new FactsBuilder
+    val x           = b.get("x", SmallCols, 100L)
+    val y           = b.get("y", SmallCols, 100L)
+    val z           = b.get("z", SmallCols, 100L)
+    val u           = b.setOperation("union", all = true, List(x, y, z), 300L)
+    val facts       = b.build(u)
+    val (stage, gr) = oneStage(u, List(x, y, z, u), List(x, y, z))
+    val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    ops.count(_.kind == "union") shouldBe 2
+    val all = UnionAll(List(x, y, z).map(g => Region(Map(Get(g.op) -> 1))))
+    ofFacts(facts)(u.op).key shouldBe all
+    ofTask(facts, gr, stage, ops)(ids.indexOf(u.op)).key shouldBe all
+    val distinct = b.setOperation("union", all = false, List(x, y), 200L)
+    ofFacts(b.unchecked(distinct)).get(distinct.op) shouldBe None
+  }
+
+  "a task that kept the planner's order" should "key every operator as the facts do" in {
+    var compared = 0
+    var matched  = 0
+    val checked  = (1 to 22).map(i => f"q$i%02d").flatMap { q =>
+      val facts = TpchStageGraphsSpec.facts(q)
+      Try(TpchStageGraphsSpec.planned(q)._2).toOption.map { graph =>
+        val keyed   = ofFacts(facts)
+        val targets = ResultKey.targets(facts)
+        graph.stages.foreach { stage =>
+          val (ops, ids) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L)
+          val mine       = stage.ops.map(_.op).toSet
+          ofTask(facts, graph, stage, ops).foreach { (i, k) =>
+            if ids(i) >= 0 then
+              compared += 1
+              withClue(s"$q stage ${stage.id} op ${ids(i)}: ") {
+                keyed.get(ids(i)).map(_.key) shouldBe Some(k.key)
+                // A target of the stage's own operators is the same operator in both trees.
+                if k.target && !k.input then
+                  targets.get(k.key).filter(mine).foreach { id =>
+                    matched += 1
+                    id shouldBe ids(i)
+                  }
+              }
+          }
+        }
+        q
+      }
+    }
+    info(
+      s"${checked.size} TPC-H queries planned, $compared keyed operators compared, " +
+        s"$matched task targets matched"
+    )
+    checked.size should be >= 15
+    compared should be > 100
+    matched should be > 50
+  }
+
+  "a task's scan" should "take no leaf when its table matches two of the stage's reads alike" in {
+    val b           = new FactsBuilder
+    val t1          = b.get("t", SmallCols, 100L)
+    val t2          = b.get("t", SmallCols, 100L)
+    val j           = b.join("inner", t1, t2, List(t1.cols(0) -> t2.cols(0)), 50L)
+    val facts       = b.build(j)
+    val (stage, gr) = oneStage(j, List(t1, t2, j), List(t1, t2))
+    val (ops, _)    = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    ofTask(facts, gr, stage, ops) shouldBe empty
+  }
+
+  it should "find its own leaf by the columns it reads, then by the columns its filters name" in {
+    val b   = new FactsBuilder
+    val t1  = b.get("t", SmallCols, 100L)
+    val t2  = b.get("t", List("id" -> "BIGINT"), 100L)
+    val j   = b.join("inner", t1, t2, List(t1.cols(0) -> t2.cols(0)), 50L)
+    val u1  = b.get("u", SmallCols, 100L, filters = List(GetFilter("id", "=", "BIGINT", List("1"))))
+    val u2  = b.get("u", SmallCols, 100L)
+    val k   = b.join("inner", u1, u2, List(u1.cols(1) -> u2.cols(1)), 50L)
+    val top = b.join("inner", j, k, List(t1.cols(0) -> u1.cols(0)), 10L)
+    val facts       = b.build(top)
+    val (stage, gr) = oneStage(top, List(t1, t2, j, u1, u2, k, top), List(t1, t2, u1, u2))
+    val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    ops(ids.indexOf(t1.op)).columns shouldBe List("id", "s")
+    ops(ids.indexOf(t2.op)).columns shouldBe List("id")
+    val keyed = ofTask(facts, gr, stage, ops)
+    List(t1, t2, u1, u2).foreach(g =>
+      keyed(ids.indexOf(g.op)).key shouldBe Region(Map(Get(g.op) -> 1))
+    )
+    keyed(ids.indexOf(top.op)).key shouldBe ofFacts(facts)(top.op).key
+  }
+
+  it should "take no leaf when two of a task's scans claim the same one" in {
+    val b           = new FactsBuilder
+    val t           = b.get("t", SmallCols, 100L)
+    val f           = b.filter(t, 10L)
+    val facts       = b.build(f)
+    val (stage, gr) = oneStage(f, List(t, f), List(t))
+    // DuckDB scanned the table twice (a late materialization's rowid join): neither is the get's.
+    val ops = Vector(
+      ReportedOp("join", "HASH_JOIN", 2, 10L, join = Some("SEMI")),
+      scanOf("t"),
+      scanOf("t")
+    )
+    ofTask(facts, gr, stage, ops) shouldBe empty
+  }
+
+  it should "not teach under an early limit, under a dynamic filter from outside, or streamed in a final stage" in {
+    val b              = new FactsBuilder
+    val big            = b.get("big", BigCols, 1000L)
+    val small          = b.get("small", SmallCols, 10L)
+    val f              = b.filter(small, 5L)
+    val j              = b.join("inner", big, f, List(big.cols(1) -> small.cols(0)), 100L)
+    val l              = b.limit(j, 5L)
+    val facts          = b.build(l)
+    val (stage, graph) = oneStage(l, List(big, small, f, j, l), List(big, small))
+    val (ops, ids)     = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L)
+    def at(id: Int)    = ids.indexOf(id)
+    // Under the limit, which may stop reading early: nothing below it teaches.
+    ofTask(facts, graph, stage, ops)(at(j.op)).teaches shouldBe false
+    ofTask(facts, graph, stage, ops)(at(l.op)).teaches shouldBe true
+    val unlimited = ops.map(o => if o.kind == "limit" then o.copy(early = false) else o)
+    ofTask(facts, graph, stage, unlimited)(at(j.op)).teaches shouldBe true
+    // The join filters the small scan dynamically: the filter above that scan does not teach, the
+    // join, which holds both, does.
+    val filtered =
+      unlimited.updated(at(small.op), unlimited(at(small.op)).copy(filteredBy = Some(at(j.op))))
+    val keyed = ofTask(facts, graph, stage, filtered)
+    keyed(at(f.op)).teaches shouldBe false
+    keyed(at(j.op)).teaches shouldBe true
+    // Any operator may carry the mark (a cut-short CTE definition marks every one of it).
+    val marked  = unlimited.updated(at(f.op), unlimited(at(f.op)).copy(filteredBy = Some(at(l.op))))
+    val byLimit = ofTask(facts, graph, stage, marked)
+    byLimit(at(f.op)).teaches shouldBe false
+    byLimit(at(j.op)).teaches shouldBe false
+    byLimit(at(small.op)).teaches shouldBe true
+    byLimit(at(l.op)).teaches shouldBe true
+    // Streamed in the final stage: the client may have stopped reading.
+    val streamed = unlimited.updated(at(j.op), unlimited(at(j.op)).copy(streamed = true))
+    ofTask(facts, graph, stage, streamed)(at(j.op)).teaches shouldBe false
+  }
+
+  it should "never be a target nor teach when it reads an exchange" in {
+    val facts      = TpchStageGraphsSpec.facts("q01")
+    val graph      = ScheduleSpec.golden("q01")
+    val stage      = graph.stage(1)
+    val (ops, ids) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L)
+    val keyed      = ofTask(facts, graph, stage, ops)
+    val inputs     = ops.indices.filter(i => ops(i).exchange.isDefined)
+    inputs should not be empty
+    inputs.foreach { i =>
+      val k = keyed(i)
+      (k.input, k.target, k.teaches, k.split) shouldBe (true, false, false, true)
+    }
+    // The aggregate's final over the hashed partials: keyed as the facts' aggregate, and split.
+    val agg = keyed(ids.indexOf(1))
+    agg.key shouldBe ofFacts(facts)(1).key
+    (agg.target, agg.teaches, agg.split) shouldBe (true, true, true)
+  }
+
+  "a join whose build side reported no rows" should "teach nothing on its probe side when it empties on an empty build" in {
+    def built(joinType: String) =
+      val b           = new FactsBuilder
+      val big         = b.get("big", BigCols, 1000L)
+      val pf          = b.filter(big, 500L)
+      val small       = b.get("small", SmallCols, 10L)
+      val f           = b.filter(small, 5L)
+      val j           = b.join(joinType, pf, f, List(big.cols(1) -> small.cols(0)), 100L)
+      val facts       = b.build(j)
+      val (stage, gr) = oneStage(j, List(big, pf, small, f, j), List(big, small))
+      val (ops, ids)  = TaskReportFixture.reportOf(
+        facts,
+        gr,
+        stage,
+        id => if id == f.op || id == j.op then 0L else 10L
+      )
+      (facts, stage, gr, ops, (id: Int) => ids.indexOf(id), (big, pf, small, f, j))
+    val (facts, stage, gr, ops, at, (big, pf, small, f, j)) = built("inner")
+    val keyed                                               = ofTask(facts, gr, stage, ops)
+    keyed(at(big.op)).teaches shouldBe false
+    keyed(at(pf.op)).teaches shouldBe false
+    keyed(at(j.op)).teaches shouldBe true
+    keyed(at(f.op)).teaches shouldBe true
+    keyed(at(small.op)).teaches shouldBe true
+    // A build side with rows leaves the probe side teaching.
+    val fed = ops.updated(at(f.op), ops(at(f.op)).copy(rows = 1L))
+    ofTask(facts, gr, stage, fed)(at(pf.op)).teaches shouldBe true
+    // Every type DuckDB empties on an empty build (PhysicalJoin::EmptyResultIfRHSIsEmpty), the
+    // join's physical type aside, and a cross product, which finishes on an empty right side.
+    List("RIGHT", "SEMI", "RIGHT_SEMI", "RIGHT_ANTI").foreach { t =>
+      val retyped =
+        ops.updated(at(j.op), ops(at(j.op)).copy(physical = "NESTED_LOOP_JOIN", join = Some(t)))
+      withClue(t)(ofTask(facts, gr, stage, retyped)(at(pf.op)).teaches shouldBe false)
+    }
+    val crossed = ops.updated(at(j.op), ReportedOp("cross", "CROSS_PRODUCT", 2, 0L))
+    ofTask(facts, gr, stage, crossed)(at(pf.op)).teaches shouldBe false
+    // A left join keeps every probe row on an empty build: its probe side ran to its end.
+    val (lFacts, lStage, lGraph, lOps, lAt, (_, lpf, _, _, lj)) = built("left")
+    val left = ofTask(lFacts, lGraph, lStage, lOps)
+    left(lAt(lpf.op)).teaches shouldBe true
+    left(lAt(lj.op)).teaches shouldBe true
+  }
+
+  "a task's leaf" should "be a table scan or a qod_input: nothing at or above another leaf is keyed" in {
+    val b           = new FactsBuilder
+    val x           = b.get("x", SmallCols, 100L)
+    val y           = b.get("y", SmallCols, 100L)
+    val j           = b.join("inner", x, y, List(x.cols(0) -> y.cols(0)), 50L)
+    val facts       = b.build(j)
+    val (stage, gr) = oneStage(j, List(x, y, j), List(x, y))
+    // A materialized CTE DuckDB made in the task: its definition scans y, its body reads it back.
+    val withCte = Vector(
+      ReportedOp("join", "HASH_JOIN", 2, 10L, join = Some("INNER")),
+      scanOf("x"),
+      ReportedOp("other", "CTE", 2, 10L),
+      scanOf("y"),
+      ReportedOp("pass", "PROJECTION", 1, 10L),
+      ReportedOp("other", "CTE_SCAN", 0, 10L)
+    )
+    ofTask(facts, gr, stage, withCte).keySet shouldBe Set(1, 3)
+    // A CTE scan, a column data scan and a dummy scan, each under a join.
+    List("CTE_SCAN", "COLUMN_DATA_SCAN", "DUMMY_SCAN", "DELIM_SCAN").foreach { leaf =>
+      val ops = Vector(
+        ReportedOp("join", "HASH_JOIN", 2, 10L, join = Some("INNER")),
+        ReportedOp("filter", "FILTER", 1, 10L),
+        ReportedOp("other", leaf, 0, 10L),
+        scanOf("y")
+      )
+      withClue(leaf)(ofTask(facts, gr, stage, ops).keySet shouldBe Set(3))
+    }
+    // A scan of no table and no exchange (a table function's) is no leaf either.
+    val function = Vector(
+      ReportedOp("join", "HASH_JOIN", 2, 10L, join = Some("INNER")),
+      ReportedOp("get", "TABLE_SCAN", 0, 10L),
+      scanOf("y")
+    )
+    ofTask(facts, gr, stage, function).keySet shouldBe Set(2)
+  }
+
+  "a delim join" should "key neither itself, nor its join, nor its distinct" in {
+    val b           = new FactsBuilder
+    val x           = b.get("x", SmallCols, 100L)
+    val y           = b.get("y", SmallCols, 100L)
+    val j           = b.join("inner", x, y, List(x.cols(0) -> y.cols(0)), 50L)
+    val facts       = b.build(j)
+    val (stage, gr) = oneStage(j, List(x, y, j), List(x, y))
+    // As DuckDB lays out a left delim join (GetChildren: its child, its join, its distinct), its
+    // join reading the cached child through a column data scan.
+    val ops = Vector(
+      ReportedOp("other", "LEFT_DELIM_JOIN", 3, 10L),
+      scanOf("x"),
+      ReportedOp("join", "HASH_JOIN", 2, 10L, join = Some("INNER")),
+      ReportedOp("other", "COLUMN_DATA_SCAN", 0, 10L),
+      scanOf("y"),
+      ReportedOp("aggregate", "HASH_GROUP_BY", 0, 10L, groups = Some(1), sets = Some(1))
+    )
+    ofTask(facts, gr, stage, ops).keySet shouldBe Set(1, 4)
+  }
+
+  "every recorded TPC-DS facts tree" should "key its gets and give no key two targets" in {
+    val described = TpcdsSf1000.Queries.flatMap(q =>
+      PlanFacts
+        .read(TpcdsKeyRangesSpec.facts(q))
+        .toOption
+        .collect { case FactsAnswer.Described(f) => q -> f }
+    )
+    info(s"${described.size} TPC-DS facts trees read")
+    described.size should be > 0
+    described.foreach { (q, facts) =>
+      val keyed = ofFacts(facts)
+      facts.gets.foreach(g =>
+        withClue(s"$q get ${g.id}: ")(
+          keyed.get(g.id).map(_.key) shouldBe Some(Region(Map(Get(g.id) -> 1)))
+        )
+      )
+      keyed.values.filter(_.target).groupBy(_.key).values.foreach(_.size shouldBe 1)
+      targets(facts).foreach((k, id) => keyed(id) shouldBe Keyed(k, target = true))
+    }
+  }
