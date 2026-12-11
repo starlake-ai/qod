@@ -16,7 +16,7 @@
 // statistics range) from the facts' own. A filter operator carries the terms of its expression (ColumnTerms), each
 // column named as the table scan below names it, as DuckDB places such a range there over a scan holding filters.
 // Both carry `unwritten`, the identities of the conjuncts of those filters no term carries (another form, or a column
-// that traces to no scan), listed as the facts list theirs (WrittenTerms, rule H1), omitted when empty.
+// that traces to no scan), listed as the facts list theirs (WrittenTerms, rules H1 and I1), omitted when empty.
 
 #include "json.hpp"
 

@@ -37,10 +37,12 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 
+#include <atomic>
 #include <functional>
 #include <limits>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <utility>
 
@@ -205,23 +207,45 @@ bool IsRuntimeFilter(const Expression &expr) {
 constexpr size_t kMaxTracedHops = 1024;
 
 //! What a column reference is called in an unwritten conjunct's text: the name the terms would use, none when the
-//! writer cannot name it (shown as `?`). Asked only of a BOUND_REF or a BOUND_COLUMN_REF.
+//! writer cannot name it (shown as `?` and the reference's own alias). Asked only of a BOUND_REF or a BOUND_COLUMN_REF.
 using RefName = std::function<std::optional<std::string>(const Expression &)>;
 
-//! The identity of a conjunct no term carries (rule H1): {"id", "kind", "columns"}. Its text is DuckDB's ToString of
-//! the conjunct with every alias cleared and every column reference replaced by a reference printing `ref_name`'s
-//! name, or `?`, so no binding, table index or position shows and the facts' logical conjunct and a task's physical
-//! one read alike; `id` is the lowercase hex of the first 16 bytes of its SHA-256, `kind` the name of the root's
-//! ExpressionType enum value (EnumUtil: CONJUNCTION_OR, COMPARE_BETWEEN, BOUND_FUNCTION; ExpressionTypeToString would
-//! answer OR, BETWEEN) and `columns` the names it printed, distinct and sorted.
+//! An opaque entry's id (rule I1): the first 16 bytes of the SHA-256 of `text` with a salt drawn once per process
+//! and a count of the ids this process made, so it equals no other entry's id, an opaque one's of the same text in
+//! the same or another call included.
+std::string OpaqueId(const std::string &text) {
+	static const std::string salt = [] {
+		std::random_device device;
+		std::string bytes;
+		for (int i = 0; i < 16; i++) {
+			bytes.push_back(static_cast<char>(device() & 0xff));
+		}
+		return Hex(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+	}();
+	static std::atomic<uint64_t> count {0};
+	return Hex(Sha256("opaque " + salt + " " + std::to_string(count.fetch_add(1)) + " " + text).data(), 16);
+}
+
+//! The identity of a conjunct no term carries (rules H1 and I1): {"id", "kind", "columns"}, and "opaque": true when
+//! a column it reads can be told by nothing. Its text is DuckDB's ToString of the conjunct with every alias cleared
+//! and every column reference replaced by a reference printing `ref_name`'s name, or, untraced, `?` followed by the
+//! reference's own DuckDB alias (`?m`), so no binding, table index or position shows, the facts' logical conjunct and
+//! a task's physical one read alike, and two untraced columns read apart. An untraced reference with no alias prints
+//! `?` and makes the entry opaque: its id is OpaqueId's, so it equals no other entry's. `id` is the lowercase hex of
+//! the first 16 bytes of the SHA-256, `kind` the name of the renamed root's ExpressionType enum value (EnumUtil:
+//! CONJUNCTION_OR, COMPARE_BETWEEN, BOUND_FUNCTION; ExpressionTypeToString would answer OR, BETWEEN) and `columns` the
+//! names it printed, distinct and sorted (empty when it reads none).
 JsonValue UnwrittenEntry(const Expression &conjunct, const RefName &ref_name) {
 	std::set<std::string> columns;
+	bool opaque = false;
 	auto text = conjunct.Copy();
 	std::function<void(unique_ptr<Expression> &)> rename = [&](unique_ptr<Expression> &e) {
 		auto expression_class = e->GetExpressionClass();
 		if (expression_class == ExpressionClass::BOUND_REF || expression_class == ExpressionClass::BOUND_COLUMN_REF) {
 			auto name = ref_name(*e);
-			auto shown = name ? *name : std::string("?");
+			auto alias = e->GetAlias().GetIdentifierName();
+			auto shown = name ? *name : "?" + alias;
+			opaque = opaque || (!name && alias.empty());
 			columns.insert(shown);
 			e = make_uniq<BoundReferenceExpression>(Identifier(shown), e->GetReturnType(), 0);
 			return;
@@ -230,16 +254,21 @@ JsonValue UnwrittenEntry(const Expression &conjunct, const RefName &ref_name) {
 		ExpressionIterator::EnumerateChildren(*e, [&](unique_ptr<Expression> &child) { rename(child); });
 	};
 	rename(text);
-	auto digest = Sha256(text->ToString());
+	auto printed = text->ToString();
 	std::vector<JsonValue> names;
 	for (auto &name : columns) {
 		names.push_back(JsonString(name));
 	}
 	// The kind is read from the renamed conjunct, so a bare column (a mark join's result) reads BOUND_REF on both
 	// sides.
-	return JsonObject({{"columns", JsonArray(std::move(names))},
-	                   {"id", JsonString(Hex(digest.data(), 16))},
-	                   {"kind", JsonString(EnumUtil::ToChars<ExpressionType>(text->GetExpressionType()))}});
+	std::map<std::string, JsonValue> entry {
+	    {"columns", JsonArray(std::move(names))},
+	    {"id", JsonString(opaque ? OpaqueId(printed) : Hex(Sha256(printed).data(), 16))},
+	    {"kind", JsonString(EnumUtil::ToChars<ExpressionType>(text->GetExpressionType()))}};
+	if (opaque) {
+		entry["opaque"] = JsonBool(true);
+	}
+	return JsonObject(std::move(entry));
 }
 
 //! The column-against-constant conjuncts of `expr`, each naming its column as `column_of` does; anything else is
@@ -1221,11 +1250,12 @@ WrittenTerms ScanFilterTerms(const TableFilterSet &filters, const vector<ColumnI
 		idx_t slot = entry.GetIndex();
 		if (entry.Filter().filter_type != TableFilterType::EXPRESSION_FILTER) {
 			// A legacy filter (DuckDB 2.0.1 plans make none, and the facts refuse one; an extension might): one
-			// conjunct no term carries, identified by its filter type alone.
+			// conjunct no term carries, whose column and bounds nothing tells, so it is opaque, of its filter type.
 			auto kind = std::string(EnumUtil::ToChars<TableFilterType>(entry.Filter().filter_type));
 			out.unwritten.push_back(JsonObject({{"columns", JsonArray({JsonString("?")})},
-			                                    {"id", JsonString(Hex(Sha256("legacy " + kind).data(), 16))},
-			                                    {"kind", JsonString(kind)}}));
+			                                    {"id", JsonString(OpaqueId("legacy " + kind))},
+			                                    {"kind", JsonString(kind)},
+			                                    {"opaque", JsonBool(true)}}));
 			continue;
 		}
 		auto &filter = *ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr;
