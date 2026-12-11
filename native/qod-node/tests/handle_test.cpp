@@ -456,6 +456,33 @@ int main(int argc, char **argv) {
 	zstd.codec = qod::ExchangeCodec::ZSTD;
 	Expect(qod::StageDirective {} != zstd, "two directives differing in their codec differ");
 
+	// measure: absent, or {stage, task} within the stage and partition bounds.
+	{
+		auto read_verified = [&](const std::string &directive) {
+			return qod::VerifyHandle(Sign(stage_task(",\"stage\":" + directive)), kKey, kNode, kNow);
+		};
+		auto plain = read_verified(qod_test::StageDirectiveJson(kRun, {{4, 2}}, {}));
+		Expect(!plain.stage.measure.has_value(), "no measure when the directive has none");
+		auto measured = read_verified(qod_test::StageDirectiveJson(kRun, {{4, 2}}, {}, qod_test::DefaultStageClock(),
+		                                                           "lz4", "{\"stage\":3,\"task\":1}"));
+		Expect(measured.stage.measure.has_value() && measured.stage.measure->stage == 3 &&
+		           measured.stage.measure->task == 1,
+		       "measure read");
+		Expect(plain.stage != measured.stage, "two directives differing in their measure differ");
+		ExpectRefused(
+		    [&] {
+			    read_verified(qod_test::StageDirectiveJson(kRun, {{4, 2}}, {}, qod_test::DefaultStageClock(), "lz4",
+			                                               "{\"stage\":-1,\"task\":0}"));
+		    },
+		    "bad stage directive: measure", "a measure of a negative stage");
+		ExpectRefused(
+		    [&] {
+			    read_verified(qod_test::StageDirectiveJson(kRun, {{4, 2}}, {}, qod_test::DefaultStageClock(), "lz4",
+			                                               "{\"stage\":0,\"task\":256}"));
+		    },
+		    "bad stage directive: measure", "a measure of a task past the bound");
+	}
+
 	// ---- a send's receivers (plan 4): every partition owned once, or by several on a one-partition exchange
 	auto target = [](const std::string &node, const std::string &address, const std::string &partitions) {
 		return "{\"address\":\"" + address + "\",\"credential\":\"c.0\",\"node\":\"" + node +

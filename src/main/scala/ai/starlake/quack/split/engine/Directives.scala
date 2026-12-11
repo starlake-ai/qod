@@ -108,4 +108,4 @@ final class Directives(
     val reads = state.reads(s, t).map { (e, p, senders) =>
       StageReceive(e, p, senders.map((m, rows) => StageSender(nodes(m).id, rows)))
     }
-    StageDirective(clock, run, sends, reads, compression)
+    StageDirective(clock, run, sends, reads, compression, None)

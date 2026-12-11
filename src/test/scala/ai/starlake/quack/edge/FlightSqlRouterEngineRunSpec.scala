@@ -78,7 +78,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     "00112233445566778899aabbccddeeff",
     Nil,
     List(StageReceive(0, 0, List(StageSender("n-1", 1L)))),
-    ExchangeCompression.Lz4
+    ExchangeCompression.Lz4,
+    None
   )
   private val Decision = SplitDecision(
     SplitDecision.Split,

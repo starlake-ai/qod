@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -102,6 +103,16 @@ enum class ExchangeCodec { LZ4, ZSTD, NONE };
 //! The codec a directive names, or throws std::invalid_argument.
 ExchangeCodec ExchangeCodecOf(const std::string &name);
 
+//! The task a measured stage task is (node protocol 15): its stage id and its index in the stage, under which the
+//! node keeps the task's report of its operators' rows until the run closes.
+struct StageMeasure {
+	int64_t stage = 0;
+	int64_t task = 0;
+	bool operator==(const StageMeasure &other) const {
+		return stage == other.stage && task == other.task;
+	}
+};
+
 //! What a stage task's handle admits (the distributed SELECT engine, plan 3): qod_exchange_send into each
 //! exchange of `sends`, qod_input of each partition of `receives`, both of run `run` only, every statement
 //! under `clock`, every send compressed with `codec`. The handle's `stage` member: {"clock": {"calendar": "<name>",
@@ -112,15 +123,18 @@ ExchangeCodec ExchangeCodecOf(const std::string &name);
 //! listed with 0 or left out (plan 4; plan 3 had one `rows` for all senders). A send may carry `to` (plan 4):
 //! [{"node": "<id>", "address": "<host>:<port>", "partitions": [p...], "credential": "<credential>"}...], every
 //! partition owned by one target, or by one or more when the exchange has one partition (a broadcast, a gather).
+//! A directive may carry `measure` (node protocol 15): {"stage": s, "task": t}, s within 0..kMaxStageExchangeId and t
+//! within 0..kMaxStagePartitions - 1; absent when the task is not measured.
 struct StageDirective {
 	std::string run;
 	StageClock clock;
 	std::vector<StageSend> sends;
 	std::vector<StageReceive> receives;
 	ExchangeCodec codec = ExchangeCodec::LZ4;
+	std::optional<StageMeasure> measure;
 	bool operator==(const StageDirective &other) const {
 		return run == other.run && clock == other.clock && sends == other.sends && receives == other.receives &&
-		       codec == other.codec;
+		       codec == other.codec && measure == other.measure;
 	}
 	bool operator!=(const StageDirective &other) const {
 		return !(*this == other);

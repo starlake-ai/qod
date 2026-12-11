@@ -158,6 +158,14 @@ StageDirective ReadStageDirective(const JsonValue &stage) {
 	} catch (std::invalid_argument &) {
 		throw bad("compression");
 	}
+	if (auto measure = stage.GetOptional("measure", JsonValue::Kind::OBJECT)) {
+		StageMeasure m {measure->Get("stage", JsonValue::Kind::INTEGER).integer,
+		                measure->Get("task", JsonValue::Kind::INTEGER).integer};
+		if (m.stage < 0 || m.stage > kMaxStageExchangeId || m.task < 0 || m.task >= kMaxStagePartitions) {
+			throw bad("measure");
+		}
+		out.measure = m;
+	}
 	auto &sends = stage.Get("sends", JsonValue::Kind::ARRAY).array;
 	auto &reads = stage.Get("reads", JsonValue::Kind::ARRAY).array;
 	if (sends.empty() && reads.empty()) {

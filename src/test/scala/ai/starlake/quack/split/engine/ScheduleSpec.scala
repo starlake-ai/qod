@@ -222,7 +222,8 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       Run,
       Nil,
       List(StageReceive(1, 0, List(StageSender("n-1", 3L)))),
-      ExchangeCompression.Lz4
+      ExchangeCompression.Lz4,
+      None
     )
     leaf.compression shouldBe ExchangeCompression.Lz4
     new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer, ExchangeCompression.Zstd)

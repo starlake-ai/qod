@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -89,12 +90,26 @@ inline qod::JsonValue StageReadJson(const qod::StageReceive &read) {
 	                        {"senders", qod::JsonArray(senders)}});
 }
 
+//! `directive` (canonical JSON) with `,"measure":<measure>` inserted verbatim after its `compression` member, where
+//! canonical key order puts it; `directive` as it is when `measure` is empty.
+inline std::string WithStageMeasure(std::string directive, const std::string &compression, const std::string &measure) {
+	if (measure.empty()) {
+		return directive;
+	}
+	auto codec = "\"compression\":" + qod::CanonicalJson(qod::JsonString(compression));
+	auto at = directive.find(codec);
+	if (at == std::string::npos) {
+		throw std::logic_error("a stage directive without its compression member");
+	}
+	return directive.insert(at + codec.size(), ",\"measure\":" + measure);
+}
+
 //! A stage directive's JSON: `sends` as {exchange, partitions} pairs, `reads` with their senders, its sends
-//! compressed with `compression`.
+//! compressed with `compression`, and `measure` (raw JSON, WithStageMeasure) when not empty.
 inline std::string StageDirectiveReading(const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
                                          const std::vector<qod::StageReceive> &reads,
                                          const qod::StageClock &clock = DefaultStageClock(),
-                                         const std::string &compression = "lz4") {
+                                         const std::string &compression = "lz4", const std::string &measure = "") {
 	std::vector<qod::JsonValue> send_json;
 	for (auto &send : sends) {
 		send_json.push_back(qod::JsonObject(
@@ -104,13 +119,15 @@ inline std::string StageDirectiveReading(const std::string &run, const std::vect
 	for (auto &read : reads) {
 		read_json.push_back(StageReadJson(read));
 	}
-	return qod::CanonicalJson(qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
-	                                                                       {"start", qod::JsonInt(clock.start)},
-	                                                                       {"timeZone", qod::JsonString(clock.time_zone)}})},
-	                                           {"compression", qod::JsonString(compression)},
-	                                           {"run", qod::JsonString(run)},
-	                                           {"sends", qod::JsonArray(send_json)},
-	                                           {"reads", qod::JsonArray(read_json)}}));
+	std::string directive = qod::CanonicalJson(
+	    qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
+	                                                {"start", qod::JsonInt(clock.start)},
+	                                                {"timeZone", qod::JsonString(clock.time_zone)}})},
+	                     {"compression", qod::JsonString(compression)},
+	                     {"run", qod::JsonString(run)},
+	                     {"sends", qod::JsonArray(send_json)},
+	                     {"reads", qod::JsonArray(read_json)}}));
+	return WithStageMeasure(directive, compression, measure);
 }
 
 //! A stage directive's JSON: `sends` as {exchange, partitions} pairs, `reads` as {exchange, partition, rows}, each
@@ -118,16 +135,16 @@ inline std::string StageDirectiveReading(const std::string &run, const std::vect
 inline std::string StageDirectiveJson(const std::string &run, const std::vector<std::pair<int64_t, int64_t>> &sends,
                                       const std::vector<std::vector<int64_t>> &reads,
                                       const qod::StageClock &clock = DefaultStageClock(),
-                                      const std::string &compression = "lz4") {
-	return StageDirectiveReading(run, sends, ReadsFrom(reads), clock, compression);
+                                      const std::string &compression = "lz4", const std::string &measure = "") {
+	return StageDirectiveReading(run, sends, ReadsFrom(reads), clock, compression, measure);
 }
 
 //! A stage directive's JSON whose sends carry receivers (plan 4): each send's `to` as the directive writes it
-//! (none when a send has no target).
+//! (none when a send has no target), and `measure` (raw JSON, WithStageMeasure) when not empty.
 inline std::string StageDirectiveWithTargets(const std::string &run, const std::vector<qod::StageSend> &sends,
                                              const std::vector<qod::StageReceive> &reads,
                                              const qod::StageClock &clock = DefaultStageClock(),
-                                             const std::string &compression = "lz4") {
+                                             const std::string &compression = "lz4", const std::string &measure = "") {
 	std::vector<qod::JsonValue> send_json;
 	for (auto &send : sends) {
 		std::map<std::string, qod::JsonValue> members {{"exchange", qod::JsonInt(send.exchange)},
@@ -152,13 +169,15 @@ inline std::string StageDirectiveWithTargets(const std::string &run, const std::
 	for (auto &read : reads) {
 		read_json.push_back(StageReadJson(read));
 	}
-	return qod::CanonicalJson(qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
-	                                                                       {"start", qod::JsonInt(clock.start)},
-	                                                                       {"timeZone", qod::JsonString(clock.time_zone)}})},
-	                                           {"compression", qod::JsonString(compression)},
-	                                           {"run", qod::JsonString(run)},
-	                                           {"sends", qod::JsonArray(send_json)},
-	                                           {"reads", qod::JsonArray(read_json)}}));
+	std::string directive = qod::CanonicalJson(
+	    qod::JsonObject({{"clock", qod::JsonObject({{"calendar", qod::JsonString(clock.calendar)},
+	                                                {"start", qod::JsonInt(clock.start)},
+	                                                {"timeZone", qod::JsonString(clock.time_zone)}})},
+	                     {"compression", qod::JsonString(compression)},
+	                     {"run", qod::JsonString(run)},
+	                     {"sends", qod::JsonArray(send_json)},
+	                     {"reads", qod::JsonArray(read_json)}}));
+	return WithStageMeasure(directive, compression, measure);
 }
 
 //! A handle as `spec` says, with a fresh nonce.

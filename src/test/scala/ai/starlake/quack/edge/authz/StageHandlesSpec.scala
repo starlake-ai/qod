@@ -41,7 +41,8 @@ class StageHandlesSpec extends AnyFlatSpec with Matchers:
         List(StageSender("quack--acme--db--bi--1", 40L), StageSender("quack--acme--db--bi--2", 2L))
       )
     ),
-    ExchangeCompression.Lz4
+    ExchangeCompression.Lz4,
+    None
   )
 
   private def mint(task: NodeTask, stage: Option[StageDirective]): MintedHandle =
@@ -134,6 +135,20 @@ class StageHandlesSpec extends AnyFlatSpec with Matchers:
   it should "let several nodes own the one partition of a broadcast or a gather" in {
     val to = List(StageTarget("a", "h:1", List(0), "c"), StageTarget("b", "h:2", List(0), "c"))
     StageDirective.check(Directive.copy(sends = List(StageSend(3, 1, to)))) shouldBe None
+  }
+
+  "a stage directive" should "carry measure only when it measures, as {stage, task}" in {
+    val plain    = Directive.copy(measure = None)
+    val measured = Directive.copy(measure = Some(StageMeasure(3, 1)))
+    plain.json.hcursor.downField("measure").succeeded shouldBe false
+    measured.json.hcursor.downField("measure").downField("stage").as[Int] shouldBe Right(3)
+    measured.json.hcursor.downField("measure").downField("task").as[Int] shouldBe Right(1)
+    StageDirective.check(measured) shouldBe None
+    StageDirective.check(Directive.copy(measure = Some(StageMeasure(-1, 0)))) shouldBe
+      Some("measure")
+    StageDirective.check(
+      Directive.copy(measure = Some(StageMeasure(0, StageDirective.MaxPartitions)))
+    ) shouldBe Some("measure")
   }
 
   "mint" should "carry the directive as the handle's stage member, for a stage task only" in {

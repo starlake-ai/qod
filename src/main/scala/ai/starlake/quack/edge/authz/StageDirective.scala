@@ -33,6 +33,12 @@ final case class StageSender(node: String, rows: Long)
   */
 final case class StageReceive(exchange: Int, partition: Int, senders: List[StageSender])
 
+/** The task a measured stage task is (design: in-stage learning, D1): its stage id and its index
+  * among the stage's tasks, under which qod-node keeps the task's report of its operators' rows
+  * until the run closes. Present only when the run's shape is shown.
+  */
+final case class StageMeasure(stage: Int, task: Int)
+
 /** How a stage task compresses the streams it sends to other nodes (qod-node `ExchangeCodec`):
   * Arrow IPC body compression, LZ4 frame or ZSTD at its default level, or none. A receiver reads
   * any of them; rows a node delivers to itself are never compressed.
@@ -46,50 +52,57 @@ object ExchangeCompression:
   def of(wire: String): Option[ExchangeCompression] = values.find(_.wire == wire)
 
 /** The `stage` member of a stage task's session handle (qod-node `ReadStageDirective`): the clock,
-  * the run, what the task sends and what it reads, and how its sends are compressed. A handle whose
-  * `task` is `"stage"` carries it, and only such a handle.
+  * the run, what the task sends and what it reads, how its sends are compressed and, when the task
+  * reports its operators' rows, which task it is (`measure`, left out of the member otherwise). A
+  * handle whose `task` is `"stage"` carries it, and only such a handle.
   */
 final case class StageDirective(
     clock: StageClock,
     run: String,
     sends: List[StageSend],
     reads: List[StageReceive],
-    compression: ExchangeCompression
+    compression: ExchangeCompression,
+    measure: Option[StageMeasure]
 ):
 
   /** The member as the handle carries it. */
   def json: Json =
-    Json.obj(
-      "clock" -> Json.obj(
-        "calendar" -> Json.fromString(clock.calendar),
-        "start"    -> Json.fromLong(clock.start),
-        "timeZone" -> Json.fromString(clock.timeZone)
-      ),
-      "compression" -> Json.fromString(compression.wire),
-      "reads"       -> Json.arr(reads.map { r =>
-        Json.obj(
-          "exchange"  -> Json.fromInt(r.exchange),
-          "partition" -> Json.fromInt(r.partition),
-          "senders"   -> Json.arr(r.senders.map { s =>
-            Json.obj("node" -> Json.fromString(s.node), "rows" -> Json.fromLong(s.rows))
-          }*)
-        )
-      }*),
-      "run"   -> Json.fromString(run),
-      "sends" -> Json.arr(sends.map { s =>
-        Json.obj(
-          "exchange"   -> Json.fromInt(s.exchange),
-          "partitions" -> Json.fromInt(s.partitions),
-          "to"         -> Json.arr(s.to.map { t =>
-            Json.obj(
-              "address"    -> Json.fromString(t.address),
-              "credential" -> Json.fromString(t.credential),
-              "node"       -> Json.fromString(t.node),
-              "partitions" -> Json.arr(t.partitions.map(Json.fromInt)*)
-            )
-          }*)
-        )
-      }*)
+    Json.fromFields(
+      List(
+        "clock" -> Json.obj(
+          "calendar" -> Json.fromString(clock.calendar),
+          "start"    -> Json.fromLong(clock.start),
+          "timeZone" -> Json.fromString(clock.timeZone)
+        ),
+        "compression" -> Json.fromString(compression.wire)
+      ) ++ measure.map(m =>
+        "measure" -> Json.obj("stage" -> Json.fromInt(m.stage), "task" -> Json.fromInt(m.task))
+      ) ++ List(
+        "reads" -> Json.arr(reads.map { r =>
+          Json.obj(
+            "exchange"  -> Json.fromInt(r.exchange),
+            "partition" -> Json.fromInt(r.partition),
+            "senders"   -> Json.arr(r.senders.map { s =>
+              Json.obj("node" -> Json.fromString(s.node), "rows" -> Json.fromLong(s.rows))
+            }*)
+          )
+        }*),
+        "run"   -> Json.fromString(run),
+        "sends" -> Json.arr(sends.map { s =>
+          Json.obj(
+            "exchange"   -> Json.fromInt(s.exchange),
+            "partitions" -> Json.fromInt(s.partitions),
+            "to"         -> Json.arr(s.to.map { t =>
+              Json.obj(
+                "address"    -> Json.fromString(t.address),
+                "credential" -> Json.fromString(t.credential),
+                "node"       -> Json.fromString(t.node),
+                "partitions" -> Json.arr(t.partitions.map(Json.fromInt)*)
+              )
+            }*)
+          )
+        }*)
+      )
     )
 
 object StageDirective:
@@ -157,4 +170,8 @@ object StageDirective:
           r.senders.exists(s => !NodeId.matches(s.node) || s.rows < 0)
       ) || d.reads.map(r => (r.exchange, r.partition)).distinct.size != d.reads.size
     then Some("reads")
+    else if d.measure.exists(m =>
+        m.stage < 0 || m.stage > MaxExchangeId || m.task < 0 || m.task >= MaxPartitions
+      )
+    then Some("measure")
     else None
