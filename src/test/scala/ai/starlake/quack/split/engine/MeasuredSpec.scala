@@ -530,6 +530,109 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     ) shouldBe Map.empty
   }
 
+  /** A fact stage whose first join a task withholds (the q14 / q38 regression): `fact` (1,000,000
+    * rows) joined to `dim`, a filtered dimension (10,000 rows), into `first` (1,000,000), under
+    * `second`, its join to `other` (1,000), (1,000,000), under `root`, a projection with no parent.
+    * DuckDB pushes `second`'s dynamic filter into the fact scan, so no task's figure of `first`
+    * teaches; `dim`'s does, being the build side no dynamic filter reaches.
+    */
+  private final case class Withheld(
+      facts: PlanFacts,
+      fact: Node,
+      dim: Node,
+      first: Node,
+      other: Node,
+      second: Node,
+      root: Node
+  )
+
+  private def withheld: Withheld =
+    val b    = new FactsBuilder
+    val fact = b.get("big", BigCols, 1000000L)
+    val dim  = b.get(
+      "days",
+      SmallCols,
+      10000L,
+      filters = List(GetFilter("s", "=", "VARCHAR", List("x")))
+    )
+    val first  = b.join("inner", fact, dim, List(fact.cols(1) -> dim.cols(0)), 1000000L)
+    val other  = b.get("items", SmallCols, 1000L)
+    val second = b.join("inner", first, other, List(fact.cols(3) -> other.cols(0)), 1000000L)
+    val root   = b.projection(second, second.cols)
+    Withheld(b.build(root), fact, dim, first, other, second, root)
+
+  "an in-stage figure" should "teach only when the operator its rows feed is measured, so no unmeasured operator moves" in {
+    val w       = withheld
+    val figures = Map(w.fact.op -> 400000.0, w.dim.op -> 250.0, w.second.op -> 900000.0)
+    val c       = Measured.corrections(w.facts, Sizes(w.facts), Nil, figures)
+    // The dimension's rows and the fact's feed the withheld join, which nothing measured: were
+    // they taught, the next plan would move that join by their factors, and the second join's
+    // figure would be taught over the join so moved.
+    c.keySet should not contain w.dim.op
+    c.keySet should not contain w.fact.op
+    // The second join's rows feed the root, through the projection.
+    c.keySet shouldBe Set(w.second.op)
+    val next = Sizes(w.facts, corrections = c)
+    next.rows(w.first.op) shouldBe w.facts.op(w.first.op).estimate.toDouble
+    next.rows(w.second.op) shouldBe (900000.0 +- 1e-6)
+  }
+
+  it should "teach under an operator measured at its exchange or in its tasks" in {
+    val w       = withheld
+    val figures = Map(w.fact.op -> 400000.0, w.dim.op -> 250.0, w.second.op -> 900000.0)
+    // The withheld join measured at its exchange: what feeds it teaches.
+    val atExchange = Measured.corrections(
+      w.facts,
+      Sizes(w.facts),
+      List(Observed(w.first.op, OpMode.Whole, 8, 380000L, 0L)),
+      figures
+    )
+    atExchange.keySet shouldBe Set(w.fact.op, w.dim.op, w.first.op, w.second.op)
+    // Or in its tasks.
+    val inTasks = Measured.corrections(
+      w.facts,
+      Sizes(w.facts),
+      Nil,
+      figures + (w.first.op -> 380000.0)
+    )
+    inTasks.keySet shouldBe Set(w.fact.op, w.dim.op, w.first.op, w.second.op)
+    // Measured, the join is taught over its inputs' figures, and the next plan assumes them back.
+    val next = Sizes(w.facts, corrections = inTasks)
+    next.rows(w.dim.op) shouldBe (250.0 +- 1e-9)
+    next.rows(w.first.op) shouldBe (380000.0 +- 1e-6)
+    next.rows(w.second.op) shouldBe (900000.0 +- 1e-6)
+  }
+
+  it should "teach at the facts' root, which feeds no operator" in {
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, 1000000L)
+    val small  = b.get("small", SmallCols, 1000L)
+    val join   = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), 50000L)
+    val facts  = b.build(join)
+    val taught = Measured.corrections(facts, Sizes(facts), Nil, Map(join.op -> 30000.0))
+    taught.keySet shouldBe Set(join.op)
+  }
+
+  it should "decide on its operator's figure as measured, whether or not that figure teaches" in {
+    // A snowflake dimension under the withheld join: `days` joined to `months`. The dimension
+    // join's own figure feeds the withheld join and does not teach; `days`'s feeds the dimension
+    // join, which its tasks measured, and does: one pass over the figures as measured.
+    val b      = new FactsBuilder
+    val fact   = b.get("big", BigCols, 1000000L)
+    val days   = b.get("days", SmallCols, 10000L)
+    val months = b.get("months", SmallCols, 100L)
+    val dim    = b.join("inner", days, months, List(days.cols(0) -> months.cols(0)), 10000L)
+    val first  = b.join("inner", fact, dim, List(fact.cols(1) -> dim.cols(0)), 1000000L)
+    val facts  = b.build(b.projection(first, first.cols))
+    val taught = Measured.corrections(
+      facts,
+      Sizes(facts),
+      Nil,
+      Map(days.op -> 365.0, dim.op -> 365.0)
+    )
+    taught.keySet shouldBe Set(days.op)
+  }
+
   "a re-plan" should "repeat the move an overrun ended on only when it moves the same root, in the same mode, by the same kind" in {
     Measured.sameMove(Graph, Graph, 0) shouldBe true
     Measured.sameMove(Graph, Graph, 1) shouldBe true

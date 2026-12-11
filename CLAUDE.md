@@ -1355,8 +1355,13 @@ operator measured both in its tasks and at its exchange keeps the exchange's fig
 figure is extrapolated from the tasks an overrun's stage had answered: its tasks' count, which
 covers every task, then teaches its rows and the exchange only its bytes per row; every in-stage
 figure is known beside the exchanges' and taught as its rows over its base in the sizes the attempt
-was planned with (`Measured.corrections`). Matching is bounded: a key past `ResultKey.MaxKeyNodes`
-(1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so its operator and every one
+was planned with (`Measured.corrections`). An in-stage figure teaches only when the operator its
+rows feed (its parent, seen through projections, orders and windows; the facts' root feeds none) is
+measured in the same attempt too, in its tasks or at an exchange, which is judged on the figures as
+measured, before any is dropped: so no unmeasured operator is moved by a figure below it while an
+operator measured above it is taught over the move. Matching is bounded: a key past
+`ResultKey.MaxKeyNodes` (1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so
+its operator and every one
 above it have no key and teach nothing; one measurement (one attempt's facts tree and every report)
 spends at most `ResultKey.MaxMeasureWork` (`MaxKeyNodes` times `TaskReports.MaxOps`) of key work,
 past which it answers nothing, no in-stage figure and no operator counted either way; with no report

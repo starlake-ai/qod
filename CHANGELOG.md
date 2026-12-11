@@ -122,6 +122,9 @@
   planner's are left out: under a limit that may stop early or a dynamic filter from elsewhere in
   the plan, rows the client may stop reading, a key range DuckDB derived in the task from a join's
   statistics, and every figure of a statement whose filters DuckDB's statistics pass may move.
+  A figure also teaches only when the operator its rows feed was measured in the same attempt, in
+  its tasks or at an exchange: else the next plan would move that operator by it while an operator
+  measured above made up the difference, and could gather into one task rows it believed few.
   Measuring never changes a task's answer and never fails it. A policy holder's tasks are never
   measured. Reports stay in memory, on each node until the run's close (at most 1024 reports, 1 MiB
   each and 15 MiB per run) and in the manager until the attempt has taught them, so a run of many
