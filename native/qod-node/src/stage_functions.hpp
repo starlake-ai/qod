@@ -83,8 +83,9 @@ private:
 
 //! The exchange a qod_input scan reads, from its bind data; none for any other function's.
 std::optional<int64_t> InputExchangeOf(const duckdb::FunctionData *bind_data);
-//! Whether `op` calls qod_exchange_send: an INOUT_FUNCTION operator, which keeps its function and bind data private,
-//! told by the name DuckDB shows for it (ParamsToString's "Name", as the send sets no to_string).
+//! Whether `op` calls qod_exchange_send, told by its bind data's type: an INOUT_FUNCTION operator keeps its function
+//! and bind data private and hands them only to the function's to_string, which the send's own notes for this call
+//! (ParamsToString). A function that only bears the send's name is no send.
 bool IsExchangeSend(const duckdb::PhysicalOperator &op);
 
 //! Registers qod_exchange_send, qod_input, qod_exchange_open and qod_exchange_close over `exchange`, and the scalar

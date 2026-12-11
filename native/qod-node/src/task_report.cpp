@@ -229,9 +229,17 @@ void MarkStreamed(Walk &walk, size_t index) {
 	auto children = ChildrenOf(walk, index);
 	switch (op.type) {
 	case PhysicalOperatorType::UNION:
-		// PhysicalUnion: every child continues the pipeline.
-		for (auto child : children) {
-			MarkStreamed(walk, child);
+		// PhysicalUnion: child 0 continues the pipeline. Every later child is built into a union pipeline whose sinks'
+		// pipelines only that union pipeline waits for, so the root can stream, and a client's close cancel them,
+		// before they finish: each later child is marked whole (A2).
+		for (size_t c = 0; c < children.size(); c++) {
+			if (c == 0) {
+				MarkStreamed(walk, children[c]);
+				continue;
+			}
+			for (auto at = children[c]; at < walk.end[children[c]]; at++) {
+				walk.ops[at].streamed = true;
+			}
 		}
 		return;
 	case PhysicalOperatorType::CTE:
@@ -288,9 +296,10 @@ bool Holds(const Walk &walk, size_t ancestor, size_t index) {
 	return index >= ancestor && index < walk.end[ancestor];
 }
 
-//! The operators that may cut each scan's rows while it runs: a join's filter pushdown into the scan's own dynamic
-//! filter set or into one of its disjunction alternatives (a CTE runtime filter), a top-n's dynamic filter, a
-//! materialized CTE whose exchange stops its definition once no consumer reads it.
+//! The operators that may cut each operator's rows while it runs: a join's filter pushdown into a scan's own dynamic
+//! filter set or into one of its disjunction alternatives (a CTE runtime filter), a top-n's dynamic filter (its
+//! scans), a materialized CTE whose exchange stops its definition once no consumer reads it (every operator of the
+//! definition, B2).
 std::vector<std::vector<size_t>> MarkersOf(const Walk &walk) {
 	std::vector<std::vector<size_t>> markers(walk.ops.size());
 	std::vector<size_t> scans;
@@ -315,7 +324,9 @@ std::vector<std::vector<size_t>> MarkersOf(const Walk &walk) {
 			auto &cte = op.Cast<duckdb::PhysicalCTE>();
 			auto children = ChildrenOf(walk, i);
 			if (cte.exchange && !cte.exchange->RunToCompletion() && !children.empty()) {
-				mark_gets_in(i, children[0], walk.end[children[0]]);
+				for (auto at = children[0]; at < walk.end[children[0]]; at++) {
+					markers[at].push_back(i);
+				}
 			}
 		}
 		auto join = dynamic_cast<const duckdb::PhysicalComparisonJoin *>(&op);
@@ -349,21 +360,21 @@ std::vector<std::vector<size_t>> MarkersOf(const Walk &walk) {
 	return markers;
 }
 
-//! Of the operators that cut a scan's rows, the one that stops the most keys teaching. A key above the scan teaches
-//! nothing unless the marking operator lies in its subtree, so a mark stops the scan's ancestors strictly below
-//! where the marker meets the scan (the marker itself when it is an ancestor): the mark meeting the scan highest
-//! stops every key any of the others stops. Among marks meeting it as high, one that is not an ancestor of the scan
-//! is kept, then the first.
-int64_t ChosenMark(const Walk &walk, size_t scan, const std::vector<size_t> &markers) {
+//! Of the operators that cut an operator's rows, the one that stops the most keys teaching. A key holding the operator
+//! teaches nothing unless the marking operator lies in its subtree, so a mark stops the operator's ancestors strictly
+//! below where the marker meets the operator (the marker itself when it is an ancestor): the mark meeting it highest
+//! stops every key any of the others stops. Among marks meeting it as high, one that is not an ancestor of the
+//! operator is kept, then the first.
+int64_t ChosenMark(const Walk &walk, size_t marked, const std::vector<size_t> &markers) {
 	int64_t chosen = -1;
 	size_t chosen_meet = 0;
 	bool chosen_ancestor = false;
 	for (auto marker : markers) {
-		auto ancestor = Holds(walk, marker, scan);
-		// Where the marker meets the scan: the deepest ancestor of the scan whose subtree holds the marker.
+		auto ancestor = Holds(walk, marker, marked);
+		// Where the marker meets the operator: the deepest ancestor of the operator whose subtree holds the marker.
 		size_t meet = marker;
 		if (!ancestor) {
-			auto at = walk.parent[scan];
+			auto at = walk.parent[marked];
 			while (at >= 0 && !Holds(walk, static_cast<size_t>(at), marker)) {
 				at = walk.parent[static_cast<size_t>(at)];
 			}
@@ -414,8 +425,8 @@ std::vector<ReportOp> DescribePlan(const PhysicalOperator &root) {
 	Describe(root, -1, 1, walk);
 	MarkStreamed(walk, 0);
 	auto markers = MarkersOf(walk);
-	for (size_t scan = 0; scan < walk.ops.size(); scan++) {
-		walk.ops[scan].filtered_by = ChosenMark(walk, scan, markers[scan]);
+	for (size_t marked = 0; marked < walk.ops.size(); marked++) {
+		walk.ops[marked].filtered_by = ChosenMark(walk, marked, markers[marked]);
 	}
 	return std::move(walk.ops);
 }

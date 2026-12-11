@@ -6,11 +6,11 @@
 // root, so the two align operator by operator. The manager keys each operator by what it computes and teaches the
 // rows to the planner; the flags say which rows may be cut short:
 //   - `early`: a limit, which may stop reading its input before its end;
-//   - `streamed`: on the statement's root pipeline, as DuckDB 2.0.1 builds pipelines (BuildPipelines), so its rows
-//     stop when the client stops reading;
-//   - `filteredBy`: the pre-order index of an operator that cuts the scan's rows while it runs (a join's filter
-//     pushdown, a top-n's dynamic filter, a materialized CTE whose exchange stops its definition once no consumer
-//     reads it).
+//   - `streamed`: on the statement's root pipeline, as DuckDB 2.0.1 builds pipelines (BuildPipelines), or anywhere in
+//     a later child of a union on it, which the root does not wait for; its rows stop when the client stops reading;
+//   - `filteredBy`: the pre-order index of an operator that cuts this one's rows while it runs (a join's filter
+//     pushdown or a top-n's dynamic filter, on a scan; a materialized CTE whose exchange stops its definition once no
+//     consumer reads it, on every operator of the definition).
 
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
@@ -39,8 +39,8 @@ struct ReportOp {
 	int64_t groups = -1, sets = -1;    // an aggregate's
 	int64_t limit = -1, offset = -1;   // a limit's or a top-n's constants (-1: not constant)
 	bool early = false;                // a limit, which may stop reading early
-	int64_t filtered_by = -1;          // pre-order index of the operator that cuts this scan's rows while it runs
-	bool streamed = false;             // on the statement's root pipeline
+	int64_t filtered_by = -1;          // pre-order index of the operator that cuts this operator's rows while it runs
+	bool streamed = false;             // on the statement's root pipeline, or in a later child of a union on it
 	int64_t rows = -1;                 // the profiler's count
 };
 

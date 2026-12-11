@@ -113,6 +113,20 @@ bool ReachesAnother(const std::vector<std::vector<StageTarget>> &targets, const 
 	return false;
 }
 
+//! Set by SendToString when the bind data it renders is a send's: how IsExchangeSend tells a send by its bind data,
+//! which PhysicalTableInOutFunction keeps private and hands only to its function's to_string.
+thread_local bool send_rendered = false;
+
+//! qod_exchange_send as DuckDB shows it by default (its name alone), noting that the bind data is a send's.
+InsertionOrderPreservingMap<string> SendToString(TableFunctionToStringInput &input) {
+	if (dynamic_cast<const SendBindData *>(input.bind_data.get())) {
+		send_rendered = true;
+	}
+	InsertionOrderPreservingMap<string> result;
+	result["Name"] = kExchangeSendFunction;
+	return result;
+}
+
 unique_ptr<FunctionData> SendBind(ClientContext &context, TableFunctionBindInput &input,
                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &info = input.info->Cast<StageFunctionInfo>();
@@ -684,9 +698,11 @@ bool IsExchangeSend(const PhysicalOperator &op) {
 	if (op.type != PhysicalOperatorType::INOUT_FUNCTION) {
 		return false;
 	}
-	auto params = op.ParamsToString();
-	auto name = params.find("Name");
-	return name != params.end() && name->second == kExchangeSendFunction;
+	send_rendered = false;
+	op.ParamsToString();
+	auto rendered = send_rendered;
+	send_rendered = false;
+	return rendered;
 }
 
 namespace {
@@ -748,6 +764,7 @@ void RegisterStageFunctions(ExtensionLoader &loader, std::shared_ptr<NodeAuthz> 
 	                   SendBind, SendInitGlobal, SendInitLocal);
 	send.in_out_function = SendRows;
 	send.in_out_function_final = SendFinal;
+	send.to_string = SendToString;
 	send.function_info = info;
 	loader.RegisterFunction(send);
 

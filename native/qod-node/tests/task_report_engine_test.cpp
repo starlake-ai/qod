@@ -16,9 +16,12 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_profiler.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -92,8 +95,13 @@ struct Measurer : public duckdb::ClientContextState {
 	}
 };
 
+//! How a measured statement's client reads its answer: whole (materialized), streamed to its end, or its first chunk
+//! only, closing it then, as a client that stops reading does.
+enum class Reading { WHOLE, STREAMED, FIRST_CHUNK };
+
 //! Runs `sql` profiled (no output) and answers its description with the profiler's counts, or nothing.
-std::optional<Ops> Measured(duckdb::Connection &con, Measurer &measurer, const std::string &sql) {
+std::optional<Ops> Measured(duckdb::Connection &con, Measurer &measurer, const std::string &sql,
+                            Reading reading = Reading::WHOLE) {
 	auto &config = con.context->config;
 	auto format = config.profiler_print_format;
 	auto metrics = config.tracked_metrics;
@@ -107,8 +115,22 @@ std::optional<Ops> Measured(duckdb::Connection &con, Measurer &measurer, const s
 	measurer.refuses_other_type = false;
 	measurer.refuses_fewer = false;
 	auto shown = sql.size() > 120 ? sql.substr(0, 120) + "..." : sql;
-	auto answer = Run(con, sql);
-	Expect(answer.error.empty(), "ran: " + shown + ": " + answer.error);
+	if (reading != Reading::WHOLE) {
+		auto result = con.Submit(sql);
+		Expect(!result->HasError(), "submitted: " + shown);
+		if (!result->HasError()) {
+			duckdb::QueryResultStream<> stream(std::move(result));
+			auto chunk = stream.Fetch();
+			Expect(chunk && chunk->size() > 0, "a first chunk: " + shown);
+			while (reading == Reading::STREAMED && chunk) {
+				chunk = stream.Fetch();
+			}
+			stream.Close();
+		}
+	} else {
+		auto answer = Run(con, sql);
+		Expect(answer.error.empty(), "ran: " + shown + ": " + answer.error);
+	}
 	config.enable_profiler = false;
 	config.profiler_print_format = format;
 	config.tracked_metrics = metrics;
@@ -161,6 +183,27 @@ std::vector<size_t> ChildrenOf(const Ops &ops, size_t at) {
 		next = EndOf(ops, next);
 	}
 	return out;
+}
+
+//! Whether the op at `at` may teach, as the manager reads the flags: not streamed, below no early limit, and no op of
+//! its subtree filtered by an operator outside the subtree.
+bool Teaches(const Ops &ops, size_t at) {
+	if (ops[at].streamed) {
+		return false;
+	}
+	auto end = EndOf(ops, at);
+	for (size_t i = at; i < end; i++) {
+		auto by = ops[i].filtered_by;
+		if (by >= 0 && (by < static_cast<int64_t>(at) || by >= static_cast<int64_t>(end))) {
+			return false;
+		}
+	}
+	for (size_t limit = 0; limit < at; limit++) {
+		if (ops[limit].early && at < EndOf(ops, limit)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 //! `report` as JSON holds every op, each within what the manager's reader takes (TaskReports.parse).
@@ -219,10 +262,41 @@ void StageRelations() {
 	}
 }
 
+//! An in-out function that passes its input through under qod_exchange_send's name, with bind data of its own.
+duckdb::unique_ptr<duckdb::FunctionData> ImpostorBind(duckdb::ClientContext &, duckdb::TableFunctionBindInput &input,
+                                                      duckdb::vector<duckdb::LogicalType> &types,
+                                                      duckdb::vector<duckdb::Identifier> &names) {
+	types = input.input_table_types;
+	names = input.input_table_names;
+	return duckdb::make_uniq<duckdb::TableFunctionData>();
+}
+
+duckdb::OperatorResultType ImpostorRows(duckdb::ExecutionContext &, duckdb::TableFunctionInput &,
+                                        duckdb::DataChunk &input, duckdb::DataChunk &output) {
+	output.Reference(input);
+	return duckdb::OperatorResultType::NEED_MORE_INPUT;
+}
+
+//! A function that only bears the send's name is no send: the send is told by its bind data, not by its name.
+void SendImpostor() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	duckdb::TableFunction impostor(qod::kExchangeSendFunction, {duckdb::LogicalType::TABLE}, nullptr, ImpostorBind);
+	impostor.in_out_function = ImpostorRows;
+	duckdb::ExtensionLoader loader(*db.instance, "impostor");
+	loader.RegisterFunction(impostor);
+	auto measurer = duckdb::make_shared_ptr<Measurer>();
+	con.context->registered_state->Insert("task_report_test", measurer);
+	auto report = Measured(con, *measurer, "SELECT * FROM qod_exchange_send((SELECT i FROM range(3) t(i)))");
+	auto other = report ? FindPhysical(*report, "INOUT_FUNCTION") : -1;
+	Expect(other >= 0 && report->at(other).kind == "other", "an in-out function named qod_exchange_send is no send");
+}
+
 } // namespace
 
 int main() {
 	StageRelations();
+	SendImpostor();
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);
@@ -286,6 +360,67 @@ int main() {
 		if (limited && top) {
 			ExpectReadable(*limited, "limit");
 			ExpectReadable(*top, "top-n");
+		}
+	}
+
+	// A UNION's later children run in pipelines of their own that the root pipeline does not wait for (A2): every
+	// operator of child 1 is streamed, the join and both scans below its aggregate included; child 0 keeps the usual
+	// rule, its aggregate (a sink) streamed and the scan below it not.
+	{
+		auto report = Measured(
+		    con, *measurer, "SELECT g::BIGINT FROM f GROUP BY g UNION ALL SELECT count(*) FROM f JOIN d ON f.k = d.k");
+		auto unioned = report ? FindKind(*report, "union") : -1;
+		Expect(unioned >= 0, "a union");
+		if (unioned >= 0) {
+			auto &ops = *report;
+			auto children = ChildrenOf(ops, unioned);
+			Expect(children.size() == 2, "a union of two children");
+			if (children.size() == 2) {
+				bool later_whole = true;
+				int64_t scans = 0;
+				bool join = false;
+				for (size_t i = children[1]; i < EndOf(ops, children[1]); i++) {
+					later_whole = later_whole && ops[i].streamed;
+					scans += ops[i].kind == "get" ? 1 : 0;
+					join = join || ops[i].kind == "join";
+				}
+				Expect(later_whole && join && scans == 2,
+				       "every operator of a union's child 1 is streamed, its join and both scans included");
+				int64_t aggregate = -1;
+				int64_t scan = -1;
+				for (size_t i = children[0]; i < EndOf(ops, children[0]); i++) {
+					aggregate = aggregate < 0 && ops[i].kind == "aggregate" ? static_cast<int64_t>(i) : aggregate;
+					scan = ops[i].kind == "get" ? static_cast<int64_t>(i) : scan;
+				}
+				Expect(aggregate >= 0 && ops[aggregate].streamed && scan >= 0 && !ops[scan].streamed,
+				       "a union's child 0 keeps the usual rule");
+			}
+			ExpectReadable(ops, "union");
+		}
+	}
+
+	// A client that stops reading: the root pipeline streams a union's child 0 (many row groups, so its first chunk
+	// comes at once) while its child 1 still runs, and the close cancels it. Every operator that reports another count
+	// than a run read to its end must be one that does not teach. Whether child 1 is cut depends on thread scheduling,
+	// so the check holds either way; the count of operators cut short is shown.
+	{
+		ExpectOk(con, "CREATE TABLE big AS SELECT i AS k FROM range(3000000) t(i)", "a table of many row groups");
+		auto sql = "SELECT k FROM big UNION ALL SELECT count(*) FROM range(30000000) b(v) JOIN range(20000000) c(v) "
+		           "ON b.v = c.v";
+		auto cut = Measured(con, *measurer, sql, Reading::FIRST_CHUNK);
+		auto whole = Measured(con, *measurer, sql, Reading::STREAMED);
+		Expect(cut.has_value() && whole.has_value() && cut->size() == whole->size(), "an early close reports");
+		if (cut && whole && cut->size() == whole->size()) {
+			int64_t cut_short = 0;
+			bool taught_cut = false;
+			for (size_t i = 0; i < cut->size(); i++) {
+				if (cut->at(i).rows != whole->at(i).rows) {
+					cut_short++;
+					taught_cut = taught_cut || Teaches(*cut, i);
+				}
+			}
+			Expect(!taught_cut, "no operator that teaches reports a count the close cut short");
+			std::cout << "early close: " << cut_short << " operator(s) cut short" << std::endl;
 		}
 	}
 
@@ -368,6 +503,30 @@ int main() {
 			Expect(every_scan, "every scan of the definition is marked by the CTE");
 			Expect(fact_filtered_by_join, "the definition's join probes the fact's scan, which keeps the CTE's mark");
 			ExpectReadable(ops, "common subplan");
+		}
+	}
+
+	// A cut-short CTE whose definition holds a leaf that is no table scan (VALUES): every operator of the definition is
+	// marked by the CTE (B2), not only its scans.
+	{
+		auto report =
+		    Measured(con, *measurer,
+		             "WITH c AS MATERIALIZED (SELECT x FROM (VALUES (1), (2), (3)) v(x) UNION ALL SELECT k FROM d "
+		             "WHERE c = 1) SELECT a.x FROM c a JOIN c b ON a.x = b.x");
+		auto cte = report ? FindPhysical(*report, "CTE") : -1;
+		Expect(cte >= 0, "a materialized CTE over VALUES");
+		if (cte >= 0) {
+			auto &ops = *report;
+			auto definition = ChildrenOf(ops, cte)[0];
+			bool whole = true;
+			bool values = false;
+			for (size_t i = definition; i < EndOf(ops, definition); i++) {
+				whole = whole && ops[i].filtered_by == cte;
+				values = values || ops[i].physical == "COLUMN_DATA_SCAN";
+			}
+			Expect(values, "the definition reads VALUES");
+			Expect(whole, "every operator of a cut-short definition is marked by its CTE");
+			ExpectReadable(ops, "CTE over VALUES");
 		}
 	}
 
