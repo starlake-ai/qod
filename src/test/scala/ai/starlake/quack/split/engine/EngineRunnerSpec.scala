@@ -202,7 +202,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       closeReports: String => Option[String] = _ => None,
       failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
       /** What the runner measures its closes' reports with ([[InStage.measure]]). */
-      measure: (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result = InStage.measure
+      measure: (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result = InStage.measure,
+      /** Every attempt's holder of its reports, in the order the attempts started. */
+      val attempts: ConcurrentLinkedQueue[EngineRunner.HeldReports] = new ConcurrentLinkedQueue()
   ):
     val tracker     = new NodeLoadTracker
     val nodes       = new Nodes(tracker, writer, open, task, closeReports)
@@ -251,6 +253,11 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       },
       failureLog = failureLog,
       measure = measure,
+      heldReports = () => {
+        val held = new EngineRunner.HeldReports
+        attempts.add(held)
+        held
+      },
       // `learned`, recording in `lessons` every learn the run asks, by shape, before it is kept.
       learned = new LearnedSizes.Store:
         def of(pool: PoolKey, shape: String, facts: PlanFacts): Map[Int, Correction] =
@@ -473,6 +480,45 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     eventually(h.reports("unreported") shouldBe Graph.taskCount.toDouble)
     h.reports("reported") shouldBe stage1.reported.toDouble
     h.lessons.size shouldBe 2
+  }
+
+  it should "drop the first attempt's reports once it has taught, and re-plan with their figures all the same" in {
+    // As above, only the first attempt's close of n0 answers stage 1's reports.
+    val writes   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val attempts = new ConcurrentLinkedQueue[EngineRunner.HeldReports]()
+    val replans  = new Replans(replanned(Graph, Facts))
+    // What the first attempt held when the replanner was asked.
+    val heldAtReplan =
+      new java.util.concurrent.atomic.AtomicReference[Option[Option[List[TaskEntry]]]](None)
+    val replanner: Replanner =
+      m => IO(heldAtReplan.set(Some(attempts.peek().held))) *> replans.replanner.replan(m)
+    val answered = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val first    = reporting(1234L, ofStage(1), PartialsFacts, Partials)
+    val h        = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replanner),
+      closeReports = n => first(n).filter(_ => answered.compareAndSet(false, true)),
+      attempts = attempts
+    )
+    warnings {
+      h.run() match
+        case SplitRunResult.Answered(_, close, _, _, _) => close()
+        case other                                      => fail(s"not answered: $other")
+    }
+    answered.get shouldBe true
+    val expected = reportedOf(ofStage(1), PartialsFacts, Partials).rows.keySet
+    expected should not be empty
+    // The first attempt taught and dropped its reports before it re-planned, and the re-plan had
+    // their figures: the second attempt is planned with them.
+    heldAtReplan.get shouldBe Some(None)
+    replans.measured.size shouldBe 1
+    replans.measured.asScala.head.keySet should contain allElementsOf expected
+    // The second attempt drops its own once its answer is closed and it has taught.
+    eventually(h.lessons.size shouldBe 2)
+    eventually(attempts.asScala.toList.map(_.held) shouldBe List(None, None))
   }
 
   it should "rerun on one node when the re-plan repeats the move the run ended on" in {
@@ -1775,6 +1821,40 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.reports("reported") shouldBe stage1.reported.toDouble
   }
 
+  it should "hold its closes' reports until it has taught, an answered attempt's until its answer is closed, then none" in {
+    // A worker's close answers every task's report: the workers close as the stages end, before the
+    // final stage, and the attempt teaches once its answer is closed.
+    val reports = reporting(1234L)
+    val h       = new Harness(closeReports = n => if n == "n1" then reports("n0") else None)
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, _) =>
+        h.attempts.asScala.toList.map(_.held.exists(_.nonEmpty)) shouldBe List(true)
+        close()
+      case other => fail(s"not answered: $other")
+    eventually(h.reports("reported") shouldBe Graph.taskCount.toDouble)
+    eventually(h.attempts.asScala.toList.map(_.held) shouldBe List(None))
+    h.lessons.size shouldBe 1
+    // A close answering after the teach keeps nothing: nothing would teach it.
+    h.attempts.peek().keep(TaskReportFixture.entries(Facts, Graph, (_, _, _) => 1L))
+    h.attempts.peek().held shouldBe None
+  }
+
+  it should "keep what its closes answer until it takes them, and nothing a close answers after" in {
+    val entries = TaskReportFixture.entries(Facts, Graph, (_, _, _) => 1234L)
+    entries should not be empty
+    val held = new EngineRunner.HeldReports
+    held.held shouldBe Some(Nil)
+    held.keep(entries.take(3))
+    held.keep(entries.drop(3))
+    held.read shouldBe entries
+    held.take() shouldBe entries
+    held.held shouldBe None
+    held.read shouldBe Nil
+    held.keep(entries)
+    held.held shouldBe None
+    held.take() shouldBe Nil
+  }
+
   it should "answer as it would without them when its closes answer reports it cannot read, logging the run alone, once a minute" in {
     val appender = new ListAppender[ILoggingEvent]
     val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
@@ -1814,28 +1894,75 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     bare.answeredAndClosed()
     eventually(bare.lessons.size shouldBe 1)
     val exchanged = bare.lessons.asScala.head._2
+    // Each failure's message quotes the statement, which the log must never show.
     val measures: List[(String, (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result)] = List(
-      "throws"        -> ((_, _, _) => throw new IllegalStateException("measure failed")),
-      "overflows"     -> ((_, _, _) => throw new StackOverflowError()),
+      "throws"        -> ((_, _, _) => throw new IllegalStateException(s"measure failed on $Sql")),
+      "overflows"     -> ((_, _, _) => throw new StackOverflowError(s"overflowed on $Sql")),
       "finds nothing" -> ((_, _, _) => InStage.Empty)
     )
+    // The measuring step's one line for each: a failure's class and frames, never its message; an
+    // overflow's fixed note naming the run; nothing when measuring finds nothing.
+    val measureLines: Map[String, List[String] => Unit] = Map(
+      "throws" -> { lines =>
+        lines.size shouldBe 1
+        lines.head should startWith(
+          "engine run: measure failed with java.lang.IllegalStateException; "
+        )
+        lines.head should include("(cause not shown: it can quote the statement)\n\tat ")
+      },
+      "overflows" -> (_ shouldBe List(
+        s"engine run: measure answered a stack overflow (run $RunId); " +
+          "the attempt teaches none of its reports"
+      )),
+      "finds nothing" -> (_ shouldBe empty)
+    )
+    val report = reporting(1234L)("n0").getOrElse(fail("no report"))
     measures.foreach { (name, measuring) =>
       withClue(s"measuring that $name: ") {
-        val called = new java.util.concurrent.atomic.AtomicInteger(0)
-        val h      = new Harness(
-          closeReports = reporting(1234L),
-          measure = (f, g, es) =>
-            called.incrementAndGet()
-            measuring(f, g, es)
+        val appender = new ListAppender[ILoggingEvent]
+        val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
+        appender.start()
+        logger.addAppender(appender)
+        // A log of its own: the run's shared one logs a step and class once a minute.
+        val log = new SplitDecider.FailureLog(
+          LoggerFactory.getLogger(classOf[EngineRunner]),
+          () => 0L,
+          SplitDecider.FailureLog.EveryMs,
+          "engine run"
         )
-        h.run() match
-          case SplitRunResult.Answered(value, close, _, _, _) =>
-            value shouldBe "rows"
-            close()
-          case other => fail(s"not answered: $other")
-        eventually(h.nodes.calls("qod_exchange_close").distinct.size shouldBe 3)
-        // Every task's node reported: counted so, though nothing was measured (D11).
-        eventually(h.reports("reported") shouldBe 17.0)
+        val called = new java.util.concurrent.atomic.AtomicInteger(0)
+        val h      =
+          try
+            val harness = new Harness(
+              closeReports = reporting(1234L),
+              failureLog = log,
+              measure = (f, g, es) =>
+                called.incrementAndGet()
+                measuring(f, g, es)
+            )
+            harness.run() match
+              case SplitRunResult.Answered(value, close, _, _, _) =>
+                value shouldBe "rows"
+                close()
+              case other => fail(s"not answered: $other")
+            eventually(harness.nodes.calls("qod_exchange_close").distinct.size shouldBe 3)
+            // Every task's node reported: counted so, though nothing was measured (D11).
+            eventually(harness.reports("reported") shouldBe 17.0)
+            harness
+          finally logger.detachAppender(appender)
+        val events = appender.list.asScala.toList
+        measureLines(name)(
+          events.map(_.getFormattedMessage).filter(_.startsWith("engine run: measure "))
+        )
+        // Nothing of the reports, the statement or a task's SQL, and no throwable, whose message
+        // the log would print.
+        events.foreach { e =>
+          e.getThrowableProxy shouldBe null
+          val line = e.getFormattedMessage
+          List(report, Sql, "\"kind\"", "\"physical\"", "S0T0", "S2T0").foreach(text =>
+            line should not include text
+          )
+        }
         h.reports("unreported") shouldBe 0.0
         called.get shouldBe 1
         def measured(outcome: String) =

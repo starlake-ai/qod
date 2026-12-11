@@ -126,8 +126,9 @@ object EngineRunning:
   * reports cannot be read is logged at ERROR by run id alone, at most once a minute, and measuring
   * never fails a run, a close or an answer: `measure` reads the figures ([[InStage.measure]] by
   * default), and one that fails or overflows its thread's stack teaches nothing, logged without its
-  * message; the reports its tasks' nodes answered are counted reported all the same. `run` never
-  * fails.
+  * message; the reports its tasks' nodes answered are counted reported all the same. An attempt
+  * holds its reports until it teaches and drops them then ([[EngineRunner.HeldReports]], which
+  * `heldReports` makes for each attempt). `run` never fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -145,7 +146,8 @@ final class EngineRunner(
     newRunId: () => String = () => SplitRun.newRunId(),
     failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
     learned: LearnedSizes.Store = new LearnedSizes,
-    measure: (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result = InStage.measure
+    measure: (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result = InStage.measure,
+    heldReports: () => EngineRunner.HeldReports = () => new EngineRunner.HeldReports
 ) extends EngineRunning:
 
   /** The bound of the run's own statements: the writer, the opens and the closes. The writer binds
@@ -313,8 +315,10 @@ final class EngineRunner(
     /** Whether the final stage's task ran: its answer, whatever it was, came back. */
     private val finalRan = new AtomicBoolean(false)
 
-    /** What the attempt's closes answered: every task's report entry (node protocol 15). */
-    private val entries = new AtomicReference[List[TaskEntry]](Nil)
+    /** What the attempt's closes answered: every task's report entry (node protocol 15), held until
+      * the attempt teaches ([[teachClosed]]) and dropped then.
+      */
+    private val entries = heldReports()
 
     /** Whether the attempt taught and counted what its closes answered: once, at its first end
       * after its closes ([[teachClosed]]).
@@ -333,8 +337,9 @@ final class EngineRunner(
     private lazy val sizes: Sizes = planned.plan.sizes.getOrElse(Sizes(planned.facts))
 
     /** Keeps the reports a node's close answered (its third cell; NULL when it held none): nothing
-      * of a policy holder's run, whose tasks measure nothing. Reports that cannot be read teach
-      * nothing and are logged at ERROR by run id alone, never their text, at most once a minute
+      * of a policy holder's run, whose tasks measure nothing, and nothing once the attempt has
+      * taught ([[EngineRunner.HeldReports]]). Reports that cannot be read teach nothing and are
+      * logged at ERROR by run id alone, never their text, at most once a minute
       * ([[SplitDecider.FailureLog.note]]).
       */
     private def keepReports(rows: List[List[EngineCell]]): Unit =
@@ -342,7 +347,7 @@ final class EngineRunner(
         rows.headOption.flatMap(_.lift(2)) match
           case Some(EngineCell.Text(text)) =>
             TaskReports.parse(text) match
-              case Right(es) => entries.updateAndGet(_ ++ es): Unit
+              case Right(es) => entries.keep(es)
               case Left(_)   =>
                 failureLog.note(
                   "close",
@@ -353,10 +358,11 @@ final class EngineRunner(
           case _ => ()
 
     /** The attempt's in-stage figures ([[InStage]]), measured once, from every report its closes
-      * answered: read only after its closes ended, by [[teachClosed]] and then by the re-plan
-      * ([[again]]). None for a policy holder's run, and none, the failure logged without its
-      * message, when they cannot be measured, an overflow of the thread's stack included
-      * ([[TooDeep]]: fatal to the runtime were it to escape).
+      * answered: read only after its closes ended, first by [[teachClosed]], which drops the
+      * reports once it has them, and then by the re-plan ([[again]]), which reads the figures kept
+      * here. None for a policy holder's run, and none, the failure logged without its message, when
+      * they cannot be measured, an overflow of the thread's stack included ([[TooDeep]]: fatal to
+      * the runtime were it to escape).
       */
     private lazy val closedFigures: InStage.Result =
       if !r.shapeShown then InStage.Empty
@@ -370,7 +376,7 @@ final class EngineRunner(
               "the attempt teaches none of its reports"
             )
             InStage.Empty
-          }(measure(planned.facts, graph, entries.get))
+          }(measure(planned.facts, graph, entries.read))
         catch
           case NonFatal(e) =>
             failureLog("measure", e)
@@ -380,14 +386,15 @@ final class EngineRunner(
       * its in-stage figures with `observed`, the exchange observations its end teaches (what its
       * producing stages sent when it answered or overran; Nil when it was killed, failed or timed
       * out), and the meters; once per attempt, at its first end, so a later end teaches and counts
-      * nothing more. Nothing for a policy holder's run; a statement with no shape is counted and
-      * teaches nothing. Never fails.
+      * nothing more. The reports are dropped once measured and counted: none outlives the teach,
+      * which for an answered attempt waits for its answer's close. Nothing for a policy holder's
+      * run; a statement with no shape is counted and teaches nothing. Never fails.
       */
     private def teachClosed(observed: => List[Observed]): IO[Unit] =
       IO {
         if r.shapeShown && closedTaught.compareAndSet(false, true) then
           val found    = closedFigures
-          val reported = InStage.reported(graph, entries.get)
+          val reported = InStage.reported(graph, entries.take())
           r.shape.foreach { shape =>
             quietly("learn") {
               val corrections = Measured.corrections(planned.facts, sizes, observed, found.rows)
@@ -1155,6 +1162,32 @@ object EngineRunner:
   private final case class Earlier(record: SplitRecord, atMs: Long)
 
   private val log = org.slf4j.LoggerFactory.getLogger(classOf[EngineRunner])
+
+  /** One attempt's task reports, as its nodes' closes answer them (node protocol 15), held until
+    * the attempt teaches and dropped then ([[take]]), so a report lives no longer than its
+    * attempt's teach, though the attempt does: an answered one for as long as its answer is held, a
+    * re-planned one for as long as the attempt after it. A close that answers after the teach keeps
+    * nothing, as nothing would teach it. One can: a statement cancelled as its final stage answers
+    * closes its answer, whose close of every node then runs beside the cancel's own, and when the
+    * cancel's takes the coordinator first, the answer's teaches at once, before that close answers.
+    */
+  final class HeldReports:
+    private val entries = new AtomicReference[Option[List[TaskEntry]]](Some(Nil))
+
+    /** Adds what a close answered, unless the attempt has taught. */
+    private[engine] def keep(es: List[TaskEntry]): Unit =
+      entries.updateAndGet(_.map(_ ++ es)): Unit
+
+    /** What the closes answered so far: Nil once taken. */
+    private[engine] def read: List[TaskEntry] = entries.get.getOrElse(Nil)
+
+    /** What the closes answered so far, which the attempt holds no longer, nor what any later close
+      * answers.
+      */
+    private[engine] def take(): List[TaskEntry] = entries.getAndSet(None).getOrElse(Nil)
+
+    /** What the attempt holds: None once taken. */
+    private[engine] def held: Option[List[TaskEntry]] = entries.get
 
   /** What the ERROR log says when the writer's rows are not the plan's tasks: nothing of them. */
   val WriterAnswerMismatch = "engine run: the writer's answer does not list the plan's tasks"

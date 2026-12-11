@@ -53,8 +53,9 @@ import java.util.Locale
   * [[ResultKey.MaxKeyDepth]], and an operator whose key would pass either has none, like every
   * operator above it: a lost figure, never a wrong one. A key reads its size, depth and hash once,
   * from its parts' own, when it is built, and compares its hash before its parts, so its equality
-  * walks at most its written-out size, and every walk of it (equality, its text) recurses at most
-  * its depth.
+  * walks at most its written-out size. Only its text (`canonical`, written to order a full join's
+  * sides) recurses to its depth, about two frames a region level; its equality works from a list of
+  * pairs left to compare and recurses only through the leaves of a region that share a hash.
   */
 enum ResultKey:
   case Get(op: Int)
@@ -73,7 +74,8 @@ enum ResultKey:
   lazy val nodes: Int = ResultKey.sizeOf(this)
 
   /** The levels of parts down to its deepest get: a get 1, any other key 1 and its deepest part's.
-    * Every walk of the key recurses this deep. Read once, from the parts' own.
+    * Its text (`canonical`) recurses this deep, about two frames a region level. Read once, from
+    * the parts' own.
     */
   lazy val depth: Int = ResultKey.depthOf(this)
 
@@ -130,11 +132,14 @@ object ResultKey:
   val MaxKeyNodes: Int = 1024
 
   /** The most levels one key may hold ([[ResultKey.depth]]): a key that would pass it is not built,
-    * and its operator has no key. Every walk of a key (its equality with a key built apart, its
-    * text) recurses to its depth, a few frames a level, so this bounds the stack a key takes: a
-    * thread of the smallest stack the JVM gives keeps to it with room to spare. A power of two, at
-    * least eight times the deepest key of every recorded TPC-H and TPC-DS plan and of the task
-    * trees their stage graphs make, which `ResultKeySpec` builds whole.
+    * and its operator has no key. Only a key's text (`canonical`, written to order a full join's
+    * sides) recurses to its depth, about two frames a region level, and its equality recurses only
+    * through the leaves of a region that share a hash. So this bounds the stack a key takes, well
+    * within the threads the manager measures on, which keep the JVM's default stack, 1 MB or more
+    * on every platform it ships for; should a walk overflow anyway, `TooDeep` around the
+    * measurement (`EngineRunner`'s `closedFigures`) ends it as one that teaches nothing. A power of
+    * two, at least eight times the deepest key of every recorded TPC-H and TPC-DS plan and of the
+    * task trees their stage graphs make, which `ResultKeySpec` builds whole.
     */
   val MaxKeyDepth: Int = 128
 

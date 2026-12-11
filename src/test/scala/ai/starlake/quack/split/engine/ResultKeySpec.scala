@@ -1523,7 +1523,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
   }
 
   "the deepest key the budgets allow" should "hash, compare and order a full join's sides on a 256 KiB stack" in {
-    // A limit over a region over a limit ..., each region's leaf map adding frames to every walk,
+    // A limit over a region over a limit ..., each region's leaf map adding a frame to its text,
     // `depth` levels deep, built within the default budgets.
     def deepest(b: Budget, depth: Int): ResultKey =
       Iterator
@@ -1533,37 +1533,51 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
         }
         .dropWhile(_.depth < depth)
         .next()
-    @volatile var outcome: Either[Throwable, List[Boolean]] =
-      Left(new IllegalStateException("not run"))
-    val thread = new Thread(
-      null,
-      () =>
-        outcome =
-          try
-            val one   = Budget()
-            val other = Budget()
-            val side  = deepest(one, MaxKeyDepth - 1)
-            val copy  = deepest(other, MaxKeyDepth - 1)
-            // Each orders its sides by their text, written over the whole side.
-            val full  = one.joined("FULL", side -> false, one.get(1).get -> false).get
-            val again = other.joined("FULL", other.get(1).get -> false, copy -> false).get
-            Right(
-              List(
-                side.hashCode == copy.hashCode,
-                side == copy,
-                full.hashCode == again.hashCode,
-                full == again,
-                full.depth == MaxKeyDepth,
-                full.nodes <= MaxKeyNodes,
-                one.limit(-1L, 0L, full).isEmpty
-              )
-            )
-          catch case e: Throwable => Left(e), "deepest-key",
-      256L * 1024
-    )
-    thread.start()
-    thread.join(60000L)
-    outcome.left.map(_.getClass.getName) shouldBe Right(List.fill(7)(true))
+    // A filter over a window, repeated: each region a window bounds is one leaf of the region over
+    // it (amendment E1), so the chain is a region over a region, `depth` levels deep, every level
+    // of its text two frames.
+    def regions(b: Budget, depth: Int): ResultKey =
+      Iterator
+        .iterate(b.get(0).get)(k => b.region(List(Map(k -> 1))).get)
+        .dropWhile(_.depth < depth)
+        .next()
+    // `chain`'s deepest key the budgets allow and a copy built apart: hashed, compared, and each
+    // the side of a full join, which writes both sides as text to order them.
+    def checks(chain: (Budget, Int) => ResultKey, above: (Budget, ResultKey) => Option[ResultKey]) =
+      val one   = Budget()
+      val other = Budget()
+      val side  = chain(one, MaxKeyDepth - 1)
+      val copy  = chain(other, MaxKeyDepth - 1)
+      // Each orders its sides by their text, written over the whole side.
+      val full  = one.joined("FULL", side -> false, one.get(1).get -> false).get
+      val again = other.joined("FULL", other.get(1).get -> false, copy -> false).get
+      List(
+        side.hashCode == copy.hashCode,
+        side == copy,
+        full.hashCode == again.hashCode,
+        full == again,
+        full.depth == MaxKeyDepth,
+        full.nodes <= MaxKeyNodes,
+        above(one, full).isEmpty
+      )
+    def onStack(bytes: Long)(body: => List[Boolean]): Either[String, List[Boolean]] =
+      @volatile var outcome: Either[Throwable, List[Boolean]] =
+        Left(new IllegalStateException("not run"))
+      val thread = new Thread(
+        null,
+        () =>
+          outcome =
+            try Right(body)
+            catch case e: Throwable => Left(e), "deepest-key",
+        bytes
+      )
+      thread.start()
+      thread.join(60000L)
+      outcome.left.map(_.getClass.getName)
+    onStack(256L * 1024)(checks(deepest, (b, k) => b.limit(-1L, 0L, k))) shouldBe
+      Right(List.fill(7)(true))
+    onStack(256L * 1024)(checks(regions, (b, k) => b.region(List(Map(k -> 1))))) shouldBe
+      Right(List.fill(7)(true))
   }
 
   "a region counting one leaf past the budget" should "be over it, and so be every operator above it" in {
