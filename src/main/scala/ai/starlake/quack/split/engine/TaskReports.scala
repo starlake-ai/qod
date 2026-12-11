@@ -8,9 +8,9 @@ import io.circe.parser
   * `task_report.hpp`), in the profiler's pre-order: its normalized kind, DuckDB's operator type,
   * its child count and the rows it produced, what keys it (`ResultKey`), and, on a table scan, the
   * column-against-constant conjuncts of its static table filters (`terms`, written as the facts
-  * write a get's pushed filters, dynamic filters left out: rule F1), on a scan or a filter how many
-  * of its conjuncts no term carries (`unwritten`, optional and dynamic filters left out, 0 when
-  * absent: rule G1).
+  * write a get's pushed filters, dynamic filters left out: rule F1), on a scan or a filter each of
+  * its conjuncts no term carries (`unwritten`, as the facts list them, optional and dynamic filters
+  * left out, none when absent: rule H1).
   */
 final case class ReportedOp(
     kind: String,
@@ -30,7 +30,7 @@ final case class ReportedOp(
     filteredBy: Option[Int] = None,
     streamed: Boolean = false,
     terms: List[GetFilter] = Nil,
-    unwritten: Int = 0
+    unwritten: List[Unwritten] = Nil
 )
 
 /** What one task of a run reported: its stage, its index in the stage and its operators. */
@@ -82,11 +82,6 @@ object TaskReports:
       _.forall(_.forall(t => TermOps(t.op) && t.values.nonEmpty))
     ).map(_.getOrElse(Nil))
 
-  /** An operator's `unwritten`: 0 when absent, else a count. */
-  private def unwrittenOf(c: HCursor): Decoder.Result[Int] =
-    if c.downField("unwritten").focus.isEmpty then Right(0)
-    else checked[Int](c, "unwritten")(_ >= 0)
-
   private given Decoder[ReportedOp] = (c: HCursor) =>
     for
       kind       <- c.get[String]("kind")
@@ -106,7 +101,7 @@ object TaskReports:
       filteredBy <- checked[Option[Int]](c, "filteredBy")(_.forall(_ >= -1))
       streamed   <- c.getOrElse[Boolean]("streamed")(false)
       terms      <- termsOf(c)
-      unwritten  <- unwrittenOf(c)
+      unwritten  <- PlanFacts.unwrittenOf(c)
     yield ReportedOp(
       kind,
       physical,

@@ -126,17 +126,27 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "read the conjuncts an operator could not write as terms, absent as none" in {
-    def report(count: String) =
+    val id                        = "7127b2aee1d14aa0df93bf903c6bbe7b"
+    def report(unwritten: String) =
       s"""[{"stage":0,"task":0,"report":{"ops":[
-         |{"kind":"filter","physical":"FILTER","children":1,"rows":1$count},
-         |{"kind":"get","physical":"TABLE_SCAN","children":0,"rows":2,
-         |"unwritten":3}]}}]""".stripMargin
+         |{"kind":"filter","physical":"FILTER","children":1,"rows":1$unwritten},
+         |{"kind":"get","physical":"TABLE_SCAN","children":0,"rows":2,"unwritten":[
+         |{"columns":["x"],"id":"$id","kind":"COMPARE_BETWEEN"}]}]}}]""".stripMargin
     val TaskEntry.Reported(r) = TaskReports.parse(report("")).toOption.get.head: @unchecked
-    r.ops.map(_.unwritten) shouldBe Vector(0, 3)
-    val TaskEntry.Reported(one) =
-      TaskReports.parse(report(""","unwritten":1""")).toOption.get.head: @unchecked
-    one.ops(0).unwritten shouldBe 1
-    List("-1", "1.5", "\"one\"", "null").foreach(bad =>
+    r.ops.map(_.unwritten) shouldBe
+      Vector(Nil, List(Unwritten(id, "COMPARE_BETWEEN", List("x"))))
+    val unnamed = s""","unwritten":[{"columns":["?"],"id":"$id","kind":"COMPARE_EQUAL"}]"""
+    val TaskEntry.Reported(one) = TaskReports.parse(report(unnamed)).toOption.get.head: @unchecked
+    one.ops(0).unwritten shouldBe List(Unwritten(id, "COMPARE_EQUAL", List("?")))
+    List(
+      "null",
+      "3",
+      s"""[{"columns":[],"id":"${id.toUpperCase}","kind":"COMPARE_EQUAL"}]""",
+      s"""[{"columns":[],"id":"${id}0","kind":"COMPARE_EQUAL"}]""",
+      s"""[{"columns":[],"id":"$id","kind":"equal"}]""",
+      s"""[{"columns":[1],"id":"$id","kind":"COMPARE_EQUAL"}]""",
+      s"""[{"id":"$id","kind":"COMPARE_EQUAL"}]"""
+    ).foreach(bad =>
       withClue(bad)(TaskReports.parse(report(s""","unwritten":$bad""")) shouldBe Left("unreadable"))
     )
     TaskReports.parse(TaskReportFixture.json(List(TaskEntry.Reported(one)))) shouldBe

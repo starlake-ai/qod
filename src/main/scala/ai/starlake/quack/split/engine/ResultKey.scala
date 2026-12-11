@@ -67,8 +67,9 @@ final case class Keyed(key: ResultKey, target: Boolean)
   * join reported no rows, not streamed in the final stage, for a target, its parent's key the facts
   * target's parent's, no predicate of the statement a task's filter statistics may move, and no key
   * at or below it whose scans' and filters' terms differ from the facts', unless only by a key
-  * range a join above that key, and below it or itself, may have pushed in, nor that holds more
-  * conjuncts no term carries than the facts, rules F3 to G4); and whether it is an exchange input.
+  * range a join above that key, and below it or itself, may have pushed in, nor that holds a
+  * conjunct no term carries that the facts do not, rules F3 to H3); and whether it is an exchange
+  * input.
   */
 final case class TaskKeyed(
     key: ResultKey,
@@ -342,13 +343,16 @@ object ResultKey:
     * (`filter_combiner.cpp`, `propagate_get.cpp` 198-242): strict, which only loses figures; to
     * relax once the live match rate is measured.
     *
-    * Rule G3: a conjunct neither writer can name (a side that is not a bare column, a column that
-    * traces to no scan) is no term, so terms alone read such ranges as alike. Both count them per
-    * operator (`unwritten`, rule G1), so a key whose task operators hold more of them than the
-    * facts operators of `stage` holding it (a facts filter term whose column traces to no get
-    * counted among them, as the task names none), once the stage writer's own for the task are set
-    * aside from a get's key ([[writerUnwritten]]), differs from the facts beyond what any join
-    * explains. Fewer is no difference: the statistics pass may drop one proven always true.
+    * Rules H2 and H3: a conjunct neither writer can name (a side that is not a bare column, a
+    * column that traces to no scan) is no term, so terms alone read such ranges as alike. Both list
+    * them per operator by identity (`unwritten`, rule H1: a digest of DuckDB's text of the
+    * conjunct, its columns named as the terms name them or `?`), a facts filter's term whose column
+    * traces to no get among them. A key whose task operators hold an identity the facts operators
+    * of `stage` holding it do not, counting each as often as it is held, differs from the facts
+    * beyond what any join explains; a count would let a conjunct the task dropped cancel one it
+    * added. The stage writer's own (a NULL range's OR, `IS NOT NULL`, `false`) are first set aside
+    * from a get's key where the task holds one of that shape ([[withoutWriters]]). One only the
+    * facts hold is no difference: the statistics pass may drop one proven always true.
     */
   def ofTask(
       facts: PlanFacts,
@@ -515,12 +519,12 @@ object ResultKey:
                 case (Get(g), 1) => stage.reads.find(_.op == g)
                 case _           => None
             case _ => None
-          val writer    = read.toList.flatMap(writerTerms(_, task))
-          val factsKey  = factsHeld.getOrElse(k, Held.None)
-          val unwritten = filtering.map(ops(_).unwritten.toLong).sum
-          val verdict   =
-            if unwritten > factsKey.unwritten + read.fold(0)(writerUnwritten(_, task)) then
-              Terms.Other
+          val listed           = filtering.toList.flatMap(ops(_).unwritten)
+          val (blind, orsHeld) = read.fold((listed, false))(withoutWriters(_, task, listed))
+          val writer           = read.toList.flatMap(writerTerms(_, task, folded = !orsHeld))
+          val factsKey         = factsHeld.getOrElse(k, Held.None)
+          val verdict          =
+            if blind.map(_.id).diff(factsKey.ids).nonEmpty then Terms.Other
             else termsAgainst(factsKey.terms, own, writer)
           verdict match
             case Terms.Same      => ()
@@ -550,19 +554,19 @@ object ResultKey:
       }.toMap
     }
 
-  /** A key's filter conjuncts in the facts: its terms, and how many no term carries. */
-  private final case class Held(terms: List[GetFilter], unwritten: Long):
-    def ++(other: Held): Held = Held(terms ++ other.terms, unwritten + other.unwritten)
+  /** A key's filter conjuncts in the facts: its terms, and the identities of those no term carries.
+    */
+  private final case class Held(terms: List[GetFilter], ids: List[String]):
+    def ++(other: Held): Held = Held(terms ++ other.terms, ids ++ other.ids)
 
   private object Held:
-    val None: Held = Held(Nil, 0L)
+    val None: Held = Held(Nil, Nil)
 
-  /** The filter conjuncts the facts hold per key among `stage`'s operators (rules F4 and G3): each
+  /** The filter conjuncts the facts hold per key among `stage`'s operators (rules F4 and H2): each
     * get's pushed `filters` and each filter operator's `terms`, a filter's column named as its get
-    * names it when it traces to one ([[tracedName]]); and the conjuncts no term carries, the
-    * `unwritten` of each get and filter plus each filter term whose column traces to no get, which
-    * qod-node's task report counts as unwritten (it names a task filter's column only through the
-    * scan it traces to, while the facts name it by id).
+    * names it when it traces to one ([[tracedName]]), the term left out otherwise (qod-node lists
+    * such a term among the filter's `unwritten` too, as a task names its column nowhere); and the
+    * identities of every get's and filter's `unwritten`.
     */
   private def termsByKey(
       facts: PlanFacts,
@@ -581,13 +585,13 @@ object ResultKey:
         tree.keys(j).map { k =>
           val op   = facts.op(j)
           val held = op.body match
-            case g: OpBody.Get    => Held(g.filters, op.unwritten.toLong)
+            case g: OpBody.Get    => Held(g.filters, op.unwritten.map(_.id))
             case f: OpBody.Filter =>
               val named = f.terms.flatMap(t =>
                 tracedName(facts, stage, replaced, j, t.column, 0)
                   .map(GetFilter(_, t.op, t.typeName, t.values))
               )
-              Held(named, op.unwritten.toLong + f.terms.size - named.size)
+              Held(named, op.unwritten.map(_.id))
             case _ => Held.None
           k -> held
         }
@@ -620,7 +624,11 @@ object ResultKey:
         val column = facts.columns.lift(col).filter(_ => op.output.contains(col))
         op.body match
           case _: OpBody.Get =>
-            column.filterNot(_.virtual).flatMap(_.source).filter(_.op == b).map(_.column)
+            column
+              .filterNot(_.virtual)
+              .flatMap(_.source)
+              .filter(s => s.op == b && s.column.nonEmpty)
+              .map(_.column)
           case _: OpBody.Filter  => tracedName(facts, stage, replaced, b, col, hops + 1)
           case OpBody.Projection =>
             column.flatMap(_.from) match
@@ -666,10 +674,11 @@ object ResultKey:
 
   /** The terms the stage writer adds to `read` in task `task` (`stage_sql.cpp`): each keep's
     * `column >= lo` and `column <= hi`, and the task's range of the cut, `column >= lo` and
-    * `column < hi`, an absent bound adding none and a range holding the NULLs none (its predicate
-    * is an OR, which no term is written for, so a facts term alike is not set aside for it).
+    * `column < hi`, an absent bound adding none. A range holding the NULLs is written as an OR, no
+    * term, unless DuckDB `folded` it into its bounds on a column holding no NULLs (I6.4): its
+    * bounds count only when the task holds no OR of the writer's ([[withoutWriters]]).
     */
-  private def writerTerms(read: StageRead, task: Int): List[GetFilter] =
+  private def writerTerms(read: StageRead, task: Int, folded: Boolean): List[GetFilter] =
     val keeps = read.keep.flatMap(k =>
       k.lo.zip(k.hi).toList.flatMap { (lo, hi) =>
         List(
@@ -681,7 +690,7 @@ object ResultKey:
     val cut = read.cut.toList.flatMap(c =>
       c.ranges
         .lift(task)
-        .filterNot(_.nulls)
+        .filter(r => !r.nulls || folded)
         .toList
         .flatMap(r =>
           r.lo.map(lo => GetFilter(c.column, ">=", c.typeName, List(lo))).toList ++
@@ -690,25 +699,50 @@ object ResultKey:
     )
     keeps ++ cut
 
-  /** How many conjuncts the stage writer adds to `read` in task `task` that no term carries
-    * (`stage_sql.cpp`, rule G3): a keep with no bound (`false`), and the task's range of the cut
-    * when it holds the NULLs with a bound (an OR) or holds neither a bound nor the NULLs (`IS NOT
-    * NULL`). Not in G3 as the owner worded it: without it, the first task of every cut (whose range
-    * holds the NULLs, `StageGraph`) would read its fact's key as differing, so no figure above a
-    * cut read would ever be learned. Residual: when DuckDB folds the writer's conjunct away (its
-    * statistics proving the OR's NULL arm or the whole range), one conjunct no term carries that
-    * the task's optimizer added on that read goes unseen.
+  /** `listed`, a key's task conjuncts no term carries, less those the stage writer adds to `read`
+    * in task `task` that the task holds (rule H3), matched by shape, never by count: a keep with no
+    * bound (`false`: a constant, no column), and the task's range of the cut holding the NULLs and
+    * a bound (`x < b OR x IS NULL`: an OR on the cut column) or neither (`IS NOT NULL` on it).
+    * Answers what is left and whether an OR of the writer's was among them: when none was, a NULL
+    * range's bounds may have been folded into terms (DuckDB folds the OR on a column holding no
+    * NULLs).
     */
-  private def writerUnwritten(read: StageRead, task: Int): Int =
-    read.keep.count(_.lo.isEmpty) + read.cut
-      .flatMap(_.ranges.lift(task))
-      .count(r => if r.lo.isEmpty && r.hi.isEmpty then !r.nulls else r.nulls)
+  private def withoutWriters(
+      read: StageRead,
+      task: Int,
+      listed: List[Unwritten]
+  ): (List[Unwritten], Boolean) =
+    val keeps = read.keep.filter(_.lo.isEmpty).map(_ => "VALUE_CONSTANT" -> Option.empty[String])
+    val cut   = read.cut.toList.flatMap(c =>
+      c.ranges.lift(task).toList.flatMap { r =>
+        val bounded = r.lo.nonEmpty || r.hi.nonEmpty
+        if bounded && r.nulls then List("CONJUNCTION_OR" -> Some(c.column))
+        else if !bounded && !r.nulls then List("OPERATOR_IS_NOT_NULL" -> Some(c.column))
+        else Nil
+      }
+    )
+    def shaped(u: Unwritten, kind: String, column: Option[String]): Boolean =
+      u.kind == kind && (column match
+        case Some(name) => u.columns.size == 1 && sameColumn(u.columns.head, name)
+        case None       => u.columns.isEmpty)
+    (keeps ++ cut).foldLeft((listed, false)) { case ((left, ors), (kind, column)) =>
+      left.indexWhere(shaped(_, kind, column)) match
+        case -1 => (left, ors)
+        case at => (left.patch(at, Nil, 1), ors || kind == "CONJUNCTION_OR")
+    }
+
+  /** Whether task operator `op` may push a key range into a scan below it from its other side's
+    * statistics: a join that may ([[joinPushes]]), or a delim join (reported `other`), which holds
+    * a join and never explains a range (M6.6).
+    */
+  private def mayPush(op: ReportedOp): Boolean =
+    joinPushes(op) || op.kind == "other" && op.physical.endsWith("_DELIM_JOIN")
 
   /** Whether task operator `op` is a join that may push a key range into a scan below it from its
     * other side's statistics (`propagate_join.cpp` 210-232): an inner, semi or right semi join as
     * the task reports it, whatever its keys.
     */
-  private def mayPush(op: ReportedOp): Boolean =
+  private def joinPushes(op: ReportedOp): Boolean =
     op.kind == "join" &&
       op.join.exists(t => Set("INNER", "SEMI", "RIGHT_SEMI")(t.toUpperCase(Locale.ROOT)))
 
@@ -815,7 +849,7 @@ object ResultKey:
       get: Int,
       column: String
   ): Boolean =
-    mayPush(op) &&
+    joinPushes(op) &&
       key.exists { k =>
         val joins = tree.keys.indices.filter(j =>
           tree.keys(j).contains(k) && facts.op(j).body.isInstanceOf[OpBody.Join]

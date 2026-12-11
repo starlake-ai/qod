@@ -541,7 +541,7 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
     )
 
   it should "read the conjuncts a get or a filter could not write as terms, absent as none" in:
-    def withCounts(get: Option[Json], filter: Option[Json]): Json =
+    def withEntries(get: Option[Json], filter: Option[Json]): Json =
       doc(
         List(
           op(
@@ -577,13 +577,30 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
           )
         )
       )
-    val counted = described(withCounts(Some(i(2)), Some(i(1))))
-    counted.op(0).unwritten shouldBe 2
-    counted.op(1).unwritten shouldBe 1
-    val absent = described(withCounts(None, None))
-    absent.operators.map(_.unwritten) shouldBe Vector(0, 0)
-    List(i(-1), s("one"), Json.fromDouble(1.5).get, Json.Null).foreach { bad =>
-      withClue(bad.noSpaces)(PlanFacts.read(withCounts(Some(bad), None)).isLeft shouldBe true)
+    def entry(id: String, kind: String, columns: Json): Json =
+      Json.obj("columns" -> columns, "id" -> s(id), "kind" -> s(kind))
+    val id    = "1da886e3b4ebd47b054fcc26cd6a6013"
+    val or    = entry(id, "CONJUNCTION_OR", Json.arr(s("k")))
+    val blind = entry("d06de4465462bbeb0b9b791d5a006056", "COMPARE_GREATERTHAN", Json.arr(s("?")))
+    val read  = described(withEntries(Some(Json.arr(or, or)), Some(Json.arr(blind))))
+    read.op(0).unwritten shouldBe List.fill(2)(Unwritten(id, "CONJUNCTION_OR", List("k")))
+    read.op(1).unwritten shouldBe
+      List(Unwritten("d06de4465462bbeb0b9b791d5a006056", "COMPARE_GREATERTHAN", List("?")))
+    described(withEntries(None, None)).operators.map(_.unwritten) shouldBe Vector(Nil, Nil)
+    val bad = List(
+      Json.Null,
+      i(1),
+      Json.arr(entry(id.toUpperCase, "CONJUNCTION_OR", Json.arr())),
+      Json.arr(entry(id.drop(1), "CONJUNCTION_OR", Json.arr())),
+      Json.arr(entry(id, "or", Json.arr())),
+      Json.arr(entry(id, "", Json.arr())),
+      Json.arr(entry(id, "CONJUNCTION_OR", Json.arr(i(1)))),
+      Json.arr(Json.obj("id" -> s(id), "kind" -> s("CONJUNCTION_OR")))
+    )
+    bad.foreach { entries =>
+      withClue(entries.noSpaces)(
+        PlanFacts.read(withEntries(Some(entries), None)).isLeft shouldBe true
+      )
     }
 
   it should "refuse a filter term on a column its child does not output, and a format 3 filter" in:

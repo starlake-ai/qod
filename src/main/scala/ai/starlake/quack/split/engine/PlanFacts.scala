@@ -41,6 +41,21 @@ final case class Condition(
 /** A filter a get pushed into its scan: `column op value`, or `column in values`. */
 final case class GetFilter(column: String, op: String, typeName: String, values: List[String])
 
+/** A filter conjunct qod-node could not write as a term (rule H1, `plan_facts.cpp`
+  * `UnwrittenEntry`): `id`, the lowercase hex of the first 16 bytes of the SHA-256 of DuckDB's text
+  * of it, each column reference printed as the name the terms would use or `?`; `kind`, the DuckDB
+  * `ExpressionType` name of its root (`CONJUNCTION_OR`, `COMPARE_BETWEEN`, ...); `columns`, the
+  * names it printed. `id` alone identifies it; `kind` and `columns` are its shape.
+  */
+final case class Unwritten(id: String, kind: String, columns: List[String])
+
+object Unwritten:
+  private val Id   = "[0-9a-f]{32}".r
+  private val Kind = "[A-Z][A-Z0-9_]*".r
+
+  /** Whether `id` and `kind` read as qod-node writes them. */
+  def readable(id: String, kind: String): Boolean = Id.matches(id) && Kind.matches(kind)
+
 /** A conjunct of a filter operator: `column op value`, or `column in values`, the column an id of
   * the filter child's output and the constants as DuckDB renders them, typed `typeName` (plan facts
   * v4, "terms"). Only column-against-constant conjuncts; any other form (an OR) adds none.
@@ -140,9 +155,10 @@ extension (a: OpBody.Aggregate)
 
 /** One operator: its post-order id, its children (a join's `children(1)` is its build side),
   * DuckDB's cardinality estimate, its output columns and, for a get (its pushed filters) or a
-  * filter, how many of its conjuncts qod-node could not write as terms (`unwritten`, plan facts
-  * format 6, optional, 0 when absent; optional and dynamic filters are not counted). The planner
-  * reads nothing of `unwritten`: only the learning does (`ResultKey`, rule G3).
+  * filter, each of its conjuncts qod-node could not write as a term (`unwritten`, plan facts format
+  * 6, optional, none when absent; optional and dynamic filters are not listed; a filter's term
+  * whose column traces to no get is listed too, as a task cannot name it). The planner reads
+  * nothing of `unwritten`: only the learning does (`ResultKey`, rule H2).
   */
 final case class FactOp(
     id: Int,
@@ -150,7 +166,7 @@ final case class FactOp(
     estimate: Long,
     output: List[Int],
     body: OpBody,
-    unwritten: Int = 0
+    unwritten: List[Unwritten] = Nil
 )
 
 /** One consumer of a share: block `op` of the statement's plan, its compensation rooted at
@@ -414,6 +430,20 @@ object PlanFacts:
     }
   }
 
+  /** An `unwritten` entry: a malformed `id` or `kind` is refused. */
+  given Decoder[Unwritten] = Decoder.instance { c =>
+    for
+      id      <- c.get[String]("id")
+      kind    <- c.get[String]("kind")
+      columns <- c.get[List[String]]("columns")
+      entry   <- Either.cond(
+        Unwritten.readable(id, kind),
+        Unwritten(id, kind, columns),
+        DecodingFailure("unwritten entry out of range", c.history)
+      )
+    yield entry
+  }
+
   given Decoder[GetFilter] = Decoder.instance { c =>
     for
       column <- c.get[String]("column")
@@ -460,12 +490,12 @@ object PlanFacts:
     yield FactOp(id, children, estimate, output, body, count)
   }
 
-  /** An operator's `unwritten` (optional in format 6): 0 when absent, else a count. */
-  private def unwrittenOf(c: HCursor): Decoder.Result[Int] =
-    if c.downField("unwritten").focus.isEmpty then Right(0)
-    else
-      c.get[Int]("unwritten")
-        .filterOrElse(_ >= 0, DecodingFailure("unwritten out of range", c.history))
+  /** An operator's `unwritten` (optional in format 6): none when absent, else a list of entries
+    * (`null` refused, as qod-node never writes one).
+    */
+  private[engine] def unwrittenOf(c: HCursor): Decoder.Result[List[Unwritten]] =
+    if c.downField("unwritten").focus.isEmpty then Right(Nil)
+    else c.get[List[Unwritten]]("unwritten")
 
   private def bodyOf(t: String, c: HCursor): Decoder.Result[OpBody] =
     t match

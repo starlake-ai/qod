@@ -11,9 +11,13 @@ import io.circe.Json
   * filters name and its read's cut and keep columns (a scan's columns read hold its filter-only
   * ones), its terms the get's pushed filters and the bounds the stage writer adds for task `task`
   * (its read's keep bounds and its range of the cut), each filter's terms the facts filter's whose
-  * column traces to a scan through filters and projections, an n-ary union all as DuckDB's nested
-  * binary unions, the rows from `rows`. Answers the report and, per reported operator, the facts id
-  * it stands for (-1 for the producer's wrapper, an input scan or a union DuckDB adds).
+  * column traces to a scan through filters and projections, each scan's and filter's unwritten
+  * conjuncts the facts operator's plus, on a scan, the stage writer's own (`writerEntries`), an
+  * n-ary union all as DuckDB's nested binary unions, the rows from `rows`. With `nullFree`, the cut
+  * columns hold no NULLs: DuckDB folds a range holding the NULLs, `x < b OR x IS NULL`, into its
+  * bounds as terms, and drops an `IS NOT NULL` as always true. Answers the report and, per reported
+  * operator, the facts id it stands for (-1 for the producer's wrapper, an input scan or a union
+  * DuckDB adds).
   */
 object TaskReportFixture:
 
@@ -28,7 +32,8 @@ object TaskReportFixture:
       graph: StageGraph,
       stage: Stage,
       rows: Int => Long,
-      task: Int = 0
+      task: Int = 0,
+      nullFree: Boolean = false
   ): (Vector[ReportedOp], Vector[Int]) =
     val replaced: Map[Int, Int] =
       graph.shared
@@ -51,8 +56,8 @@ object TaskReportFixture:
         table = Some(s"${g.catalog}.${g.schema}.${g.table}"),
         columns = (output ++ filtered).distinct,
         filtered = filtered,
-        terms = g.filters ++ read.toList.flatMap(writerTerms(_, task)),
-        unwritten = facts.op(id).unwritten + read.fold(0)(writerUnwritten(_, task))
+        terms = g.filters ++ read.toList.flatMap(writerTerms(_, task, nullFree)),
+        unwritten = facts.op(id).unwritten ++ read.toList.flatMap(writerEntries(_, task, nullFree))
       )
     // A filter's terms as qod-node reports them (task_report.cpp FilterTerms): each facts term
     // whose column traces, as the task renders the plan, down through filters and projections
@@ -104,8 +109,7 @@ object TaskReportFixture:
                     n,
                     rows(id),
                     terms = filterTerms(id, f),
-                    // A term whose column traces to no scan is one qod-node cannot name.
-                    unwritten = op.unwritten + f.terms.size - filterTerms(id, f).size
+                    unwritten = op.unwritten
                   )
                 case OpBody.Projection   => ReportedOp("pass", "PROJECTION", n, rows(id))
                 case OpBody.CrossProduct => ReportedOp("cross", "CROSS_PRODUCT", n, rows(id))
@@ -182,7 +186,7 @@ object TaskReportFixture:
     * `column < hi`, an absent bound adding none and a range holding the NULLs none (its predicate
     * is an OR, which no term is written for).
     */
-  def writerTerms(read: StageRead, task: Int): List[GetFilter] =
+  def writerTerms(read: StageRead, task: Int, nullFree: Boolean = false): List[GetFilter] =
     val keeps = read.keep.flatMap(k =>
       k.lo.zip(k.hi).toList.flatMap { (lo, hi) =>
         List(
@@ -194,7 +198,7 @@ object TaskReportFixture:
     val cut = read.cut.toList.flatMap(c =>
       c.ranges
         .lift(task)
-        .filterNot(_.nulls)
+        .filterNot(_.nulls && !nullFree)
         .toList
         .flatMap(r =>
           r.lo.map(lo => GetFilter(c.column, ">=", c.typeName, List(lo))).toList ++
@@ -203,14 +207,44 @@ object TaskReportFixture:
     )
     keeps ++ cut
 
-  /** The conjuncts the stage writer adds to `read` in task `task` that no term carries: a keep with
-    * no bound (`false`), the task's range of the cut when it holds the NULLs (an OR) or is open at
-    * both ends without them (`IS NOT NULL`).
+  /** The conjuncts the stage writer adds to `read` in task `task` that no term carries, as qod-node
+    * lists them: a keep with no bound (`false`), the task's range of the cut when it holds the
+    * NULLs and a bound (an OR) or neither (`IS NOT NULL`); with `nullFree`, neither of the last two
+    * (folded into terms, or dropped).
     */
-  def writerUnwritten(read: StageRead, task: Int): Int =
-    read.keep.count(_.lo.isEmpty) + read.cut
-      .flatMap(_.ranges.lift(task))
-      .count(r => if r.lo.isEmpty && r.hi.isEmpty then !r.nulls else r.nulls)
+  def writerEntries(read: StageRead, task: Int, nullFree: Boolean = false): List[Unwritten] =
+    val keeps = read.keep.filter(_.lo.isEmpty).map(_ => unwritten("false", "VALUE_CONSTANT", Nil))
+    val cut   = read.cut.toList.flatMap { c =>
+      c.ranges.lift(task).filterNot(_ => nullFree).toList.flatMap { r =>
+        val bounds = r.lo.map(lo => s"(${c.column} >= $lo)").toList ++
+          r.hi.map(hi => s"(${c.column} < $hi)")
+        if bounds.nonEmpty && r.nulls then
+          val text = s"(${bounds.mkString("(", " AND ", ")")} OR (${c.column} IS NULL))"
+          List(unwritten(text, "CONJUNCTION_OR", List(c.column)))
+        else if bounds.isEmpty && !r.nulls then
+          List(unwritten(s"(${c.column} IS NOT NULL)", "OPERATOR_IS_NOT_NULL", List(c.column)))
+        else Nil
+      }
+    }
+    keeps ++ cut
+
+  /** An unwritten conjunct as qod-node lists it (`plan_facts.cpp` `UnwrittenEntry`): `text` the
+    * conjunct as DuckDB prints it with its columns named, `kind` its root's `ExpressionType` name,
+    * `columns` the names it prints.
+    */
+  def unwritten(text: String, kind: String, columns: List[String]): Unwritten =
+    val digest = java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    Unwritten(digest.take(16).map(b => f"${b & 0xff}%02x").mkString, kind, columns.distinct.sorted)
+
+  /** An unwritten conjunct as qod-node writes it. */
+  def unwrittenJson(u: Unwritten): Json =
+    Json.obj(
+      "columns" -> Json.arr(u.columns.map(Json.fromString)*),
+      "id"      -> Json.fromString(u.id),
+      "kind"    -> Json.fromString(u.kind)
+    )
 
   /** A term as qod-node writes it (`plan_facts.cpp` `Comparison`, or an `in` list). */
   def termJson(t: GetFilter): Json =
@@ -248,7 +282,9 @@ object TaskReportFixture:
           o.filteredBy.map(v => "filteredBy" -> Json.fromInt(v)) ++
           Option.when(o.streamed)("streamed" -> Json.True) ++
           Option.when(o.terms.nonEmpty)("terms" -> Json.arr(o.terms.map(termJson)*)) ++
-          Option.when(o.unwritten > 0)("unwritten" -> Json.fromInt(o.unwritten))
+          Option.when(o.unwritten.nonEmpty)(
+            "unwritten" -> Json.arr(o.unwritten.map(unwrittenJson)*)
+          )
       )
     Json
       .arr(entries.map {
