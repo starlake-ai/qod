@@ -995,7 +995,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
   private val AbsG    = entry("(abs(g) < 1000)", "COMPARE_LESSTHAN", "g")
   private val Between = entry("((k + 1) BETWEEN 1000 AND 1999)", "COMPARE_BETWEEN", "k")
   private val PlusOne = entry("((k + 1) <= 999)", "COMPARE_LESSTHANOREQUALTO", "k")
-  private val Unnamed = entry("(?g = 5)", "COMPARE_EQUAL", "?g")
+  private val Unnamed = entry("(?g > 5)", "COMPARE_GREATERTHAN", "?g")
 
   /** `ops` with report operator `i` listing `entries` as its unwritten conjuncts. */
   private def listing(ops: Vector[ReportedOp], i: Int, entries: Unwritten*): Vector[ReportedOp] =
@@ -1083,7 +1083,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       val d     = b.get("d", BigCols, 1000L)
       val lim   = b.limit(d, 100L)
       val above =
-        if user then b.filter(lim, 50L, List(FilterTerm(d.cols(1), "=", "BIGINT", List("5"))))
+        if user then b.filter(lim, 50L, List(FilterTerm(d.cols(1), ">", "BIGINT", List("5"))))
         else lim
       val j     = b.join("inner", c, above, List(c.cols(0) -> d.cols(0)), 100L)
       val agg   = b.aggregate(j, Nil, List(("count_star", None, false)), 1L)
@@ -1240,7 +1240,16 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     // differs all the same.
     val same = limitJoined("inner", AtLeastK)
     same.teaching(same.ops) shouldBe same.differs
-    // A kind no join's statistics write, or a traced column, held alike, teaches.
+    // The filter combiner writes a pushed range's pair as one BETWEEN, or as = when its bounds are
+    // equal (filter_combiner.cpp 205-221): the reviewer's rename, both columns aliased m, and a
+    // join on a key all 55000. Held alike, each differs.
+    val between = entry("(?m BETWEEN 50000 AND 59999)", "COMPARE_BETWEEN", "?m")
+    val equal   = entry("(?k = 55000)", "COMPARE_EQUAL", "?k")
+    List(between, equal).foreach { e =>
+      val combined = limitJoined("inner", e)
+      withClue(e.kind)(combined.teaching(combined.ops) shouldBe combined.differs)
+    }
+    // A kind no join's range takes, or a traced column, held alike, teaches.
     val above = limitJoined("inner", entry("(?k > 49999)", "COMPARE_GREATERTHAN", "?k"))
     above.teaching(above.ops) shouldBe above.all
     val traced = limitJoined("inner", PlusOne)

@@ -356,10 +356,11 @@ object ResultKey:
     *
     * Rule I2: an untraced column prints as `?` and its alias, so two untraced columns of one alias
     * still print alike, and a join's statistics range copies the join condition's alias: a task
-    * `>=` or `<=` on an untraced column, under an ancestor join that may push a range, differs
-    * whatever the facts hold. An opaque task conjunct (a reference with no alias, rule I1) differs
-    * too. So a task filter over a shared scan's compensation, whose references carry no alias,
-    * never teaches when it lists one.
+    * conjunct of a form that range takes (`>=`, `<=`, or, merged by the filter combiner, `BETWEEN`
+    * or `=`) on an untraced column, under an ancestor join that may push a range, differs whatever
+    * the facts hold. An opaque task conjunct (a reference with no alias, rule I1) differs too. So a
+    * task filter over a shared scan's compensation, whose references carry no alias, never teaches
+    * when it lists one.
     */
   def ofTask(
       facts: PlanFacts,
@@ -745,14 +746,24 @@ object ResultKey:
 
   /** Whether task conjunct `u` reads as a difference whatever the facts hold (rule I2): `opaque`
     * (its text tells nothing), or, when `pushable` (an ancestor of the key's operators may push a
-    * range, [[mayPush]]), a `>=` or `<=` on a column that traces to no scan (`?`-prefixed): a
-    * join's statistics write exactly that (`propagate_join.cpp` `CreateFilterFromJoinStats`), and
-    * its column, carrying the join condition's alias, can print as a dropped user conjunct did.
+    * range, [[mayPush]]), a conjunct of a form a join's range takes ([[JoinRangeKinds]]) on a
+    * column that traces to no scan (`?`-prefixed): its column, carrying the join condition's alias,
+    * can print as a dropped user conjunct did.
     */
   private def distrusted(u: Unwritten, pushable: Boolean): Boolean =
-    u.opaque || pushable &&
-      (u.kind == "COMPARE_GREATERTHANOREQUALTO" || u.kind == "COMPARE_LESSTHANOREQUALTO") &&
-      u.columns.exists(_.startsWith("?"))
+    u.opaque || pushable && JoinRangeKinds(u.kind) && u.columns.exists(_.startsWith("?"))
+
+  /** The forms a join's statistics range takes in a task: `CreateFilterFromJoinStats` writes a `>=`
+    * and a `<=` (`propagate_join.cpp` 452, 457) and pushes them through `FilterPushdown`, whose
+    * filter combiner may write the pair as one `BETWEEN`, or as `=` when the bounds are equal
+    * (`filter_combiner.cpp` 205-221).
+    */
+  private val JoinRangeKinds = Set(
+    "COMPARE_GREATERTHANOREQUALTO",
+    "COMPARE_LESSTHANOREQUALTO",
+    "COMPARE_BETWEEN",
+    "COMPARE_EQUAL"
+  )
 
   /** Whether task operator `op` may push a key range into a scan below it from its other side's
     * statistics: a join that may ([[joinPushes]]), or a delim join (reported `other`), which holds
