@@ -247,7 +247,8 @@ if(QOD_NODE_ENGINE)
     src/share_signature.cpp
     src/shared_scans.cpp
     src/stage_functions.cpp
-    src/stage_sql.cpp)
+    src/stage_sql.cpp
+    src/task_report.cpp)
 endif()
 if(QOD_NODE_EXCHANGE)
   if(WIN32)
@@ -402,6 +403,8 @@ if(QOD_NODE_TESTS)
     # The distributed engine's: none in a build without it (Windows).
     qod_node_test(stage_functions_engine_test)
     add_test(NAME stage_functions_engine COMMAND stage_functions_engine_test)
+    qod_node_test(task_report_engine_test)
+    add_test(NAME task_report_engine COMMAND task_report_engine_test)
     qod_node_test(exchange_tokens_test)
     add_test(NAME exchange_tokens COMMAND exchange_tokens_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/exchange-tokens-v1.txt)
     qod_node_test(exchange_engine_test)

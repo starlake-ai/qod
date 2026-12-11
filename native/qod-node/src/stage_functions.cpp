@@ -672,6 +672,23 @@ StageCheck::~StageCheck() {
 	context_.registered_state->Remove(kStageCheckKey);
 }
 
+std::optional<int64_t> InputExchangeOf(const FunctionData *bind_data) {
+	auto input = dynamic_cast<const InputBindData *>(bind_data);
+	if (!input) {
+		return std::nullopt;
+	}
+	return input->exchange;
+}
+
+bool IsExchangeSend(const PhysicalOperator &op) {
+	if (op.type != PhysicalOperatorType::INOUT_FUNCTION) {
+		return false;
+	}
+	auto params = op.ParamsToString();
+	auto name = params.find("Name");
+	return name != params.end() && name->second == kExchangeSendFunction;
+}
+
 namespace {
 
 void AvgFinalize(DataChunk &args, ExpressionState &, Vector &result) {

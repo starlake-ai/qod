@@ -35,9 +35,11 @@
 #include "exchange_node.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include <memory>
+#include <optional>
 
 namespace qod {
 
@@ -78,6 +80,12 @@ public:
 private:
 	duckdb::ClientContext &context_;
 };
+
+//! The exchange a qod_input scan reads, from its bind data; none for any other function's.
+std::optional<int64_t> InputExchangeOf(const duckdb::FunctionData *bind_data);
+//! Whether `op` calls qod_exchange_send: an INOUT_FUNCTION operator, which keeps its function and bind data private,
+//! told by the name DuckDB shows for it (ParamsToString's "Name", as the send sets no to_string).
+bool IsExchangeSend(const duckdb::PhysicalOperator &op);
 
 //! Registers qod_exchange_send, qod_input, qod_exchange_open and qod_exchange_close over `exchange`, and the scalar
 //! qod_avg_finalize(sum, count, bits): the double DuckDB 2.0.1's avg finalizes from the exact sum of its argument
