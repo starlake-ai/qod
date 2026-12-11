@@ -199,7 +199,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       /** How long each run id's pin blocks before it holds, in ms. */
       pinDelayMs: String => Long = _ => 0L,
       /** Node id to the `reports` text its close answers; None: NULL. */
-      closeReports: String => Option[String] = _ => None
+      closeReports: String => Option[String] = _ => None,
+      failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run
   ):
     val tracker     = new NodeLoadTracker
     val nodes       = new Nodes(tracker, writer, open, task, closeReports)
@@ -246,6 +247,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       newRunId = () => {
         val i = runIds.getAndIncrement(); if i == 0 then RunId else f"$i%032x"
       },
+      failureLog = failureLog,
       // `learned`, recording in `lessons` every learn the run asks, by shape, before it is kept.
       learned = new LearnedSizes.Store:
         def of(pool: PoolKey, shape: String, facts: PlanFacts): Map[Int, Correction] =
@@ -308,7 +310,22 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       registry
         .counter(EngineInstruments.Tasks, "tenant", "acme", "pool", "bi", "outcome", outcome)
         .count()
-    def cooled: Boolean                    = stats.coolingDown(Key, "shape")
+    def cooled: Boolean = stats.coolingDown(Key, "shape")
+
+    /** Runs to an answer and closes it, then waits for every node's close: what the attempt
+      * measured teaches once its answer is closed, after its closes.
+      */
+    def answeredAndClosed(): Unit =
+      run() match
+        case SplitRunResult.Answered(_, close, _, _, _) => close()
+        case other                                      => fail(s"not answered: $other")
+      eventually(nodes.calls("qod_exchange_close").distinct.size shouldBe nodeCount)
+
+    /** The task reports counted `outcome` ([[EngineInstruments.TaskReports]]). */
+    def reports(outcome: String): Double =
+      registry
+        .counter(EngineInstruments.TaskReports, "tenant", "acme", "pool", "bi", "outcome", outcome)
+        .count()
     def meters(name: String): List[String] =
       registry.getMeters.asScala.toList.map(_.getId.getName).filter(_ == name)
 
@@ -411,41 +428,48 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     // falls under QOD_SPLIT_MIN_GAIN and cools its shape: the overrun's reason, which would cool
     // it too, is read from the fallbacks instead, none of them counted.
     h.meters(SplitInstruments.Fallbacks) shouldBe empty
-    h.learned.of(Key, "shape", PartialsFacts).get(2).flatMap(_.rows) shouldBe defined
-    h.learned.of(Key, "shape", Facts) should not be empty
     h.pinned.asScala.toList.distinct.size shouldBe 2
+    // The answer's pin is released after what its attempt taught once closed.
     eventually {
       h.allReleased shouldBe true
       h.pins.runIds shouldBe empty
     }
+    h.learned.of(Key, "shape", PartialsFacts).get(2).flatMap(_.rows) shouldBe defined
+    h.learned.of(Key, "shape", Facts) should not be empty
+    // Each attempt teaches once.
+    h.lessons.size shouldBe 2
   }
 
   it should "re-plan with the rows its closes reported" in {
     // The fake close answers stage 1's reports although stage 1 never ran: the runner trusts what
     // closes answer, so this checks the wiring; none of stage 1's operators is one the overrun's
     // exchange measures.
-    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
-    val replans = new Replans(replanned(Graph, Facts))
-    val stage1  = TaskReportFixture.entries(PartialsFacts, Partials, (_, _, _) => 1234L).filter {
-      case TaskEntry.Reported(r) => r.stage == 1
-      case _                     => false
-    }
-    val h = new Harness(
+    // Only the first attempt's close of n0 answers them: the second attempt has none.
+    val writes   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans  = new Replans(replanned(Graph, Facts))
+    val answered = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val first    = reporting(1234L, ofStage(1), PartialsFacts, Partials)
+    val h        = new Harness(
       writer = writerThen(writes, Graph),
       task = overrunIn(writes, Set(1)),
       graph = Partials,
       facts = PartialsFacts,
       replanner = Some(replans.replanner),
-      closeReports = n => Option.when(n == "n0")(TaskReportFixture.json(stage1))
+      closeReports = n => first(n).filter(_ => answered.compareAndSet(false, true))
     )
     warnings {
       h.run() match
         case SplitRunResult.Answered(_, close, _, _, _) => close()
         case other                                      => fail(s"not answered: $other")
     }
-    val expected = InStage.measure(PartialsFacts, Partials, stage1).rows.keySet
+    val stage1   = reportedOf(ofStage(1), PartialsFacts, Partials)
+    val expected = stage1.rows.keySet
     expected should not be empty
     replans.measured.asScala.head.keySet should contain allElementsOf expected
+    // Each attempt counted once: the first's reports, then the second's 17 tasks, none reported.
+    eventually(h.reports("unreported") shouldBe Graph.taskCount.toDouble)
+    h.reports("reported") shouldBe stage1.reported.toDouble
+    h.lessons.size shouldBe 2
   }
 
   it should "rerun on one node when the re-plan repeats the move the run ended on" in {
@@ -1189,7 +1213,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       bytesRead: Option[Long] = Some(4L << 30),
       readBytes: Option[Long] = None,
       engine: EngineConfig = EngineConfig(),
-      shapeShown: Boolean = true
+      shapeShown: Boolean = true,
+      closeReports: String => Option[String] = _ => None
   ): Harness =
     new Harness(
       writer = IO.pure(SystemRows.Answered(written(Partials))),
@@ -1200,7 +1225,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       engine = engine,
       graph = Partials,
       facts = PartialsFacts,
-      shapeShown = shapeShown
+      shapeShown = shapeShown,
+      closeReports = closeReports
     )
 
   it should "end with gather_overrun and log a WARN at the first answer taking a gather closing a partial aggregate past its limit" in {
@@ -1439,7 +1465,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     val h = new Harness(task =
       (_, p, _) => IO.pure(sending(p, 1L << 20, rows = 2048L, collections = Some(1L)))
     )
-    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.answeredAndClosed()
+    eventually(h.learned.of(Key, "shape", Facts) should not be empty)
     val roots   = Graph.stages.filter(_.outputs.nonEmpty).map(_.root).toSet
     val learned = h.learned.of(Key, "shape", Facts)
     roots.subsetOf(learned.keySet) shouldBe true
@@ -1451,7 +1478,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
   it should "teach no width from producers that did not say what chunk collections they opened" in {
     // The same answers from earlier nodes, with no count: the rows are taught, no width.
     val h = new Harness(task = (_, p, _) => IO.pure(sending(p, 1L << 20, rows = 2048L)))
-    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.answeredAndClosed()
+    eventually(h.learned.of(Key, "shape", Facts) should not be empty)
     val learned = h.learned.of(Key, "shape", Facts)
     learned.values.flatMap(_.rowBytes) shouldBe empty
     // Op 3 had nothing but its width to learn; op 1 still learns the rows it was counted at.
@@ -1461,7 +1489,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
 
   it should "teach nothing from a policy holder's run" in {
     val h = new Harness(shapeShown = false)
-    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.answeredAndClosed()
     h.lessons shouldBe empty
     h.learned.of(Key, "shape", Facts) shouldBe Map.empty
   }
@@ -1479,7 +1507,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         IO.pure(if sql.startsWith("S1") then sending(p, 1L << 20, rows = 3L) else sentAll(p)),
       sizes = Some(Sizes(Facts, corrections = Map(0 -> Correction(rows = Some(4.0 / 12035)))))
     )
-    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.answeredAndClosed()
+    eventually(h.learned.of(Key, "shape", Facts) should not be empty)
     val op1 = h.learned.of(Key, "shape", Facts).getOrElse(1, fail("op 1 not taught"))
     op1.rows.getOrElse(fail("no rows")) shouldBe 6.0 +- 1e-9
     op1.partial.getOrElse(fail("no partial")) shouldBe 16.0 +- 1e-9
@@ -1511,7 +1540,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
 
   it should "teach nothing from a statement with no shape" in {
     val h = new Harness(shape = None)
-    h.run() shouldBe a[SplitRunResult.Answered[?]]
+    h.answeredAndClosed()
+    // Counted after what it would teach: the attempt's teaching has ended.
+    eventually(h.reports("unreported") shouldBe Graph.taskCount.toDouble)
     h.lessons shouldBe empty
   }
 
@@ -1534,17 +1565,43 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     learned.get(7) shouldBe None
   }
 
-  /** Every task of q01 reported at `rows` per operator, all in `n0`'s close answer. */
+  /** Every task of `graph` (q01's by default) that `keep` holds reported at `rows` per operator,
+    * all in `n0`'s close answer.
+    */
   private def reporting(
       rows: Long,
-      keep: TaskEntry => Boolean = _ => true
+      keep: TaskEntry => Boolean = _ => true,
+      facts: PlanFacts = Facts,
+      graph: StageGraph = Graph
   ): String => Option[String] =
     node =>
       Option.when(node == "n0")(
         TaskReportFixture.json(
-          TaskReportFixture.entries(Facts, Graph, (_, _, _) => rows).filter(keep)
+          TaskReportFixture.entries(facts, graph, (_, _, _) => rows).filter(keep)
         )
       )
+
+  /** The report entries of stage `s`'s tasks. */
+  private def ofStage(s: Int): TaskEntry => Boolean = {
+    case TaskEntry.Reported(r) => r.stage == s
+    case _                     => false
+  }
+
+  /** What [[reporting]] at 1234 rows answers of `keep`'s tasks, as [[InStage]] measures it. */
+  private def reportedOf(
+      keep: TaskEntry => Boolean,
+      facts: PlanFacts = Facts,
+      graph: StageGraph = Graph
+  ): InStage.Result =
+    InStage.measure(
+      facts,
+      graph,
+      TaskReportFixture.entries(facts, graph, (_, _, _) => 1234L).filter(keep)
+    )
+
+  /** What an attempt that teaches no exchange figure teaches of `keep`'s reports. */
+  private def inStageOnly(keep: TaskEntry => Boolean): Map[Int, Correction] =
+    Measured.corrections(Facts, Sizes(Facts), Nil, reportedOf(keep).rows)
 
   private def stageAndTask(sql: String): (Int, Int) =
     (sql.drop(1).takeWhile(_ != 'T').toInt, sql.dropWhile(_ != 'T').drop(1).toInt)
@@ -1575,23 +1632,30 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.lessons shouldBe empty
   }
 
-  it should "teach the rows its closes reported once its answer is closed" in {
+  it should "teach the rows its closes reported with what its exchanges sent, once, after its answer is closed" in {
     val h        = new Harness(closeReports = reporting(1234L))
-    val expected =
-      InStage.measure(Facts, Graph, TaskReportFixture.entries(Facts, Graph, (_, _, _) => 1234L))
+    val expected = reportedOf(_ => true)
     expected.rows should not be empty
+    // What the exchanges alone teach: the same run with no report.
+    val bare = new Harness()
+    bare.answeredAndClosed()
+    eventually(bare.lessons.size shouldBe 1)
+    val exchanged = bare.lessons.asScala.head._2.keySet
+    exchanged should not be empty
     h.run() match
       case SplitRunResult.Answered(_, close, _, _, _) =>
-        val before = h.lessons.size
+        // Nothing before the answer is closed: its closes have not ended.
+        h.lessons shouldBe empty
         close()
-        eventually {
-          val after = h.lessons.asScala.toList.drop(before)
-          after.exists(l => expected.rows.keySet.subsetOf(l._2.keySet)) shouldBe true
-        }
       case other => fail(s"not answered: $other")
     def count(name: String, outcome: String) =
       h.registry.counter(name, "tenant", "acme", "pool", "bi", "outcome", outcome).count()
+    // Counted after it taught: once counted, its teaching has ended.
     eventually(count(EngineInstruments.TaskReports, "reported") shouldBe 17.0)
+    h.lessons.size shouldBe 1
+    val taught = h.lessons.asScala.head._2.keySet
+    expected.rows.keySet.subsetOf(taught) shouldBe true
+    exchanged.subsetOf(taught) shouldBe true
     count(EngineInstruments.TaskReports, "unreported") shouldBe 0.0
     count(EngineInstruments.MeasuredOperators, "matched") shouldBe expected.matched.toDouble
     count(EngineInstruments.MeasuredOperators, "unmatched") shouldBe expected.unmatched.toDouble
@@ -1615,59 +1679,128 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     count("unreported") shouldBe 1.0
   }
 
-  it should "teach a killed attempt's complete stages, and no exchange figure" in {
-    val stage0: TaskEntry => Boolean = {
-      case TaskEntry.Reported(r) => r.stage == 0
-      case _                     => false
-    }
+  it should "teach a killed attempt's reported stages once, and no exchange figure" in {
     val h = new Harness(
       task = (_, p, sql) => if sql.startsWith("S0") then IO.pure(sentAll(p)) else IO.never,
       killed = IO.sleep(300.millis),
-      closeReports = reporting(1234L, stage0)
+      closeReports = reporting(1234L, ofStage(0))
     )
     h.run() shouldBe a[SplitRunResult.Killed]
-    val expected = InStage
-      .measure(
-        Facts,
-        Graph,
-        TaskReportFixture.entries(Facts, Graph, (_, _, _) => 1234L).filter(stage0)
-      )
-      .rows
-      .keySet
-    expected should not be empty
-    h.lessons.asScala.toList.map(_._2.keySet) shouldBe List(expected)
+    inStageOnly(ofStage(0)) should not be empty
+    h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(ofStage(0)))
+    h.reports("reported") shouldBe reportedOf(ofStage(0)).reported.toDouble
   }
 
-  it should "answer as it would without them when its closes answer reports it cannot read, logging the run alone" in {
+  it should "teach a failed attempt's reported stages once, and no exchange figure" in {
+    val h = new Harness(
+      task = (_, p, sql) =>
+        IO.pure(
+          if sql.startsWith("S0") then sentAll(p) else TaskAnswer.Ended(EngineReasons.TaskFailed)
+        ),
+      closeReports = reporting(1234L, ofStage(0))
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.TaskFailed, _) => ()
+      case other                                             => fail(s"not a failed task: $other")
+    h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(ofStage(0)))
+    h.reports("reported") shouldBe reportedOf(ofStage(0)).reported.toDouble
+  }
+
+  it should "teach an attempt a node interrupted once, and no exchange figure" in {
+    val h = new Harness(
+      task = (_, p, sql) =>
+        if sql == "S0T1" then IO.sleep(50.millis).as(TaskAnswer.Interrupted)
+        else if sql.startsWith("S0") then IO.pure(sentAll(p))
+        else IO.never,
+      closeReports = reporting(1234L, ofStage(0))
+    )
+    h.run() shouldBe a[SplitRunResult.Killed]
+    h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(ofStage(0)))
+    h.reports("reported") shouldBe reportedOf(ofStage(0)).reported.toDouble
+  }
+
+  it should "teach an attempt whose final stage its node interrupted once, and no exchange figure" in {
+    val h = new Harness(
+      finalAnswer = _ => IO.pure(NodeOutcome.Permanent("INTERRUPT Error: Interrupted!", 3L)),
+      closeReports = reporting(1234L)
+    )
+    h.run() shouldBe a[SplitRunResult.Killed]
+    h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(_ => true))
+    h.reports("reported") shouldBe Graph.taskCount.toDouble
+  }
+
+  it should "teach an overrun attempt with no re-plan its exchange figures and its reports, once" in {
+    // The fake close answers stage 1's reports although stage 1 never ran (see the re-plan test).
+    val stage1 = reportedOf(ofStage(1), PartialsFacts, Partials)
+    stage1.rows should not be empty
+    // Op 2, stage 0's root, is what the overrun's exchange measures, and no report of stage 1.
+    stage1.rows.keySet should not contain 2
+    val h = partials(
+      task = (_, p, sql) => if sql == "S0T0" then IO.pure(sending(p, 2L << 30)) else IO.never,
+      engine = EngineConfig(runTimeoutSec = 2),
+      closeReports = reporting(1234L, ofStage(1), PartialsFacts, Partials)
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.BroadcastOverrun, _) => ()
+      case other => fail(s"not a broadcast overrun: $other")
+    h.lessons.size shouldBe 1
+    val taught = h.lessons.asScala.head._2
+    taught.get(2).flatMap(_.rows) shouldBe defined
+    stage1.rows.keySet.subsetOf(taught.keySet) shouldBe true
+    h.reports("reported") shouldBe stage1.reported.toDouble
+  }
+
+  it should "teach and count an attempt once when it ends twice" in {
+    // The replanner's plan names exchanges of stages it does not hold: the re-plan fails past the
+    // first end's teaching, and the attempt ends again as a failed run.
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val stage1  = reportedOf(ofStage(1), PartialsFacts, Partials)
+    val replans = new Replans(replanned(Graph.copy(stages = Nil), Facts))
+    val h       = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner),
+      closeReports = reporting(1234L, ofStage(1), PartialsFacts, Partials)
+    )
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.TaskFailed, _) => ()
+      case other                                             => fail(s"not a failed run: $other")
+    replans.measured.size shouldBe 1
+    h.lessons.size shouldBe 1
+    h.reports("reported") shouldBe stage1.reported.toDouble
+  }
+
+  it should "answer as it would without them when its closes answer reports it cannot read, logging the run alone, once a minute" in {
     val appender = new ListAppender[ILoggingEvent]
     val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
     appender.start()
     logger.addAppender(appender)
+    // One log for both runs, on a clock that never moves: the second run's line is within the minute.
+    val log = new SplitDecider.FailureLog(
+      LoggerFactory.getLogger(classOf[EngineRunner]),
+      () => 0L,
+      SplitDecider.FailureLog.EveryMs,
+      "engine run"
+    )
     try
-      val h = new Harness(closeReports = n => Option.when(n == "n0")("[{\"secret\": 1}"))
-      h.run() match
-        case SplitRunResult.Answered(_, close, _, _, _) => close()
-        case other                                      => fail(s"not answered: $other")
-      def count(outcome: String) =
-        h.registry
-          .counter(
-            EngineInstruments.TaskReports,
-            "tenant",
-            "acme",
-            "pool",
-            "bi",
-            "outcome",
-            outcome
-          )
-          .count()
-      eventually(count("unreported") shouldBe 17.0)
-      count("reported") shouldBe 0.0
-      h.allReleased shouldBe true
+      (1 to 2).foreach { _ =>
+        val h = new Harness(
+          closeReports = n => Option.when(n == "n0")("[{\"secret\": 1}"),
+          failureLog = log
+        )
+        h.answeredAndClosed()
+        eventually(h.reports("unreported") shouldBe 17.0)
+        h.reports("reported") shouldBe 0.0
+        h.allReleased shouldBe true
+      }
       val logged = appender.list.asScala.toList
         .filter(_.getLevel == ch.qos.logback.classic.Level.ERROR)
         .map(_.getFormattedMessage)
       logged shouldBe List(
-        s"engine run $RunId: the close answer of a node held reports that cannot be read"
+        s"engine run: close answered reports that cannot be read (run $RunId); " +
+          "the attempt teaches none of them"
       )
     finally logger.detachAppender(appender)
   }

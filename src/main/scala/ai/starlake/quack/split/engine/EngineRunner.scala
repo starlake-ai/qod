@@ -116,14 +116,14 @@ object EngineRunning:
   * stage its node answers with DuckDB's interrupt (its statement cancelled there, a blocked send
   * included) ends the run as a kill does, never as a failed task: it does not run again and cools
   * nothing. Nothing of the writer's answer, a task's SQL or a node's error is logged or returned.
-  * At the end of each attempt that answered or overran, what its producing stages sent teaches
-  * `learned` ([[LearnedSizes]], design: Phase 5, D6), which the decider plans the shape's next run
-  * with. Every task of a run whose shape is shown measures the rows of its operators, which its
-  * node answers at the close; after an attempt's closes, at every end, the figures its tasks
-  * reported ([[InStage]]) teach `learned` beside what its exchanges measured when it answered or
-  * overran, alone when it was killed, failed or timed out, and are counted, once per attempt
-  * (design: in-stage learning, D9, D11). A close whose reports cannot be read is logged at ERROR by
-  * run id alone, and measuring never fails a run, a close or an answer. `run` never fails.
+  * Every task of a run whose shape is shown measures the rows of its operators, which its node
+  * answers at the close. Each attempt teaches `learned` ([[LearnedSizes]]), which the decider plans
+  * the shape's next run with, once, after its closes ended, at every end (design: Phase 5, D6;
+  * in-stage learning, D9): the figures its tasks reported ([[InStage]]) with what its producing
+  * stages sent when it answered (taught once its answer is closed) or overran, alone when it was
+  * killed, failed or timed out; and counts what its tasks reported, once (D11). A close whose
+  * reports cannot be read is logged at ERROR by run id alone, at most once a minute, and measuring
+  * never fails a run, a close or an answer. `run` never fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -322,32 +322,15 @@ final class EngineRunner(
     private val overran = new AtomicReference[Option[(ExchangeGuard.Overrun, RunState)]](None)
 
     /** What this attempt's plan assumed of each operator ([[EnginePlan.sizes]]; DuckDB's estimates
-      * for a plan that carries none). Lazy: only [[teach]] reads it, so its cost and any failure
-      * stay inside its `quietly`.
+      * for a plan that carries none). Lazy: only [[teachClosed]] and the re-plan ([[again]]) read
+      * it, so its cost and any failure stay inside their guards.
       */
     private lazy val sizes: Sizes = planned.plan.sizes.getOrElse(Sizes(planned.facts))
 
-    /** Teaches [[learned]] what this attempt measured ([[Measured]]), `overrun` the exchange that
-      * ended it, with the in-stage figures of the closes answered so far: nothing for a statement
-      * with no shape, nor for a policy holder's run. Never fails.
-      */
-    private def teach(state: RunState, overrun: Option[Int]): Unit =
-      if r.shapeShown then
-        r.shape.foreach { shape =>
-          quietly("learn") {
-            val observed = Measured.observed(graph, state, overrun)
-            learned.learn(
-              r.poolKey,
-              shape,
-              planned.facts,
-              Measured.corrections(planned.facts, sizes, observed, inStage().rows)
-            )
-          }
-        }
-
     /** Keeps the reports a node's close answered (its third cell; NULL when it held none): nothing
-      * of a policy holder's run, whose tasks measure nothing. Reports that cannot be read are
-      * logged at ERROR by run id alone, never their text, and teach nothing.
+      * of a policy holder's run, whose tasks measure nothing. Reports that cannot be read teach
+      * nothing and are logged at ERROR by run id alone, never their text, at most once a minute
+      * ([[SplitDecider.FailureLog.note]]).
       */
     private def keepReports(rows: List[List[EngineCell]]): Unit =
       if r.shapeShown then
@@ -356,15 +339,20 @@ final class EngineRunner(
             TaskReports.parse(text) match
               case Right(es) => entries.updateAndGet(_ ++ es): Unit
               case Left(_)   =>
-                EngineRunner.log.error(
-                  s"engine run $runId: the close answer of a node held reports that cannot be read"
+                failureLog.note(
+                  "close",
+                  "reports that cannot be read",
+                  s"run $runId",
+                  "the attempt teaches none of them"
                 )
           case _ => ()
 
-    /** The in-stage figures of the reports kept so far ([[InStage]]): none for a policy holder's
-      * run, and none, the failure logged without its message, when they cannot be measured.
+    /** The attempt's in-stage figures ([[InStage]]), measured once, from every report its closes
+      * answered: read only after its closes ended, by [[teachClosed]] and then by the re-plan
+      * ([[again]]). None for a policy holder's run, and none, the failure logged without its
+      * message, when they cannot be measured.
       */
-    private def inStage(): InStage.Result =
+    private lazy val closedFigures: InStage.Result =
       if !r.shapeShown then InStage.Empty
       else
         try InStage.measure(planned.facts, graph, entries.get)
@@ -373,27 +361,24 @@ final class EngineRunner(
             failureLog("measure", e)
             InStage.Empty
 
-    /** After the attempt's closes (design: in-stage learning, D9, D11): its in-stage figures taught
-      * with `observed`, the exchange observations its end teaches (Nil for a kill, a failure or a
-      * timeout), and the meters, once per attempt, at its first end: nothing for a policy holder's
-      * run. A statement with no shape is counted and teaches nothing. Never fails.
+    /** The attempt's only teaching, after its closes ended (design: in-stage learning, D9, D11):
+      * its in-stage figures with `observed`, the exchange observations its end teaches (what its
+      * producing stages sent when it answered or overran; Nil when it was killed, failed or timed
+      * out), and the meters; once per attempt, at its first end, so a later end teaches and counts
+      * nothing more. Nothing for a policy holder's run; a statement with no shape is counted and
+      * teaches nothing. Never fails.
       */
     private def teachClosed(observed: => List[Observed]): IO[Unit] =
       IO {
         if r.shapeShown && closedTaught.compareAndSet(false, true) then
-          val found = inStage()
-          // Nothing new to teach when no task reported: the exchange figures were taught already.
-          if found.rows.nonEmpty then
-            r.shape.foreach { shape =>
-              quietly("learn")(
-                learned.learn(
-                  r.poolKey,
-                  shape,
-                  planned.facts,
-                  Measured.corrections(planned.facts, sizes, observed, found.rows)
-                )
-              )
+          val found = closedFigures
+          r.shape.foreach { shape =>
+            quietly("learn") {
+              val corrections = Measured.corrections(planned.facts, sizes, observed, found.rows)
+              if corrections.nonEmpty then
+                learned.learn(r.poolKey, shape, planned.facts, corrections)
             }
+          }
           val ran = runTasks.get.size.toLong + (if finalRan.get then 1L else 0L)
           quietly("metrics")(
             instruments.inStage(
@@ -707,7 +692,7 @@ final class EngineRunner(
           planned.facts,
           sizes,
           Measured.observed(graph, state, Some(o.exchange)),
-          inStage().rows
+          closedFigures.rows
         )
       ).handleError { e =>
         failureLog("replan", e)
@@ -909,10 +894,9 @@ final class EngineRunner(
                               broadcastMaxBytes
                             ) match
                               case Some(o) =>
-                                IO {
-                                  teach(next, Some(o.exchange))
-                                  overran.set(Some(o -> next))
-                                }.as(Left(EngineReasons.overrunOf(o.kind)))
+                                // Taught once the attempt's closes end, with what it re-plans from.
+                                IO(overran.set(Some(o -> next)))
+                                  .as(Left(EngineReasons.overrunOf(o.kind)))
                               case None => loop(next))
                       case TaskAnswer.Interrupted =>
                         IO(
@@ -998,72 +982,76 @@ final class EngineRunner(
         release: IO[Unit],
         state: RunState
     ): IO[Either[(String, SplitRecord), SplitRunResult.Answered[A]]] =
-      finalRan.set(true)
       def ends(task: StatementTask, reason: String) =
         IO(taskMeter(task.status)) *>
           (closeAll *> teachClosed(Nil)).as(Left(reason -> record(List(task))))
       def task(latency: Long, status: String) =
         StatementTask(coordinator.nodeId, EngineRun.FinalTask, latency, status)
-      answer match
-        case Right(NodeOutcome.Ok(_, latency, close)) if stopped.isDefined || spent() =>
-          // Answered once stopped or past the run's time, before any byte went out: closed, and
-          // the run ends.
-          IO(quietly("close")(close())) *>
-            ends(task(latency, StatementTask.Ok), stopped.getOrElse(EngineReasons.RunTimeout))
-        case Right(NodeOutcome.Ok(value, latency, close)) =>
-          val ran = task(latency, StatementTask.Ok)
-          taskMeter(StatementTask.Ok)
-          val done                = new AtomicBoolean(false)
-          val cut                 = new AtomicReference[() => Unit](() => ())
-          val closeIt: () => Unit = () =>
-            if done.compareAndSet(false, true) then
-              try
-                cut.get()()
-                close()
-              finally
-                releaseCaller()
-                (closeAll *> teachClosed(Measured.observed(graph, state, None)) *> release)
-                  .unsafeRunAndForget()(using
-                    cats.effect.unsafe.implicits.global
-                  )
-          answered.set(Some(closeIt))
-          // An answer still open when the run's time is spent is closed: the client then reads
-          // an error after the rows it received, and the statement never runs again.
-          val cutter = IO.sleep(remaining()) *> IO(quietly("close")(closeIt()))
-          val cancel = cutter.unsafeRunCancelable()(using cats.effect.unsafe.implicits.global)
-          cut.set(() => cancel(): Unit)
-          IO.pure(
-            Right(SplitRunResult.Answered(value, closeIt, coordinator, latency, record(List(ran))))
-          )
-        case Right(NodeOutcome.Permanent(message, latency)) if EngineReasons.interrupted(message) =>
-          // The node interrupted it: the run's own stop, else a kill on the node.
-          ends(
-            task(latency, StatementTask.Cancelled),
-            stopped.getOrElse(EngineRunner.Interrupted)
-          )
-        case other =>
-          other.swap.foreach(e => failureLog("final", e))
-          stopped match
-            case Some(why) => ends(task(clock() - c0, StatementTask.Cancelled), why)
-            case None      =>
-              val reason = other match
-                case _ if spent()                             => EngineReasons.RunTimeout
-                case Right(NodeOutcome.Permanent(message, _)) =>
-                  atDeadline(EngineReasons.ofTask(message))
-                case _ => EngineReasons.TaskFailed
-              val status =
-                if reason == EngineReasons.TaskRefused then StatementTask.Refused
-                else StatementTask.Failed
-              ends(task(clock() - c0, status), reason)
+      // The final task ran: its answer, whatever it was, came back.
+      IO(finalRan.set(true)).flatMap { _ =>
+        answer match
+          case Right(NodeOutcome.Ok(_, latency, close)) if stopped.isDefined || spent() =>
+            // Answered once stopped or past the run's time, before any byte went out: closed, and
+            // the run ends.
+            IO(quietly("close")(close())) *>
+              ends(task(latency, StatementTask.Ok), stopped.getOrElse(EngineReasons.RunTimeout))
+          case Right(NodeOutcome.Ok(value, latency, close)) =>
+            val ran = task(latency, StatementTask.Ok)
+            taskMeter(StatementTask.Ok)
+            val done                = new AtomicBoolean(false)
+            val cut                 = new AtomicReference[() => Unit](() => ())
+            val closeIt: () => Unit = () =>
+              if done.compareAndSet(false, true) then
+                try
+                  cut.get()()
+                  close()
+                finally
+                  releaseCaller()
+                  (closeAll *> teachClosed(Measured.observed(graph, state, None)) *> release)
+                    .unsafeRunAndForget()(using
+                      cats.effect.unsafe.implicits.global
+                    )
+            answered.set(Some(closeIt))
+            // An answer still open when the run's time is spent is closed: the client then reads
+            // an error after the rows it received, and the statement never runs again.
+            val cutter = IO.sleep(remaining()) *> IO(quietly("close")(closeIt()))
+            val cancel = cutter.unsafeRunCancelable()(using cats.effect.unsafe.implicits.global)
+            cut.set(() => cancel(): Unit)
+            IO.pure(
+              Right(
+                SplitRunResult.Answered(value, closeIt, coordinator, latency, record(List(ran)))
+              )
+            )
+          case Right(NodeOutcome.Permanent(message, latency))
+              if EngineReasons.interrupted(message) =>
+            // The node interrupted it: the run's own stop, else a kill on the node.
+            ends(
+              task(latency, StatementTask.Cancelled),
+              stopped.getOrElse(EngineRunner.Interrupted)
+            )
+          case other =>
+            other.swap.foreach(e => failureLog("final", e))
+            stopped match
+              case Some(why) => ends(task(clock() - c0, StatementTask.Cancelled), why)
+              case None      =>
+                val reason = other match
+                  case _ if spent()                             => EngineReasons.RunTimeout
+                  case Right(NodeOutcome.Permanent(message, _)) =>
+                    atDeadline(EngineReasons.ofTask(message))
+                  case _ => EngineReasons.TaskFailed
+                val status =
+                  if reason == EngineReasons.TaskRefused then StatementTask.Refused
+                  else StatementTask.Failed
+                ends(task(clock() - c0, status), reason)
+      }
 
-    /** What the run measured ([[teach]]), feedback, the learned throughput and the meters of a run
-      * whose final stage answered. The feedback judges this attempt alone, its own time and tasks
-      * (design: Phase 5, D9): a re-planned shape's next run plans with what the overrun taught, so
-      * it does not repeat the first attempt's work, which therefore cools nothing. The gain meter
-      * reports the whole run.
+    /** Feedback, the learned throughput and the meters of a run whose final stage answered; what it
+      * measured teaches once its answer is closed ([[teachClosed]]). The feedback judges this
+      * attempt alone, its own time and tasks (design: Phase 5, D9): a re-planned shape's next run
+      * plans with what the overrun taught, so it does not repeat the first attempt's work, which
+      * therefore cools nothing. The gain meter reports the whole run.
       */
     private def completed(rec: SplitRecord, state: RunState): Unit =
-      teach(state, None)
       val now      = clock()
       val bytes    = r.decision.bytesRead.getOrElse(0L)
       val baseline = feedback.baseline(r.poolKey, r.shape, bytes)
@@ -1089,12 +1077,12 @@ final class EngineRunner(
       SplitRunResult.Killed(rec)
 
     /** Whether the overrun that ended this attempt taught its shape what no plan of it knew: a
-      * shown shape learns what every attempt measured ([[teach]]), and this attempt's plan priced
-      * the operator that fed the overrun exchange (its stage's root, and the operator whose rows it
-      * counts, [[Measured.counted]]) with no learned correction. One the plan priced from a learned
-      * correction overran anyway: learning did not cure it ([[SplitFeedback.OverrunReasons]]). So a
-      * shape whose plan misjudges several operators learns each one, one overrun at a time. False
-      * when no exchange overran.
+      * shown shape learns what every attempt measured ([[teachClosed]]), and this attempt's plan
+      * priced the operator that fed the overrun exchange (its stage's root, and the operator whose
+      * rows it counts, [[Measured.counted]]) with no learned correction. One the plan priced from a
+      * learned correction overran anyway: learning did not cure it
+      * ([[SplitFeedback.OverrunReasons]]). So a shape whose plan misjudges several operators learns
+      * each one, one overrun at a time. False when no exchange overran.
       */
     private def taughtAnew: Boolean =
       val corrections = planned.plan.sizes.fold(Map.empty[Int, Correction])(_.corrections)
