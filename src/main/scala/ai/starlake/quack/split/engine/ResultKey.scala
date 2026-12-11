@@ -7,15 +7,25 @@ import java.util.Locale
   * (design: in-stage learning, section 5; D6). Regions of inner joins, cross products and filters
   * key by the multiset of their leaves, so a join order DuckDB chose differently in a task keys the
   * same (the leaf-set view of join enumeration, Selinger et al., SIGMOD 1979; matching measured
-  * subexpressions to the optimizer's, as LEO does, Stillger et al., VLDB 2001). This holds as long
-  * as both optimizers place a predicate at the lowest operator holding every leaf it reads, which
-  * filter pushdown does in the facts' optimizers and the task's alike. Keys hold the statement's
-  * constants only through its facts ids: both trees come from one statement.
+  * subexpressions to the optimizer's, as LEO does, Stillger et al., VLDB 2001). Keys hold the
+  * statement's constants only through its facts ids: both trees come from one statement.
+  *
+  * The two trees may differ beyond join order: the facts call runs an allowlist of DuckDB's
+  * optimizers (qod-node's `facts_plan.cpp` `FactsOptimizerHandling`) while a task runs all of them
+  * but `remote_pushdown`, so a task can hold a predicate, an operator or a whole subtree the facts
+  * do not (a long IN list as a mark join over a chunk scan, a filter over a row number as an
+  * aggregate). What guards a task's figure (amendment E): a window bounds a region, so a filter
+  * above it keys apart from its input; a task's target teaches only where its parent's key is the
+  * facts target's parent's ([[ofTask]]); and a rewrite that scans a table twice leaves neither scan
+  * a leaf. The excluded optimizers were audited against DuckDB 2.0.1 for a rewrite that changes a
+  * target's rows and leaves its parent's key alone (the in-stage learning task 6 report).
   *
   * The rules, one function each way ([[ofFacts]], [[ofTask]]):
   *   - A get is the region of itself (`Get(id)`, its facts id). A filter, an inner join and a cross
   *     product are the region of their children's leaves: a region child's own, any other child's
   *     key as one leaf (a filter over an aggregate is the region of that aggregate, apart from it).
+  *     A child that is a window, or passes one's rows on, is one leaf too, so a filter over a
+  *     window keys apart from the window's input (amendment E1).
   *   - A join other than inner is `Join(kind, left, right)`, its kind and sides normalized by
   *     [[joinKind]] and a full join's sides in a canonical order; any other type has no key.
   *   - An aggregate and a distinct are `Aggregate(groups, max(1, sets), child)`, a distinct
@@ -27,7 +37,9 @@ import java.util.Locale
   *   - A projection, an order and a window keep their input's rows, and a materialized CTE answers
   *     its body: each takes its child's key and is never a target. So does a CTE reference, which
   *     takes its definition's key: it answers its definition's rows, so the definition's own
-  *     operator is the key's target.
+  *     operator is the key's target. An order bounds no region, unlike a window: filter pushdown
+  *     moves every filter below an order (`filter_pushdown.cpp`, `LOGICAL_ORDER_BY`) in both trees,
+  *     and no optimizer the facts leave out rewrites a filter over an order.
   *   - An operator with no key makes every operator above it keyless.
   *
   * The target of a key is its topmost operator that is not pass-through, when every such operator
@@ -49,8 +61,9 @@ final case class Keyed(key: ResultKey, target: Boolean)
   * whether its subtree reads a split input (a get read by a cut, or the input of a hash or range
   * exchange), so the stage's figure is the sum of its tasks'; whether its rows may teach (not an
   * exchange input, no dynamic filter from outside its subtree on any operator of it, no early limit
-  * above it, not on the probe side of a join whose empty build side ended it, not streamed in the
-  * final stage); and whether it is an exchange input.
+  * above it, not on the probe side of a join that ends on an empty build side when that side or the
+  * join reported no rows, not streamed in the final stage, and, for a target, its parent's key the
+  * facts target's parent's); and whether it is an exchange input.
   */
 final case class TaskKeyed(
     key: ResultKey,
@@ -84,13 +97,15 @@ object ResultKey:
     */
   private val EmptiedByEmptyBuild = Set("INNER", "RIGHT", "SEMI", "RIGHT_SEMI", "RIGHT_ANTI")
 
-  /** A child's leaves within a region: a region child's own, else its key as one leaf. */
-  private def leavesOf(k: ResultKey): Map[ResultKey, Int] = k match
-    case Region(ls) => ls
-    case other      => Map(other -> 1)
+  /** A child's leaves within a region: a region child's own, else its key as one leaf; a windowed
+    * child's key is one leaf whatever it is (amendment E1).
+    */
+  private def leavesOf(k: ResultKey, windowed: Boolean): Map[ResultKey, Int] = k match
+    case Region(ls) if !windowed => ls
+    case other                   => Map(other -> 1)
 
-  private def region(children: List[ResultKey]): ResultKey =
-    Region(children.flatMap(leavesOf).groupMapReduce(_._1)(_._2)(_ + _))
+  private def region(children: List[Map[ResultKey, Int]]): ResultKey =
+    Region(children.flatten.groupMapReduce(_._1)(_._2)(_ + _))
 
   private def unionAll(children: List[ResultKey]): ResultKey =
     UnionAll(children.flatMap {
@@ -111,51 +126,97 @@ object ResultKey:
     case TopN(l, o, c)      => s"t:$l:$o(${canonical(c)})"
     case UnionAll(cs)       => cs.map(canonical).mkString("u(", ",", ")")
 
-  /** A join's key from its type and its two children's keys, in the tree's order. */
-  private def joined(joinType: String, a: ResultKey, b: ResultKey): Option[ResultKey] =
+  /** A join's key from its type and its two children's keys with whether each is windowed, in the
+    * tree's order.
+    */
+  private def joined(
+      joinType: String,
+      a: (ResultKey, Boolean),
+      b: (ResultKey, Boolean)
+  ): Option[ResultKey] =
     joinKind(joinType).map {
-      case ("inner", _)    => region(List(a, b))
+      case ("inner", _)    => region(List(leavesOf.tupled(a), leavesOf.tupled(b)))
       case (kind, swapped) =>
-        val (l, r) = if swapped then (b, a) else (a, b)
+        val (l, r) = if swapped then (b._1, a._1) else (a._1, b._1)
         if kind == "full" && canonical(l) > canonical(r) then Join(kind, r, l) else Join(kind, l, r)
     }
 
-  /** A key per facts operator that has one, and whether it is its key's target (D6). Ids are
-    * post-order and a CTE's definition comes before its references ([[PlanFacts.check]]), so one
-    * pass in id order sees every child first.
+  /** Where a target's rows go, as amendment E2 compares it: the top of its stage, or under an
+    * operator of that key (None: an operator with no key, which matches nothing).
     */
-  def ofFacts(facts: PlanFacts): Map[Int, Keyed] =
+  private enum Above:
+    case Top
+    case Under(key: Option[ResultKey])
+
+  /** Whether two targets' parents agree (E2): both at their stage's top, or both under operators of
+    * one key; a keyless parent agrees with nothing.
+    */
+  private def agree(a: Above, b: Above): Boolean = (a, b) match
+    case (Above.Top, Above.Top)                       => true
+    case (Above.Under(Some(x)), Above.Under(Some(y))) => x == y
+    case _                                            => false
+
+  /** The facts tree as the keys read it, by operator id: each key, whether the operator passes its
+    * input's rows on (never a target), whether its rows are a window's (one leaf in a region, E1),
+    * and its parent.
+    */
+  private final case class FactsTree(
+      keys: Array[Option[ResultKey]],
+      pass: Array[Boolean],
+      windowed: Array[Boolean],
+      parent: Array[Int]
+  )
+
+  /** Ids are post-order and a CTE's definition comes before its references ([[PlanFacts.check]]),
+    * so one pass in id order sees every child first.
+    */
+  private def factsTree(facts: PlanFacts): FactsTree =
     val n                                  = facts.operators.size
     val keys                               = Array.fill[Option[ResultKey]](n)(None)
     val pass                               = new Array[Boolean](n)
-    def keyOf(id: Int): Option[ResultKey]  = if id >= 0 && id < n then keys(id) else None
+    val windowed                           = new Array[Boolean](n)
+    def valid(id: Int): Boolean            = id >= 0 && id < n
+    def keyOf(id: Int): Option[ResultKey]  = if valid(id) then keys(id) else None
     def one(op: FactOp): Option[ResultKey] = op.children match
       case List(c) => keyOf(c)
       case _       => None
     def all(op: FactOp): Option[List[ResultKey]] =
       val ks = op.children.map(keyOf)
       Option.when(ks.nonEmpty && ks.forall(_.isDefined))(ks.flatten)
+    def leaves(op: FactOp): Option[List[Map[ResultKey, Int]]] =
+      val ls = op.children.map(c => keyOf(c).map(leavesOf(_, windowed(c))))
+      Option.when(ls.nonEmpty && ls.forall(_.isDefined))(ls.flatten)
+    def onlyChild(op: FactOp): Int = op.children match
+      case List(c) => c
+      case _       => -1
+    def passing(i: Int, from: Int): Option[ResultKey] =
+      pass(i) = true
+      windowed(i) = valid(from) && windowed(from)
+      keyOf(from)
     (0 until n).foreach { i =>
       val op = facts.op(i)
       keys(i) = op.body match
-        case _: OpBody.Get           => Some(Region(Map(Get(i) -> 1)))
-        case _: OpBody.Filter        => one(op).map(k => region(List(k)))
-        case OpBody.CrossProduct     => all(op).map(region)
-        case OpBody.Join(t, _, _, _) =>
+        case _: OpBody.Get                             => Some(Region(Map(Get(i) -> 1)))
+        case _: OpBody.Filter if op.children.size == 1 => leaves(op).map(region)
+        case OpBody.CrossProduct                       => leaves(op).map(region)
+        case OpBody.Join(t, _, _, _)                   =>
           op.children match
-            case List(a, b) => keyOf(a).zip(keyOf(b)).flatMap((ka, kb) => joined(t, ka, kb))
-            case _          => None
-        case OpBody.Projection | _: OpBody.Order | _: OpBody.Window =>
-          pass(i) = true
-          one(op)
-        case _: OpBody.MaterializedCte =>
-          pass(i) = true
+            case List(a, b) =>
+              keyOf(a)
+                .zip(keyOf(b))
+                .flatMap((ka, kb) => joined(t, ka -> windowed(a), kb -> windowed(b)))
+            case _ => None
+        case _: OpBody.Window =>
+          val k = passing(i, onlyChild(op))
+          windowed(i) = true
+          k
+        case OpBody.Projection | _: OpBody.Order => passing(i, onlyChild(op))
+        case _: OpBody.MaterializedCte           =>
           op.children match
-            case List(_, body) => keyOf(body)
-            case _             => None
+            case List(_, body) => passing(i, body)
+            case _             => passing(i, -1)
         case OpBody.CteRef(cte) =>
-          pass(i) = true
-          facts.cteDefinition(cte).filter(_ < i).flatMap(keyOf)
+          passing(i, facts.cteDefinition(cte).filter(_ < i).getOrElse(-1))
         case a: OpBody.Aggregate =>
           one(op).map(Aggregate(a.groups.size, math.max(1, a.sets.size), _))
         case d: OpBody.Distinct =>
@@ -167,9 +228,17 @@ object ResultKey:
           all(op).map(unionAll)
         case _ => None
     }
-    val parent = parents(n, i => facts.op(i).children)
-    val target = targetsOf(keys, i => keys(i).isDefined && !pass(i), parent)
-    (0 until n).flatMap(i => keys(i).map(k => i -> Keyed(k, target(i)))).toMap
+    FactsTree(keys, pass, windowed, parents(n, i => facts.op(i).children))
+
+  /** Each facts operator's targethood, from its tree. */
+  private def targetsIn(tree: FactsTree): Set[Int] =
+    targetsOf(tree.keys, i => tree.keys(i).isDefined && !tree.pass(i), tree.parent)
+
+  /** A key per facts operator that has one, and whether it is its key's target (D6). */
+  def ofFacts(facts: PlanFacts): Map[Int, Keyed] =
+    val tree   = factsTree(facts)
+    val target = targetsIn(tree)
+    tree.keys.indices.flatMap(i => tree.keys(i).map(k => i -> Keyed(k, target(i)))).toMap
 
   /** The facts operator each key's target is (one per key, by construction). */
   def targets(facts: PlanFacts): Map[ResultKey, Int] =
@@ -225,6 +294,16 @@ object ResultKey:
     * above a CTE scan does not hold in its subtree what a runtime filter of the CTE cut short). The
     * report is in pre-order, so one pass from its end sees every child first. A report whose child
     * counts make no tree keys nothing.
+    *
+    * A target teaches only where its parent agrees with the facts target's (amendment E2): the
+    * nearest operator above each that passes rows on (a projection, an order, a window; a chain of
+    * unions read as its top one, since DuckDB nests an n-ary union as binary ones) has one key in
+    * both trees, or both are at the top of `stage`. In a task the top is the root of a final stage
+    * and the body under a producer's send; in the facts it is an operator with nothing above it
+    * among the stage's own operators but operators passing rows on, a share's replacement read
+    * where its consumer stands and a materialized CTE in no stage passed through from its body. Any
+    * optimizer the facts call leaves out that moves a predicate or an operator around a target
+    * changes that parent, or makes it keyless.
     */
   def ofTask(
       facts: PlanFacts,
@@ -233,11 +312,12 @@ object ResultKey:
       ops: Vector[ReportedOp]
   ): Map[Int, TaskKeyed] =
     TaskReports.tree(ops).fold(Map.empty[Int, TaskKeyed]) { kids =>
-      val factsKeys                      = ofFacts(facts)
+      val tree                           = factsTree(facts)
       val leaves                         = scanLeaves(facts, stage, ops)
       val n                              = ops.size
       val keys                           = Array.fill[Option[ResultKey]](n)(None)
       val pass                           = new Array[Boolean](n)
+      val windowed                       = new Array[Boolean](n)
       val split                          = new Array[Boolean](n)
       val input                          = new Array[Boolean](n)
       val end                            = new Array[Int](n)
@@ -247,6 +327,9 @@ object ResultKey:
       def all(i: Int): Option[List[ResultKey]] =
         val ks = kids(i).map(keys(_))
         Option.when(ks.nonEmpty && ks.forall(_.isDefined))(ks.flatten)
+      def leavesAt(i: Int): Option[List[Map[ResultKey, Int]]] =
+        val ls = kids(i).map(c => keys(c).map(leavesOf(_, windowed(c))))
+        Option.when(ls.nonEmpty && ls.forall(_.isDefined))(ls.flatten)
       (n - 1 to 0 by -1).foreach { i =>
         val op = ops(i)
         end(i) = kids(i).lastOption.fold(i + 1)(end(_))
@@ -259,21 +342,29 @@ object ResultKey:
                 split(i) = graph.exchanges
                   .find(_.id == e)
                   .exists(x => x.kind == ExchangeKind.Hash || x.kind == ExchangeKind.Range)
-                inputKey(facts, factsKeys, stage, e)
+                inputKey(facts, tree, stage, e).map { (k, w) =>
+                  windowed(i) = w
+                  k
+                }
               case None =>
                 leaves.get(i).map { g =>
                   split(i) = stage.reads.exists(r => r.op == g && r.cut.isDefined)
                   Region(Map(Get(g) -> 1))
                 }
-          case "filter"                    => one(i).map(k => region(List(k)))
-          case "pass" | "order" | "window" =>
+          case "filter" if kids(i).size == 1 => leavesAt(i).map(region)
+          case "pass" | "order" | "window"   =>
             pass(i) = true
+            windowed(i) = op.kind == "window" || kids(i).headOption.exists(windowed(_))
             one(i)
-          case "cross" => all(i).map(region)
+          case "cross" => leavesAt(i).map(region)
           case "join"  =>
             kids(i) match
               case List(a, b) =>
-                op.join.flatMap(t => keys(a).zip(keys(b)).flatMap((ka, kb) => joined(t, ka, kb)))
+                op.join.flatMap(t =>
+                  keys(a)
+                    .zip(keys(b))
+                    .flatMap((ka, kb) => joined(t, ka -> windowed(a), kb -> windowed(b)))
+                )
               case _ => None
           case "aggregate" =>
             op.groups.zip(one(i)).map((g, c) => Aggregate(g, math.max(1, op.sets.getOrElse(1)), c))
@@ -285,8 +376,8 @@ object ResultKey:
       val parent = parents(n, kids(_))
       val target = targetsOf(keys, i => keys(i).isDefined && !pass(i) && !input(i), parent)
       // Rows cut short from above: an early limit's input, or the probe side of a join (or a
-      // cross product) whose build side reported no rows and that ends on an empty build.
-      // Pre-order, so a parent is seen before its children.
+      // cross product) that ends on an empty build and whose build side, or itself, reported no
+      // rows. Pre-order, so a parent is seen before its children.
       val cutShort = new Array[Boolean](n)
       (0 until n).foreach { i =>
         val p = parent(i)
@@ -303,11 +394,66 @@ object ResultKey:
             at = parent(at)
         }
       }
+      // E2: the facts target of each key, and where each tree's target sits.
+      val factsTarget = targetsIn(tree).map(t => tree.keys(t).get -> t).toMap
+      val inStage     = stage.ops.map(_.op).toSet
+      val consumerOf  =
+        graph.shared
+          .flatMap(facts.share(_).toList)
+          .flatMap(_.consumers.map(c => c.replacement -> c.op))
+          .toMap
+      def factsParent(i: Int): Int = tree.parent(consumerOf.getOrElse(i, i))
+      def isUnion(i: Int): Boolean = facts.op(i).body match
+        case OpBody.SetOperation(s, true) => s.equalsIgnoreCase("union")
+        case _                            => false
+      @annotation.tailrec
+      def factsUnionTop(u: Int): Int =
+        val p = factsParent(u)
+        if p >= 0 && inStage(p) && isUnion(p) then factsUnionTop(p) else u
+      val staged = graph.stages.flatMap(_.ops.map(_.op)).toSet
+      @annotation.tailrec
+      def factsAbove(from: Int): Above =
+        val at = factsParent(from)
+        if at < 0 then Above.Top
+        else if !inStage(at) then
+          facts.op(at).body match
+            // A materialized CTE in no stage: the stage writer renders its body in its place.
+            case _: OpBody.MaterializedCte
+                if !staged(at) && facts.op(at).children.lift(1).contains(from) =>
+              factsAbove(at)
+            case _ => Above.Top
+        else
+          facts.op(at).body match
+            // A materialized CTE stands over its definition without reading its rows.
+            case _: OpBody.MaterializedCte if facts.op(at).children.headOption.contains(from) =>
+              Above.Under(None)
+            case _ if tree.pass(at) => factsAbove(at)
+            case _ if isUnion(at)   => Above.Under(tree.keys(factsUnionTop(at)))
+            case _                  => Above.Under(tree.keys(at))
+      @annotation.tailrec
+      def taskUnionTop(u: Int): Int =
+        val p = parent(u)
+        if p >= 0 && ops(p).kind == "union" then taskUnionTop(p) else u
+      @annotation.tailrec
+      def taskAbove(from: Int): Above =
+        val at = parent(from)
+        if at < 0 then Above.Top
+        else
+          ops(at).kind match
+            case "send"                      => Above.Top
+            case "pass" | "order" | "window" => taskAbove(at)
+            case "union"                     => Above.Under(keys(taskUnionTop(at)))
+            case _                           => Above.Under(keys(at))
+      def agrees(i: Int): Boolean =
+        keys(i)
+          .flatMap(factsTarget.get)
+          .exists(t => inStage(t) && agree(taskAbove(i), factsAbove(t)))
       val finalStage = stage.id == graph.finalStage
       (0 until n).flatMap { i =>
         keys(i).map { k =>
           val teaches =
-            !input(i) && !filtered(i) && !cutShort(i) && !(finalStage && ops(i).streamed)
+            !input(i) && !filtered(i) && !cutShort(i) && !(finalStage && ops(i).streamed) &&
+              (!target(i) || agrees(i))
           i -> TaskKeyed(k, target(i), split(i), teaches, input(i))
         }
       }.toMap
@@ -315,7 +461,10 @@ object ResultKey:
 
   /** Whether `child` is the probe side (child 0) of `p`, a join that ends on an empty build side
     * (amendment D; whatever its physical type, conservatively) or a cross product (which finishes
-    * at its first probe chunk on an empty right side), whose build side (child 1) reported no rows.
+    * at its first probe chunk on an empty right side), when its build side (child 1) reported no
+    * rows or `p` itself reported none: an inner or a semi join drops a build row whose key is NULL
+    * before its hash table (`join_hashtable.cpp` `PrepareKeys`), so a build side that reported rows
+    * can leave the table empty and the probe skipped (amendment D2).
     */
   private def probeOfEmptyBuild(
       ops: Vector[ReportedOp],
@@ -327,19 +476,20 @@ object ResultKey:
     val ends = op.kind == "cross" ||
       (op.kind == "join" && op.join.exists(t => EmptiedByEmptyBuild(t.toUpperCase(Locale.ROOT))))
     ends && (kids(p) match
-      case List(probe, build) => probe == child && ops(build).rows == 0
+      case List(probe, build) => probe == child && (ops(build).rows == 0 || op.rows == 0)
       case _                  => false)
 
-  /** The key a qod_input of exchange `exchange` stands for (D7): the facts operator feeding the
-    * stage's input of that exchange (a CTE reference's own, which is its definition's; else the
-    * child the input replaces), when every input of the exchange in the stage stands for one key.
+  /** The key a qod_input of exchange `exchange` stands for (D7), and whether its rows are a
+    * window's: the facts operator feeding the stage's input of that exchange (a CTE reference's
+    * own, which is its definition's; else the child the input replaces), when every input of the
+    * exchange in the stage stands for one key.
     */
   private def inputKey(
       facts: PlanFacts,
-      factsKeys: Map[Int, Keyed],
+      tree: FactsTree,
       stage: Stage,
       exchange: Int
-  ): Option[ResultKey] =
+  ): Option[(ResultKey, Boolean)] =
     val fed = stage.inputs.filter(_.exchange == exchange).map { in =>
       facts.operators
         .lift(in.op)
@@ -348,8 +498,8 @@ object ResultKey:
             case _: OpBody.CteRef => Some(in.op)
             case _                => owner.children.lift(in.slot)
         )
-        .flatMap(factsKeys.get)
-        .map(_.key)
+        .filter(tree.keys.indices.contains)
+        .flatMap(id => tree.keys(id).map(_ -> tree.windowed(id)))
     }
     fed.distinct match
       case List(Some(k)) => Some(k)
@@ -407,6 +557,7 @@ object ResultKey:
         (output ++ g.filters.map(_.column)).map(fold).toSet -- aside(r)
       def filters(r: StageRead, g: OpBody.Get): Set[String] =
         g.filters.map(f => fold(f.column)).toSet -- aside(r)
+      // One candidate needs no column check: a get two scans claim is dropped (scanLeaves).
       val byColumns =
         if candidates.size <= 1 then candidates
         else candidates.filter((r, g) => read(r, g) == op.columns.map(fold).toSet -- aside(r))

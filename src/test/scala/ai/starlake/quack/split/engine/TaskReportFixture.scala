@@ -3,14 +3,15 @@ package ai.starlake.quack.split.engine
 import io.circe.Json
 
 /** A task's report as qod-node would answer it (`task_report.cpp`) if DuckDB kept the planner's
-  * order: the facts subtree of the stage's root in pre-order under a send (a producer stage), as
-  * the stage writer renders it (a materialized CTE in no stage, so its body; a consumer of a share
-  * the graph runs replaced by its compensation), each stage input read as a qod_input scan, each
-  * facts get as a table scan of its table reading its output columns, the columns its pushed
+  * order: the facts subtree of the stage's root in pre-order (a producer stage's under the wrapper
+  * the stage writer gives it: an order over the counts' aggregate over the send over a projection),
+  * as the stage writer renders it (a materialized CTE in no stage, so its body; a consumer of a
+  * share the graph runs replaced by its compensation), each stage input read as a qod_input scan,
+  * each facts get as a table scan of its table reading its output columns, the columns its pushed
   * filters name and its read's cut and keep columns (a scan's columns read hold its filter-only
   * ones), an n-ary union all as DuckDB's nested binary unions, the rows from `rows`. Answers the
-  * report and, per reported operator, the facts id it stands for (-1 for a send, an input scan or a
-  * union DuckDB adds).
+  * report and, per reported operator, the facts id it stands for (-1 for the producer's wrapper, an
+  * input scan or a union DuckDB adds).
   */
 object TaskReportFixture:
 
@@ -119,9 +120,17 @@ object TaskReportFixture:
                 case _                   => ReportedOp("other", "OTHER", n, rows(id))
               (self -> id) +: kids.flatten.toVector
     val body = visit(stage.root)
-    val all  =
+    // A producer's statement (stage_sql.cpp): the counts per exchange and partition, grouped and
+    // ordered, over the send, over the body's columns and its partitions.
+    val all =
       if stage.id == graph.finalStage then body
-      else (ReportedOp("send", "INOUT_FUNCTION", 1, 1L) -> -1) +: body
+      else
+        Vector(
+          ReportedOp("order", "ORDER_BY", 1, 1L)                                            -> -1,
+          ReportedOp("aggregate", "HASH_GROUP_BY", 1, 1L, groups = Some(2), sets = Some(1)) -> -1,
+          ReportedOp("send", "INOUT_FUNCTION", 1, 1L)                                       -> -1,
+          ReportedOp("pass", "PROJECTION", 1, rows(stage.root))                             -> -1
+        ) ++ body
     (all.map(_._1), all.map(_._2))
 
   /** Every task of every stage of `graph` reported, the rows of facts operator `id` in task `t` of
