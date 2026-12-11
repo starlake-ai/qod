@@ -4,8 +4,11 @@
 // its exchange may stop early, and a CTE runtime filter. It runs plain statements on a bare DuckDB (no qod-node
 // hooks: the describer and the reader are pure over DuckDB objects), describing each plan when it is prepared and
 // reading its profile when it ends, as a measured stage task does. Built with -DQOD_NODE_TESTS=ON.
+// A scan's static filters are reported as `terms`, checked against the facts' own filters of the same get.
 
+#include "facts_plan.hpp"
 #include "json.hpp"
+#include "plan_facts.hpp"
 #include "stage_functions.hpp"
 #include "stage_harness.hpp"
 #include "task_report.hpp"
@@ -229,6 +232,18 @@ void ExpectReadable(const Ops &report, const std::string &what) {
 		           op.Get("rows", qod::JsonValue::Kind::INTEGER).integer >= 0 && in_range(op, "exchange", 0) &&
 		           in_range(op, "groups", 0) && in_range(op, "sets", 0) && in_range(op, "limit", -1) &&
 		           in_range(op, "offset", -1) && in_range(op, "filteredBy", 0);
+		// A scan's terms, when it carries any, are facts terms: a column, an operator, a type and a value (or values).
+		auto terms = op.GetOptional("terms", qod::JsonValue::Kind::ARRAY);
+		readable = readable && (!terms || !terms->array.empty());
+		for (size_t t = 0; readable && terms && t < terms->array.size(); t++) {
+			auto &term = terms->array[t];
+			auto value = term.GetOptional("value", qod::JsonValue::Kind::STRING);
+			auto values = term.GetOptional("values", qod::JsonValue::Kind::ARRAY);
+			readable = term.kind == qod::JsonValue::Kind::OBJECT &&
+			           !term.Get("column", qod::JsonValue::Kind::STRING).string.empty() &&
+			           !term.Get("op", qod::JsonValue::Kind::STRING).string.empty() &&
+			           !term.Get("type", qod::JsonValue::Kind::STRING).string.empty() && (value || values);
+		}
 	}
 	Expect(readable, what + ": every value within the reader's ranges");
 }
@@ -246,7 +261,7 @@ void StageRelations() {
 	auto run = Quoted("00112233445566778899aabbccddeeff");
 	auto sql = "SELECT * FROM system.main.qod_exchange_send((SELECT c0, c1, 0::BIGINT AS p FROM "
 	           "system.main.qod_input(" +
-	           run + ", 4, 0, CAST(NULL AS STRUCT(\"c0\" BIGINT, \"c1\" VARCHAR)))), " + run + ", [7])";
+	           run + ", 4, 0, CAST(NULL AS STRUCT(\"c0\" BIGINT, \"c1\" VARCHAR))) WHERE c0 > 5), " + run + ", [7])";
 	measurer->armed = true;
 	auto prepared = system.Prepare(sql);
 	measurer->armed = false;
@@ -259,6 +274,7 @@ void StageRelations() {
 		Expect(send >= 0 && ops[send].physical == "INOUT_FUNCTION", "qod_exchange_send's operator is a send");
 		Expect(input >= 0 && ops[input].exchange == 4 && ops[input].table.empty() && ops[input].columns.size() == 2,
 		       "qod_input's scan names its exchange and its columns");
+		Expect(input >= 0 && ops[input].terms.empty(), "qod_input's scan lists no filter term");
 	}
 }
 
@@ -605,6 +621,125 @@ void PolicyHoldersUnmeasured() {
 
 } // namespace
 
+//! The `terms` of the report's scan of `table` (catalog.schema.table) as canonical JSON: "" when it carries none, "?"
+//! when no op scans it.
+std::string TermsOf(const Ops &ops, const std::string &table) {
+	qod::JsonValue json;
+	try {
+		json = qod::ParseJson(qod::ReportJson(ops));
+	} catch (std::exception &ex) {
+		return std::string("? ") + ex.what();
+	}
+	for (auto &op : json.Get("ops", qod::JsonValue::Kind::ARRAY).array) {
+		auto scanned = op.GetOptional("table", qod::JsonValue::Kind::STRING);
+		if (scanned && scanned->string == table) {
+			auto terms = op.GetOptional("terms", qod::JsonValue::Kind::ARRAY);
+			return terms ? qod::CanonicalJson(*terms) : "";
+		}
+	}
+	return "?";
+}
+
+//! The `filters` of the facts' get of `table` (its own name) for `sql`, as canonical JSON, or "?".
+std::string FactsFiltersOf(duckdb::Connection &con, const std::string &sql, const std::string &table) {
+	std::string out = "?";
+	try {
+		con.context->RunFunctionInTransaction([&] {
+			auto plan = qod::PlanForFacts(*con.context, sql);
+			auto facts = qod::DescribePlanFacts(*con.context, plan, {}, {});
+			for (auto &op : facts.Get("operators", qod::JsonValue::Kind::ARRAY).array) {
+				auto name = op.GetOptional("table", qod::JsonValue::Kind::STRING);
+				if (op.Get("type", qod::JsonValue::Kind::STRING).string == "get" && name && name->string == table) {
+					out = qod::CanonicalJson(op.Get("filters", qod::JsonValue::Kind::ARRAY));
+				}
+			}
+		});
+	} catch (std::exception &ex) {
+		Expect(false, "the facts of " + sql + ": " + ex.what());
+	}
+	return out;
+}
+
+//! A scan's static filters as `terms`, written as the facts write a get's `filters`: a user's filter, a range DuckDB's
+//! statistics pass adds from a join (which the facts call does not run), and none for an optional filter or a dynamic
+//! one (a join's filter pushdown, a top-n's), nor for a virtual or a struct-field slot.
+void ScanTerms() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto measurer = duckdb::make_shared_ptr<Measurer>();
+	con.context->registered_state->Insert("task_report_test", measurer);
+	ExpectOk(con, "CREATE TABLE c AS SELECT i % 1000 AS k, i AS v FROM range(100000) t(i)", "c");
+	ExpectOk(con, "CREATE TABLE d AS SELECT i * 100 AS k, i AS w FROM range(1000) t(i)", "d");
+	ExpectOk(con, "CREATE TABLE s AS SELECT {'a': i} AS st, i AS v FROM range(100000) t(i)", "s");
+	auto same_as_facts = [&](const std::string &sql, const std::string &table, const std::string &expected) {
+		auto report = Measured(con, *measurer, sql);
+		Expect(report.has_value(), "a report: " + sql);
+		if (!report) {
+			return;
+		}
+		auto terms = TermsOf(*report, "memory.main." + table);
+		Expect(terms == expected, sql + ": the scan's terms: " + terms);
+		auto filters = FactsFiltersOf(con, sql, table);
+		Expect(terms == (filters == "[]" ? "" : filters), sql + ": as the facts' get filters: " + filters);
+		ExpectReadable(*report, sql);
+	};
+
+	// A user's filter.
+	same_as_facts("SELECT k FROM c WHERE v > 5", "c", R"([{"column":"v","op":">","type":"BIGINT","value":"5"}])");
+	// BETWEEN as two comparisons and an equality, each filter's conjuncts in the order the scan's filters appear (by
+	// their slot), as the facts list them.
+	same_as_facts("SELECT k FROM c WHERE v BETWEEN 10 AND 20 AND k = 7", "c",
+	              R"([{"column":"v","op":">=","type":"BIGINT","value":"10"},)"
+	              R"({"column":"v","op":"<=","type":"BIGINT","value":"20"},)"
+	              R"({"column":"k","op":"=","type":"BIGINT","value":"7"}])");
+	// An IN list pushed as an optional filter (a filter operator above the scan keeps the rows) lists no term.
+	same_as_facts("SELECT v FROM c WHERE v > 5 AND k IN (3, 70, 900)", "c",
+	              R"([{"column":"v","op":">","type":"BIGINT","value":"5"}])");
+	// A virtual slot (rowid) and a struct field's slot list no term.
+	same_as_facts("SELECT v FROM c WHERE rowid < 10 AND v < 50", "c",
+	              R"([{"column":"v","op":"<","type":"BIGINT","value":"50"}])");
+	same_as_facts("SELECT v FROM s WHERE st.a > 5 AND v < 50", "s",
+	              R"([{"column":"v","op":"<","type":"BIGINT","value":"50"}])");
+
+	// An inner join of two integral keys: DuckDB 2.0.1's statistics pass (CreateFilterFromJoinStats) pushes the probe
+	// side's range into the build side's scan, a term the facts do not hold; the probe side's scan is filtered by the
+	// join only dynamically, which `filteredBy` says and `terms` leaves out.
+	{
+		auto sql = "SELECT count(*) FROM c JOIN d ON c.k = d.k";
+		auto report = Measured(con, *measurer, sql);
+		Expect(report.has_value(), "a report of the join");
+		if (report) {
+			auto &ops = *report;
+			auto join = FindKind(ops, "join");
+			auto built = TermsOf(ops, "memory.main.d");
+			Expect(built == R"([{"column":"k","op":"<=","type":"BIGINT","value":"999"}])",
+			       "the build side's scan carries the statistics range: " + built);
+			Expect(FactsFiltersOf(con, sql, "d") == "[]", "the facts' get of d holds no filter");
+			Expect(TermsOf(ops, "memory.main.c").empty(), "the probe side's scan lists no term");
+			bool marked = false;
+			for (auto &op : ops) {
+				marked = marked || (op.table == "memory.main.c" && op.filtered_by == join);
+			}
+			Expect(join >= 0 && marked, "the probe side's scan is filtered by the join");
+			ExpectReadable(ops, "statistics range");
+		}
+	}
+
+	// A top-n's dynamic filter lists no term.
+	{
+		auto report = Measured(con, *measurer, "SELECT v FROM c ORDER BY v LIMIT 3");
+		auto topn = report ? FindKind(*report, "topn") : -1;
+		Expect(topn >= 0, "a top-n");
+		if (topn >= 0) {
+			bool marked = false;
+			for (auto &op : *report) {
+				marked = marked || (op.table == "memory.main.c" && op.filtered_by == topn && op.terms.empty());
+			}
+			Expect(marked, "the top-n's scan is filtered by it and lists no term");
+		}
+	}
+}
+
 int main() {
 	StageRelations();
 	SendImpostor();
@@ -615,6 +750,7 @@ int main() {
 	DisarmedByInstall();
 	NoProfile();
 	RebindMismatch();
+	ScanTerms();
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);

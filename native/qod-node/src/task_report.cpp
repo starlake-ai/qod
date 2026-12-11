@@ -1,6 +1,7 @@
 #include "task_report.hpp"
 
 #include "json_writer.hpp"
+#include "plan_facts.hpp"
 #include "stage_functions.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 
 namespace qod {
@@ -99,6 +101,20 @@ void DescribeScan(const duckdb::PhysicalTableScan &scan, ReportOp &out) {
 			    std::find(out.filtered.begin(), out.filtered.end(), name) == out.filtered.end()) {
 				out.filtered.push_back(name);
 			}
+		}
+		// Its static filters' terms, as the facts write a get's: what DuckDB added in the task (a join's statistics
+		// range) shows beside the facts' own. A join's or a top-n's dynamic filter is no term (filteredBy says it), and
+		// an exchange's scan is no table's.
+		if (!exchange) {
+			out.terms = ScanFilterTerms(
+			    *scan.table_filters, scan.column_ids,
+			    [&scan](const duckdb::ColumnIndex &column) -> std::optional<std::string> {
+				    if (column.GetPrimaryIndex() >= scan.names.size()) {
+					    return std::nullopt;
+				    }
+				    return scan.names[column.GetPrimaryIndex()];
+			    },
+			    [](const std::string &) { return false; });
 		}
 	}
 }
@@ -480,6 +496,9 @@ std::string ReportJson(const std::vector<ReportOp> &ops) {
 		}
 		if (!op.filtered.empty()) {
 			out["filtered"] = strings(op.filtered);
+		}
+		if (!op.terms.empty()) {
+			out["terms"] = JsonArray(op.terms);
 		}
 		if (op.exchange >= 0) {
 			out["exchange"] = JsonInt(op.exchange);

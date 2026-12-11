@@ -10,8 +10,12 @@
 #include "json.hpp"
 #include "row_policies.hpp"
 
+#include "duckdb/planner/table_filter_set.hpp"
+
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <optional>
 #include <utility>
 #include <string>
 #include <vector>
@@ -48,6 +52,19 @@ struct FactsIds {
 JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
                             const std::vector<ColumnPolicy> &column_policies,
                             const std::vector<RowPolicy> &row_policies, FactsIds *ids = nullptr);
+
+//! A scan's table filters as a facts get's `filters` list them: the column-against-constant conjuncts of each filter,
+//! {"column", "op", "type", "value"} ({"column", "op": "in", "type", "values"} for an IN), in the order the filters
+//! appear, each naming its column by `name_of` of the filter's slot in `ids`, the scan's column ids. An optional filter
+//! lists nothing, and neither does a filter on a slot past `ids`, a virtual slot (rowid, the placeholder a scan reads
+//! when it reads nothing), a slot reading part of its column (a struct field, which DuckDB 2.0.1 filters through a
+//! bare reference to the field, so the filter is the field's, not the column's), a slot `name_of` names nothing for,
+//! or a column `skip` answers true for. The facts (a logical get) and a measured task's report (a physical scan,
+//! task_report.hpp) both write a scan's terms through it, so the manager compares like with like.
+std::vector<JsonValue>
+ScanFilterTerms(const duckdb::TableFilterSet &filters, const duckdb::vector<duckdb::ColumnIndex> &ids,
+                const std::function<std::optional<std::string>(const duckdb::ColumnIndex &)> &name_of,
+                const std::function<bool(const std::string &)> &skip);
 
 //! `facts` without what the hash leaves out: its "hash", its "timeValues", its "clock", every "estimate" and every
 //! get's "rowFiltered" member. The TPC-H goldens are written through it too, so they carry no clock.

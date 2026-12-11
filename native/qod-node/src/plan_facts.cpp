@@ -824,27 +824,13 @@ private:
 			}
 			SetLineage(column, Lineage {id, column_name});
 		}
-		std::vector<JsonValue> filters;
-		for (auto &entry : get.table_filters) {
-			idx_t slot = entry.GetIndex();
-			// A slot that reads part of its column (a struct field the scan extracts, which DuckDB 2.0.1 filters
-			// through a bare reference to the field) filters that field, not the column: struct filters are left out.
-			if (slot >= ids.size() || ids[slot].IsVirtualColumn() || ids[slot].HasChildren()) {
-				continue;
-			}
-			auto column_name = get.GetColumnName(ids[slot]).GetIdentifierName();
-			// A filter on a masked column compares masked values; files hold raw ones.
-			if (is_masked(column_name)) {
-				continue;
-			}
-			ColumnSide by_name = [&column_name](const Expression &e) -> std::optional<std::pair<std::string, JsonValue>> {
-				if (!IsBareColumn(e)) {
-					return std::nullopt;
-				}
-				return std::make_pair(std::string("column"), JsonString(column_name));
-			};
-			ConjunctFacts(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr, by_name, filters);
-		}
+		// A filter on a masked column compares masked values; files hold raw ones.
+		auto filters = ScanFilterTerms(
+		    get.table_filters, ids,
+		    [&get](const ColumnIndex &index) -> std::optional<std::string> {
+			    return get.GetColumnName(index).GetIdentifierName();
+		    },
+		    is_masked);
 		out["filters"] = JsonArray(std::move(filters));
 		out["keys"] = JsonArray({});
 		gets_.push_back(id);
@@ -1069,6 +1055,32 @@ bool ScansPolicyTable(LogicalOperator &op, const std::vector<ColumnPolicy> &colu
 }
 
 } // namespace
+
+std::vector<JsonValue> ScanFilterTerms(const TableFilterSet &filters, const vector<ColumnIndex> &ids,
+                                       const std::function<std::optional<std::string>(const ColumnIndex &)> &name_of,
+                                       const std::function<bool(const std::string &)> &skip) {
+	std::vector<JsonValue> out;
+	for (auto &entry : filters) {
+		idx_t slot = entry.GetIndex();
+		// A slot that reads part of its column (a struct field the scan extracts, which DuckDB 2.0.1 filters through a
+		// bare reference to the field) filters that field, not the column: struct filters are left out.
+		if (slot >= ids.size() || ids[slot].IsVirtualColumn() || ids[slot].HasChildren()) {
+			continue;
+		}
+		auto column_name = name_of(ids[slot]);
+		if (!column_name || skip(*column_name)) {
+			continue;
+		}
+		ColumnSide by_name = [&column_name](const Expression &e) -> std::optional<std::pair<std::string, JsonValue>> {
+			if (!IsBareColumn(e)) {
+				return std::nullopt;
+			}
+			return std::make_pair(std::string("column"), JsonString(*column_name));
+		};
+		ConjunctFacts(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr, by_name, out);
+	}
+	return out;
+}
 
 JsonValue WithoutUnhashed(const JsonValue &facts) {
 	JsonValue out = facts;
