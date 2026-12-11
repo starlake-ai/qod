@@ -1,0 +1,152 @@
+package ai.starlake.quack.split.engine
+
+import ai.starlake.sql.TooDeep
+import io.circe.{Decoder, HCursor}
+import io.circe.parser
+
+/** One operator of a stage task's plan as qod-node reports it (node protocol 15,
+  * `task_report.hpp`), in the profiler's pre-order: its normalized kind, DuckDB's operator type,
+  * its child count and the rows it produced, and what keys it (`ResultKey`).
+  */
+final case class ReportedOp(
+    kind: String,
+    physical: String,
+    children: Int,
+    rows: Long,
+    join: Option[String] = None,
+    table: Option[String] = None,
+    columns: List[String] = Nil,
+    filtered: List[String] = Nil,
+    exchange: Option[Int] = None,
+    groups: Option[Int] = None,
+    sets: Option[Int] = None,
+    limit: Option[Long] = None,
+    offset: Option[Long] = None,
+    early: Boolean = false,
+    filteredBy: Option[Int] = None,
+    streamed: Boolean = false
+)
+
+/** What one task of a run reported: its stage, its index in the stage and its operators. */
+final case class TaskReport(stage: Int, task: Int, ops: Vector[ReportedOp])
+
+/** One entry of a close answer's `reports`: a task's report, or why it has none. */
+enum TaskEntry:
+  case Reported(report: TaskReport)
+  case Unreported(stage: Int, task: Int, reason: String)
+
+object TaskReports:
+
+  /** The most UTF-8 bytes one close answer's reports may take (the facts' own bound). */
+  val MaxTextBytes: Int = 16 * 1024 * 1024
+
+  /** The most operators one report may hold (qod-node `kMaxReportOps`). */
+  val MaxOps: Int = 4096
+
+  /** The most levels a report's tree may have, its root counting as one. */
+  val MaxDepth: Int = 256
+
+  /** Why reports cannot be read: text past [[MaxTextBytes]]. */
+  private val TooLarge = "too_large"
+
+  /** Why reports cannot be read: anything else. */
+  private val Unreadable = "unreadable"
+
+  private given Decoder[ReportedOp] = (c: HCursor) =>
+    for
+      kind       <- c.get[String]("kind")
+      physical   <- c.get[String]("physical")
+      children   <- c.get[Int]("children")
+      rows       <- c.get[Long]("rows")
+      join       <- c.get[Option[String]]("join")
+      table      <- c.get[Option[String]]("table")
+      columns    <- c.getOrElse[List[String]]("columns")(Nil)
+      filtered   <- c.getOrElse[List[String]]("filtered")(Nil)
+      exchange   <- c.get[Option[Int]]("exchange")
+      groups     <- c.get[Option[Int]]("groups")
+      sets       <- c.get[Option[Int]]("sets")
+      limit      <- c.get[Option[Long]]("limit")
+      offset     <- c.get[Option[Long]]("offset")
+      early      <- c.getOrElse[Boolean]("early")(false)
+      filteredBy <- c.get[Option[Int]]("filteredBy")
+      streamed   <- c.getOrElse[Boolean]("streamed")(false)
+    yield ReportedOp(
+      kind,
+      physical,
+      children,
+      rows,
+      join,
+      table,
+      columns,
+      filtered,
+      exchange,
+      groups,
+      sets,
+      limit,
+      offset,
+      early,
+      filteredBy.filter(_ >= 0),
+      streamed
+    )
+
+  private given Decoder[TaskEntry] = (c: HCursor) =>
+    for
+      stage  <- c.get[Int]("stage")
+      task   <- c.get[Int]("task")
+      reason <- c.get[Option[String]]("unreported")
+      entry  <- reason match
+        case Some(r) => Right(TaskEntry.Unreported(stage, task, r))
+        case None    =>
+          c.downField("report")
+            .get[Vector[ReportedOp]]("ops")
+            .map(ops => TaskEntry.Reported(TaskReport(stage, task, ops)))
+    yield entry
+
+  /** The entries of a close answer's `reports`, or why they cannot be read: `too_large` for text
+    * past [[MaxTextBytes]], else `unreadable`, never quoting the text. Text that nests past
+    * [[PlanFacts.MaxNesting]] is not parsed, as the facts' is not (the reports nest six levels at
+    * most: entries, entry, report, operators, operator, columns); a report past [[MaxOps]] or whose
+    * child counts make no tree of at most [[MaxDepth]] levels makes the whole text unreadable.
+    */
+  def parse(text: String): Either[String, List[TaskEntry]] =
+    if PlanFacts.utf8Exceeds(text, MaxTextBytes) then Left(TooLarge)
+    else if PlanFacts.nestsTooDeep(text) then Left(Unreadable)
+    else
+      TooDeep.orElse[Either[String, List[TaskEntry]]](Left(Unreadable)) {
+        parser
+          .parse(text)
+          .left
+          .map(_ => Unreadable)
+          .flatMap(_.as[List[TaskEntry]].left.map(_ => Unreadable))
+          .flatMap(entries =>
+            if entries.exists {
+                case TaskEntry.Reported(r) => r.ops.sizeCompare(MaxOps) > 0 || tree(r.ops).isEmpty
+                case _                     => false
+              }
+            then Left(Unreadable)
+            else Right(entries)
+          )
+      }
+
+  /** Each operator's children, by index, from the pre-order list and its child counts; None when
+    * the counts do not make exactly one tree of at most [[MaxDepth]] levels.
+    */
+  def tree(ops: Vector[ReportedOp]): Option[Vector[List[Int]]] =
+    // The subtree at `at`, `depth` levels below the root: the index after it, and every operator's
+    // children so far. A count past the operators left cannot be met, so it is refused at once.
+    def read(at: Int, depth: Int, kids: Map[Int, List[Int]]): Option[(Int, Map[Int, List[Int]])] =
+      if at >= ops.size || depth >= MaxDepth then None
+      else
+        val count = ops(at).children
+        if count < 0 || count > ops.size - at - 1 then None
+        else
+          (0 until count).foldLeft(Option((at + 1, kids.updated(at, Nil)))) {
+            case (Some((next, acc)), _) =>
+              read(next, depth + 1, acc).map((after, more) =>
+                (after, more.updated(at, more(at) :+ next))
+              )
+            case (None, _) => None
+          }
+    read(0, 0, Map.empty).collect {
+      case (end, kids) if end == ops.size => Vector.tabulate(ops.size)(kids.getOrElse(_, Nil))
+    }
