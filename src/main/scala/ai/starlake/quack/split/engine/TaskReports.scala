@@ -1,7 +1,7 @@
 package ai.starlake.quack.split.engine
 
 import ai.starlake.sql.TooDeep
-import io.circe.{Decoder, HCursor}
+import io.circe.{Decoder, DecodingFailure, HCursor}
 import io.circe.parser
 
 /** One operator of a stage task's plan as qod-node reports it (node protocol 15,
@@ -52,23 +52,34 @@ object TaskReports:
   /** Why reports cannot be read: anything else. */
   private val Unreadable = "unreadable"
 
+  /** The member `name` when `ok` holds for it: a value qod-node never writes is refused (its
+    * `ReportJson` writes counts and indexes from 0, and -1 only for a limit or an offset that is
+    * not constant), and the failure names the member, never its value.
+    */
+  private def checked[A: Decoder](c: HCursor, name: String)(ok: A => Boolean): Decoder.Result[A] =
+    c.get[A](name)
+      .flatMap(value =>
+        if ok(value) then Right(value)
+        else Left(DecodingFailure(s"$name out of range", c.downField(name).history))
+      )
+
   private given Decoder[ReportedOp] = (c: HCursor) =>
     for
       kind       <- c.get[String]("kind")
       physical   <- c.get[String]("physical")
-      children   <- c.get[Int]("children")
-      rows       <- c.get[Long]("rows")
+      children   <- checked[Int](c, "children")(_ >= 0)
+      rows       <- checked[Long](c, "rows")(_ >= 0)
       join       <- c.get[Option[String]]("join")
       table      <- c.get[Option[String]]("table")
       columns    <- c.getOrElse[List[String]]("columns")(Nil)
       filtered   <- c.getOrElse[List[String]]("filtered")(Nil)
-      exchange   <- c.get[Option[Int]]("exchange")
-      groups     <- c.get[Option[Int]]("groups")
-      sets       <- c.get[Option[Int]]("sets")
-      limit      <- c.get[Option[Long]]("limit")
-      offset     <- c.get[Option[Long]]("offset")
+      exchange   <- checked[Option[Int]](c, "exchange")(_.forall(_ >= 0))
+      groups     <- checked[Option[Int]](c, "groups")(_.forall(_ >= 0))
+      sets       <- checked[Option[Int]](c, "sets")(_.forall(_ >= 0))
+      limit      <- checked[Option[Long]](c, "limit")(_.forall(_ >= -1))
+      offset     <- checked[Option[Long]](c, "offset")(_.forall(_ >= -1))
       early      <- c.getOrElse[Boolean]("early")(false)
-      filteredBy <- c.get[Option[Int]]("filteredBy")
+      filteredBy <- checked[Option[Int]](c, "filteredBy")(_.forall(_ >= -1))
       streamed   <- c.getOrElse[Boolean]("streamed")(false)
     yield ReportedOp(
       kind,
@@ -106,7 +117,10 @@ object TaskReports:
     * past [[MaxTextBytes]], else `unreadable`, never quoting the text. Text that nests past
     * [[PlanFacts.MaxNesting]] is not parsed, as the facts' is not (the reports nest six levels at
     * most: entries, entry, report, operators, operator, columns); a report past [[MaxOps]] or whose
-    * child counts make no tree of at most [[MaxDepth]] levels makes the whole text unreadable.
+    * child counts make no tree of at most [[MaxDepth]] levels makes the whole text unreadable, and
+    * so does an operator holding a value qod-node never writes: `children`, `rows`, `exchange`,
+    * `groups` or `sets` below 0, `limit`, `offset` or `filteredBy` below -1 (a `filteredBy` of -1
+    * reads as none).
     */
   def parse(text: String): Either[String, List[TaskEntry]] =
     if PlanFacts.utf8Exceeds(text, MaxTextBytes) then Left(TooLarge)
@@ -134,19 +148,21 @@ object TaskReports:
   def tree(ops: Vector[ReportedOp]): Option[Vector[List[Int]]] =
     // The subtree at `at`, `depth` levels below the root: the index after it, and every operator's
     // children so far. A count past the operators left cannot be met, so it is refused at once.
+    // The children of `at` are prepended as they are read and reversed once, so a wide fan-out
+    // costs time linear in its children.
     def read(at: Int, depth: Int, kids: Map[Int, List[Int]]): Option[(Int, Map[Int, List[Int]])] =
       if at >= ops.size || depth >= MaxDepth then None
       else
         val count = ops(at).children
         if count < 0 || count > ops.size - at - 1 then None
         else
-          (0 until count).foldLeft(Option((at + 1, kids.updated(at, Nil)))) {
-            case (Some((next, acc)), _) =>
-              read(next, depth + 1, acc).map((after, more) =>
-                (after, more.updated(at, more(at) :+ next))
-              )
-            case (None, _) => None
-          }
+          (0 until count)
+            .foldLeft(Option((at + 1, kids, List.empty[Int]))) {
+              case (Some((next, acc, mine)), _) =>
+                read(next, depth + 1, acc).map((after, more) => (after, more, next :: mine))
+              case (None, _) => None
+            }
+            .map((after, acc, mine) => (after, acc.updated(at, mine.reverse)))
     read(0, 0, Map.empty).collect {
       case (end, kids) if end == ops.size => Vector.tabulate(ops.size)(kids.getOrElse(_, Nil))
     }

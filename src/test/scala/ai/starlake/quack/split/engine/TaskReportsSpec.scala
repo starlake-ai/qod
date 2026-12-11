@@ -24,7 +24,7 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
     entries(1) shouldBe TaskEntry.Unreported(1, 1, "mismatch")
   }
 
-  it should "read a negative filteredBy as none and leave absent members at their defaults" in {
+  it should "read a filteredBy of -1 as none and leave absent members at their defaults" in {
     val TaskEntry.Reported(r) = TaskReports.parse(text).toOption.get.head: @unchecked
     r.ops(2).filteredBy shouldBe None
     r.ops(2).columns shouldBe List("g")
@@ -35,12 +35,71 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "refuse text past its bound, unreadable text, and a report past its operators" in {
-    TaskReports.parse("x" * (TaskReports.MaxTextBytes + 1)).isLeft shouldBe true
-    TaskReports.parse("{").isLeft shouldBe true
-    val many = (0 until TaskReports.MaxOps + 1)
-      .map(_ => """{"kind":"pass","physical":"PROJECTION","children":0,"rows":1}""")
-      .mkString(",")
-    TaskReports.parse(s"""[{"stage":0,"task":0,"report":{"ops":[$many]}}]""").isLeft shouldBe true
+    TaskReports.parse("x" * (TaskReports.MaxTextBytes + 1)) shouldBe Left("too_large")
+    // Under the bound in characters, past it in UTF-8 bytes (two per character).
+    TaskReports.parse("\u00e9" * (TaskReports.MaxTextBytes / 2 + 1)) shouldBe Left("too_large")
+    TaskReports.parse("{") shouldBe Left("unreadable")
+    // A root over `leaves` leaves is a tree at any width, so only the operator bound refuses one.
+    def op(children: Int) =
+      s"""{"kind":"pass","physical":"PROJECTION","children":$children,"rows":1}"""
+    def wide(leaves: Int) =
+      val ops = (op(leaves) +: Vector.fill(leaves)(op(0))).mkString(",")
+      s"""[{"stage":0,"task":0,"report":{"ops":[$ops]}}]"""
+    def wideOps(leaves: Int) =
+      ReportedOp("pass", "PROJECTION", leaves, 1) +:
+        Vector.fill(leaves)(ReportedOp("pass", "PROJECTION", 0, 1))
+    TaskReports.tree(wideOps(TaskReports.MaxOps)).isDefined shouldBe true
+    TaskReports.parse(wide(TaskReports.MaxOps - 1)).map(_.size) shouldBe Right(1)
+    TaskReports.parse(wide(TaskReports.MaxOps)).map(_.size) shouldBe Left("unreadable")
+  }
+
+  it should "refuse a count or an index below what the node writes, keeping its -1 sentinels" in {
+    // The other entry is well formed: one bad member makes the whole text unreadable.
+    def report(members: String) =
+      s"""[{"stage":0,"task":0,"report":{"ops":[{"kind":"limit","physical":"LIMIT",$members}]}},
+         |{"stage":0,"task":1,"unreported":"mismatch"}]""".stripMargin
+    val refused = List(
+      """"children":0,"rows":-1""",
+      """"children":-1,"rows":1""",
+      """"children":0,"rows":1,"limit":-2""",
+      """"children":0,"rows":1,"offset":-2""",
+      """"children":0,"rows":1,"groups":-1""",
+      """"children":0,"rows":1,"sets":-1""",
+      """"children":0,"rows":1,"exchange":-1"""
+    )
+    refused.filterNot(members =>
+      TaskReports.parse(report(members)) == Left("unreadable")
+    ) shouldBe Nil
+    // A limit or offset that is not constant is written -1; a count of 0 is a count.
+    val read = TaskReports.parse(
+      report(""""children":0,"rows":0,"limit":-1,"offset":-1,"groups":0,"sets":0,"exchange":0""")
+    )
+    val TaskEntry.Reported(r) = read.toOption.get.head: @unchecked
+    r.ops.head shouldBe ReportedOp(
+      "limit",
+      "LIMIT",
+      0,
+      0,
+      exchange = Some(0),
+      groups = Some(0),
+      sets = Some(0),
+      limit = Some(-1L),
+      offset = Some(-1L)
+    )
+  }
+
+  it should "refuse a filteredBy below -1 and read 0 as the operator it names" in {
+    def report(filteredBy: Int) =
+      s"""[{"stage":0,"task":0,"report":{"ops":[
+         |{"kind":"get","physical":"TABLE_SCAN","children":0,"rows":1,
+         | "filteredBy":$filteredBy}]}}]""".stripMargin
+    TaskReports.parse(report(-2)) shouldBe Left("unreadable")
+    def filteredBy(text: String) =
+      TaskReports.parse(text).toOption.get.collect { case TaskEntry.Reported(r) =>
+        r.ops.head.filteredBy
+      }
+    filteredBy(report(-1)) shouldBe List(None)
+    filteredBy(report(0)) shouldBe List(Some(0))
   }
 
   it should "refuse text nested past the facts' bound without parsing it" in {
@@ -59,14 +118,11 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
   it should "answer only fixed words, never the text it refuses" in {
     val secret   = "s3://some-bucket/path"
     val refusals = List(
-      TaskReports.parse(secret),
-      TaskReports.parse(s"""[{"stage":"$secret","task":0,"unreported":"x"}]"""),
-      TaskReports.parse(secret + " " * TaskReports.MaxTextBytes)
+      TaskReports.parse(secret)                                                 -> "unreadable",
+      TaskReports.parse(s"""[{"stage":"$secret","task":0,"unreported":"x"}]""") -> "unreadable",
+      TaskReports.parse(secret + " " * TaskReports.MaxTextBytes)                -> "too_large"
     )
-    refusals.foreach { r =>
-      r.isLeft shouldBe true
-      Set("too_large", "unreadable") should contain(r.swap.toOption.get)
-    }
+    refusals.foreach((refusal, word) => refusal shouldBe Left(word))
   }
 
   "a report's tree" should "follow its pre-order child counts, and refuse counts that make none" in {
@@ -84,4 +140,17 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
     TaskReports.tree(chain(TaskReports.MaxDepth + 1)) shouldBe None
     TaskReports.tree(Vector(op(-1))) shouldBe None
     TaskReports.tree(Vector.empty) shouldBe None
+  }
+
+  it should "collect a wide fan-out in time linear in its operators" in {
+    // `tree` takes any number of operators; at this width, copying a root's children list once per
+    // child takes about a minute, where one pass takes milliseconds.
+    def op(children: Int) = ReportedOp("pass", "PROJECTION", children, 1)
+    val leaves            = 200000
+    val start             = System.nanoTime()
+    val kids              = TaskReports.tree(op(leaves) +: Vector.fill(leaves)(op(0)))
+    val seconds           = (System.nanoTime() - start) / 1e9
+    kids.map(_.head) shouldBe Some((1 to leaves).toList)
+    kids.map(_.tail.forall(_.isEmpty)) shouldBe Some(true)
+    seconds should be < 5.0
   }
