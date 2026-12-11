@@ -200,7 +200,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       pinDelayMs: String => Long = _ => 0L,
       /** Node id to the `reports` text its close answers; None: NULL. */
       closeReports: String => Option[String] = _ => None,
-      failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run
+      failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
+      /** What the runner measures its closes' reports with ([[InStage.measure]]). */
+      measure: (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result = InStage.measure
   ):
     val tracker     = new NodeLoadTracker
     val nodes       = new Nodes(tracker, writer, open, task, closeReports)
@@ -248,6 +250,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         val i = runIds.getAndIncrement(); if i == 0 then RunId else f"$i%032x"
       },
       failureLog = failureLog,
+      measure = measure,
       // `learned`, recording in `lessons` every learn the run asks, by shape, before it is kept.
       learned = new LearnedSizes.Store:
         def of(pool: PoolKey, shape: String, facts: PlanFacts): Map[Int, Correction] =
@@ -1803,6 +1806,34 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
           "the attempt teaches none of them"
       )
     finally logger.detachAppender(appender)
+  }
+
+  it should "answer, close, release and teach its exchange figures alone when measuring throws or finds nothing" in {
+    // What the exchanges alone teach: the same run with no report.
+    val bare = new Harness()
+    bare.answeredAndClosed()
+    eventually(bare.lessons.size shouldBe 1)
+    val exchanged = bare.lessons.asScala.head._2
+    val measures: List[(String, (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result)] = List(
+      "throws"        -> ((_, _, _) => throw new IllegalStateException("measure failed")),
+      "finds nothing" -> ((_, _, _) => InStage.Empty)
+    )
+    measures.foreach { (name, measuring) =>
+      withClue(s"measuring that $name: ") {
+        val h = new Harness(closeReports = reporting(1234L), measure = measuring)
+        h.run() match
+          case SplitRunResult.Answered(value, close, _, _, _) =>
+            value shouldBe "rows"
+            close()
+          case other => fail(s"not answered: $other")
+        eventually(h.nodes.calls("qod_exchange_close").distinct.size shouldBe 3)
+        eventually(h.reports("unreported") shouldBe 17.0)
+        h.reports("reported") shouldBe 0.0
+        h.lessons.asScala.toList shouldBe List("shape" -> exchanged)
+        eventually(h.allReleased shouldBe true)
+        eventually(h.pinCalls.asScala.toList shouldBe List(s"pin $RunId", s"unpin $RunId"))
+      }
+    }
   }
 
   it should "read a send that fails at the run's limit as run_timeout, and one well before it as itself" in {

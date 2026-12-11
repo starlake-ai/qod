@@ -145,3 +145,131 @@ class InStageSpec extends AnyFlatSpec with Matchers:
     none.rows.get(agg.op) shouldBe None
     none.rows(j.op) shouldBe 80.0
   }
+
+  /** The plan of [[overChain]]: its facts, the chain (the statement's body under its ctes), the
+    * filter of y, the scan of z, their join, the join of the chain with it, and the count.
+    */
+  private final case class OverChain(
+      facts: PlanFacts,
+      body: Node,
+      fy: Node,
+      z: Node,
+      jz: Node,
+      jy: Node,
+      cnt: Node
+  ):
+    /** Stage 0 computes the chain into a gather; stage 1, the final, joins it with filtered y
+      * joined with z, and counts.
+      */
+    val graph: StageGraph =
+      val y  = facts.op(fy.op).children.head
+      val s0 = Stage(
+        0,
+        body.op,
+        1,
+        (0 to body.op).toList.map(StageOp(_, OpMode.Whole)),
+        List(StageRead(0, None)),
+        Nil,
+        List(0)
+      )
+      val s1 = Stage(
+        1,
+        cnt.op,
+        1,
+        List(y, fy.op, z.op, jz.op, jy.op, cnt.op).map(StageOp(_, OpMode.Whole)),
+        List(StageRead(y, None), StageRead(z.op, None)),
+        List(StageInput(0, jy.op, 0)),
+        Nil
+      )
+      StageGraph(List(s0, s1), List(Exchange(0, ExchangeKind.Gather, 0, Nil, 1, List(1))), 1, Nil)
+
+    /** Every task's report: the filter 5 rows, the join under it 6, the chain's join 7, the count
+      * 3, any other operator 10.
+      */
+    def entries: List[TaskEntry] =
+      val rows = Map(fy.op -> 5L, jz.op -> 6L, jy.op -> 7L, cnt.op -> 3L)
+      TaskReportFixture.entries(facts, graph, (_, _, id) => rows.getOrElse(id, 10L))
+
+  /** A chain of ctes over x, `level` making each cte of two references of the one below (with
+    * `extras` more of that level over the top cte, unioned all, as the statement's body), joined
+    * with y filtered and joined with z, and counted.
+    */
+  private def overChain(
+      levels: Int,
+      level: FactsBuilder => (Node, Node) => Node,
+      extras: Int = 0
+  ): OverChain =
+    import ResultKeySpec.*
+    val b    = new FactsBuilder
+    val x    = b.get("x", SmallCols, 100L)
+    val defs = cteLevels(b, x, levels, level(b))
+    val body =
+      if extras == 0 then underCtes(b, defs.init, defs.last)
+      else
+        val top  = defs.size - 1
+        val more =
+          (1 to extras).map(_ => level(b)(b.cteRef(top, defs.last), b.cteRef(top, defs.last)))
+        underCtes(b, defs, b.setOperation("union", all = true, more.toList, 100L))
+    val y   = b.get("y", SmallCols, 10L)
+    val fy  = b.filter(y, 5L)
+    val z   = b.get("z", SmallCols, 10L)
+    val jz  = b.join("inner", fy, z, List(fy.cols.head -> z.cols.head), 6L)
+    val jy  = b.join("inner", body, jz, List(body.cols.head -> jz.cols.head), 7L)
+    val cnt = b.aggregate(jy, List(jy.cols(0)), List(("count_star", None, false)), 3L)
+    OverChain(b.build(cnt), body, fy, z, jz, jy, cnt)
+
+  "a run whose plan holds a key past the budget" should "teach the operators below it and none above" in {
+    // Union all levels double their key: level 8 holds 513 nodes, level 9 1025.
+    val within = 8
+    List(within, 40).foreach { levels =>
+      withClue(s"$levels levels: ") {
+        val plan  = overChain(levels, ResultKeySpec.unionLevel)
+        val got   = InStage.measure(plan.facts, plan.graph, plan.entries)
+        val keyed = ResultKey.ofFacts(plan.facts)
+        got.rows(plan.fy.op) shouldBe 5.0
+        got.rows(plan.z.op) shouldBe 10.0
+        got.reported shouldBe 2L
+        if levels == within then
+          keyed(plan.body.op).key.nodes should be <= ResultKey.MaxKeyNodes
+          got.rows(plan.jz.op) shouldBe 6.0
+          got.rows(plan.jy.op) shouldBe 7.0
+          got.rows(plan.cnt.op) shouldBe 3.0
+        else
+          // The chain's key passes the budget: the join over it and the count have none, and the
+          // join under it, whose parent has none, agrees with no parent (amendment E2).
+          List(plan.body.op, plan.jy.op, plan.cnt.op).foreach(keyed.get(_) shouldBe None)
+          keyed.get(plan.jz.op) should not be None
+          got.rows.keySet shouldBe Set(plan.fy.op, plan.z.op)
+      }
+    }
+  }
+
+  "a measurement with no report" should "answer nothing before keying any operator" in {
+    // Null facts: keying anything would throw.
+    InStage.measure(null, graph, Nil) shouldBe InStage.Empty
+    InStage.measure(
+      null,
+      graph,
+      List(TaskEntry.Unreported(0, 0, "mismatch"), TaskEntry.Unreported(1, 0, "mismatch"))
+    ) shouldBe InStage.Empty
+  }
+
+  "a measurement whose keys take more work than the budget" should "answer nothing" in {
+    // Full joins of the level 7 cte (383 nodes a side, each side's text written to order them),
+    // over and over: within the budget per key, past it in all.
+    def measured(extras: Int): (OverChain, InStage.Result, Long) =
+      val plan = overChain(7, ResultKeySpec.joinLevel(_, "full"), extras)
+      val work = ResultKey.Context
+        .bounded(plan.facts, plan.graph, ResultKey.MaxKeyNodes, Long.MaxValue)
+        .work
+      (plan, InStage.measure(plan.facts, plan.graph, plan.entries), work)
+    val (_, past, pastWork) = measured(1100)
+    info(s"facts tree work: $pastWork with 1100 joins, past ${ResultKey.MaxMeasureWork}")
+    pastWork should be > ResultKey.MaxMeasureWork
+    past shouldBe InStage.Empty
+    val (plan, under, underWork) = measured(256)
+    info(s"facts tree work: $underWork with 256 joins")
+    underWork should be < ResultKey.MaxMeasureWork
+    under.rows(plan.fy.op) shouldBe 5.0
+    under.reported shouldBe 2L
+  }

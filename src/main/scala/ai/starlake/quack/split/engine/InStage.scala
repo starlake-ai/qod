@@ -6,6 +6,10 @@ package ai.starlake.quack.split.engine
   * that target may teach ([[ResultKey.ofTask]]); summed over the tasks when its subtree reads a
   * split input, else taken once when every task reports the same rows. A figure of no row teaches
   * nothing.
+  *
+  * A measurement keys the facts tree once, and every task's report against it, within the budgets
+  * of one [[ResultKey.Context]]: with no report it keys nothing, and once the keys' work passes
+  * [[ResultKey.MaxMeasureWork]] it keys no more and answers [[Empty]].
   */
 object InStage:
 
@@ -23,47 +27,63 @@ object InStage:
   )
 
   def measure(facts: PlanFacts, graph: StageGraph, entries: List[TaskEntry]): Result =
-    val reports  = entries.collect { case TaskEntry.Reported(r) => r }
-    val targets  = ResultKey.targets(facts)
-    val perStage = graph.stages.map { stage =>
-      val own   = reports.filter(_.stage == stage.id)
-      val keyed = own.map(r => r -> ResultKey.ofTask(facts, graph, stage, r.task, r.ops))
-      val (matched, unmatched) = keyed.foldLeft((0L, 0L)) { case ((m, u), (_, ks)) =>
-        val ts = ks.values.filter(k => k.target && !k.input).toList
-        (m + ts.count(k => targets.contains(k.key)), u + ts.count(k => !targets.contains(k.key)))
-      }
-      // Every task index of the stage exactly once: a duplicate or a stray index teaches nothing.
-      val complete = own.map(_.task).sorted == (0 until stage.tasks).toList
-      val partial  = stage.ops.collect { case StageOp(op, OpMode.Partial) => op }.toSet
-      val mine     = stage.ops.map(_.op).toSet
-      val figures: Map[Int, Double] =
-        if !complete then Map.empty
+    val reports = entries.collect { case TaskEntry.Reported(r) => r }
+    if reports.isEmpty then Empty
+    else
+      val context = ResultKey.Context(facts, graph)
+      if context.exceeded then Empty
+      else
+        val perStage = graph.stages.map(stage => figures(context, stage, reports))
+        if context.exceeded then Empty
         else
-          // Per task: facts id -> (rows, split), for teachable targets that match one facts target.
-          val perTask = keyed.map { (r, ks) =>
-            ks.toList.flatMap { (i, k) =>
-              targets
-                .get(k.key)
-                .filter(id => k.target && k.teaches && mine(id) && !partial(id))
-                .map(id => id -> (r.ops(i).rows, k.split))
-            }.toMap
-          }
-          val ids = perTask.headOption.fold(Set.empty[Int])(_.keySet)
-          ids
-            .flatMap { id =>
-              val all = perTask.flatMap(_.get(id))
-              if all.size != stage.tasks then None
-              else if all.exists(_._2) then Some(id -> all.map(_._1).sum.toDouble)
-              else if all.map(_._1).distinct.size == 1 then Some(id -> all.head._1.toDouble)
-              else None
-            }
-            .filter(_._2 > 0)
-            .toMap
-      StageFigures(figures, matched, unmatched, own.size.toLong)
-    }
-    Result(
-      perStage.flatMap(_.rows).toMap,
-      perStage.map(_.matched).sum,
-      perStage.map(_.unmatched).sum,
-      perStage.map(_.reported).sum
+          Result(
+            perStage.flatMap(_.rows).toMap,
+            perStage.map(_.matched).sum,
+            perStage.map(_.unmatched).sum,
+            perStage.map(_.reported).sum
+          )
+
+  /** One stage's figures from its tasks' reports; nothing once the measurement's work is spent. */
+  private def figures(
+      context: ResultKey.Context,
+      stage: Stage,
+      reports: List[TaskReport]
+  ): StageFigures =
+    val targets = context.targets
+    val own     = reports.filter(_.stage == stage.id)
+    val keyed   = own.map(r =>
+      r -> (if context.exceeded then Map.empty[Int, TaskKeyed]
+            else context.ofTask(stage, r.task, r.ops))
     )
+    val (matched, unmatched) = keyed.foldLeft((0L, 0L)) { case ((m, u), (_, ks)) =>
+      val ts = ks.values.filter(k => k.target && !k.input).toList
+      (m + ts.count(k => targets.contains(k.key)), u + ts.count(k => !targets.contains(k.key)))
+    }
+    // Every task index of the stage exactly once: a duplicate or a stray index teaches nothing.
+    val complete               = own.map(_.task).sorted == (0 until stage.tasks).toList
+    val partial                = stage.ops.collect { case StageOp(op, OpMode.Partial) => op }.toSet
+    val mine                   = stage.ops.map(_.op).toSet
+    val rows: Map[Int, Double] =
+      if !complete || context.exceeded then Map.empty
+      else
+        // Per task: facts id -> (rows, split), for teachable targets that match one facts target.
+        val perTask = keyed.map { (r, ks) =>
+          ks.toList.flatMap { (i, k) =>
+            targets
+              .get(k.key)
+              .filter(id => k.target && k.teaches && mine(id) && !partial(id))
+              .map(id => id -> (r.ops(i).rows, k.split))
+          }.toMap
+        }
+        val ids = perTask.headOption.fold(Set.empty[Int])(_.keySet)
+        ids
+          .flatMap { id =>
+            val all = perTask.flatMap(_.get(id))
+            if all.size != stage.tasks then None
+            else if all.exists(_._2) then Some(id -> all.map(_._1).sum.toDouble)
+            else if all.map(_._1).distinct.size == 1 then Some(id -> all.head._1.toDouble)
+            else None
+          }
+          .filter(_._2 > 0)
+          .toMap
+    StageFigures(rows, matched, unmatched, own.size.toLong)

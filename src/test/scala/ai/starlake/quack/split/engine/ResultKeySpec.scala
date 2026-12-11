@@ -2,7 +2,10 @@ package ai.starlake.quack.split.engine
 
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import java.nio.file.{Files, Paths}
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
+import scala.util.hashing.MurmurHash3
 
 class ResultKeySpec extends AnyFlatSpec with Matchers:
   import EnginePlannerSpec.{BigCols, SmallCols}
@@ -1327,3 +1330,185 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       targets(facts).foreach((k, id) => keyed(id) shouldBe Keyed(k, target = true))
     }
   }
+
+  /** The rows every key of every recorded plan spells out, its facts tree's and its stage graphs'
+    * task trees', each built within the budgets and with none, the largest of each reported.
+    */
+  "every recorded plan" should "key every operator, its facts' and its tasks', within the budgets" in {
+    def unbounded(facts: PlanFacts, graph: StageGraph): Context =
+      Context.bounded(facts, graph, Int.MaxValue, Long.MaxValue)
+    val noGraph = StageGraph(Nil, Nil, 0, Nil)
+    val read    = scala.util.Using.resource(Files.walk(Paths.get("src/test/resources/engine"))) {
+      paths =>
+        paths.iterator.asScala
+          .filter(_.toString.endsWith(".facts"))
+          .toList
+          .sorted
+          .flatMap(file =>
+            PlanFacts
+              .read(Files.readString(file))
+              .toOption
+              .collect { case FactsAnswer.Described(f) => f }
+          )
+    }
+    var largestFacts = 0
+    read.foreach { facts =>
+      val context = Context(facts, noGraph)
+      context.keyed shouldBe unbounded(facts, noGraph).keyed
+      context.exceeded shouldBe false
+      largestFacts = math.max(largestFacts, context.keyed.values.map(_.key.nodes).maxOption.get)
+    }
+    val tpch = (1 to 22)
+      .map(i => f"q$i%02d")
+      .flatMap(q =>
+        Try(TpchStageGraphsSpec.planned(q)._2).toOption.map(g => TpchStageGraphsSpec.facts(q) -> g)
+      )
+    val tpcds = TpcdsSf1000.Queries.flatMap { q =>
+      val facts = PlanFacts.read(TpcdsKeyRangesSpec.facts(q)).toOption.collect {
+        case FactsAnswer.Described(f) => f
+      }
+      List("graphs", "graphs-ranges").flatMap { dir =>
+        val file = TpcdsKeyRangesSpec.Dir.resolve(dir).resolve(s"$q.json")
+        Option
+          .when(Files.exists(file))(Files.readString(file))
+          .flatMap(StageGraph.parse(_).toOption)
+          .zip(facts)
+          .map((g, f) => f -> g)
+      }
+    }
+    var largestTask = 0
+    var mostWork    = 0L
+    var tasks       = 0
+    (tpch ++ tpcds).foreach { (facts, graph) =>
+      val context = Context(facts, graph)
+      val all     = unbounded(facts, graph)
+      graph.stages.foreach { stage =>
+        (0 until stage.tasks).foreach { t =>
+          val (ops, _) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L, t)
+          val keyed    = context.ofTask(stage, t, ops)
+          keyed shouldBe all.ofTask(stage, t, ops)
+          largestTask = math.max(largestTask, keyed.values.map(_.key.nodes).maxOption.getOrElse(0))
+          tasks += 1
+        }
+      }
+      context.exceeded shouldBe false
+      mostWork = math.max(mostWork, context.work)
+    }
+    info(
+      s"${read.size} facts trees, largest key $largestFacts nodes; ${tpch.size + tpcds.size} " +
+        s"stage graphs, $tasks tasks, largest task key $largestTask nodes, most work in one " +
+        s"measurement $mostWork"
+    )
+    read.size should be > 200
+    tpch.size shouldBe 22
+    tpcds.size should be > 100
+    math.max(largestFacts, largestTask) * 8 should be <= MaxKeyNodes
+  }
+
+  "a chain of ctes each reading the one below twice" should "key each level as its expansion until the budget, and none above" in {
+    import ResultKeySpec.*
+    val leaf = (x: Node) => Region(Map(Get(x.op) -> 1))
+    // Each level's key as written out in full, and its size, for each way a level reads the two.
+    val kinds: List[(String, Option[String], Node => Int => ResultKey, Int => Long)] = List(
+      (
+        "union all",
+        None,
+        x => i => if i == 0 then leaf(x) else UnionAll(List.fill(1 << i)(leaf(x))),
+        i => if i == 0 then 2L else 1L + 2L * (1L << i)
+      ),
+      ("left join", Some("left"), x => expanded(leaf(x), "left"), i => 3L * (1L << i) - 1L),
+      ("full join", Some("full"), x => expanded(leaf(x), "full"), i => 3L * (1L << i) - 1L)
+    )
+    kinds.foreach { (name, join, expansion, size) =>
+      val cut = Iterator.from(0).find(size(_) > MaxKeyNodes).get
+      // Well past the cut, as deep as the facts may be (each level adds a reference and the level's
+      // operators to the plan's depth).
+      List(cut - 1, if join.isEmpty then 40 else 30).foreach { levels =>
+        withClue(s"$name, $levels levels: ") {
+          val b             = new FactsBuilder
+          val x             = b.get("x", SmallCols, 100L)
+          val defs          = cteLevels(b, x, levels, join.fold(unionLevel(b))(joinLevel(b, _)))
+          val facts         = b.build(underCtes(b, defs.init, defs.last))
+          val keyed         = ofFacts(facts)
+          val (below, past) = defs.zipWithIndex.partition(_._2 < cut)
+          below.foreach((d, i) => keyed.get(d.op).map(_.key) shouldBe Some(expansion(x)(i)))
+          below.foreach((d, i) => keyed(d.op).key.nodes.toLong shouldBe size(i))
+          past.foreach((d, _) => keyed.get(d.op) shouldBe None)
+          // The first level past the budget and everything after it, the ctes over them included.
+          past.headOption.foreach((d, _) => keyed.keySet.filter(_ >= d.op) shouldBe empty)
+          keyed.values.foreach(_.key.nodes should be <= MaxKeyNodes)
+          if levels < cut then keyed.get(facts.root).map(_.key) shouldBe Some(expansion(x)(levels))
+          else keyed.get(facts.root) shouldBe None
+        }
+      }
+    }
+  }
+
+  "a key holding one part on both sides, level over level" should "hash once per key object" in {
+    var hashed  = 0
+    val counted = new scala.collection.immutable.AbstractMap[ResultKey, Int]:
+      private val own                                  = Map[ResultKey, Int](Get(0) -> 1)
+      def get(key: ResultKey): Option[Int]             = own.get(key)
+      def iterator: Iterator[(ResultKey, Int)]         = own.iterator
+      def removed(key: ResultKey): Map[ResultKey, Int] = own.removed(key)
+      def updated[V >: Int](key: ResultKey, v: V): Map[ResultKey, V] = own.updated(key, v)
+      override def hashCode: Int                                     =
+        hashed += 1
+        own.hashCode
+    val levels = (1 to 40).scanLeft(Region(counted): ResultKey)((k, _) => Join("left", k, k))
+    val top    = levels.last
+    (top.hashCode, top.##, top.hashCode) shouldBe (top.hashCode, top.hashCode, top.hashCode)
+    hashed shouldBe 1
+    levels.map(_.hashCode).distinct.size shouldBe levels.size
+    // Its size written out saturates, and an equal key built apart compares equal.
+    top.nodes shouldBe Int.MaxValue
+    levels(8).nodes shouldBe 3 * 256 - 1
+    ResultKeySpec.expanded(Region(Map(Get(0) -> 1)), "left")(8) shouldBe levels(8)
+    ResultKeySpec.expanded(Region(Map(Get(1) -> 1)), "left")(8) should not be levels(8)
+    hashed shouldBe 1
+  }
+
+  "every kind of key" should "take its hash from its parts' own, apart from a case class's" in {
+    val g    = Region(Map(Get(3) -> 2))
+    val keys = List(
+      Get(1),
+      g,
+      Join("left", g, Get(2)),
+      Aggregate(1, 1, g),
+      Limit(5L, 0L, g),
+      TopN(5L, 1L, g),
+      UnionAll(List(g, g))
+    )
+    keys.foreach(k => withClue(s"$k: ")(k.hashCode shouldBe MurmurHash3.productHash(k, HashSeed)))
+    keys.map(_.hashCode).distinct.size shouldBe keys.size
+    keys.foreach(k => keys.filter(_ == k) shouldBe List(k))
+    Join("left", Region(Map(Get(3) -> 2)), Get(2)) shouldBe Join("left", g, Get(2))
+    keys.map(_.nodes) shouldBe List(1, 2, 4, 3, 3, 3, 5)
+  }
+
+object ResultKeySpec:
+  import ResultKey.*
+
+  /** Ctes 0 to `levels` over `x`, in `b`: cte 0 reads x, and cte i is `level` over two references
+    * of cte i - 1. Answers each cte's definition, by level.
+    */
+  def cteLevels(b: FactsBuilder, x: Node, levels: Int, level: (Node, Node) => Node): Vector[Node] =
+    (1 to levels).foldLeft(Vector(x)) { (defs, i) =>
+      defs :+ level(b.cteRef(i - 1, defs.last), b.cteRef(i - 1, defs.last))
+    }
+
+  /** `body` under the materialized ctes `defs` define, cte 0 outermost. */
+  def underCtes(b: FactsBuilder, defs: Seq[Node], body: Node): Node =
+    defs.indices.reverse.foldLeft(body)((inner, i) => b.materializedCte(i, defs(i), inner))
+
+  /** `SELECT * FROM l UNION ALL SELECT * FROM r`. */
+  def unionLevel(b: FactsBuilder)(l: Node, r: Node): Node =
+    b.setOperation("union", all = true, List(l, r), 200L)
+
+  /** l joined with r on their first columns, l's columns kept. */
+  def joinLevel(b: FactsBuilder, kind: String)(l: Node, r: Node): Node =
+    b.projection(b.join(kind, l, r, List(l.cols.head -> r.cols.head), 100L), l.cols)
+
+  /** The key of level `i` of a chain of `kind` joins over `leaf`, every part built apart. */
+  def expanded(leaf: => ResultKey, kind: String)(i: Int): ResultKey =
+    if i == 0 then leaf else Join(kind, expanded(leaf, kind)(i - 1), expanded(leaf, kind)(i - 1))

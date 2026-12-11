@@ -123,7 +123,8 @@ object EngineRunning:
   * stages sent when it answered (taught once its answer is closed) or overran, alone when it was
   * killed, failed or timed out; and counts what its tasks reported, once (D11). A close whose
   * reports cannot be read is logged at ERROR by run id alone, at most once a minute, and measuring
-  * never fails a run, a close or an answer. `run` never fails.
+  * never fails a run, a close or an answer: `measure` reads the figures ([[InStage.measure]] by
+  * default), and one that fails teaches nothing, logged without its message. `run` never fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -140,7 +141,8 @@ final class EngineRunner(
     clock: () => Long = () => System.currentTimeMillis(),
     newRunId: () => String = () => SplitRun.newRunId(),
     failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
-    learned: LearnedSizes.Store = new LearnedSizes
+    learned: LearnedSizes.Store = new LearnedSizes,
+    measure: (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result = InStage.measure
 ) extends EngineRunning:
 
   /** The bound of the run's own statements: the writer, the opens and the closes. The writer binds
@@ -355,7 +357,7 @@ final class EngineRunner(
     private lazy val closedFigures: InStage.Result =
       if !r.shapeShown then InStage.Empty
       else
-        try InStage.measure(planned.facts, graph, entries.get)
+        try measure(planned.facts, graph, entries.get)
         catch
           case NonFatal(e) =>
             failureLog("measure", e)

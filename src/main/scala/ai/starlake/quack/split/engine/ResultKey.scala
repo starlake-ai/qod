@@ -46,6 +46,13 @@ import java.util.Locale
   *
   * The target of a key is its topmost operator that is not pass-through, when every such operator
   * of the key lies on one chain; else the key has none (D6). Only targets are matched and taught.
+  *
+  * A key holds its parts by reference, so a plan that reads one CTE from both sides of a union all
+  * or a join, level over level, makes keys whose parts are shared and whose written-out size
+  * ([[nodes]]) doubles per level. Every key is built within [[ResultKey.MaxKeyNodes]], and an
+  * operator whose key would pass it has none, like every operator above it: a lost figure, never a
+  * wrong one. A key reads its size and its hash once, from its parts' own, and compares its hash
+  * before its parts, so its equality walks at most its written-out size.
   */
 enum ResultKey:
   case Get(op: Int)
@@ -55,6 +62,25 @@ enum ResultKey:
   case Limit(limit: Long, offset: Long, child: ResultKey)
   case TopN(limit: Long, offset: Long, child: ResultKey)
   case UnionAll(children: List[ResultKey])
+
+  /** The operators the key spells out once each part is written where it stands, saturating at
+    * `Int.MaxValue`: a get 1; a region 1 and each distinct leaf's size, its multiplicity being a
+    * count; a join 1 and both sides'; an aggregate, a limit and a top-n 1 and their child's; a
+    * union all 1 and each child's. Read once, from the parts' own.
+    */
+  lazy val nodes: Int = ResultKey.sizeOf(this)
+
+  /** The key's hash, read once from its parts' own hashes. */
+  private lazy val hash: Int = scala.util.hashing.MurmurHash3.productHash(this, ResultKey.HashSeed)
+
+  override def hashCode: Int = hash
+
+  /** Alike when they are one key, or their hashes agree and so do their parts: a key held twice in
+    * a plan is compared once per place it stands, so equality walks at most [[nodes]] parts.
+    */
+  override def equals(that: Any): Boolean = that match
+    case k: ResultKey => (this eq k) || (hash == k.hash && ResultKey.sameParts(this, k))
+    case _            => false
 
 /** A keyed facts operator: its key, and whether its figure is read there (its key's target, D6). */
 final case class Keyed(key: ResultKey, target: Boolean)
@@ -80,6 +106,145 @@ final case class TaskKeyed(
 )
 
 object ResultKey:
+
+  /** The most operators one key may spell out ([[ResultKey.nodes]]): a key that would pass it is
+    * not built, and its operator has no key. A power of two, at least eight times the largest key
+    * of every recorded TPC-H and TPC-DS plan and of the task trees their stage graphs make, which
+    * `ResultKeySpec` builds whole. It bounds the work each key takes to build, hash, compare and
+    * write as text.
+    */
+  val MaxKeyNodes: Int = 1024
+
+  /** The most work one measurement ([[Context]]) may spend building keys, over its facts tree and
+    * every task's: past it, it builds no more and answers nothing ([[InStage.measure]]). A key's
+    * work is the size of the collection it reads or holds (a region's leaves read from its
+    * children, a union all's children and, flattened, what it holds; 1 for any other key) and, for
+    * a full join, every character written to order its sides. Every entry a key holds was counted,
+    * so the keys of one measurement hold at most this many entries.
+    *
+    * Within the per-key budget one key costs at most about twice [[MaxKeyNodes]] (a region of two
+    * children), or for a full join a few dozen characters per node of each side, once more per
+    * region around it. The plans the engine meets cost a few units per operator: their keys hold a
+    * few dozen nodes, the facts are at most [[PlanFacts.MaxDepth]] deep, and each node's close
+    * answers at most 1024 task reports of at most [[TaskReports.MaxOps]] operators each, so a run
+    * of a few hundred tasks of a few hundred operators spends well under a million. The budget, as
+    * much as [[TaskReports.MaxOps]] keys each at the per-key budget, admits every such run and
+    * keeps one measurement's keys to a few million entries.
+    */
+  val MaxMeasureWork: Long = MaxKeyNodes.toLong * TaskReports.MaxOps
+
+  /** The seed of every key's hash, apart from a case class's own. */
+  private[engine] val HashSeed: Int = 0x52654b79
+
+  private def saturated(n: Long): Int = if n >= Int.MaxValue then Int.MaxValue else n.toInt
+
+  /** [[ResultKey.nodes]], from each part's own. */
+  private def sizeOf(k: ResultKey): Int = k match
+    case Get(_)             => 1
+    case Region(ls)         => saturated(ls.keysIterator.foldLeft(1L)(_ + _.nodes))
+    case Join(_, l, r)      => saturated(1L + l.nodes + r.nodes)
+    case Aggregate(_, _, c) => saturated(1L + c.nodes)
+    case Limit(_, _, c)     => saturated(1L + c.nodes)
+    case TopN(_, _, c)      => saturated(1L + c.nodes)
+    case UnionAll(cs)       => saturated(cs.foldLeft(1L)(_ + _.nodes))
+
+  /** Whether two keys of one hash have the same parts, scalars first. */
+  private def sameParts(a: ResultKey, b: ResultKey): Boolean = (a, b) match
+    case (Get(x), Get(y))                               => x == y
+    case (Region(x), Region(y))                         => x == y
+    case (Join(k1, l1, r1), Join(k2, l2, r2))           => k1 == k2 && l1 == l2 && r1 == r2
+    case (Aggregate(g1, s1, c1), Aggregate(g2, s2, c2)) => g1 == g2 && s1 == s2 && c1 == c2
+    case (Limit(l1, o1, c1), Limit(l2, o2, c2))         => l1 == l2 && o1 == o2 && c1 == c2
+    case (TopN(l1, o1, c1), TopN(l2, o2, c2))           => l1 == l2 && o1 == o2 && c1 == c2
+    case (UnionAll(x), UnionAll(y))                     => x == y
+    case _                                              => false
+
+  /** Builds the keys of one measurement, the facts tree's and every task's, by the one set of rules
+    * both trees follow: a key that would spell out more than `maxNodes` operators is not built, and
+    * once the work spent passes `maxWork` no key is ([[MaxMeasureWork]] says what counts). A key's
+    * size is read from its parts' own before any union is flattened or any text written; a region,
+    * whose size depends on which of its children's leaves are alike, merges them one by one and
+    * stops once its size passes the budget. So nothing larger than the budget is ever held.
+    */
+  private[engine] final class Budget(maxNodes: Int = MaxKeyNodes, maxWork: Long = MaxMeasureWork):
+    private var spent = 0L
+
+    /** The work spent so far. */
+    def work: Long = spent
+
+    /** Whether the work spent passed its budget. */
+    def exceeded: Boolean = spent > maxWork
+
+    /** A key of `size` operators made by `make`, `cost` spent: None past either budget. */
+    private def within(size: Long, cost: Long)(make: => ResultKey): Option[ResultKey] =
+      if exceeded then None
+      else
+        spent += cost
+        Option.when(!exceeded && size <= maxNodes)(make)
+
+    /** A get: the region of itself. */
+    def get(op: Int): Option[ResultKey] = within(2L, 1L)(Region(Map(Get(op) -> 1)))
+
+    /** The region of `children`'s leaves, merged leaf by leaf while its size stays in the budget.
+      */
+    def region(children: List[Map[ResultKey, Int]]): Option[ResultKey] =
+      if exceeded then None
+      else
+        val merged = scala.collection.mutable.HashMap.empty[ResultKey, Int]
+        var size   = 1L
+        var read   = 0L
+        val leaves = children.iterator.flatMap(_.iterator)
+        while size <= maxNodes && leaves.hasNext do
+          val (leaf, n) = leaves.next()
+          read += 1
+          merged.get(leaf) match
+            case Some(m) => merged.update(leaf, m + n)
+            case None    =>
+              size += leaf.nodes
+              if size <= maxNodes then merged.update(leaf, n)
+        within(size, read)(Region(merged.toMap))
+
+    /** The union all of `children`, a child that is itself one flattened into it. */
+    def unionAll(children: List[ResultKey]): Option[ResultKey] =
+      val (size, count) = children.foldLeft((1L, 0L)) { case ((s, c), k) =>
+        val own = k match
+          case UnionAll(_) => k.nodes - 1L
+          case _           => k.nodes.toLong
+        (s + own, c + 1L)
+      }
+      // The flattened children number less than its size.
+      within(size, count + (if size <= maxNodes then size else 0L))(
+        UnionAll(children.flatMap {
+          case UnionAll(cs) => cs
+          case k            => List(k)
+        })
+      )
+
+    /** A join's key from its type and its two children's keys with whether each is windowed, in the
+      * tree's order: an inner join's region, else a join of its normalized kind and sides, a full
+      * join's in the order of their text, written only for a join within the budget.
+      */
+    def joined(joinType: String, a: (ResultKey, Boolean), b: (ResultKey, Boolean)) =
+      joinKind(joinType).flatMap {
+        case ("inner", _)    => region(List(leavesOf.tupled(a), leavesOf.tupled(b)))
+        case (kind, swapped) =>
+          val (l, r) = if swapped then (b._1, a._1) else (a._1, b._1)
+          val size   = 1L + l.nodes + r.nodes
+          if kind != "full" then within(size, 1L)(Join(kind, l, r))
+          else if exceeded || size > maxNodes then None
+          else
+            val ((cl, wl), (cr, wr)) = (canonical(l), canonical(r))
+            within(size, 1L + wl + wr)(if cl > cr then Join(kind, r, l) else Join(kind, l, r))
+      }
+
+    def aggregate(groups: Int, sets: Int, child: ResultKey): Option[ResultKey] =
+      within(1L + child.nodes, 1L)(Aggregate(groups, sets, child))
+
+    def limit(limit: Long, offset: Long, child: ResultKey): Option[ResultKey] =
+      within(1L + child.nodes, 1L)(Limit(limit, offset, child))
+
+    def topN(limit: Long, offset: Long, child: ResultKey): Option[ResultKey] =
+      within(1L + child.nodes, 1L)(TopN(limit, offset, child))
 
   /** A join type, as DuckDB names it in a task's report (`EnumUtil`, upper case) or as the facts
     * name it (lower case, `full` for DuckDB's `OUTER`), normalized once for both trees: its kind
@@ -110,42 +275,50 @@ object ResultKey:
     case Region(ls) if !windowed => ls
     case other                   => Map(other -> 1)
 
-  private def region(children: List[Map[ResultKey, Int]]): ResultKey =
-    Region(children.flatten.groupMapReduce(_._1)(_._2)(_ + _))
-
-  private def unionAll(children: List[ResultKey]): ResultKey =
-    UnionAll(children.flatMap {
-      case UnionAll(cs) => cs
-      case k            => List(k)
-    })
-
   /** A key as text whatever the order its regions were built in: a full join's sides are ordered by
-    * it.
+    * it. Answers the text and the characters written to make it: a region's leaves are each written
+    * apart to be sorted, then copied into it, so a character is written once and once more per
+    * region around it.
     */
-  private def canonical(k: ResultKey): String = k match
-    case Get(op)    => s"g$op"
-    case Region(ls) =>
-      ls.toList.map((l, n) => s"${canonical(l)}*$n").sorted.mkString("r(", ",", ")")
-    case Join(kind, l, r)   => s"j:$kind(${canonical(l)},${canonical(r)})"
-    case Aggregate(g, s, c) => s"a:$g:$s(${canonical(c)})"
-    case Limit(l, o, c)     => s"l:$l:$o(${canonical(c)})"
-    case TopN(l, o, c)      => s"t:$l:$o(${canonical(c)})"
-    case UnionAll(cs)       => cs.map(canonical).mkString("u(", ",", ")")
-
-  /** A join's key from its type and its two children's keys with whether each is windowed, in the
-    * tree's order.
-    */
-  private def joined(
-      joinType: String,
-      a: (ResultKey, Boolean),
-      b: (ResultKey, Boolean)
-  ): Option[ResultKey] =
-    joinKind(joinType).map {
-      case ("inner", _)    => region(List(leavesOf.tupled(a), leavesOf.tupled(b)))
-      case (kind, swapped) =>
-        val (l, r) = if swapped then (b._1, a._1) else (a._1, b._1)
-        if kind == "full" && canonical(l) > canonical(r) then Join(kind, r, l) else Join(kind, l, r)
-    }
+  private def canonical(k: ResultKey): (String, Long) =
+    var written                                        = 0L
+    def text(k: ResultKey, times: Option[Int]): String =
+      val out = new java.lang.StringBuilder
+      write(k, out)
+      times.foreach(n => out.append('*').append(n))
+      written += out.length
+      out.toString
+    def write(k: ResultKey, out: java.lang.StringBuilder): Unit = k match
+      case Get(op)    => out.append('g').append(op): Unit
+      case Region(ls) =>
+        out.append("r(")
+        ls.toList.map((l, n) => text(l, Some(n))).sorted.iterator.zipWithIndex.foreach { (l, i) =>
+          if i > 0 then out.append(',')
+          out.append(l)
+        }
+        out.append(')'): Unit
+      case Join(kind, l, r) =>
+        out.append("j:").append(kind).append('(')
+        write(l, out)
+        out.append(',')
+        write(r, out)
+        out.append(')'): Unit
+      case Aggregate(g, s, c) => around(out.append("a:").append(g).append(':').append(s), c)
+      case Limit(l, o, c)     => around(out.append("l:").append(l).append(':').append(o), c)
+      case TopN(l, o, c)      => around(out.append("t:").append(l).append(':').append(o), c)
+      case UnionAll(cs)       =>
+        out.append("u(")
+        cs.iterator.zipWithIndex.foreach { (c, i) =>
+          if i > 0 then out.append(',')
+          write(c, out)
+        }
+        out.append(')'): Unit
+    def around(out: java.lang.StringBuilder, child: ResultKey): Unit =
+      out.append('(')
+      write(child, out)
+      out.append(')'): Unit
+    val whole = text(k, None)
+    (whole, written)
 
   /** Where a target's rows go, as amendment E2 compares it: the top of its stage, or under an
     * operator of that key (None: an operator with no key, which matches nothing).
@@ -174,9 +347,9 @@ object ResultKey:
   )
 
   /** Ids are post-order and a CTE's definition comes before its references ([[PlanFacts.check]]),
-    * so one pass in id order sees every child first.
+    * so one pass in id order sees every child first. Every key is built within `budget`.
     */
-  private def factsTree(facts: PlanFacts): FactsTree =
+  private def factsTree(facts: PlanFacts, budget: Budget): FactsTree =
     val n                                  = facts.operators.size
     val keys                               = Array.fill[Option[ResultKey]](n)(None)
     val pass                               = new Array[Boolean](n)
@@ -202,15 +375,15 @@ object ResultKey:
     (0 until n).foreach { i =>
       val op = facts.op(i)
       keys(i) = op.body match
-        case _: OpBody.Get                             => Some(Region(Map(Get(i) -> 1)))
-        case _: OpBody.Filter if op.children.size == 1 => leaves(op).map(region)
-        case OpBody.CrossProduct                       => leaves(op).map(region)
+        case _: OpBody.Get                             => budget.get(i)
+        case _: OpBody.Filter if op.children.size == 1 => leaves(op).flatMap(budget.region)
+        case OpBody.CrossProduct                       => leaves(op).flatMap(budget.region)
         case OpBody.Join(t, _, _, _)                   =>
           op.children match
             case List(a, b) =>
               keyOf(a)
                 .zip(keyOf(b))
-                .flatMap((ka, kb) => joined(t, ka -> windowed(a), kb -> windowed(b)))
+                .flatMap((ka, kb) => budget.joined(t, ka -> windowed(a), kb -> windowed(b)))
             case _ => None
         case _: OpBody.Window =>
           val k = passing(i, onlyChild(op))
@@ -224,14 +397,16 @@ object ResultKey:
         case OpBody.CteRef(cte) =>
           passing(i, facts.cteDefinition(cte).filter(_ < i).getOrElse(-1))
         case a: OpBody.Aggregate =>
-          one(op).map(Aggregate(a.groups.size, math.max(1, a.sets.size), _))
+          one(op).flatMap(budget.aggregate(a.groups.size, math.max(1, a.sets.size), _))
         case d: OpBody.Distinct =>
-          one(op).map(Aggregate(if d.on.nonEmpty then d.on.size else op.output.size, 1, _))
+          one(op).flatMap(
+            budget.aggregate(if d.on.nonEmpty then d.on.size else op.output.size, 1, _)
+          )
         case OpBody.Limit(limit, offset) =>
-          one(op).map(Limit(limit.getOrElse(-1L), offset.getOrElse(0L), _))
-        case OpBody.TopN(_, limit, offset) => one(op).map(TopN(limit, offset, _))
+          one(op).flatMap(budget.limit(limit.getOrElse(-1L), offset.getOrElse(0L), _))
+        case OpBody.TopN(_, limit, offset) => one(op).flatMap(budget.topN(limit, offset, _))
         case OpBody.SetOperation(setOp, true) if setOp.equalsIgnoreCase("union") =>
-          all(op).map(unionAll)
+          all(op).flatMap(budget.unionAll)
         case _ => None
     }
     FactsTree(keys, pass, windowed, parents(n, i => facts.op(i).children))
@@ -241,14 +416,82 @@ object ResultKey:
     targetsOf(tree.keys, i => tree.keys(i).isDefined && !tree.pass(i), tree.parent)
 
   /** A key per facts operator that has one, and whether it is its key's target (D6). */
-  def ofFacts(facts: PlanFacts): Map[Int, Keyed] =
-    val tree   = factsTree(facts)
+  def ofFacts(facts: PlanFacts): Map[Int, Keyed] = keyedIn(factsTree(facts, Budget()))
+
+  private def keyedIn(tree: FactsTree): Map[Int, Keyed] =
     val target = targetsIn(tree)
     tree.keys.indices.flatMap(i => tree.keys(i).map(k => i -> Keyed(k, target(i)))).toMap
 
   /** The facts operator each key's target is (one per key, by construction). */
   def targets(facts: PlanFacts): Map[ResultKey, Int] =
     ofFacts(facts).collect { case (id, Keyed(k, true)) => k -> id }
+
+  /** What keying a run's tasks reads of its plan, built once per measurement so that no task builds
+    * it again: the facts tree and its targets, and what the rules read of the plan and its stage
+    * graph (the shares it runs, the facts joins by key, each stage's filter terms by key, the
+    * statistics rule). Every key of the measurement, the facts tree's and each task's, is built
+    * within its [[Budget]].
+    */
+  final class Context private[ResultKey] (
+      val facts: PlanFacts,
+      val graph: StageGraph,
+      private[ResultKey] val budget: Budget
+  ):
+    private[ResultKey] val tree: FactsTree = factsTree(facts, budget)
+
+    /** The facts operator each key's target is (one per key, by construction). */
+    lazy val targets: Map[ResultKey, Int] =
+      targetsIn(tree).iterator.map(t => tree.keys(t).get -> t).toMap
+
+    /** A key per facts operator that has one, and whether it is its key's target ([[ofFacts]]). */
+    def keyed: Map[Int, Keyed] = keyedIn(tree)
+
+    /** Whether the work spent building keys passed its budget: the measurement answers nothing. */
+    def exceeded: Boolean = budget.exceeded
+
+    /** The work spent building keys so far ([[MaxMeasureWork]]). */
+    def work: Long = budget.work
+
+    /** A key per operator of one task's report, with whether it may teach ([[ResultKey.ofTask]]).
+      */
+    def ofTask(stage: Stage, task: Int, ops: Vector[ReportedOp]): Map[Int, TaskKeyed] =
+      ResultKey.taskKeys(this, stage, task, ops)
+
+    private[ResultKey] lazy val moves: Boolean   = statisticsMayMove(facts, graph)
+    private[ResultKey] lazy val reaches: Reaches = Reaches(facts, graph)
+    private[ResultKey] lazy val staged: Set[Int] = graph.stages.flatMap(_.ops.map(_.op)).toSet
+    private[ResultKey] lazy val consumerOf: Map[Int, Int] =
+      graph.shared
+        .flatMap(facts.share(_).toList)
+        .flatMap(_.consumers.map(c => c.replacement -> c.op))
+        .toMap
+
+    /** The facts joins of each key, by ascending id. */
+    private[ResultKey] lazy val joinsByKey: Map[ResultKey, List[Int]] =
+      tree.keys.indices.toList
+        .filter(j => facts.op(j).body.isInstanceOf[OpBody.Join])
+        .flatMap(j => tree.keys(j).map(_ -> j))
+        .groupMap(_._1)(_._2)
+
+    private val heldByStage = scala.collection.mutable.HashMap.empty[Stage, Map[ResultKey, Held]]
+
+    /** The filter conjuncts the facts hold per key among `stage`'s operators ([[termsByKey]]). */
+    private[ResultKey] def held(stage: Stage): Map[ResultKey, Held] =
+      heldByStage.getOrElseUpdate(stage, termsByKey(facts, graph, stage, tree))
+
+  object Context:
+
+    /** The context of one measurement of `facts` run as `graph`, its facts tree built at once. */
+    def apply(facts: PlanFacts, graph: StageGraph): Context = new Context(facts, graph, Budget())
+
+    /** [[apply]] within other budgets: for a test comparing keys built with none. */
+    private[engine] def bounded(
+        facts: PlanFacts,
+        graph: StageGraph,
+        maxNodes: Int,
+        maxWork: Long
+    ): Context =
+      new Context(facts, graph, Budget(maxNodes, maxWork))
 
   /** Each operator's parent, -1 for a root (a share's cover or compensation is one in the facts).
     */
@@ -369,8 +612,20 @@ object ResultKey:
       task: Int,
       ops: Vector[ReportedOp]
   ): Map[Int, TaskKeyed] =
+    Context(facts, graph).ofTask(stage, task, ops)
+
+  /** [[ofTask]] over a measurement's context, every key built within its budget. */
+  private def taskKeys(
+      context: Context,
+      stage: Stage,
+      task: Int,
+      ops: Vector[ReportedOp]
+  ): Map[Int, TaskKeyed] =
+    val facts  = context.facts
+    val graph  = context.graph
+    val tree   = context.tree
+    val budget = context.budget
     TaskReports.tree(ops).fold(Map.empty[Int, TaskKeyed]) { kids =>
-      val tree                           = factsTree(facts)
       val leaves                         = scanLeaves(facts, stage, ops)
       val n                              = ops.size
       val keys                           = Array.fill[Option[ResultKey]](n)(None)
@@ -405,30 +660,34 @@ object ResultKey:
                   k
                 }
               case None =>
-                leaves.get(i).map { g =>
+                leaves.get(i).flatMap { g =>
                   split(i) = stage.reads.exists(r => r.op == g && r.cut.isDefined)
-                  Region(Map(Get(g) -> 1))
+                  budget.get(g)
                 }
-          case "filter" if kids(i).size == 1 => leavesAt(i).map(region)
+          case "filter" if kids(i).size == 1 => leavesAt(i).flatMap(budget.region)
           case "pass" | "order" | "window"   =>
             pass(i) = true
             windowed(i) = op.kind == "window" || kids(i).headOption.exists(windowed(_))
             one(i)
-          case "cross" => leavesAt(i).map(region)
+          case "cross" => leavesAt(i).flatMap(budget.region)
           case "join"  =>
             kids(i) match
               case List(a, b) =>
                 op.join.flatMap(t =>
                   keys(a)
                     .zip(keys(b))
-                    .flatMap((ka, kb) => joined(t, ka -> windowed(a), kb -> windowed(b)))
+                    .flatMap((ka, kb) => budget.joined(t, ka -> windowed(a), kb -> windowed(b)))
                 )
               case _ => None
           case "aggregate" =>
-            op.groups.zip(one(i)).map((g, c) => Aggregate(g, math.max(1, op.sets.getOrElse(1)), c))
-          case "limit" => one(i).map(Limit(op.limit.getOrElse(-1L), op.offset.getOrElse(0L), _))
-          case "topn"  => one(i).map(TopN(op.limit.getOrElse(-1L), op.offset.getOrElse(0L), _))
-          case "union" => all(i).map(unionAll)
+            op.groups
+              .zip(one(i))
+              .flatMap((g, c) => budget.aggregate(g, math.max(1, op.sets.getOrElse(1)), c))
+          case "limit" =>
+            one(i).flatMap(budget.limit(op.limit.getOrElse(-1L), op.offset.getOrElse(0L), _))
+          case "topn" =>
+            one(i).flatMap(budget.topN(op.limit.getOrElse(-1L), op.offset.getOrElse(0L), _))
+          case "union" => all(i).flatMap(budget.unionAll)
           case _       => None
       }
       val parent = parents(n, kids(_))
@@ -453,13 +712,9 @@ object ResultKey:
         }
       }
       // E2: the facts target of each key, and where each tree's target sits.
-      val factsTarget = targetsIn(tree).map(t => tree.keys(t).get -> t).toMap
-      val inStage     = stage.ops.map(_.op).toSet
-      val consumerOf  =
-        graph.shared
-          .flatMap(facts.share(_).toList)
-          .flatMap(_.consumers.map(c => c.replacement -> c.op))
-          .toMap
+      val factsTarget              = context.targets
+      val inStage                  = stage.ops.map(_.op).toSet
+      val consumerOf               = context.consumerOf
       def factsParent(i: Int): Int = tree.parent(consumerOf.getOrElse(i, i))
       def isUnion(i: Int): Boolean = facts.op(i).body match
         case OpBody.SetOperation(s, true) => s.equalsIgnoreCase("union")
@@ -468,7 +723,7 @@ object ResultKey:
       def factsUnionTop(u: Int): Int =
         val p = factsParent(u)
         if p >= 0 && inStage(p) && isUnion(p) then factsUnionTop(p) else u
-      val staged = graph.stages.flatMap(_.ops.map(_.op)).toSet
+      val staged = context.staged
       @annotation.tailrec
       def factsAbove(from: Int): Above =
         val at = factsParent(from)
@@ -507,7 +762,7 @@ object ResultKey:
           .flatMap(factsTarget.get)
           .exists(t => inStage(t) && agree(taskAbove(i), factsAbove(t)))
       val finalStage = stage.id == graph.finalStage
-      val moves      = statisticsMayMove(facts, graph)
+      val moves      = context.moves
       // Rules F3 and F4: per key, the terms of the task's scans and filters holding it against the
       // facts' gets and filters of this stage holding it, the stage writer's own bounds for this
       // task set aside. A key range on one integral column that a join of the task may have derived
@@ -515,8 +770,7 @@ object ResultKey:
       // that join and what lies above it as planned: nothing teaches from the key's operators up to
       // the topmost such join. Anything else leaves the rows of every operator above them unknown.
       val unlike    = new Array[Boolean](n)
-      val reaches   = Reaches(facts, graph)
-      val factsHeld = termsByKey(facts, graph, stage, tree)
+      val factsHeld = context.held(stage)
       (0 until n).groupBy(keys(_)).foreach {
         case (Some(k), held) =>
           val filtering = held.filter(i => ops(i).kind == "get" || ops(i).kind == "filter")
@@ -548,9 +802,7 @@ object ResultKey:
                 val explained = ancestors(i, parent)
                   .filter(p => mayPush(ops(p)))
                   .lastOption
-                  .filter(p =>
-                    gets.exists(g => narrowsBy(facts, tree, ops(p), keys(p), reaches, g, c))
-                  )
+                  .filter(p => gets.exists(g => narrowsBy(context, ops(p), keys(p), g, c)))
                 upFrom(i, explained.getOrElse(-1), parent, unlike)
               }
         case _ => ()
@@ -875,29 +1127,27 @@ object ResultKey:
     * stand for that column ([[Reaches]]).
     */
   private def narrowsBy(
-      facts: PlanFacts,
-      tree: FactsTree,
+      context: Context,
       op: ReportedOp,
       key: Option[ResultKey],
-      reaches: Reaches,
       get: Int,
       column: String
   ): Boolean =
     joinPushes(op) &&
       key.exists { k =>
-        val joins = tree.keys.indices.filter(j =>
-          tree.keys(j).contains(k) && facts.op(j).body.isInstanceOf[OpBody.Join]
-        )
-        joins.size == 1 && (facts.op(joins.head).body match
-          case j: OpBody.Join =>
-            j.conditions.exists(c =>
-              c.op != "distinct" && c.op != "not_distinct" && c.op != "expr" &&
-                ((c.left, c.right) match
-                  case (Some(FactKey.Col(l, None)), Some(FactKey.Col(r, None))) =>
-                    reaches(l, get, column) || reaches(r, get, column)
-                  case _ => false)
-            )
-          case _ => false)
+        context.joinsByKey.getOrElse(k, Nil) match
+          case List(only) =>
+            context.facts.op(only).body match
+              case j: OpBody.Join =>
+                j.conditions.exists(c =>
+                  c.op != "distinct" && c.op != "not_distinct" && c.op != "expr" &&
+                    ((c.left, c.right) match
+                      case (Some(FactKey.Col(l, None)), Some(FactKey.Col(r, None))) =>
+                        context.reaches(l, get, column) || context.reaches(r, get, column)
+                      case _ => false)
+                )
+              case _ => false
+          case _ => false
       }
 
   /** Whether a task of `graph` may have DuckDB's filter statistics pass move a predicate the facts
