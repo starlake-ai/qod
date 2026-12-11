@@ -1,5 +1,6 @@
 package ai.starlake.quack.it
 
+import ai.starlake.quack.observability.metrics.EngineInstruments
 import ai.starlake.quack.split.engine.TpchLake
 import io.circe.Json
 import org.scalatest.BeforeAndAfterAll
@@ -16,10 +17,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * ([[EngineTpchWorld.forced]]). Each of the 22 queries answers on `split`, distributed, what it
   * answers on `one`; so does each query a policy reaches, for a user under a row policy on
   * `lineitem` and a mask on `customer`, except q01, whose grouped averages over `lineitem` that
-  * user runs on one node (`policy_average`). Then the faults, each ending in a rerun on one node
-  * with the right answer and nothing of the run left on any node: every stream between nodes cut, a
-  * worker frozen past the run's time (its directive expires), a worker killed while it runs a stage
-  * task.
+  * user runs on one node (`policy_average`). Every task of the 22 reports what its operators
+  * produced, and most operators its reports name match the plan's
+  * ([[EngineTpchE2ESpec.MatchFloor]]). Then the faults, each ending in a rerun on one node with the
+  * right answer and nothing of the run left on any node: every stream between nodes cut, a worker
+  * frozen past the run's time (its directive expires), a worker killed while it runs a stage task.
   *
   * Scale factor 1, or `QOD_ENGINE_TPCH_SF`. Linux only (the CI job's platform: four nodes over 1 GB
   * of data are a laptop suite's worth of time); `QOD_ENGINE_TPCH_E2E=1` runs it elsewhere. Every
@@ -132,10 +134,52 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     nothingHeld()
   }
 
+  /** The in-stage meters of `split` as `/metrics` reads them now. A run counts what its tasks
+    * reported once its answer is closed, and a scrape is shared for a while, so it waits that long
+    * first.
+    */
+  private def meters(): Meters =
+    Thread.sleep(EngineBenchmark.ScrapeSharedMs)
+    val scrape                            = world.metrics()
+    def of(name: String, outcome: String) =
+      EngineBenchmark.sampled(
+        scrape,
+        name,
+        "tenant"  -> world.tenant,
+        "pool"    -> "split",
+        "outcome" -> outcome
+      )
+    Meters(
+      of(EngineInstruments.TaskReports, "reported"),
+      of(EngineInstruments.TaskReports, "unreported"),
+      of(EngineInstruments.MeasuredOperators, "matched"),
+      of(EngineInstruments.MeasuredOperators, "unmatched")
+    )
+
+  /** `body`, which runs no statement a meter of `split` counts: the meters read alike after it. */
+  private def unmetered(body: => Unit): Unit =
+    val before = meters()
+    body
+    meters() shouldBe before
+
+  it should "report every task and match most of its operators" in {
+    val Meters(reported, unreported, matched, unmatched) = meters()
+    val rate                                             = matched / (matched + unmatched)
+    info(
+      f"tasks reported $reported%.0f, unreported $unreported%.0f; " +
+        f"operators matched $matched%.0f, unmatched $unmatched%.0f; rate ${rate * 100}%.1f %%"
+    )
+    reported should be > 0.0
+    unreported shouldBe 0.0
+    rate should be >= MatchFloor
+  }
+
   // ---------- policies ----------
 
+  // A policy holder's tasks measure nothing: none of its runs moves a meter.
+
   it should "answer a row policy's and a mask's holder as one node does, distributed" in
-    PolicyQueries.foreach { (q, masked) =>
+    unmetered(PolicyQueries.foreach { (q, masked) =>
       withClue(s"$q: ") {
         val sql           = marked(q)
         val (answer, row) = world.recorded("split", sql)(carol("split", sql))
@@ -145,9 +189,9 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
         answer should not be alice("one", sql)
         masked.foreach(column => all(answer.map(_.split(",", -1)(column))) shouldBe Mask)
       }
-    }
+    })
 
-  it should "answer a row policy's holder's grouped average on one node, as one node does" in {
+  it should "answer a row policy's holder's grouped average on one node, as one node does" in unmetered {
     // q01 averages DECIMAL columns of `lineitem` by group, and carol's row policy covers
     // `lineitem`: behind the policy boundary DuckDB cannot prove those columns hold no NULL, so
     // the node may keep an average native that a split rewrites to SUM / COUNT, a different
@@ -266,13 +310,20 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val frozenNode = notPicked()
     val frozen     = pidOf(frozenNode)
     val before     = world.history("split", sql).size
+    // Nothing held before the run, so what a node holds during it is the run's.
+    nothingHeld()
     signal(frozen, "STOP") shouldBe 0
     try
       given ExecutionContext = ExecutionContext.global
       val answer             = Future(alice("split", sql))
       // The frozen worker holds its leaf task past the run's time, so every text the run signed
-      // (its directives, its credentials) has expired when it resumes.
-      Thread.sleep((RunTimeoutSec + 5) * 1000L)
+      // (its directives, its credentials) has expired when it resumes. Meanwhile another node
+      // holds the run, which nothing holds once it ended.
+      val start = System.nanoTime()
+      world.holding(frozenNode, RunTimeoutSec.seconds / 2)
+      Thread.sleep(
+        math.max(0L, (RunTimeoutSec + 5) * 1000L - (System.nanoTime() - start) / 1000000L)
+      )
       signal(frozen, "CONT") shouldBe 0
       same(Await.result(answer, 180.seconds), reference)
       val row = world.awaitNewRow("split", sql, before)
@@ -289,14 +340,20 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val victimNode = notPicked()
     val victim     = pidOf(victimNode)
     val before     = world.history("split", sql).size
+    nothingHeld()
     signal(victim, "STOP") shouldBe 0
     given ExecutionContext = ExecutionContext.global
     val answer             = Future(alice("split", sql))
     // The kill lands once the router picked the statement's node, never before: on a loaded machine
     // a fixed second from the start does not order them (at a load average near 24 the statement's
-    // node was the victim). The second after the pick lets the run hand the victim its task.
+    // node was the victim). The second after the pick lets the run hand the victim its task. The
+    // stopped victim holds the run back, so another node holds it until the kill, and nothing holds
+    // it once it ended.
     val picked =
-      try awaitActive("split", sql)
+      try
+        val p = awaitActive("split", sql)
+        world.holding(victimNode, 60.seconds)
+        p
       finally
         Thread.sleep(1000)
         signal(victim, "KILL") shouldBe 0
@@ -329,6 +386,18 @@ object EngineTpchE2ESpec:
     * node each.
     */
   val Warm: String = EngineTpchWorld.marked("q01", "warm")
+
+  /** The least share of the operators the 22 queries' task reports name that match one of the
+    * plan's (`qod_engine_measured_operators_total`): pinned from the first run, 5 points below the
+    * rate it measured, rounded down to a multiple of 5 %.
+    */
+  val MatchFloor = 0.90
+
+  /** The in-stage meters of a pool: tasks reported and unreported
+    * (`qod_engine_task_reports_total`), operators matched and unmatched
+    * (`qod_engine_measured_operators_total`).
+    */
+  final case class Meters(reported: Double, unreported: Double, matched: Double, unmatched: Double)
 
   /** The ship mode carol's row policy hides. */
   val HiddenMode = "MAIL"

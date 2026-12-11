@@ -80,11 +80,19 @@ final class ExchangeHoldings(
   /** What each node of `pool` holds of the exchange, (runs, partitions); None for a node that did
     * not answer.
     */
-  def held(pool: String): Map[String, Option[(Long, Long)]] =
-    nodesOf(pool).map { n =>
-      n.nodeId -> Try(adapter.authzStats(n).unsafeRunSync()).toOption.flatten
-        .map(s => (s.exchangeRuns, s.exchangePartitions))
-    }.toMap
+  def held(pool: String): Map[String, Option[(Long, Long)]] = held(pool, Set.empty)
+
+  /** [[held]] on the nodes of `pool` but `except`: a node that does not answer (one stopped) is
+    * never asked.
+    */
+  def held(pool: String, except: Set[String]): Map[String, Option[(Long, Long)]] =
+    nodesOf(pool)
+      .filterNot(n => except(n.nodeId))
+      .map { n =>
+        n.nodeId -> Try(adapter.authzStats(n).unsafeRunSync()).toOption.flatten
+          .map(s => (s.exchangeRuns, s.exchangePartitions))
+      }
+      .toMap
 
   /** Until each of the `nodes` nodes of `pool` answers, holding nothing of any run (each run was
     * closed, or dropped by its node once its directive expired), within `within`.

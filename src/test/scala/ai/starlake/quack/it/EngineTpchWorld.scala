@@ -20,7 +20,8 @@ import org.apache.arrow.flight.{
 import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.FieldVector
 
-import java.net.URLEncoder
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.net.{URI, URLEncoder}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.util.Base64
@@ -274,6 +275,27 @@ final class EngineTpchWorld(
     val out    = act
     (out, awaitNewRow(pool, sql, before))
 
+  // ---------- metrics ----------
+
+  /** The manager's `/metrics` scrape, read as anyone reads it: one GET, the body as text. A scrape
+    * is shared for 4 s ([[EngineBenchmark.ScrapeSharedMs]]).
+    */
+  def metrics(): String =
+    val http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
+    try
+      val r = http.send(
+        HttpRequest
+          .newBuilder(URI.create(s"http://127.0.0.1:${ports.rest}/metrics"))
+          .timeout(java.time.Duration.ofSeconds(30))
+          .GET()
+          .build(),
+        HttpResponse.BodyHandlers.ofString()
+      )
+      if r.statusCode() != 200 then
+        throw new IllegalStateException(s"/metrics answered ${r.statusCode()}")
+      r.body()
+    finally http.close()
+
   // ---------- nodes ----------
 
   private lazy val holdings = new ExchangeHoldings(stack, tenant, () => lake, allocator)
@@ -285,6 +307,15 @@ final class EngineTpchWorld(
     * counts them; None for a node that did not answer.
     */
   def held(): Map[String, Option[(Long, Long)]] = holdings.held("split")
+
+  /** Until a node of `split` other than `except` holds a run (a registration, a claim or rows):
+    * what each of them held then, within `within`. A stopped node is never asked.
+    */
+  def holding(except: String, within: FiniteDuration): Map[String, Option[(Long, Long)]] =
+    stack.await(s"a node of split but $except holding a run", within) {
+      val now = holdings.held("split", Set(except))
+      Option.when(now.values.flatten.exists(_._1 > 0))(now)
+    }
 
   /** Until every node of `split` answers, holding nothing of any run (each run was closed, or
     * dropped by its node once its directive expired), within `within`.
