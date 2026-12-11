@@ -51,7 +51,8 @@ object TaskReportFixture:
         table = Some(s"${g.catalog}.${g.schema}.${g.table}"),
         columns = (output ++ filtered).distinct,
         filtered = filtered,
-        terms = g.filters ++ read.toList.flatMap(writerTerms(_, task))
+        terms = g.filters ++ read.toList.flatMap(writerTerms(_, task)),
+        unwritten = facts.op(id).unwritten + read.fold(0)(writerUnwritten(_, task))
       )
     // A filter's terms as qod-node reports them (task_report.cpp FilterTerms): each facts term
     // whose column traces, as the task renders the plan, down through filters and projections
@@ -97,7 +98,15 @@ object TaskReportFixture:
               val self = op.body match
                 case g: OpBody.Get    => scan(id, g)
                 case f: OpBody.Filter =>
-                  ReportedOp("filter", "FILTER", n, rows(id), terms = filterTerms(id, f))
+                  ReportedOp(
+                    "filter",
+                    "FILTER",
+                    n,
+                    rows(id),
+                    terms = filterTerms(id, f),
+                    // A term whose column traces to no scan is one qod-node cannot name.
+                    unwritten = op.unwritten + f.terms.size - filterTerms(id, f).size
+                  )
                 case OpBody.Projection   => ReportedOp("pass", "PROJECTION", n, rows(id))
                 case OpBody.CrossProduct => ReportedOp("cross", "CROSS_PRODUCT", n, rows(id))
                 case j: OpBody.Join      =>
@@ -194,6 +203,15 @@ object TaskReportFixture:
     )
     keeps ++ cut
 
+  /** The conjuncts the stage writer adds to `read` in task `task` that no term carries: a keep with
+    * no bound (`false`), the task's range of the cut when it holds the NULLs (an OR) or is open at
+    * both ends without them (`IS NOT NULL`).
+    */
+  def writerUnwritten(read: StageRead, task: Int): Int =
+    read.keep.count(_.lo.isEmpty) + read.cut
+      .flatMap(_.ranges.lift(task))
+      .count(r => if r.lo.isEmpty && r.hi.isEmpty then !r.nulls else r.nulls)
+
   /** A term as qod-node writes it (`plan_facts.cpp` `Comparison`, or an `in` list). */
   def termJson(t: GetFilter): Json =
     val value =
@@ -229,7 +247,8 @@ object TaskReportFixture:
           Option.when(o.early)("early" -> Json.True) ++
           o.filteredBy.map(v => "filteredBy" -> Json.fromInt(v)) ++
           Option.when(o.streamed)("streamed" -> Json.True) ++
-          Option.when(o.terms.nonEmpty)("terms" -> Json.arr(o.terms.map(termJson)*))
+          Option.when(o.terms.nonEmpty)("terms" -> Json.arr(o.terms.map(termJson)*)) ++
+          Option.when(o.unwritten > 0)("unwritten" -> Json.fromInt(o.unwritten))
       )
     Json
       .arr(entries.map {

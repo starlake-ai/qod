@@ -125,6 +125,24 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
     TaskReports.parse(written) shouldBe Right(List(TaskEntry.Reported(r)))
   }
 
+  it should "read the conjuncts an operator could not write as terms, absent as none" in {
+    def report(count: String) =
+      s"""[{"stage":0,"task":0,"report":{"ops":[
+         |{"kind":"filter","physical":"FILTER","children":1,"rows":1$count},
+         |{"kind":"get","physical":"TABLE_SCAN","children":0,"rows":2,
+         |"unwritten":3}]}}]""".stripMargin
+    val TaskEntry.Reported(r) = TaskReports.parse(report("")).toOption.get.head: @unchecked
+    r.ops.map(_.unwritten) shouldBe Vector(0, 3)
+    val TaskEntry.Reported(one) =
+      TaskReports.parse(report(""","unwritten":1""")).toOption.get.head: @unchecked
+    one.ops(0).unwritten shouldBe 1
+    List("-1", "1.5", "\"one\"", "null").foreach(bad =>
+      withClue(bad)(TaskReports.parse(report(s""","unwritten":$bad""")) shouldBe Left("unreadable"))
+    )
+    TaskReports.parse(TaskReportFixture.json(List(TaskEntry.Reported(one)))) shouldBe
+      Right(List(TaskEntry.Reported(one)))
+  }
+
   it should "refuse a malformed term, or an operator no conjunct is written with" in {
     def report(term: String) =
       s"""[{"stage":0,"task":0,"report":{"ops":[

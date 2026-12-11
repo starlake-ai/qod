@@ -540,6 +540,52 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
       )
     )
 
+  it should "read the conjuncts a get or a filter could not write as terms, absent as none" in:
+    def withCounts(get: Option[Json], filter: Option[Json]): Json =
+      doc(
+        List(
+          op(
+            0,
+            "get",
+            Nil,
+            List(0),
+            List(
+              "catalog"     -> s("lake"),
+              "schema"      -> s("main"),
+              "table"       -> s("d"),
+              "kind"        -> s("ducklake"),
+              "masked"      -> Json.arr(),
+              "filters"     -> Json.arr(),
+              "keys"        -> Json.arr(),
+              "rowFiltered" -> b(false)
+            ) ++ get.map("unwritten" -> _).toList*
+          ),
+          op(
+            1,
+            "filter",
+            List(0),
+            List(0),
+            ("terms" -> Json.arr()) +: filter.map("unwritten" -> _).toList*
+          )
+        ),
+        List(
+          col(
+            0,
+            "INTEGER",
+            "name"   -> s("k"),
+            "source" -> Json.obj("op" -> i(0), "column" -> s("k"))
+          )
+        )
+      )
+    val counted = described(withCounts(Some(i(2)), Some(i(1))))
+    counted.op(0).unwritten shouldBe 2
+    counted.op(1).unwritten shouldBe 1
+    val absent = described(withCounts(None, None))
+    absent.operators.map(_.unwritten) shouldBe Vector(0, 0)
+    List(i(-1), s("one"), Json.fromDouble(1.5).get, Json.Null).foreach { bad =>
+      withClue(bad.noSpaces)(PlanFacts.read(withCounts(Some(bad), None)).isLeft shouldBe true)
+    }
+
   it should "refuse a filter term on a column its child does not output, and a format 3 filter" in:
     def withTerm(column: Int): Json =
       doc(

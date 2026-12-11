@@ -963,6 +963,216 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     teachingOf(ofTask(facts, gr, stage, 0, ranged), ids) shouldBe Set(c.op, d.op, sj.op)
   }
 
+  /** `facts` with operator `op` counting `n` conjuncts it could not write as terms. */
+  private def unwrittenAt(facts: PlanFacts, op: Int, n: Int): PlanFacts =
+    facts.copy(operators = facts.operators.updated(op, facts.op(op).copy(unwritten = n)))
+
+  /** Report `ops` with a FILTER of `terms` and `unwritten` conjuncts inserted above operator `at`
+    * (pre-order), and `ids` with -1 in its place.
+    */
+  private def filterAbove(
+      ops: Vector[ReportedOp],
+      ids: Vector[Int],
+      at: Int,
+      terms: List[GetFilter],
+      unwritten: Int
+  ): (Vector[ReportedOp], Vector[Int]) =
+    val f = ReportedOp("filter", "FILTER", 1, 9L, terms = terms, unwritten = unwritten)
+    (ops.patch(at, List(f), 0), ids.patch(at, List(-1), 0))
+
+  "a key's unwritten conjuncts" should "silence to the root a scan holding more than the facts" in {
+    // (a) An expression range, x + 1 <= 999, in d's table filters: no term names it.
+    val (facts, stage, gr, c, d, _, _) = joinedOnKey("inner")
+    val (ops, ids)                     = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val di                             = ids.indexOf(d.op)
+    teachingOf(
+      ofTask(facts, gr, stage, 0, ops.updated(di, ops(di).copy(unwritten = 1))),
+      ids
+    ) shouldBe
+      Set(c.op)
+    // The same in a FILTER over the scan, keyed as the scan is.
+    val (blind, blindIds) = filterAbove(ops, ids, di, Nil, 1)
+    teachingOf(ofTask(facts, gr, stage, 0, blind), blindIds) shouldBe Set(c.op)
+  }
+
+  it should "teach a key holding as many as the facts, or fewer" in {
+    // A user's LIKE on d, which no term carries, in both trees.
+    val (plain, stage, gr, c, d, j, agg) = joinedOnKey("inner")
+    val facts                            = unwrittenAt(plain, d.op, 1)
+    val (ops, ids)                       = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val di                               = ids.indexOf(d.op)
+    ops(di).unwritten shouldBe 1
+    val all = Set(c.op, d.op, j.op, agg.op)
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe all
+    // Moved into a FILTER over the scan: the key holds it all the same.
+    val (moved, movedIds) =
+      filterAbove(ops.updated(di, ops(di).copy(unwritten = 0)), ids, di, Nil, 1)
+    teachingOf(ofTask(facts, gr, stage, 0, moved), movedIds) shouldBe all + -1
+    // Fewer in the task (the statistics pass dropped it as always true): no difference.
+    teachingOf(
+      ofTask(facts, gr, stage, 0, ops.updated(di, ops(di).copy(unwritten = 0))),
+      ids
+    ) shouldBe all
+    // One more: the chain is silenced.
+    teachingOf(
+      ofTask(facts, gr, stage, 0, ops.updated(di, ops(di).copy(unwritten = 2))),
+      ids
+    ) shouldBe
+      Set(c.op)
+  }
+
+  it should "set aside the conjuncts the stage writer adds that no term carries" in {
+    // Task 1's range holds the NULLs: its predicate is an OR, one conjunct no term carries.
+    val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner", tasks = 2, cut = Some(cutOnKey))
+    val all                              = Set(c.op, d.op, j.op, agg.op)
+    val (ops, ids)                       = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 1)
+    val ci                               = ids.indexOf(c.op)
+    ops(ci).unwritten shouldBe 1
+    teachingOf(ofTask(facts, gr, stage, 1, ops), ids) shouldBe all
+    teachingOf(
+      ofTask(facts, gr, stage, 1, ops.updated(ci, ops(ci).copy(unwritten = 2))),
+      ids
+    ) shouldBe
+      Set(d.op)
+    // Task 0's range holds no NULLs: two terms, and one unwritten conjunct is one too many.
+    val (first, _) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 0)
+    first(ci).unwritten shouldBe 0
+    teachingOf(ofTask(facts, gr, stage, 0, first), ids) shouldBe all
+    teachingOf(
+      ofTask(facts, gr, stage, 0, first.updated(ci, first(ci).copy(unwritten = 1))),
+      ids
+    ) shouldBe
+      Set(d.op)
+  }
+
+  it should "silence a blind filter above a limit holding more than the facts" in {
+    // (c) A FILTER over a limit: its column traces to no scan, so no writer names its conjunct.
+    def shape(user: Boolean) =
+      val b     = new FactsBuilder
+      val c     = b.get("c", BigCols, 100000L)
+      val d     = b.get("d", BigCols, 1000L)
+      val lim   = b.limit(d, 100L)
+      val above =
+        if user then b.filter(lim, 50L, List(FilterTerm(d.cols(1), "=", "BIGINT", List("5"))))
+        else lim
+      val j           = b.join("inner", c, above, List(c.cols(0) -> d.cols(0)), 100L)
+      val agg         = b.aggregate(j, Nil, List(("count_star", None, false)), 1L)
+      val facts       = b.build(agg)
+      val all         = List(c, d, lim) ++ Option.when(user)(above) ++ List(j, agg)
+      val (stage, gr) = oneStage(agg, all, List(c, d))
+      (facts, stage, gr, c, lim, above, j, agg)
+    val (facts, stage, gr, c, lim, _, j, agg) = shape(user = false)
+    val (ops, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val li         = ids.indexOf(lim.op)
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(c.op, lim.op, j.op, agg.op)
+    val (blind, blindIds) = filterAbove(ops, ids, li, Nil, 1)
+    val keyed             = ofTask(facts, gr, stage, 0, blind)
+    val limKey            = targets(facts).collectFirst { case (k, op) if op == lim.op => k }.get
+    keyed(li).key shouldBe Region(Map(limKey -> 1))
+    // The join and the aggregate above it silenced; the limit refused by its new parent (E2).
+    teachingOf(keyed, blindIds) shouldBe Set(c.op)
+    // A user's own filter there, which the facts write by column id and the task cannot name.
+    val (userFacts, userStage, userGr, uc, ulim, uf, uj, uagg) = shape(user = true)
+    val (userOps, userIds) = TaskReportFixture.reportOf(userFacts, userGr, userStage, _ => 10L)
+    val fi                 = userIds.indexOf(uf.op)
+    userOps(fi).terms shouldBe Nil
+    userOps(fi).unwritten shouldBe 1
+    val taught = Set(uc.op, ulim.op, uf.op, uj.op, uagg.op)
+    teachingOf(ofTask(userFacts, userGr, userStage, 0, userOps), userIds) shouldBe taught
+    val (more, moreIds) = filterAbove(userOps, userIds, fi, Nil, 1)
+    teachingOf(ofTask(userFacts, userGr, userStage, 0, more), moreIds) shouldBe Set(uc.op, ulim.op)
+  }
+
+  it should "read a cast range under an aggregate as the top join's, or else silence it" in {
+    // (d) An aggregate over a join, joined on its group key: the top join's range on the group
+    // lands as a FILTER over the lower join, under the aggregate, its column behind compressed
+    // materialization's cast.
+    val b           = new FactsBuilder
+    val a           = b.get("a", List("pk" -> "BIGINT", "v" -> "BIGINT"), 100000L)
+    val bb          = b.get("b", List("pk" -> "BIGINT", "w" -> "BIGINT"), 100000L)
+    val low         = b.join("inner", a, bb, List(a.cols(0) -> bb.cols(0)), 100000L)
+    val grouped     = b.aggregate(low, List(a.cols(0)), List(("count_star", None, false)), 100000L)
+    val e           = b.get("e", BigCols, 1000L)
+    val top         = b.join("inner", grouped, e, List(grouped.cols(0) -> e.cols(0)), 1000L)
+    val count       = b.aggregate(top, Nil, List(("count_star", None, false)), 1L)
+    val facts       = b.build(count)
+    val all         = List(a, bb, low, grouped, e, top, count)
+    val (stage, gr) = oneStage(count, all, List(a, bb, e))
+    statisticsMayMove(facts, gr) shouldBe false
+    val (ops, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val lowAt      = ids.indexOf(low.op)
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe all.map(_.op).toSet
+    // G2: the task writer sees through the widening cast, so the range is the term pk <= 999.
+    val (named, namedIds) = filterAbove(ops, ids, lowAt, List(bigint("pk", "<=", 999L)), 0)
+    teachingOf(ofTask(facts, gr, stage, 0, named), namedIds) shouldBe
+      Set(a.op, bb.op, e.op, top.op, count.op)
+    // Behind a cast no writer sees through: one conjunct no term carries, unexplained.
+    val (blind, blindIds) = filterAbove(ops, ids, lowAt, Nil, 1)
+    teachingOf(ofTask(facts, gr, stage, 0, blind), blindIds) shouldBe Set(a.op, bb.op, e.op)
+  }
+
+  "a range a join may explain" should "be unexplained when the topmost pushing join does not" in {
+    // G4: c JOIN d ON c.k = d.k under a join on c.g = e.k, which as an inner join may push its
+    // own range into c's side, and from there across the lower pair into d's.
+    def ranged(topJoin: String) =
+      val b           = new FactsBuilder
+      val c           = b.get("c", BigCols, 100000L)
+      val d           = b.get("d", BigCols, 1000L)
+      val low         = b.join("inner", c, d, List(c.cols(0) -> d.cols(0)), 1000L)
+      val e           = b.get("e", BigCols, 100L)
+      val top         = b.join(topJoin, low, e, List(c.cols(1) -> e.cols(0)), 100L)
+      val agg         = b.aggregate(top, Nil, List(("count_star", None, false)), 1L)
+      val facts       = b.build(agg)
+      val (stage, gr) = oneStage(agg, List(c, d, low, e, top, agg), List(c, d, e))
+      val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+      val di          = ids.indexOf(d.op)
+      ops(ids.indexOf(top.op)).join shouldBe Some(topJoin.toUpperCase)
+      val keyed = ofTask(
+        facts,
+        gr,
+        stage,
+        0,
+        ops.updated(di, ops(di).copy(terms = List(bigint("k", "<=", 999L))))
+      )
+      (teachingOf(keyed, ids), c.op, low.op, e.op, top.op, agg.op)
+    // The topmost join that may push one is the inner top join, which does not explain d's
+    // k <= 999 (its pair is c.g = e.k): unexplained, so nothing above d teaches.
+    val (inner, c, _, e, _, _) = ranged("inner")
+    inner shouldBe Set(c, e)
+    // A left join pushes none: the lower join is the topmost that may, and it explains the range.
+    val (left, lc, low, le, top, agg) = ranged("left")
+    left shouldBe Set(lc, low, le, top, agg)
+  }
+
+  "a target whose parent DuckDB replaced" should "not teach, by its parent alone" in {
+    // M6.4: TOP_N_WINDOW_ELIMINATION's move, the join under an arg_max aggregate where the facts
+    // hold it under a window. The facts' filter on the row number is left out: a filter over a
+    // window always reads as one statistics may move (E4), which would hide what E2 refuses.
+    val b           = new FactsBuilder
+    val o           = b.get("orders", SmallCols, 1000L)
+    val cu          = b.get("customer", SmallCols, 100L)
+    val j           = b.join("inner", o, cu, List(o.cols(0) -> cu.cols(0)), 1000L)
+    val w           = b.window(j, List(List(cu.cols(0))))
+    val ord         = b.order(w, List(cu.cols(0)))
+    val facts       = b.build(ord)
+    val (stage, gr) = oneStage(ord, List(o, cu, j, w, ord), List(o, cu))
+    statisticsMayMove(facts, gr) shouldBe false
+    val (planned, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    ofTask(facts, gr, stage, 0, planned)(ids.indexOf(j.op)).teaches shouldBe true
+    val ops = Vector(
+      ReportedOp("order", "ORDER_BY", 1, 300L),
+      ReportedOp("other", "UNNEST", 1, 300L),
+      ReportedOp("aggregate", "HASH_GROUP_BY", 1, 100L, groups = Some(1), sets = Some(1)),
+      ReportedOp("join", "HASH_JOIN", 2, 1000L, join = Some("INNER")),
+      scanOf("orders", 1000L),
+      scanOf("customer", 100L)
+    )
+    val keyed = ofTask(facts, gr, stage, 0, ops)
+    keyed(3).key shouldBe Region(Map(Get(o.op) -> 1, Get(cu.op) -> 1))
+    keyed(3).target shouldBe true
+    keyed(3).teaches shouldBe false
+  }
+
   "every recorded TPC-DS facts tree" should "key its gets and give no key two targets" in {
     val described = TpcdsSf1000.Queries.flatMap(q =>
       PlanFacts

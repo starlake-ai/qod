@@ -139,14 +139,18 @@ extension (a: OpBody.Aggregate)
   def rolled: Boolean = a.sets.size > 1 || a.groupingCalls.nonEmpty
 
 /** One operator: its post-order id, its children (a join's `children(1)` is its build side),
-  * DuckDB's cardinality estimate and its output columns.
+  * DuckDB's cardinality estimate, its output columns and, for a get (its pushed filters) or a
+  * filter, how many of its conjuncts qod-node could not write as terms (`unwritten`, plan facts
+  * format 6, optional, 0 when absent; optional and dynamic filters are not counted). The planner
+  * reads nothing of `unwritten`: only the learning does (`ResultKey`, rule G3).
   */
 final case class FactOp(
     id: Int,
     children: List[Int],
     estimate: Long,
     output: List[Int],
-    body: OpBody
+    body: OpBody,
+    unwritten: Int = 0
 )
 
 /** One consumer of a share: block `op` of the statement's plan, its compensation rooted at
@@ -452,8 +456,16 @@ object PlanFacts:
       estimate <- c.get[Long]("estimate")
       output   <- c.get[List[Int]]("output")
       body     <- bodyOf(t, c)
-    yield FactOp(id, children, estimate, output, body)
+      count    <- unwrittenOf(c)
+    yield FactOp(id, children, estimate, output, body, count)
   }
+
+  /** An operator's `unwritten` (optional in format 6): 0 when absent, else a count. */
+  private def unwrittenOf(c: HCursor): Decoder.Result[Int] =
+    if c.downField("unwritten").focus.isEmpty then Right(0)
+    else
+      c.get[Int]("unwritten")
+        .filterOrElse(_ >= 0, DecodingFailure("unwritten out of range", c.history))
 
   private def bodyOf(t: String, c: HCursor): Decoder.Result[OpBody] =
     t match
@@ -641,7 +653,7 @@ object PlanFacts:
         },
       () =>
         ops.collectFirst {
-          case o @ FactOp(_, List(child), _, _, OpBody.Filter(terms))
+          case o @ FactOp(_, List(child), _, _, OpBody.Filter(terms), _)
               if terms.exists(t => !ops(child).output.contains(t.column)) =>
             s"filter ${o.id} has a term on a column its child does not output"
         },
@@ -659,19 +671,19 @@ object PlanFacts:
         ),
       () =>
         ops.collectFirst {
-          case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId))
+          case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId), _)
               if cteDefinitionWidth(f, cteId) != Some(o.output.size) =>
             s"cte_ref ${o.id} does not match the definition of CTE $cteId"
         },
       () =>
         ops.collectFirst {
-          case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId))
+          case o @ FactOp(_, _, _, _, OpBody.CteRef(cteId), _)
               if f.cteDefinition(cteId).exists(o.id <= _) =>
             s"cte_ref ${o.id} comes before the definition of CTE $cteId"
         },
       () =>
         ops
-          .collect { case FactOp(_, _, _, _, OpBody.MaterializedCte(cteId)) => cteId }
+          .collect { case FactOp(_, _, _, _, OpBody.MaterializedCte(cteId), _) => cteId }
           .groupBy(identity)
           .collectFirst {
             case (cteId, ids) if ids.size > 1 => s"CTE $cteId is materialized twice"
@@ -685,13 +697,13 @@ object PlanFacts:
         },
       () =>
         ops.collectFirst {
-          case o @ FactOp(_, children, _, output, _: OpBody.SetOperation)
+          case o @ FactOp(_, children, _, output, _: OpBody.SetOperation, _)
               if children.exists(c => ops(c).output.size != output.size) =>
             s"set operation ${o.id} has an input whose width is not its own"
         },
       () =>
         ops.iterator
-          .collect { case FactOp(id, _, _, output, a: OpBody.Aggregate) =>
+          .collect { case FactOp(id, _, _, output, a: OpBody.Aggregate, _) =>
             groupingProblem(a, output).map(p => s"aggregate $id $p")
           }
           .collectFirst { case Some(p) => p },
@@ -708,7 +720,7 @@ object PlanFacts:
     lazy val inputs: Map[Int, Seq[Set[Int]]] =
       f.operators
         .flatMap {
-          case FactOp(_, List(child), _, output, OpBody.Projection) =>
+          case FactOp(_, List(child), _, output, OpBody.Projection, _) =>
             val in = f.operators(child).output.toSet
             output.map(_ -> in)
           case _ => Nil
@@ -740,7 +752,7 @@ object PlanFacts:
     */
   private def shareProblem(f: PlanFacts): Option[String] =
     val ops          = f.operators
-    val materialized = ops.collect { case FactOp(_, _, _, _, OpBody.MaterializedCte(cteId)) =>
+    val materialized = ops.collect { case FactOp(_, _, _, _, OpBody.MaterializedCte(cteId), _) =>
       cteId
     }.toSet
     val shareCtes = f.shares.groupMapReduce(_.cteId)(_ => 1)(_ + _)
@@ -888,7 +900,7 @@ object PlanFacts:
     */
   private def tooDeep(f: PlanFacts): Boolean =
     val definitionOf = f.operators
-      .collect { case FactOp(_, _, _, _, OpBody.CteRef(cteId)) => cteId }
+      .collect { case FactOp(_, _, _, _, OpBody.CteRef(cteId), _) => cteId }
       .distinct
       .flatMap(cteId => f.cteDefinition(cteId).map(cteId -> _))
       .toMap

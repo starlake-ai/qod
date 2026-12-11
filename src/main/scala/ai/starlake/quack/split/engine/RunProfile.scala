@@ -207,7 +207,7 @@ object RunProfile:
     go(col, 0).getOrElse(s"#$col")
 
   private def cutOf(facts: PlanFacts, r: StageRead): Option[ProfileCut] =
-    facts.operators.lift(r.op).collect { case FactOp(_, _, _, _, g: OpBody.Get) =>
+    facts.operators.lift(r.op).collect { case FactOp(_, _, _, _, g: OpBody.Get, _) =>
       ProfileCut(g.table, r.cut.map(_.column), r.cut.fold(1)(_.ranges.size))
     }
 
