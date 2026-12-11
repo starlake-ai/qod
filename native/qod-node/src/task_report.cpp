@@ -10,14 +10,17 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
+#include "duckdb/execution/operator/filter/physical_filter.hpp"
 #include "duckdb/execution/operator/helper/physical_limit.hpp"
 #include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
 #include "duckdb/execution/operator/join/physical_join.hpp"
 #include "duckdb/execution/operator/order/physical_top_n.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/set/physical_cte.hpp"
 #include "duckdb/parallel/pipeline_broadcast_exchange.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 
 #include <algorithm>
@@ -119,6 +122,85 @@ void DescribeScan(const duckdb::PhysicalTableScan &scan, ReportOp &out) {
 	}
 }
 
+//! The name a table scan gives column `index` of its output when that column is a whole column of its table: none for
+//! a virtual column, a struct field the scan extracts, or any column of an exchange's read.
+std::optional<std::string> ScanColumnName(const duckdb::PhysicalTableScan &scan, idx_t index) {
+	if (InputExchangeOf(scan.bind_data.get())) {
+		return std::nullopt;
+	}
+	if (!scan.function.projection_pushdown) {
+		// The scan answers every column of its function, in order (PhysicalPlanGenerator::CreatePlan(LogicalGet &)).
+		if (index >= scan.names.size() || index >= scan.returned_types.size()) {
+			return std::nullopt;
+		}
+		return scan.names[index];
+	}
+	// Its output is column_ids, or column_ids[projection_ids[i]] when it projects (LogicalGet::ResolveTypes).
+	auto slot = index;
+	if (!scan.projection_ids.empty()) {
+		if (index >= scan.projection_ids.size()) {
+			return std::nullopt;
+		}
+		slot = scan.projection_ids[index];
+	}
+	if (slot >= scan.column_ids.size()) {
+		return std::nullopt;
+	}
+	auto &column = scan.column_ids[slot];
+	if (column.IsVirtualColumn() || column.HasChildren() || column.GetPrimaryIndex() >= scan.names.size()) {
+		return std::nullopt;
+	}
+	return scan.names[column.GetPrimaryIndex()];
+}
+
+//! The name of column `index` of `op`'s output, traced down through filters (which answer their input's columns) and
+//! projections that pass it on as a bare reference to the table scan that reads it, as that scan names it; none when
+//! it does not trace to one.
+std::optional<std::string> TracedColumnName(const PhysicalOperator &op, idx_t index) {
+	const PhysicalOperator *at = &op;
+	for (size_t hops = 0; hops <= kMaxReportDepth; hops++) {
+		auto children = at->GetChildren();
+		switch (at->type) {
+		case PhysicalOperatorType::TABLE_SCAN:
+			return ScanColumnName(at->Cast<duckdb::PhysicalTableScan>(), index);
+		case PhysicalOperatorType::FILTER:
+			if (children.size() != 1) {
+				return std::nullopt;
+			}
+			break;
+		case PhysicalOperatorType::PROJECTION: {
+			auto &list = at->Cast<duckdb::PhysicalProjection>().select_list;
+			if (children.size() != 1 || index >= list.size() || !list[index] ||
+			    list[index]->GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
+				return std::nullopt;
+			}
+			index = list[index]->Cast<duckdb::BoundReferenceExpression>().Index();
+			break;
+		}
+		default:
+			return std::nullopt;
+		}
+		at = &children[0].get();
+	}
+	return std::nullopt;
+}
+
+//! A filter operator's terms: the column-against-constant conjuncts of its expression, each column named as the table
+//! scan below it names it when the column traces there, else left out (only a comparison is lost).
+std::vector<JsonValue> FilterTerms(const duckdb::PhysicalFilter &filter) {
+	auto children = filter.GetChildren();
+	if (!filter.expression || children.size() != 1) {
+		return {};
+	}
+	auto &input = children[0].get();
+	return ColumnTerms(*filter.expression, [&input](const duckdb::Expression &e) -> std::optional<std::string> {
+		if (e.GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
+			return std::nullopt;
+		}
+		return TracedColumnName(input, e.Cast<duckdb::BoundReferenceExpression>().Index());
+	});
+}
+
 void Describe(const PhysicalOperator &op, int64_t parent, size_t depth, Walk &walk) {
 	if (walk.ops.size() >= kMaxReportOps) {
 		throw std::length_error("task report: more than " + std::to_string(kMaxReportOps) + " operators");
@@ -142,6 +224,7 @@ void Describe(const PhysicalOperator &op, int64_t parent, size_t depth, Walk &wa
 			break;
 		case PhysicalOperatorType::FILTER:
 			out.kind = "filter";
+			out.terms = FilterTerms(op.Cast<duckdb::PhysicalFilter>());
 			break;
 		case PhysicalOperatorType::PROJECTION:
 			out.kind = "pass";

@@ -275,6 +275,8 @@ void StageRelations() {
 		Expect(input >= 0 && ops[input].exchange == 4 && ops[input].table.empty() && ops[input].columns.size() == 2,
 		       "qod_input's scan names its exchange and its columns");
 		Expect(input >= 0 && ops[input].terms.empty(), "qod_input's scan lists no filter term");
+		auto filter = FindKind(ops, "filter");
+		Expect(filter >= 0 && ops[filter].terms.empty(), "a filter over qod_input's scan lists no term");
 	}
 }
 
@@ -740,6 +742,120 @@ void ScanTerms() {
 	}
 }
 
+//! The `terms` of op `at` as the report writes them, as canonical JSON: "" when it carries none.
+std::string TermsAt(const Ops &ops, size_t at) {
+	try {
+		auto json = qod::ParseJson(qod::ReportJson(ops));
+		auto terms =
+		    json.Get("ops", qod::JsonValue::Kind::ARRAY).array.at(at).GetOptional("terms", qod::JsonValue::Kind::ARRAY);
+		return terms ? qod::CanonicalJson(*terms) : "";
+	} catch (std::exception &ex) {
+		return std::string("? ") + ex.what();
+	}
+}
+
+//! The op whose only child is the op at `at`, or -1.
+int64_t ParentOf(const Ops &ops, size_t at) {
+	for (size_t i = 0; i < at; i++) {
+		auto children = ChildrenOf(ops, i);
+		if (children.size() == 1 && children[0] == at) {
+			return static_cast<int64_t>(i);
+		}
+	}
+	return -1;
+}
+
+//! A filter operator's terms (F4): the column-against-constant conjuncts of its expression, each column named as the
+//! table scan below names it when it traces there through filters and projections that pass it on, else left out.
+void FilterTerms() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto measurer = duckdb::make_shared_ptr<Measurer>();
+	con.context->registered_state->Insert("task_report_test", measurer);
+	ExpectOk(con, "CREATE TABLE c AS SELECT i % 1000 AS k, i AS v FROM range(100000) t(i)", "c");
+	ExpectOk(con, "CREATE TABLE d AS SELECT i * 100 AS k, i AS w FROM range(1000) t(i)", "d");
+	auto scan_of = [](const Ops &ops, const std::string &table) {
+		int64_t at = -1;
+		for (size_t i = 0; i < ops.size(); i++) {
+			at = ops[i].kind == "get" && ops[i].table == table ? static_cast<int64_t>(i) : at;
+		}
+		return at;
+	};
+
+	// The build side's scan already holds a filter, so DuckDB 2.0.1 places the join's statistics range in a FILTER
+	// above it (pushdown_get.cpp: a get holding table filters takes no more): that FILTER reports the range.
+	{
+		auto report = Measured(con, *measurer, "SELECT count(*) FROM c JOIN d ON c.k = d.k WHERE d.w < 500");
+		auto scan = report ? scan_of(*report, "memory.main.d") : -1;
+		auto above = scan >= 0 ? ParentOf(*report, static_cast<size_t>(scan)) : -1;
+		Expect(scan >= 0 && TermsAt(*report, static_cast<size_t>(scan)) ==
+		                        R"([{"column":"w","op":"<","type":"BIGINT","value":"500"}])",
+		       "the build side's scan holds the user's filter");
+		Expect(above >= 0 && report->at(above).kind == "filter", "a filter above the build side's scan");
+		if (above >= 0) {
+			auto terms = TermsAt(*report, static_cast<size_t>(above));
+			Expect(terms == R"([{"column":"k","op":"<=","type":"BIGINT","value":"999"}])",
+			       "the filter above the scan reports the statistics range: " + terms);
+			ExpectReadable(*report, "statistics range in a filter");
+		}
+	}
+
+	// A filter DuckDB keeps above a function that takes no filter: the term only, the other conjunct left out.
+	{
+		auto report = Measured(con, *measurer, "SELECT i FROM range(100000) t(i) WHERE i > 5 AND i % 7 = 3");
+		auto filter = report ? FindKind(*report, "filter") : -1;
+		auto scan = report ? FindKind(*report, "get") : -1;
+		Expect(filter >= 0 && scan >= 0 && report->at(scan).columns.size() == 1, "a filter over the range's scan");
+		if (filter >= 0 && scan >= 0 && report->at(scan).columns.size() == 1) {
+			auto terms = TermsAt(*report, static_cast<size_t>(filter));
+			Expect(!report->at(scan).columns[0].empty() && terms == R"([{"column":")" + report->at(scan).columns[0] +
+			                                                            R"(","op":">","type":"BIGINT","value":"5"}])",
+			       "the filter reports its term only, named as the scan names it: " + terms);
+			ExpectReadable(*report, "filter over a function");
+		}
+	}
+
+	// A user's filter over a table: the term goes into the scan, the filter keeps the comparison of two columns and
+	// lists none.
+	{
+		auto report = Measured(con, *measurer, "SELECT k FROM c WHERE v > 5 AND k < v");
+		auto filter = report ? FindKind(*report, "filter") : -1;
+		Expect(filter >= 0 && TermsAt(*report, static_cast<size_t>(filter)).empty(),
+		       "a filter of no column-against-constant conjunct lists no term");
+		Expect(report &&
+		           TermsOf(*report, "memory.main.c") == R"([{"column":"v","op":">","type":"BIGINT","value":"5"}])",
+		       "the scan holds the term");
+	}
+
+	// A column a projection computes traces to no scan and is left out; one it passes on is named as the scan names
+	// it (filter pushdown off, so the filter stays above the projection).
+	ExpectOk(con, "SET disabled_optimizers = 'filter_pushdown'", "filter pushdown off");
+	{
+		auto report = Measured(con, *measurer, "SELECT k FROM (SELECT k, v, v + 1 AS x FROM c) WHERE v > 5 AND x > 7");
+		auto filter = report ? FindKind(*report, "filter") : -1;
+		auto below = filter >= 0 ? ChildrenOf(*report, static_cast<size_t>(filter)) : std::vector<size_t> {};
+		Expect(below.size() == 1 && report->at(below[0]).kind == "pass", "the filter sits above a projection");
+		if (filter >= 0) {
+			auto terms = TermsAt(*report, static_cast<size_t>(filter));
+			Expect(terms == R"([{"column":"v","op":">","type":"BIGINT","value":"5"}])",
+			       "the passed-on column is named, the computed one left out: " + terms);
+		}
+		report = Measured(con, *measurer, "SELECT k FROM (SELECT k, v FROM c) WHERE v > 5 AND k < 900");
+		filter = report ? FindKind(*report, "filter") : -1;
+		if (filter >= 0) {
+			auto terms = TermsAt(*report, static_cast<size_t>(filter));
+			Expect(terms == R"([{"column":"v","op":">","type":"BIGINT","value":"5"},)"
+			                R"({"column":"k","op":"<","type":"BIGINT","value":"900"}])",
+			       "every conjunct of a filter over the scan, in its order: " + terms);
+		} else {
+			Expect(false, "a filter over the scan with filter pushdown off");
+		}
+	}
+	ExpectOk(con, "RESET disabled_optimizers", "filter pushdown back");
+
+	// A qod_input read (StageRelations) traces to no table: covered there.
+}
+
 int main() {
 	StageRelations();
 	SendImpostor();
@@ -751,6 +867,7 @@ int main() {
 	NoProfile();
 	RebindMismatch();
 	ScanTerms();
+	FilterTerms();
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);

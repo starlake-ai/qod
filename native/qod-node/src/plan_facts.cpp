@@ -1056,6 +1056,20 @@ bool ScansPolicyTable(LogicalOperator &op, const std::vector<ColumnPolicy> &colu
 
 } // namespace
 
+std::vector<JsonValue> ColumnTerms(const Expression &expr,
+                                   const std::function<std::optional<std::string>(const Expression &)> &name_of) {
+	std::vector<JsonValue> out;
+	ColumnSide by_name = [&name_of](const Expression &e) -> std::optional<std::pair<std::string, JsonValue>> {
+		auto name = name_of(e);
+		if (!name) {
+			return std::nullopt;
+		}
+		return std::make_pair(std::string("column"), JsonString(*name));
+	};
+	ConjunctFacts(expr, by_name, out);
+	return out;
+}
+
 std::vector<JsonValue> ScanFilterTerms(const TableFilterSet &filters, const vector<ColumnIndex> &ids,
                                        const std::function<std::optional<std::string>(const ColumnIndex &)> &name_of,
                                        const std::function<bool(const std::string &)> &skip) {
@@ -1071,13 +1085,16 @@ std::vector<JsonValue> ScanFilterTerms(const TableFilterSet &filters, const vect
 		if (!column_name || skip(*column_name)) {
 			continue;
 		}
-		ColumnSide by_name = [&column_name](const Expression &e) -> std::optional<std::pair<std::string, JsonValue>> {
-			if (!IsBareColumn(e)) {
-				return std::nullopt;
-			}
-			return std::make_pair(std::string("column"), JsonString(*column_name));
-		};
-		ConjunctFacts(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr, by_name, out);
+		auto terms = ColumnTerms(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr,
+		                         [&column_name](const Expression &e) -> std::optional<std::string> {
+			                         if (!IsBareColumn(e)) {
+				                         return std::nullopt;
+			                         }
+			                         return column_name;
+		                         });
+		for (auto &term : terms) {
+			out.push_back(std::move(term));
+		}
 	}
 	return out;
 }

@@ -53,6 +53,14 @@ JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
                             const std::vector<ColumnPolicy> &column_policies,
                             const std::vector<RowPolicy> &row_policies, FactsIds *ids = nullptr);
 
+//! The column-against-constant conjuncts of `expr` as facts terms, {"column", "op", "type", "value"} ({"column", "op":
+//! "in", "type", "values"} for an IN), each naming its column by `name_of` of the conjunct's column side: a conjunct
+//! whose column side `name_of` names nothing for is left out, and so is an optional one. A measured task's filter
+//! operator (task_report.hpp) writes its terms through it, and ScanFilterTerms a scan's.
+std::vector<JsonValue>
+ColumnTerms(const duckdb::Expression &expr,
+            const std::function<std::optional<std::string>(const duckdb::Expression &)> &name_of);
+
 //! A scan's table filters as a facts get's `filters` list them: the column-against-constant conjuncts of each filter,
 //! {"column", "op", "type", "value"} ({"column", "op": "in", "type", "values"} for an IN), in the order the filters
 //! appear, each naming its column by `name_of` of the filter's slot in `ids`, the scan's column ids. An optional filter

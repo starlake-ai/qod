@@ -13,7 +13,8 @@
 //     consumer reads it, on every operator of the definition).
 // A table scan also carries `terms`, the column-against-constant conjuncts of its static table filters, written as the
 // facts write a get's `filters` (ScanFilterTerms), so the manager can tell a filter DuckDB added in the task (a join's
-// statistics range) from the facts' own.
+// statistics range) from the facts' own. A filter operator carries the terms of its expression (ColumnTerms), each
+// column named as the table scan below names it, as DuckDB places such a range there over a scan holding filters.
 
 #include "json.hpp"
 
@@ -40,7 +41,7 @@ struct ReportOp {
 	std::string table;                 // a table scan's catalog.schema.table
 	std::vector<std::string> columns;  // a table scan's columns read
 	std::vector<std::string> filtered; // the columns its pushed filters name
-	std::vector<JsonValue> terms;      // a table scan's static filter terms, as a facts get's `filters`
+	std::vector<JsonValue> terms;      // a table scan's static filter terms, or a filter operator's, as facts terms
 	int64_t exchange = -1;             // a qod_input scan's exchange
 	int64_t groups = -1, sets = -1;    // an aggregate's
 	int64_t limit = -1, offset = -1;   // a limit's or a top-n's constants (-1: not constant)
