@@ -9,6 +9,7 @@ import ai.starlake.quack.ondemand.state.SplitPinStore
 import ai.starlake.quack.ondemand.telemetry.StatementTask
 import ai.starlake.quack.route.{PoolSnapshot, RoleMatcher}
 import ai.starlake.quack.split.*
+import ai.starlake.sql.TooDeep
 import cats.effect.std.Queue
 import cats.effect.{Deferred, Fiber, IO, Outcome, Ref}
 import cats.effect.kernel.DeferredSource
@@ -124,7 +125,9 @@ object EngineRunning:
   * killed, failed or timed out; and counts what its tasks reported, once (D11). A close whose
   * reports cannot be read is logged at ERROR by run id alone, at most once a minute, and measuring
   * never fails a run, a close or an answer: `measure` reads the figures ([[InStage.measure]] by
-  * default), and one that fails teaches nothing, logged without its message. `run` never fails.
+  * default), and one that fails or overflows its thread's stack teaches nothing, logged without its
+  * message; the reports its tasks' nodes answered are counted reported all the same. `run` never
+  * fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -352,12 +355,22 @@ final class EngineRunner(
     /** The attempt's in-stage figures ([[InStage]]), measured once, from every report its closes
       * answered: read only after its closes ended, by [[teachClosed]] and then by the re-plan
       * ([[again]]). None for a policy holder's run, and none, the failure logged without its
-      * message, when they cannot be measured.
+      * message, when they cannot be measured, an overflow of the thread's stack included
+      * ([[TooDeep]]: fatal to the runtime were it to escape).
       */
     private lazy val closedFigures: InStage.Result =
       if !r.shapeShown then InStage.Empty
       else
-        try measure(planned.facts, graph, entries.get)
+        try
+          TooDeep.orElse {
+            failureLog.note(
+              "measure",
+              "a stack overflow",
+              s"run $runId",
+              "the attempt teaches none of its reports"
+            )
+            InStage.Empty
+          }(measure(planned.facts, graph, entries.get))
         catch
           case NonFatal(e) =>
             failureLog("measure", e)
@@ -373,7 +386,8 @@ final class EngineRunner(
     private def teachClosed(observed: => List[Observed]): IO[Unit] =
       IO {
         if r.shapeShown && closedTaught.compareAndSet(false, true) then
-          val found = closedFigures
+          val found    = closedFigures
+          val reported = InStage.reported(graph, entries.get)
           r.shape.foreach { shape =>
             quietly("learn") {
               val corrections = Measured.corrections(planned.facts, sizes, observed, found.rows)
@@ -388,8 +402,8 @@ final class EngineRunner(
               pool,
               found.matched,
               found.unmatched,
-              found.reported,
-              math.max(0L, ran - found.reported)
+              reported,
+              math.max(0L, ran - reported)
             )
           )
       }.handleError(e => failureLog("learn", e))

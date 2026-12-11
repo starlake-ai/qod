@@ -1808,7 +1808,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     finally logger.detachAppender(appender)
   }
 
-  it should "answer, close, release and teach its exchange figures alone when measuring throws or finds nothing" in {
+  it should "answer, close, release and teach its exchange figures alone when measuring throws, overflows or finds nothing" in {
     // What the exchanges alone teach: the same run with no report.
     val bare = new Harness()
     bare.answeredAndClosed()
@@ -1816,19 +1816,41 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     val exchanged = bare.lessons.asScala.head._2
     val measures: List[(String, (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result)] = List(
       "throws"        -> ((_, _, _) => throw new IllegalStateException("measure failed")),
+      "overflows"     -> ((_, _, _) => throw new StackOverflowError()),
       "finds nothing" -> ((_, _, _) => InStage.Empty)
     )
     measures.foreach { (name, measuring) =>
       withClue(s"measuring that $name: ") {
-        val h = new Harness(closeReports = reporting(1234L), measure = measuring)
+        val called = new java.util.concurrent.atomic.AtomicInteger(0)
+        val h      = new Harness(
+          closeReports = reporting(1234L),
+          measure = (f, g, es) =>
+            called.incrementAndGet()
+            measuring(f, g, es)
+        )
         h.run() match
           case SplitRunResult.Answered(value, close, _, _, _) =>
             value shouldBe "rows"
             close()
           case other => fail(s"not answered: $other")
         eventually(h.nodes.calls("qod_exchange_close").distinct.size shouldBe 3)
-        eventually(h.reports("unreported") shouldBe 17.0)
-        h.reports("reported") shouldBe 0.0
+        // Every task's node reported: counted so, though nothing was measured (D11).
+        eventually(h.reports("reported") shouldBe 17.0)
+        h.reports("unreported") shouldBe 0.0
+        called.get shouldBe 1
+        def measured(outcome: String) =
+          h.registry
+            .counter(
+              EngineInstruments.MeasuredOperators,
+              "tenant",
+              "acme",
+              "pool",
+              "bi",
+              "outcome",
+              outcome
+            )
+            .count()
+        (measured("matched"), measured("unmatched")) shouldBe (0.0, 0.0)
         h.lessons.asScala.toList shouldBe List("shape" -> exchanged)
         eventually(h.allReleased shouldBe true)
         eventually(h.pinCalls.asScala.toList shouldBe List(s"pin $RunId", s"unpin $RunId"))

@@ -26,6 +26,16 @@ object InStage:
       reported: Long
   )
 
+  /** The reports among `entries` of a stage of `graph`, as [[measure]] counts them: what the nodes
+    * reported, whether or not measuring them is abandoned.
+    */
+  def reported(graph: StageGraph, entries: List[TaskEntry]): Long =
+    val stages = graph.stages.map(_.id).toSet
+    entries.count {
+      case TaskEntry.Reported(r) => stages(r.stage)
+      case _                     => false
+    }.toLong
+
   def measure(facts: PlanFacts, graph: StageGraph, entries: List[TaskEntry]): Result =
     val reports = entries.collect { case TaskEntry.Reported(r) => r }
     if reports.isEmpty then Empty

@@ -1336,7 +1336,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     */
   "every recorded plan" should "key every operator, its facts' and its tasks', within the budgets" in {
     def unbounded(facts: PlanFacts, graph: StageGraph): Context =
-      Context.bounded(facts, graph, Int.MaxValue, Long.MaxValue)
+      Context.bounded(facts, graph, Int.MaxValue, Long.MaxValue, Int.MaxValue)
     val noGraph = StageGraph(Nil, Nil, 0, Nil)
     val read    = scala.util.Using.resource(Files.walk(Paths.get("src/test/resources/engine"))) {
       paths =>
@@ -1352,11 +1352,13 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
           )
     }
     var largestFacts = 0
+    var deepestFacts = 0
     read.foreach { facts =>
       val context = Context(facts, noGraph)
       context.keyed shouldBe unbounded(facts, noGraph).keyed
       context.exceeded shouldBe false
       largestFacts = math.max(largestFacts, context.keyed.values.map(_.key.nodes).maxOption.get)
+      deepestFacts = math.max(deepestFacts, context.keyed.values.map(_.key.depth).maxOption.get)
     }
     val tpch = (1 to 22)
       .map(i => f"q$i%02d")
@@ -1377,6 +1379,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       }
     }
     var largestTask = 0
+    var deepestTask = 0
     var mostWork    = 0L
     var tasks       = 0
     (tpch ++ tpcds).foreach { (facts, graph) =>
@@ -1388,6 +1391,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
           val keyed    = context.ofTask(stage, t, ops)
           keyed shouldBe all.ofTask(stage, t, ops)
           largestTask = math.max(largestTask, keyed.values.map(_.key.nodes).maxOption.getOrElse(0))
+          deepestTask = math.max(deepestTask, keyed.values.map(_.key.depth).maxOption.getOrElse(0))
           tasks += 1
         }
       }
@@ -1395,14 +1399,15 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       mostWork = math.max(mostWork, context.work)
     }
     info(
-      s"${read.size} facts trees, largest key $largestFacts nodes; ${tpch.size + tpcds.size} " +
-        s"stage graphs, $tasks tasks, largest task key $largestTask nodes, most work in one " +
-        s"measurement $mostWork"
+      s"${read.size} facts trees, largest key $largestFacts nodes, deepest $deepestFacts levels; " +
+        s"${tpch.size + tpcds.size} stage graphs, $tasks tasks, largest task key $largestTask " +
+        s"nodes, deepest $deepestTask levels; most work in one measurement $mostWork"
     )
-    read.size should be > 200
+    read.size shouldBe 232
     tpch.size shouldBe 22
     tpcds.size should be > 100
     math.max(largestFacts, largestTask) * 8 should be <= MaxKeyNodes
+    math.max(deepestFacts, deepestTask) * 8 should be <= MaxKeyDepth
   }
 
   "a chain of ctes each reading the one below twice" should "key each level as its expansion until the budget, and none above" in {
@@ -1484,6 +1489,103 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     keys.foreach(k => keys.filter(_ == k) shouldBe List(k))
     Join("left", Region(Map(Get(3) -> 2)), Get(2)) shouldBe Join("left", g, Get(2))
     keys.map(_.nodes) shouldBe List(1, 2, 4, 3, 3, 3, 5)
+  }
+
+  "a depth budget" should "drop every key past it, the facts tree's and the tasks', and keep the rest" in {
+    val depth        = 8
+    var droppedFacts = 0
+    var droppedTasks = 0
+    (1 to 22).map(i => f"q$i%02d").foreach { q =>
+      val facts   = TpchStageGraphsSpec.facts(q)
+      val graph   = TpchStageGraphsSpec.planned(q)._2
+      val all     = Context.bounded(facts, graph, Int.MaxValue, Long.MaxValue, Int.MaxValue)
+      val bounded = Context.bounded(facts, graph, Int.MaxValue, Long.MaxValue, depth)
+      def within[K](keys: Map[Int, K])(key: K => ResultKey): Map[Int, ResultKey] =
+        keys.view.mapValues(key).filter(_._2.depth <= depth).toMap
+      withClue(s"$q: ") {
+        bounded.keyed.view.mapValues(_.key).toMap shouldBe within(all.keyed)(_.key)
+        droppedFacts += all.keyed.size - bounded.keyed.size
+        graph.stages.foreach { stage =>
+          (0 until stage.tasks).foreach { t =>
+            val (ops, _) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L, t)
+            val keyed    = bounded.ofTask(stage, t, ops)
+            val wanted   = within(all.ofTask(stage, t, ops))(_.key)
+            keyed.view.mapValues(_.key).toMap shouldBe wanted
+            droppedTasks += all.ofTask(stage, t, ops).size - keyed.size
+          }
+        }
+        bounded.exceeded shouldBe false
+      }
+    }
+    info(s"past $depth levels: $droppedFacts facts keys and $droppedTasks task keys dropped")
+    droppedFacts should be > 0
+    droppedTasks should be > 0
+  }
+
+  "the deepest key the budgets allow" should "hash, compare and order a full join's sides on a 256 KiB stack" in {
+    // A limit over a region over a limit ..., each region's leaf map adding frames to every walk,
+    // `depth` levels deep, built within the default budgets.
+    def deepest(b: Budget, depth: Int): ResultKey =
+      Iterator
+        .iterate(b.get(0).get) {
+          case k @ Region(_) => b.limit(-1L, 0L, k).get
+          case k             => b.region(List(Map(k -> 1))).get
+        }
+        .dropWhile(_.depth < depth)
+        .next()
+    @volatile var outcome: Either[Throwable, List[Boolean]] =
+      Left(new IllegalStateException("not run"))
+    val thread = new Thread(
+      null,
+      () =>
+        outcome =
+          try
+            val one   = Budget()
+            val other = Budget()
+            val side  = deepest(one, MaxKeyDepth - 1)
+            val copy  = deepest(other, MaxKeyDepth - 1)
+            // Each orders its sides by their text, written over the whole side.
+            val full  = one.joined("FULL", side -> false, one.get(1).get -> false).get
+            val again = other.joined("FULL", other.get(1).get -> false, copy -> false).get
+            Right(
+              List(
+                side.hashCode == copy.hashCode,
+                side == copy,
+                full.hashCode == again.hashCode,
+                full == again,
+                full.depth == MaxKeyDepth,
+                full.nodes <= MaxKeyNodes,
+                one.limit(-1L, 0L, full).isEmpty
+              )
+            )
+          catch case e: Throwable => Left(e), "deepest-key",
+      256L * 1024
+    )
+    thread.start()
+    thread.join(60000L)
+    outcome.left.map(_.getClass.getName) shouldBe Right(List.fill(7)(true))
+  }
+
+  "a region counting one leaf past the budget" should "be over it, and so be every operator above it" in {
+    import ResultKeySpec.*
+    // Each level joins two references of the level below: x counted twice as often a level up.
+    val b     = new FactsBuilder
+    val x     = b.get("x", SmallCols, 100L)
+    val defs  = cteLevels(b, x, 31, joinLevel(b, "inner"))
+    val facts = b.build(underCtes(b, defs.init, defs.last))
+    val keyed = ofFacts(facts)
+    val cut   = Iterator.from(0).find(i => (1L << i) > MaxKeyNodes).get
+    defs.zipWithIndex.foreach { (d, i) =>
+      withClue(s"level $i: ") {
+        if i < cut then keyed.get(d.op).map(_.key) shouldBe Some(Region(Map(Get(x.op) -> (1 << i))))
+        else keyed.get(d.op) shouldBe None
+      }
+    }
+    keyed.keySet.filter(_ >= defs(cut).op) shouldBe empty
+    keyed.values.foreach {
+      case Keyed(Region(ls), _) => ls.values.foreach(n => n should (be > 0 and be <= MaxKeyNodes))
+      case _                    => ()
+    }
   }
 
 object ResultKeySpec:

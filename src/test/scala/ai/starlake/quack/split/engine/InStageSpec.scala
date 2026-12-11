@@ -244,6 +244,17 @@ class InStageSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  "a run's reports" should "count those of its graph's stages, as a measurement does" in {
+    InStage.reported(graph, entries()) shouldBe InStage.measure(facts, graph, entries()).reported
+    InStage.reported(graph, entries()) shouldBe 3L
+    val stray = TaskEntry.Reported(TaskReport(7, 0, Vector.empty))
+    InStage.reported(
+      graph,
+      stray :: TaskEntry.Unreported(0, 0, "mismatch") :: entries()
+    ) shouldBe 3L
+    InStage.reported(graph, Nil) shouldBe 0L
+  }
+
   "a measurement with no report" should "answer nothing before keying any operator" in {
     // Null facts: keying anything would throw.
     InStage.measure(null, graph, Nil) shouldBe InStage.Empty
@@ -260,7 +271,13 @@ class InStageSpec extends AnyFlatSpec with Matchers:
     def measured(extras: Int): (OverChain, InStage.Result, Long) =
       val plan = overChain(7, ResultKeySpec.joinLevel(_, "full"), extras)
       val work = ResultKey.Context
-        .bounded(plan.facts, plan.graph, ResultKey.MaxKeyNodes, Long.MaxValue)
+        .bounded(
+          plan.facts,
+          plan.graph,
+          ResultKey.MaxKeyNodes,
+          Long.MaxValue,
+          ResultKey.MaxKeyDepth
+        )
         .work
       (plan, InStage.measure(plan.facts, plan.graph, plan.entries), work)
     val (_, past, pastWork) = measured(1100)
