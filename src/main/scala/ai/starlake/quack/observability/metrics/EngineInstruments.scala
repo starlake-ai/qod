@@ -15,8 +15,13 @@ import io.micrometer.core.instrument.{DistributionSummary, MeterRegistry}
   * column or row policies ([[ai.starlake.quack.split.engine.EngineRun.shapeShown]]),
   * `qod_engine_exchange_bytes` (the bytes a run's producers sent) and
   * `qod_engine_writer_refusals_total{code}`, the writer's refusals by code
-  * ([[ai.starlake.quack.split.engine.PlanWrite.Codes]], anything else recorded as `other`). Every
-  * label set stays bounded. These are operators' meters: no principal reads them.
+  * ([[ai.starlake.quack.split.engine.PlanWrite.Codes]], anything else recorded as `other`), and,
+  * once per attempt after its closes and never for such a principal, what its tasks measured of
+  * themselves: `qod_engine_measured_operators_total{outcome}` (each target a task's report names,
+  * exchange inputs aside: `matched` when exactly one operator of the plan has its key, else
+  * `unmatched`) and `qod_engine_task_reports_total{outcome}` (each task the attempt ran: `reported`
+  * when its node answered a report of it, else `unreported`). Every label set stays bounded. These
+  * are operators' meters: no principal reads them.
   */
 final class EngineInstruments(registry: MeterRegistry):
 
@@ -43,6 +48,26 @@ final class EngineInstruments(registry: MeterRegistry):
       .counter(EngineInstruments.Tasks, "tenant", tenant, "pool", pool, "outcome", outcome)
       .increment()
 
+  /** An attempt's in-stage measurement: the targets its reports named that matched an operator of
+    * the plan and those that did not, and the tasks it ran that reported and those that did not.
+    */
+  def inStage(
+      tenant: String,
+      pool: String,
+      matched: Long,
+      unmatched: Long,
+      reported: Long,
+      unreported: Long
+  ): Unit =
+    def count(name: String, outcome: String, n: Long): Unit =
+      registry
+        .counter(name, "tenant", tenant, "pool", pool, "outcome", outcome)
+        .increment(n.toDouble)
+    count(EngineInstruments.MeasuredOperators, "matched", matched)
+    count(EngineInstruments.MeasuredOperators, "unmatched", unmatched)
+    count(EngineInstruments.TaskReports, "reported", reported)
+    count(EngineInstruments.TaskReports, "unreported", unreported)
+
   def writerRefusal(tenant: String, pool: String, code: String): Unit =
     val label =
       if ai.starlake.quack.split.engine.PlanWrite.Codes.contains(code) then code else "other"
@@ -54,12 +79,14 @@ final class EngineInstruments(registry: MeterRegistry):
     DistributionSummary.builder(name).tag("tenant", tenant).tag("pool", pool).register(registry)
 
 object EngineInstruments:
-  val Runs           = "qod_engine_runs_total"
-  val Stages         = "qod_engine_stages"
-  val Tasks          = "qod_engine_tasks_total"
-  val ExchangeBytes  = "qod_engine_exchange_bytes"
-  val WriterRefusals = "qod_engine_writer_refusals_total"
-  val StreamRate     = "qod_engine_stream_bytes_per_sec"
+  val Runs              = "qod_engine_runs_total"
+  val Stages            = "qod_engine_stages"
+  val Tasks             = "qod_engine_tasks_total"
+  val ExchangeBytes     = "qod_engine_exchange_bytes"
+  val WriterRefusals    = "qod_engine_writer_refusals_total"
+  val StreamRate        = "qod_engine_stream_bytes_per_sec"
+  val MeasuredOperators = "qod_engine_measured_operators_total"
+  val TaskReports       = "qod_engine_task_reports_total"
 
   /** A stream's flow-control window (plan 4: 4 MiB, fixed): a smaller stream is sent in one window,
     * which no round trip slows, so its rate says nothing of the network.

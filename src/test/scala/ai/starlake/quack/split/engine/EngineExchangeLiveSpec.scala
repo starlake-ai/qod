@@ -219,7 +219,8 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       StageClock(clock.start, clock.timeZone, clock.calendar),
       System.currentTimeMillis() + 300000L,
       ExchangeSigner.of(keys),
-      ExchangeCompression.Lz4
+      ExchangeCompression.Lz4,
+      measure = false
     )
     directives.receiving.foreach { n =>
       val sql = "SELECT * FROM system.main.qod_exchange_open(" +

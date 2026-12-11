@@ -7,6 +7,7 @@ import ai.starlake.quack.edge.authz.{
   NodeHandles,
   StageClock,
   StageDirective,
+  StageMeasure,
   StageReceive,
   StageSender
 }
@@ -180,7 +181,8 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       Clock,
       1761200300000L,
       Signer,
-      ExchangeCompression.Lz4
+      ExchangeCompression.Lz4,
+      measure = false
     )
     d.receiving shouldBe List(0, 1, 2)
     val opening = Schedule(Q01, 3)
@@ -194,7 +196,16 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
   it should "write each task's sends with a credential per receiver, and its reads with each node's rows" in {
     val sched = Schedule(Q01, 3)
     val d     =
-      new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer, ExchangeCompression.Lz4)
+      new Directives(
+        sched,
+        Nodes,
+        Run,
+        Clock,
+        1761200300000L,
+        Signer,
+        ExchangeCompression.Lz4,
+        measure = false
+      )
     val leaf = d.task(0, 0, 2, RunState.start(sched))
     leaf.reads shouldBe Nil
     leaf.sends.map(_.exchange) shouldBe List(0)
@@ -226,9 +237,47 @@ class ScheduleSpec extends AnyFlatSpec with Matchers:
       None
     )
     leaf.compression shouldBe ExchangeCompression.Lz4
-    new Directives(sched, Nodes, Run, Clock, 1761200300000L, Signer, ExchangeCompression.Zstd)
+    new Directives(
+      sched,
+      Nodes,
+      Run,
+      Clock,
+      1761200300000L,
+      Signer,
+      ExchangeCompression.Zstd,
+      measure = false
+    )
       .task(0, 0, 2, RunState.start(sched))
       .compression shouldBe ExchangeCompression.Zstd
+  }
+
+  it should "ask each task to measure itself, by its stage and index, only when the run measures" in {
+    val sched                        = Schedule(Q01, 3)
+    def directives(measure: Boolean) =
+      new Directives(
+        sched,
+        Nodes,
+        Run,
+        Clock,
+        1761200300000L,
+        Signer,
+        ExchangeCompression.Lz4,
+        measure
+      )
+    val state    = RunState.start(sched).copy(sent = Map((0, 4, 2) -> 2L, (1, 0, 1) -> 3L))
+    val measured = directives(measure = true)
+    val leaf     = measured.task(0, 3, 2, state)
+    leaf.measure shouldBe Some(StageMeasure(0, 3))
+    StageDirective.check(leaf) shouldBe None
+    val reader = measured.task(1, 4, 1, state)
+    reader.measure shouldBe Some(StageMeasure(1, 4))
+    StageDirective.check(reader) shouldBe None
+    measured.task(2, 0, 0, state).measure shouldBe Some(StageMeasure(2, 0))
+    // Everything else as an unmeasured run's.
+    val plain = directives(measure = false)
+    for (s, t, n) <- List((0, 3, 2), (1, 4, 1), (2, 0, 0)) do
+      plain.task(s, t, n, state).measure shouldBe None
+      measured.task(s, t, n, state).copy(measure = None) shouldBe plain.task(s, t, n, state)
   }
 
   "a range exchange" should "pin its readers' tasks and give each partition one node, as a hash does" in {

@@ -6,6 +6,7 @@ import ai.starlake.quack.edge.authz.{
   NodeKeys,
   StageClock,
   StageDirective,
+  StageMeasure,
   StageReceive,
   StageSend,
   StageSender,
@@ -54,7 +55,8 @@ object RunNode:
   * stage directive, every credential signed for the receiving node it is presented to. `nodes` is
   * the claimed nodes in the schedule's order, the coordinator first; `expires` the instant (ms
   * since the epoch) every text stops being honored; `compression` how every task compresses its
-  * sends.
+  * sends; `measure` whether every task reports the rows each of its operators produced, keyed by
+  * its stage and index ([[StageMeasure]]; a run whose shape is shown, never a policy holder's).
   */
 final class Directives(
     schedule: Schedule,
@@ -63,7 +65,8 @@ final class Directives(
     clock: StageClock,
     expires: Long,
     signer: ExchangeSigner,
-    compression: ExchangeCompression
+    compression: ExchangeCompression,
+    measure: Boolean
 ):
   require(nodes.size == schedule.nodes, "a node for each place of the schedule")
 
@@ -87,7 +90,7 @@ final class Directives(
   def receiving: List[Int] = (0 until nodes.size).toList.filter(schedule.openings(_).nonEmpty)
 
   /** The directive of task `t` of stage `s` on node `n`, each read's senders and their rows from
-    * `state`.
+    * `state`, asking the task to measure itself when the run measures.
     */
   def task(s: Int, t: Int, n: Int, state: RunState): StageDirective =
     val stage = schedule.graph.stage(s)
@@ -108,4 +111,4 @@ final class Directives(
     val reads = state.reads(s, t).map { (e, p, senders) =>
       StageReceive(e, p, senders.map((m, rows) => StageSender(nodes(m).id, rows)))
     }
-    StageDirective(clock, run, sends, reads, compression, None)
+    StageDirective(clock, run, sends, reads, compression, Option.when(measure)(StageMeasure(s, t)))

@@ -8,7 +8,13 @@ import ai.starlake.quack.edge.adapter.{
   NodeOutcome,
   SystemRows
 }
-import ai.starlake.quack.edge.authz.{ExchangeOpening, NodePrincipal, StageReceive, StageSender}
+import ai.starlake.quack.edge.authz.{
+  ExchangeOpening,
+  NodePrincipal,
+  StageMeasure,
+  StageReceive,
+  StageSender
+}
 import ai.starlake.quack.model.{PoolKey, Role, RunningNode}
 import ai.starlake.quack.observability.metrics.{EngineInstruments, SplitInstruments}
 import ai.starlake.quack.ondemand.state.InMemorySplitPinStore
@@ -124,7 +130,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       val tracker: NodeLoadTracker,
       writer: IO[SystemRows],
       open: String => IO[SystemRows],
-      task: (String, NodePrincipal, String) => IO[TaskAnswer]
+      task: (String, NodePrincipal, String) => IO[TaskAnswer],
+      /** Node id to the `reports` text its close answers; None: NULL, as a node that held none. */
+      closeReports: String => Option[String]
   ) extends EngineNodes:
     val systemCalls = new ConcurrentLinkedQueue[(String, Option[String], String)]()
     val taskCalls   = new ConcurrentLinkedQueue[(String, NodePrincipal, String)]()
@@ -139,8 +147,19 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       IO(systemCalls.add((node.nodeId, use, sql))) *>
         (if sql.contains("qod_plan_write(") then writer
          else if sql.contains("qod_exchange_open(") then open(node.nodeId)
-         else IO.pure(SystemRows.Answered(List(List(EngineCell.Text(RunId), EngineCell.Num(0))))))
-        .timeoutTo(within, IO.pure(SystemRows.TimedOut))
+         else
+           IO.pure(
+             SystemRows.Answered(
+               List(
+                 List(
+                   EngineCell.Text(RunId),
+                   EngineCell.Num(0),
+                   closeReports(node.nodeId).fold(EngineCell.Null)(EngineCell.Text(_))
+                 )
+               )
+             )
+           )
+        ) .timeoutTo(within, IO.pure(SystemRows.TimedOut))
     def task(node: RunningNode, principal: NodePrincipal, sql: String): IO[TaskAnswer] =
       IO(taskCalls.add((node.nodeId, principal, sql))) *> task(node.nodeId, principal, sql)
     def calls(fn: String): List[String] =
@@ -178,10 +197,12 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       /** The run ids whose pin fails. */
       refusePin: String => Boolean = _ => false,
       /** How long each run id's pin blocks before it holds, in ms. */
-      pinDelayMs: String => Long = _ => 0L
+      pinDelayMs: String => Long = _ => 0L,
+      /** Node id to the `reports` text its close answers; None: NULL. */
+      closeReports: String => Option[String] = _ => None
   ):
     val tracker     = new NodeLoadTracker
-    val nodes       = new Nodes(tracker, writer, open, task)
+    val nodes       = new Nodes(tracker, writer, open, task, closeReports)
     val callers     = new SplitCallers
     val pins        = new InMemorySplitPinStore()
     val stats       = new ShapeStats()
@@ -397,6 +418,34 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       h.allReleased shouldBe true
       h.pins.runIds shouldBe empty
     }
+  }
+
+  it should "re-plan with the rows its closes reported" in {
+    // The fake close answers stage 1's reports although stage 1 never ran: the runner trusts what
+    // closes answer, so this checks the wiring; none of stage 1's operators is one the overrun's
+    // exchange measures.
+    val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val replans = new Replans(replanned(Graph, Facts))
+    val stage1  = TaskReportFixture.entries(PartialsFacts, Partials, (_, _, _) => 1234L).filter {
+      case TaskEntry.Reported(r) => r.stage == 1
+      case _                     => false
+    }
+    val h = new Harness(
+      writer = writerThen(writes, Graph),
+      task = overrunIn(writes, Set(1)),
+      graph = Partials,
+      facts = PartialsFacts,
+      replanner = Some(replans.replanner),
+      closeReports = n => Option.when(n == "n0")(TaskReportFixture.json(stage1))
+    )
+    warnings {
+      h.run() match
+        case SplitRunResult.Answered(_, close, _, _, _) => close()
+        case other                                      => fail(s"not answered: $other")
+    }
+    val expected = InStage.measure(PartialsFacts, Partials, stage1).rows.keySet
+    expected should not be empty
+    replans.measured.asScala.head.keySet should contain allElementsOf expected
   }
 
   it should "rerun on one node when the re-plan repeats the move the run ended on" in {
@@ -1483,6 +1532,144 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     val learned = h.learned.of(Key, "shape", PartialsFacts)
     learned.get(2).flatMap(_.rows) shouldBe defined
     learned.get(7) shouldBe None
+  }
+
+  /** Every task of q01 reported at `rows` per operator, all in `n0`'s close answer. */
+  private def reporting(
+      rows: Long,
+      keep: TaskEntry => Boolean = _ => true
+  ): String => Option[String] =
+    node =>
+      Option.when(node == "n0")(
+        TaskReportFixture.json(
+          TaskReportFixture.entries(Facts, Graph, (_, _, _) => rows).filter(keep)
+        )
+      )
+
+  private def stageAndTask(sql: String): (Int, Int) =
+    (sql.drop(1).takeWhile(_ != 'T').toInt, sql.dropWhile(_ != 'T').drop(1).toInt)
+
+  "a run whose shape is shown" should "ask every task to measure itself, by its stage and index" in {
+    val h = new Harness()
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, _) => close()
+      case other                                      => fail(s"not answered: $other")
+    h.nodes.taskCalls.asScala.toList should not be empty
+    h.nodes.taskCalls.asScala.toList.foreach { (_, p, sql) =>
+      val (s, t) = stageAndTask(sql)
+      p.stage.flatMap(_.measure) shouldBe Some(StageMeasure(s, t))
+    }
+    h.finalSent.asScala.head._3.stage.flatMap(_.measure) shouldBe Some(StageMeasure(2, 0))
+  }
+
+  it should "ask no task of a policy holder's run to measure, and count nothing" in {
+    val h = new Harness(shapeShown = false, closeReports = reporting(1234L))
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, _) => close()
+      case other                                      => fail(s"not answered: $other")
+    h.nodes.taskCalls.asScala.toList.forall(_._2.stage.forall(_.measure.isEmpty)) shouldBe true
+    h.finalSent.asScala.head._3.stage.flatMap(_.measure) shouldBe None
+    eventually(h.nodes.calls("qod_exchange_close").distinct.size shouldBe 3)
+    h.meters(EngineInstruments.TaskReports) shouldBe empty
+    h.meters(EngineInstruments.MeasuredOperators) shouldBe empty
+    h.lessons shouldBe empty
+  }
+
+  it should "teach the rows its closes reported once its answer is closed" in {
+    val h        = new Harness(closeReports = reporting(1234L))
+    val expected =
+      InStage.measure(Facts, Graph, TaskReportFixture.entries(Facts, Graph, (_, _, _) => 1234L))
+    expected.rows should not be empty
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, _) =>
+        val before = h.lessons.size
+        close()
+        eventually {
+          val after = h.lessons.asScala.toList.drop(before)
+          after.exists(l => expected.rows.keySet.subsetOf(l._2.keySet)) shouldBe true
+        }
+      case other => fail(s"not answered: $other")
+    def count(name: String, outcome: String) =
+      h.registry.counter(name, "tenant", "acme", "pool", "bi", "outcome", outcome).count()
+    eventually(count(EngineInstruments.TaskReports, "reported") shouldBe 17.0)
+    count(EngineInstruments.TaskReports, "unreported") shouldBe 0.0
+    count(EngineInstruments.MeasuredOperators, "matched") shouldBe expected.matched.toDouble
+    count(EngineInstruments.MeasuredOperators, "unmatched") shouldBe expected.unmatched.toDouble
+  }
+
+  it should "count each task it ran with no report as unreported, the final task included" in {
+    // The final stage's task ran and its node answered no report for it.
+    val producers: TaskEntry => Boolean = {
+      case TaskEntry.Reported(r) => r.stage != Graph.finalStage
+      case _                     => false
+    }
+    val h = new Harness(closeReports = reporting(1234L, producers))
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, _) => close()
+      case other                                      => fail(s"not answered: $other")
+    def count(outcome: String) =
+      h.registry
+        .counter(EngineInstruments.TaskReports, "tenant", "acme", "pool", "bi", "outcome", outcome)
+        .count()
+    eventually(count("reported") shouldBe 16.0)
+    count("unreported") shouldBe 1.0
+  }
+
+  it should "teach a killed attempt's complete stages, and no exchange figure" in {
+    val stage0: TaskEntry => Boolean = {
+      case TaskEntry.Reported(r) => r.stage == 0
+      case _                     => false
+    }
+    val h = new Harness(
+      task = (_, p, sql) => if sql.startsWith("S0") then IO.pure(sentAll(p)) else IO.never,
+      killed = IO.sleep(300.millis),
+      closeReports = reporting(1234L, stage0)
+    )
+    h.run() shouldBe a[SplitRunResult.Killed]
+    val expected = InStage
+      .measure(
+        Facts,
+        Graph,
+        TaskReportFixture.entries(Facts, Graph, (_, _, _) => 1234L).filter(stage0)
+      )
+      .rows
+      .keySet
+    expected should not be empty
+    h.lessons.asScala.toList.map(_._2.keySet) shouldBe List(expected)
+  }
+
+  it should "answer as it would without them when its closes answer reports it cannot read, logging the run alone" in {
+    val appender = new ListAppender[ILoggingEvent]
+    val logger   = LoggerFactory.getLogger(classOf[EngineRunner]).asInstanceOf[LogbackLogger]
+    appender.start()
+    logger.addAppender(appender)
+    try
+      val h = new Harness(closeReports = n => Option.when(n == "n0")("[{\"secret\": 1}"))
+      h.run() match
+        case SplitRunResult.Answered(_, close, _, _, _) => close()
+        case other                                      => fail(s"not answered: $other")
+      def count(outcome: String) =
+        h.registry
+          .counter(
+            EngineInstruments.TaskReports,
+            "tenant",
+            "acme",
+            "pool",
+            "bi",
+            "outcome",
+            outcome
+          )
+          .count()
+      eventually(count("unreported") shouldBe 17.0)
+      count("reported") shouldBe 0.0
+      h.allReleased shouldBe true
+      val logged = appender.list.asScala.toList
+        .filter(_.getLevel == ch.qos.logback.classic.Level.ERROR)
+        .map(_.getFormattedMessage)
+      logged shouldBe List(
+        s"engine run $RunId: the close answer of a node held reports that cannot be read"
+      )
+    finally logger.detachAppender(appender)
   }
 
   it should "read a send that fails at the run's limit as run_timeout, and one well before it as itself" in {
