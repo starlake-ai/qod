@@ -811,6 +811,131 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       .keySet should contain(days1.op)
   }
 
+  it should "not keep an aggregate's final figure for its partials alone, under a consumer nothing measures" in {
+    // big grouped on g and split: its partials observed at their exchange, its final counted in
+    // the consumer stage, under `consumer`, a join nothing measures, under `top`, measured.
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, 1000000L)
+    val agg =
+      b.aggregate(big, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), 100000L)
+    val dim      = b.get("days", SmallCols, 1000L)
+    val consumer = b.join("inner", agg, dim, List(agg.cols(0) -> dim.cols(0)), 100000L)
+    val other    = b.get("items", SmallCols, 1000L)
+    val top      = b.join("inner", consumer, other, List(agg.cols(0) -> other.cols(0)), 100000L)
+    val facts    = b.build(b.projection(top, top.cols))
+    val partials = Observed(agg.op, OpMode.Partial, 8, 4000L, 0L)
+    def at(nodes: Node*) =
+      partials :: nodes.toList.map(n => Observed(n.op, OpMode.Whole, 8, 20000L, 0L))
+    val figure = Map(agg.op -> 900.0)
+    // Its partials bound it, and its final's figure teaches nothing beside them: no exchange
+    // carried that figure, and the consumer would move by it.
+    Measured.corrections(facts, Sizes(facts), at(top), figure) shouldBe
+      Measured.corrections(facts, Sizes(facts), at(top))
+    // Once its consumer is measured, the figure teaches.
+    val fed = Measured.corrections(facts, Sizes(facts), at(consumer, top), figure)
+    fed(agg.op).rows should not be Measured
+      .corrections(facts, Sizes(facts), at(consumer, top))(agg.op)
+      .rows
+  }
+
+  it should "drop a figure fed only through one the signature check drops, in the round after" in {
+    // `withheld` and `twin` sign alike (big joined to items). `twin`, measured, sits under `w`,
+    // which nothing measures, so `withheld`'s figure drops in a first round; `items1`, whose twin
+    // `items2` is fed by `twin`, was fed only through that figure, so it drops in the next.
+    val b        = new FactsBuilder
+    val fact1    = b.get("big", BigCols, 1000000L)
+    val items1   = b.get("items", SmallCols, 1000L)
+    val withheld = b.join("inner", fact1, items1, List(fact1.cols(1) -> items1.cols(0)), 100000L)
+    val days     = b.get("days", SmallCols, 1000L)
+    val above    = b.join("inner", withheld, days, List(fact1.cols(0) -> days.cols(0)), 100000L)
+    val fact2    = b.get("big", BigCols, 1000000L)
+    val items2   = b.get("items", SmallCols, 1000L)
+    val twin     = b.join("inner", fact2, items2, List(fact2.cols(1) -> items2.cols(0)), 100000L)
+    val months   = b.get("months", SmallCols, 100L)
+    val w        = b.join("inner", twin, months, List(fact2.cols(0) -> months.cols(0)), 100000L)
+    val weeks    = b.get("weeks", SmallCols, 100L)
+    val top      = b.join("inner", w, weeks, List(fact2.cols(0) -> weeks.cols(0)), 100000L)
+    val root     = b.setOperation(
+      "union",
+      all = true,
+      List(b.projection(above, List(above.cols(0))), b.projection(top, List(top.cols(0)))),
+      200000L
+    )
+    val facts            = b.build(root)
+    def at(nodes: Node*) = nodes.toList.map(n => Observed(n.op, OpMode.Whole, 8, 25000L, 0L))
+    val figures          = Map(withheld.op -> 50000.0, items1.op -> 250.0)
+    Measured
+      .corrections(facts, Sizes(facts), at(above, twin, top), figures)
+      .keySet should contain noneOf (withheld.op, items1.op)
+    // With `w` measured, `twin` is fed, so both teach.
+    Measured
+      .corrections(facts, Sizes(facts), at(above, twin, w, top), figures)
+      .keySet should contain allOf (withheld.op, items1.op)
+  }
+
+  it should "teach only what needs no feeding when the figures do not settle within the most rounds" in {
+    // A cascade of `levels` levels: level k holds `a(k)`, with a figure, and `u(k)` and `v(k)`,
+    // measured, all signed alike (each joins the level below to `dim`; the bottom level reads
+    // big). `a(k)` sits under `u(k - 1)`, `u(k)` under `a(k - 1)`, `v(k)` under `v(k - 1)`; level
+    // 1 under `j`, measured, but `v(1)` under `w`, which nothing measures. So `a(1)` drops in the
+    // first round, and `a(k)`, whose twin `u(k)` was fed through `a(k - 1)`'s figure, in round k.
+    // `solo`, under the measured `m`, teaches once they settle; `rooted`, a producing stage's
+    // root, needs no feeding.
+    def cascade(levels: Int): (PlanFacts, List[Node], Node, Node, List[Observed]) =
+      val b                  = new FactsBuilder
+      def level(child: Node) =
+        val dim = b.get("dim", SmallCols, 100L)
+        b.join("inner", child, dim, List(child.cols(0) -> dim.cols(0)), 1000L)
+      def big    = b.get("big", BigCols, 1000000L)
+      val bottom = (big, big, big)
+      // (a(k), u(k), v(k)) of each level, level 1 first.
+      val tower = (2 to levels).foldLeft(List(bottom)) { (acc, _) =>
+        val (a, u, v) = acc.head
+        (level(u), level(a), level(v)) :: acc
+      }
+      val (a1, u1, v1) = tower.head
+      val j            = b.join("inner", a1, u1, List(a1.cols(0) -> u1.cols(0)), 1000L)
+      val weeks        = b.get("weeks", SmallCols, 100L)
+      val w            = b.join("inner", v1, weeks, List(v1.cols(0) -> weeks.cols(0)), 1000L)
+      val solo         = b.get("solo", SmallCols, 1000L)
+      val m            = b.join("inner", w, solo, List(v1.cols(0) -> solo.cols(0)), 1000L)
+      val r1           = b.get("r1", SmallCols, 1000L)
+      val r2           = b.get("r2", SmallCols, 1000L)
+      val rooted       = b.join("inner", r1, r2, List(r1.cols(0) -> r2.cols(0)), 1000L)
+      val root         = b.setOperation(
+        "union",
+        all = true,
+        List(j, m, rooted).map(n => b.projection(n, List(n.cols(0)))),
+        3000L
+      )
+      val measured = j :: m :: tower.flatMap((_, u, v) => List(u, v))
+      (
+        b.build(root),
+        tower.map(_._1),
+        solo,
+        rooted,
+        measured.map(n => Observed(n.op, OpMode.Whole, 8, 500L, 0L))
+      )
+    def taught(levels: Int): (Set[Int], List[Node], Node, Node) =
+      val (facts, as, solo, rooted, observed) = cascade(levels)
+      val figures = as.map(_.op -> 250.0).toMap + (solo.op -> 250.0) + (rooted.op -> 250.0)
+      (
+        Measured.corrections(facts, Sizes(facts), observed, figures, Set(rooted.op)).keySet,
+        as,
+        solo,
+        rooted
+      )
+    // One round less than the most: every `a(k)` drops, `solo` and `rooted` teach.
+    val (settled, as7, solo7, rooted7) = taught(Measured.MaxSettleRounds - 1)
+    settled.intersect(as7.map(_.op).toSet) shouldBe empty
+    settled should contain allOf (solo7.op, rooted7.op)
+    // As many as the most: past them, only `rooted`.
+    val (cut, as8, solo8, rooted8) = taught(Measured.MaxSettleRounds)
+    cut.intersect(as8.map(_.op).toSet) shouldBe empty
+    cut should not contain solo8.op
+    cut should contain(rooted8.op)
+  }
+
   it should "teach a producing stage's root its tasks measured as its exchange would, and what feeds it" in {
     // A dimension joined in its own stage (`build`, the stage's root) and broadcast into `probe`, a
     // join under `top`: an attempt that ended before any exchange was observed.

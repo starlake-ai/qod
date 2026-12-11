@@ -83,18 +83,19 @@ object Measured:
     *     them at before any learned factor ([[Sizes.pricedPartials]], counted once the aggregate's
     *     rows are corrected);
     *   - and every in-stage figure ([[InStage]]) not measured at an exchange, as rows over its base
-    *     in those bounded sizes, when it teaches ([[teaching]]): its operator is measured at an
-    *     exchange (in any mode: a partial's rows are bounded by what is measured below it), or is a
-    *     producing stage's root its tasks measured (`roots`, the figure the exchange would carry
-    *     when the attempt observed none); or the operator its rows feed is so measured, carries the
-    *     facts' answer, or holds a figure that teaches, and so is the operator fed by every other
-    *     operator of the facts with its signature. Else the figure is dropped, as if no task had
-    *     reported it: the next plan would move that unmeasured operator by it, and an operator
-    *     measured above would be taught over the move, the pair consistent at the top and wrong in
-    *     between. An operator measured both in its tasks and at its exchange keeps the exchange's
-    *     figure (D9), unless that figure is extrapolated from the tasks of an overrun that
-    *     answered: its tasks' own count, which covers every task, is then the exact one, and the
-    *     exchange teaches only its bytes per row. The in-stage figures are known like the
+    *     in those bounded sizes, when it teaches ([[teaching]]): its operator is measured whole at
+    *     an exchange, or is a producing stage's root its tasks measured (`roots`, the figure the
+    *     exchange would carry when the attempt observed none); or the operator its rows feed is
+    *     measured at an exchange (in any mode: a partial's rows are bounded by what is measured
+    *     below it) or as such a root, carries the facts' answer, or holds a figure that teaches,
+    *     and so is the operator fed by every other operator of the facts with its signature, the
+    *     figures settled at most [[MaxSettleRounds]] times. Else the figure is dropped, as if no
+    *     task had reported it: the next plan would move that unmeasured operator by it, and an
+    *     operator measured above would be taught over the move, the pair consistent at the top and
+    *     wrong in between. An operator measured both in its tasks and at its exchange keeps the
+    *     exchange's figure (D9), unless that figure is extrapolated from the tasks of an overrun
+    *     that answered: its tasks' own count, which covers every task, is then the exact one, and
+    *     the exchange teaches only its bytes per row. The in-stage figures are known like the
     *     exchanges', so each figure is taught relative to the measured rows below it (Markl et al.,
     *     VLDB 2005).
     *
@@ -224,16 +225,25 @@ object Measured:
         (if finest then least else 1.0, sent * a.sets.size)
     (lo, if o.extrapolated then Double.PositiveInfinity else hi)
 
-  /** The in-stage figures among `figures` that teach. One whose operator is measured at an
-    * exchange, by an observation among `seen` (in any mode) or as a producing stage's root among
-    * `roots` (the figure its exchange would carry), always does, as an exchange figure would. Any
-    * other teaches when the operator its rows feed is measured so, carries the answer, or holds a
-    * figure that teaches ([[feeds]]), and when every operator of the facts with its
-    * [[OperatorSignature]] is fed the same way, since what is learned of one is read back by all
-    * ([[LearnedSizes.of]]): else the next plan would move that operator by this figure, and an
-    * operator measured above it would be taught over the move. A figure dropped so feeds nothing:
-    * the figures are settled again until none drops, the largest set that holds the rule, so
-    * whatever order they come in.
+  /** The most rounds [[teaching]] settles the figures in. Each round past the first drops only
+    * figures whose twin's feeding went with a figure the round before dropped, one signature hop a
+    * round, so real plans settle in two or three; the bound keeps a crafted cascade from costing a
+    * pass over the facts per figure on the teaching and re-planning paths, which nothing else
+    * bounds. A set that has not settled by then teaches only the figures that need no feeding.
+    */
+  val MaxSettleRounds: Int = 8
+
+  /** The in-stage figures among `figures` that teach. One whose operator is measured whole at an
+    * exchange, by an observation among `seen` or as a producing stage's root among `roots` (the
+    * figure its exchange would carry), always does, as an exchange figure would; an operator
+    * observed only as a partial is not, as its exchange carried partials, not its rows. Any other
+    * teaches when the operator its rows feed is measured at an exchange (in any mode), carries the
+    * answer, or holds a figure that teaches ([[Feeding]]), and when every operator of the facts
+    * with its [[OperatorSignature]] is fed the same way, since what is learned of one is read back
+    * by all ([[LearnedSizes.of]]): else the next plan would move that operator by this figure, and
+    * an operator measured above it would be taught over the move. A figure dropped so feeds
+    * nothing: the figures are settled again until none drops, the largest set that holds the rule,
+    * so whatever order they come in; past [[MaxSettleRounds]] only those measured whole teach.
     */
   private def teaching(
       facts: PlanFacts,
@@ -241,86 +251,101 @@ object Measured:
       seen: List[Observed],
       roots: Set[Int]
   ): Set[Int] =
-    val exchanged = seen.map(o => counted(facts, o.op)).toSet ++ roots.filter(figures)
-    val signs     = OperatorSignature.of(facts)
-    val signed    = facts.operators.indices.groupBy(signs)
+    val standing = roots.filter(figures)
+    val whole    =
+      seen.filter(_.mode != OpMode.Partial).map(o => counted(facts, o.op)).toSet ++ standing
+    val feeding = Feeding(facts, seen.map(o => counted(facts, o.op)).toSet ++ standing)
+    val signs   = OperatorSignature.of(facts)
+    val signed  = facts.operators.indices.groupBy(signs)
     @scala.annotation.tailrec
-    def settle(teach: Set[Int]): Set[Int] =
-      val fed  = feeds(facts, teach, exchanged)
-      val next = teach.filter(id => exchanged(id) || signed(signs(id)).forall(fed))
-      if next == teach then teach else settle(next)
-    settle(figures)
+    def settle(teach: Set[Int], round: Int): Set[Int] =
+      val fed  = feeding.fed(teach)
+      val next = teach.filter(id => whole(id) || signed(signs(id)).forall(fed))
+      if next == teach then teach
+      else if round >= MaxSettleRounds then figures.filter(whole)
+      else settle(next, round + 1)
+    settle(figures, 1)
 
-  /** Whether an in-stage figure of a facts operator teaches: whether the operator its rows feed is
+  /** Whether an in-stage figure of a facts operator is fed: whether the operator its rows feed is
     * in `measured` (counted at an exchange, in any mode), carries the facts' answer, or holds one
-    * of `figures` that teaches by the same rule. The operator its rows feed is its parent, past any
-    * that passes its input's rows on: a projection, an order or a window ([[counted]]), or a
-    * materialized CTE above its body. A CTE's definition feeds every one of its reads instead, and
-    * is fed only when each is measured or feeds an operator that is. The operator carrying the
-    * answer is the root, or the one below it past operators that pass their rows on and none of
-    * them measured. No operator of a share's compensation is fed: its root, which hangs from no
-    * parent, feeds the part of the statement it replaces, and judging it there is left out, a
-    * conservative choice that drops its figures whole. Every dependency of an operator is an
-    * operator of a higher id (parents follow their children, a CTE's reads its definition), so the
-    * answer is decided from the root down, once per operator.
+    * of the figures that teach and is fed by the same rule. The operator its rows feed is its
+    * parent, past any that passes its input's rows on: a projection, an order or a window
+    * ([[counted]]), or a materialized CTE above its body. A CTE's definition feeds every one of its
+    * reads instead, and is fed only when each is measured or fed. The operator carrying the answer
+    * is the root, or the one below it past operators that pass their rows on and none of them
+    * measured. No operator of a share's compensation is fed: its root, which hangs from no parent,
+    * feeds the part of the statement it replaces, and judging it there is left out, a conservative
+    * choice that drops its figures whole. All but the figures is read once ([[fed]] alone depends
+    * on them). Every dependency of an operator is an operator of a higher id (parents follow their
+    * children, a CTE's reads its definition), so each answer is decided from the root down, once
+    * per operator.
     */
-  private def feeds(facts: PlanFacts, figures: Set[Int], measured: Set[Int]): Int => Boolean =
-    val ops    = facts.operators
-    val parent = ops.flatMap(o => o.children.map(_ -> o.id)).toMap
-    val reads  = ops
+  private final case class Feeding(facts: PlanFacts, measured: Set[Int]):
+    private val ops    = facts.operators
+    private val parent = ops.flatMap(o => o.children.map(_ -> o.id)).toMap
+    private val reads  = ops
       .flatMap(o =>
         o.body match
           case OpBody.CteRef(cte) => Some(cte -> o.id)
           case _                  => None
       )
       .groupMap(_._1)(_._2)
-    val ctes = ops.flatMap(o =>
+    private val ctes = ops.flatMap(o =>
       o.body match
         case OpBody.MaterializedCte(cte) => Some(cte)
         case _                           => None
     ) ++ facts.shares.map(_.cteId)
-    val definitions =
+    private val definitions =
       ctes.flatMap(c => facts.cteDefinition(c).map(_ -> reads.getOrElse(c, Vector.empty))).toMap
     // Every operator of a share's compensation: its root and what lies under it.
-    val compensated = scala.collection.mutable.Set.empty[Int]
-    @scala.annotation.tailrec
-    def under(pending: List[Int]): Unit = pending match
-      case Nil        => ()
-      case id :: more =>
-        under(if compensated.add(id) then facts.op(id).children ++ more else more)
-    under(facts.shares.flatMap(_.consumers.map(_.replacement)))
+    private val compensated =
+      val found = scala.collection.mutable.Set.empty[Int]
+      @scala.annotation.tailrec
+      def under(pending: List[Int]): Unit = pending match
+        case Nil        => ()
+        case id :: more =>
+          under(if found.add(id) then facts.op(id).children ++ more else more)
+      under(facts.shares.flatMap(_.consumers.map(_.replacement)))
+      found.toSet
+
     // `p` passes on the rows of its child `child`.
-    def passes(p: Int, child: Int): Boolean =
+    private def passes(p: Int, child: Int): Boolean =
       facts.op(p).body match
         case _: OpBody.MaterializedCte => facts.op(p).children.indexOf(child) == 1
         case _                         => counted(facts, p) != p
-    @scala.annotation.tailrec
-    def answers(id: Int): Boolean =
-      if definitions.contains(id) then false
-      else
-        parent.get(id) match
+
+    // Whether each operator carries the answer, from the root down: a parent's comes first.
+    private val answers: Vector[Boolean] =
+      val carries = Array.fill(ops.size)(false)
+      ops.indices.reverseIterator.foreach { id =>
+        carries(id) = !definitions.contains(id) && (parent.get(id) match
           case None    => true
-          case Some(p) => if !measured(p) && passes(p, id) then answers(p) else false
-    val memo                  = scala.collection.mutable.HashMap.empty[Int, Boolean]
-    def fed(id: Int): Boolean =
-      memo.get(id) match
-        case Some(f) => f
-        case None    =>
-          // A cycle, which checked facts cannot hold, feeds nothing.
-          memo(id) = false
-          val f = definitions.get(id) match
-            case _ if compensated(id) => false
-            case Some(rs)             => rs.nonEmpty && rs.forall(r => measured(r) || fed(r))
-            case None                 =>
-              parent.get(id) match
-                case None                     => true
-                case Some(p) if measured(p)   => true
-                case Some(p) if passes(p, id) => fed(p)
-                case Some(p)                  => answers(p) || (figures(p) && fed(p))
-          memo(id) = f
-          f
-    ops.indices.reverseIterator.foreach(fed)
-    fed
+          case Some(p) => !measured(p) && passes(p, id) && carries(p))
+      }
+      carries.toVector
+
+    /** Which operators are fed when `figures` teach. */
+    def fed(figures: Set[Int]): Int => Boolean =
+      val memo                  = scala.collection.mutable.HashMap.empty[Int, Boolean]
+      def fed(id: Int): Boolean =
+        memo.get(id) match
+          case Some(f) => f
+          case None    =>
+            // A cycle, which checked facts cannot hold, feeds nothing.
+            memo(id) = false
+            val f = definitions.get(id) match
+              case _ if compensated(id) => false
+              case Some(rs)             => rs.nonEmpty && rs.forall(r => measured(r) || fed(r))
+              case None                 =>
+                parent.get(id) match
+                  case None                     => true
+                  case Some(p) if measured(p)   => true
+                  case Some(p) if passes(p, id) => fed(p)
+                  case Some(p)                  => answers(p) || (figures(p) && fed(p))
+            memo(id) = f
+            f
+      ops.indices.reverseIterator.foreach(fed)
+      fed
 
   /** The operator whose rows are `op`'s (design: Phase 5, D6; owner decision 8): `op`, or, below a
     * projection, an order or a window (each keeps its input's rows), the first operator that is
