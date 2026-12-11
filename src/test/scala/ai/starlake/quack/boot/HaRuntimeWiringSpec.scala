@@ -131,33 +131,39 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
     val ticked = new CountDownLatch(1)
     postgres
       .use { pg =>
-        (Deferred[IO, Unit], Deferred[IO, Unit]).tupled.flatMap { (cancelStarted, finishCancel) =>
-          // A pass in flight: its cancel ends only when the test lets it.
-          val passInFlight: (() => Boolean) => IO[Unit] =
-            _ => IO.never[Unit].onCancel(cancelStarted.complete(()).void *> finishCancel.get)
-          replica(
-            pg,
-            handlers = Map(TickChannel -> (_ => ticked.countDown())),
-            reconcileLoop = Some(passInFlight)
-          ).use { leader =>
-            (for
-              _       <- leader.runtime.beforeServe
-              _       <- IO(leader.coordinator.isLeader shouldBe true)
-              release <- leader.runtime.background.allocated.map(_._2)
-              stopped <- release.start
-              _       <- cancelStarted.get
-              _       <- sendNotify(pg, TickChannel)
-              handled <- IO.blocking(ticked.await(5, TimeUnit.SECONDS))
-              _       <- IO {
-                withClue("the coordinator loop stopped before the reconcile loop: ") {
-                  handled shouldBe true
+        (Deferred[IO, Unit], Deferred[IO, Unit], Deferred[IO, Unit]).tupled.flatMap {
+          (passRunning, cancelStarted, finishCancel) =>
+            // A pass in flight: its cancel ends only when the test lets it. The finalizer is
+            // registered before the pass says it runs: a fiber canceled before its first step runs
+            // no finalizer, so releasing before that would never start the cancel.
+            val passInFlight: (() => Boolean) => IO[Unit] =
+              _ =>
+                (passRunning.complete(()) *> IO.never[Unit])
+                  .onCancel(cancelStarted.complete(()).void *> finishCancel.get)
+            replica(
+              pg,
+              handlers = Map(TickChannel -> (_ => ticked.countDown())),
+              reconcileLoop = Some(passInFlight)
+            ).use { leader =>
+              (for
+                _       <- leader.runtime.beforeServe
+                _       <- IO(leader.coordinator.isLeader shouldBe true)
+                release <- leader.runtime.background.allocated.map(_._2)
+                _       <- passRunning.get
+                stopped <- release.start
+                _       <- cancelStarted.get
+                _       <- sendNotify(pg, TickChannel)
+                handled <- IO.blocking(ticked.await(5, TimeUnit.SECONDS))
+                _       <- IO {
+                  withClue("the coordinator loop stopped before the reconcile loop: ") {
+                    handled shouldBe true
+                  }
+                  leader.coordinator.isLeader shouldBe true
                 }
-                leader.coordinator.isLeader shouldBe true
-              }
-              _ <- finishCancel.complete(())
-              _ <- stopped.joinWithNever
-            yield ()).guarantee(finishCancel.complete(()).void)
-          }
+                _ <- finishCancel.complete(())
+                _ <- stopped.joinWithNever
+              yield ()).guarantee(finishCancel.complete(()).void)
+            }
         }
       }
       .timeout(15.seconds)
