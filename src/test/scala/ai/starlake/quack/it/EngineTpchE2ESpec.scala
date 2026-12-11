@@ -261,7 +261,8 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     * coordinator is the router's pick (the routable node of least `inFlight`, then least latency),
     * so a node whose load is strictly above the least is never it. A run of [[Warm]] first books a
     * latency on the four nodes (its four leaf tasks, one each); while every load is equal, it runs
-    * again.
+    * again. The statement is [[Warm]]'s shape, so such a node runs a leaf task and receives
+    * nothing.
     */
   private def notPicked(): String =
     val order = Ordering.Tuple2(using Ordering.Int, Ordering.Double.TotalOrdering)
@@ -305,7 +306,7 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   }
 
   "a run whose directive expires" should "rerun on one node and leave nothing on any node" in {
-    val sql        = marked("q01", "expired")
+    val sql        = marked(Gathered, "expired")
     val reference  = alice("one", sql)
     val frozenNode = notPicked()
     val frozen     = pidOf(frozenNode)
@@ -335,7 +336,7 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   }
 
   "a node killed while it runs a stage task" should "cost a rerun on one node and leave nothing on any node" in {
-    val sql        = marked("q01", "killed")
+    val sql        = marked(Gathered, "killed")
     val reference  = alice("one", sql)
     val victimNode = notPicked()
     val victim     = pidOf(victimNode)
@@ -382,10 +383,18 @@ object EngineTpchE2ESpec:
   /** How long a distributed run may take before it reruns on one node. */
   val RunTimeoutSec = 60
 
-  /** The query that books a latency on each node of `split`: q01, whose four leaf tasks take one
-    * node each.
+  /** The query of the faults that freeze or kill a worker: q06, a global aggregate over `lineitem`,
+    * whose four leaf tasks take one node each and whose partials gather into the coordinator's
+    * final task, whatever its shape learned (a grouped one's next plan may hash its partials into a
+    * stage on every node, which opens every node before a task runs). So a worker that is not the
+    * coordinator runs a leaf task and receives nothing.
     */
-  val Warm: String = EngineTpchWorld.marked("q01", "warm")
+  val Gathered = "q06"
+
+  /** The query that books a latency on each node of `split`: [[Gathered]], whose four leaf tasks
+    * take one node each.
+    */
+  val Warm: String = EngineTpchWorld.marked(Gathered, "warm")
 
   /** The least share of the operators the 22 queries' task reports name that match one of the
     * plan's (`qod_engine_measured_operators_total`): pinned from the first run, 5 points below the
