@@ -53,13 +53,17 @@ JsonValue DescribePlanFacts(duckdb::ClientContext &context, FactsPlan &facts,
                             const std::vector<ColumnPolicy> &column_policies,
                             const std::vector<RowPolicy> &row_policies, FactsIds *ids = nullptr);
 
-//! What a term writer answers: the terms it wrote, and how many conjuncts no term carries (rule G1): the top-level ANDs
-//! split, each conjunct it could not write (another form, a column it cannot name) counted, an optional or a runtime
-//! filter (dynamic, bloom, prefix range) never. A facts get or filter operator and a measured task's scan or filter op
-//! carry the count as `unwritten`, omitted when 0; both sides count through the same writer.
+//! What a term writer answers: the terms it wrote, and the identity of each conjunct no term carries (rules G1 and
+//! H1): the top-level ANDs split, each conjunct it could not write (another form, a column it cannot name) listed, an
+//! optional or a runtime filter (dynamic, bloom, prefix range) never. An identity is {"id": the lowercase hex of the
+//! first 16 bytes of the SHA-256 of the conjunct's DuckDB ToString, aliases cleared and every column reference printed
+//! as the name the terms would use or `?`; "kind": the root's ExpressionType enum name; "columns": the names printed,
+//! distinct and sorted}. A facts get or filter operator and a measured task's scan or filter op carry the list as
+//! `unwritten`, omitted when empty; both sides list through the same writer. A get's multi-column filters are not
+//! read: DuckDB 2.0.1 pushes one only beside the filter operator that keeps the conjunct.
 struct WrittenTerms {
 	std::vector<JsonValue> terms;
-	int64_t unwritten = 0;
+	std::vector<JsonValue> unwritten;
 };
 
 //! The column-against-constant conjuncts of `expr` as facts terms, {"column", "op", "type", "value"} ({"column", "op":
@@ -77,13 +81,14 @@ WrittenTerms ColumnTerms(const duckdb::Expression &expr,
 //! bare reference to the field, so the filter is the field's, not the column's), a slot `name_of` names nothing for,
 //! or a column `skip` answers true for. The facts (a logical get) and a measured task's report (a physical scan,
 //! task_report.hpp) both write a scan's terms through it, so the manager compares like with like. A filter left out
-//! counts its conjuncts in `unwritten` like any conjunct no term carries, and so does a legacy (non-expression) one.
+//! lists its conjuncts in `unwritten` like any conjunct no term carries (its column printed `?`), and a legacy
+//! (non-expression) one is listed by its filter type.
 WrittenTerms ScanFilterTerms(const duckdb::TableFilterSet &filters, const duckdb::vector<duckdb::ColumnIndex> &ids,
                              const std::function<std::optional<std::string>(const duckdb::ColumnIndex &)> &name_of,
                              const std::function<bool(const std::string &)> &skip);
 
 //! `facts` without what the hash leaves out: its "hash", its "timeValues", its "clock", every "estimate", every
-//! get's "rowFiltered" member and every operator's "unwritten" count. The TPC-H goldens are written through it too, so
+//! get's "rowFiltered" member and every operator's "unwritten" list. The TPC-H goldens are written through it too, so
 //! they carry no clock.
 JsonValue WithoutUnhashed(const JsonValue &facts);
 

@@ -109,7 +109,7 @@ void DescribeScan(const duckdb::PhysicalTableScan &scan, ReportOp &out) {
 		}
 		// Its static filters' terms, as the facts write a get's: what DuckDB added in the task (a join's statistics
 		// range) shows beside the facts' own. A join's or a top-n's dynamic filter is no term (filteredBy says it), and
-		// an exchange's scan is no table's: its filters name no column, so each counts as unwritten.
+		// an exchange's scan is no table's: its filters name no column, so each is listed as unwritten.
 		auto written = ScanFilterTerms(
 		    *scan.table_filters, scan.column_ids,
 		    [&scan, exchange](const duckdb::ColumnIndex &column) -> std::optional<std::string> {
@@ -120,7 +120,7 @@ void DescribeScan(const duckdb::PhysicalTableScan &scan, ReportOp &out) {
 		    },
 		    [](const std::string &) { return false; });
 		out.terms = std::move(written.terms);
-		out.unwritten = written.unwritten;
+		out.unwritten = std::move(written.unwritten);
 	}
 }
 
@@ -212,7 +212,8 @@ std::optional<std::string> TracedColumnName(const PhysicalOperator &op, idx_t in
 
 //! A filter operator's terms: the column-against-constant conjuncts of its expression, each column named as the table
 //! scan below it names it when the column (or a widening cast of it, ReferenceUnder) traces there, else left out and
-//! counted as unwritten (past a limit, a join, an exchange's read).
+//! listed as unwritten (past a limit, a join, an exchange's read); an unwritten conjunct's text names each column the
+//! same way.
 WrittenTerms FilterTerms(const duckdb::PhysicalFilter &filter) {
 	auto children = filter.GetChildren();
 	if (!filter.expression || children.size() != 1) {
@@ -254,7 +255,7 @@ void Describe(const PhysicalOperator &op, int64_t parent, size_t depth, Walk &wa
 			{
 				auto written = FilterTerms(op.Cast<duckdb::PhysicalFilter>());
 				out.terms = std::move(written.terms);
-				out.unwritten = written.unwritten;
+				out.unwritten = std::move(written.unwritten);
 			}
 			break;
 		case PhysicalOperatorType::PROJECTION:
@@ -614,8 +615,8 @@ std::string ReportJson(const std::vector<ReportOp> &ops) {
 		if (!op.terms.empty()) {
 			out["terms"] = JsonArray(op.terms);
 		}
-		if (op.unwritten > 0) {
-			out["unwritten"] = JsonInt(op.unwritten);
+		if (!op.unwritten.empty()) {
+			out["unwritten"] = JsonArray(op.unwritten);
 		}
 		if (op.exchange >= 0) {
 			out["exchange"] = JsonInt(op.exchange);

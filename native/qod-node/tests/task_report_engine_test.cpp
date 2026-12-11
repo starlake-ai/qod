@@ -6,6 +6,7 @@
 // reading its profile when it ends, as a measured stage task does. Built with -DQOD_NODE_TESTS=ON.
 // A scan's static filters are reported as `terms`, checked against the facts' own filters of the same get.
 
+#include "crypto.hpp"
 #include "facts_plan.hpp"
 #include "json.hpp"
 #include "plan_facts.hpp"
@@ -28,6 +29,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace stage_test;
@@ -231,7 +233,21 @@ void ExpectReadable(const Ops &report, const std::string &what) {
 		           op.Get("children", qod::JsonValue::Kind::INTEGER).integer >= 0 &&
 		           op.Get("rows", qod::JsonValue::Kind::INTEGER).integer >= 0 && in_range(op, "exchange", 0) &&
 		           in_range(op, "groups", 0) && in_range(op, "sets", 0) && in_range(op, "limit", -1) &&
-		           in_range(op, "offset", -1) && in_range(op, "filteredBy", 0) && in_range(op, "unwritten", 1);
+		           in_range(op, "offset", -1) && in_range(op, "filteredBy", 0);
+		// An unwritten conjunct is {"id": 32 lowercase hex digits, "kind", "columns": distinct, sorted, never empty}.
+		auto unwritten = op.GetOptional("unwritten", qod::JsonValue::Kind::ARRAY);
+		readable = readable && (!unwritten || !unwritten->array.empty());
+		for (size_t u = 0; readable && unwritten && u < unwritten->array.size(); u++) {
+			auto &entry = unwritten->array[u];
+			auto &id = entry.Get("id", qod::JsonValue::Kind::STRING).string;
+			auto &columns = entry.Get("columns", qod::JsonValue::Kind::ARRAY).array;
+			readable = id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos &&
+			           !entry.Get("kind", qod::JsonValue::Kind::STRING).string.empty() && !columns.empty();
+			for (size_t k = 0; readable && k < columns.size(); k++) {
+				readable = columns[k].kind == qod::JsonValue::Kind::STRING && !columns[k].string.empty() &&
+				           (k == 0 || columns[k - 1].string < columns[k].string);
+			}
+		}
 		// A scan's terms, when it carries any, are facts terms: a column, an operator, a type and a value (or values).
 		auto terms = op.GetOptional("terms", qod::JsonValue::Kind::ARRAY);
 		readable = readable && (!terms || !terms->array.empty());
@@ -277,8 +293,8 @@ void StageRelations() {
 		Expect(input >= 0 && ops[input].terms.empty(), "qod_input's scan lists no filter term");
 		auto filter = FindKind(ops, "filter");
 		Expect(filter >= 0 && ops[filter].terms.empty(), "a filter over qod_input's scan lists no term");
-		Expect(filter >= 0 && ops[filter].unwritten + (input >= 0 ? ops[input].unwritten : 0) == 1,
-		       "the stage input's filter counts as unwritten once (rule G1)");
+		Expect(filter >= 0 && ops[filter].unwritten.size() + (input >= 0 ? ops[input].unwritten.size() : 0) == 1,
+		       "the stage input's filter is listed as unwritten once (rule H1)");
 	}
 }
 
@@ -858,44 +874,114 @@ void FilterTerms() {
 	// A qod_input read (StageRelations) traces to no table: covered there.
 }
 
-//! The `unwritten` counts of a report's ops, summed as the report writes them.
-int64_t ReportUnwritten(const Ops &ops) {
-	int64_t sum = 0;
+//! An unwritten conjunct's identity, where it was found: the table of its get (its last name part) or the op's kind.
+struct Identity {
+	std::string where;
+	std::string id;
+	std::string kind;
+	std::string columns;
+};
+
+std::vector<Identity> IdentitiesOf(const qod::JsonValue &op, const std::string &where) {
+	std::vector<Identity> out;
+	auto unwritten = op.GetOptional("unwritten", qod::JsonValue::Kind::ARRAY);
+	for (auto &entry : unwritten ? unwritten->array : std::vector<qod::JsonValue> {}) {
+		out.push_back({where, entry.Get("id", qod::JsonValue::Kind::STRING).string,
+		               entry.Get("kind", qod::JsonValue::Kind::STRING).string,
+		               qod::CanonicalJson(entry.Get("columns", qod::JsonValue::Kind::ARRAY))});
+	}
+	return out;
+}
+
+std::string LastPart(const std::string &name) {
+	auto dot = name.rfind('.');
+	return dot == std::string::npos ? name : name.substr(dot + 1);
+}
+
+//! The identities of a report's unwritten conjuncts, as the report writes them.
+std::vector<Identity> ReportIdentities(const Ops &ops) {
+	std::vector<Identity> out;
 	try {
 		auto json = qod::ParseJson(qod::ReportJson(ops));
 		for (auto &op : json.Get("ops", qod::JsonValue::Kind::ARRAY).array) {
-			auto count = op.GetOptional("unwritten", qod::JsonValue::Kind::INTEGER);
-			sum += count ? count->integer : 0;
+			auto table = op.GetOptional("table", qod::JsonValue::Kind::STRING);
+			auto where = table ? LastPart(table->string) : op.Get("kind", qod::JsonValue::Kind::STRING).string;
+			for (auto &identity : IdentitiesOf(op, where)) {
+				out.push_back(identity);
+			}
 		}
 	} catch (std::exception &ex) {
 		Expect(false, std::string("the report as JSON: ") + ex.what());
 	}
-	return sum;
+	return out;
 }
 
-//! The `unwritten` counts of the facts' operators for `sql`, summed, or -1.
-int64_t FactsUnwritten(duckdb::Connection &con, const std::string &sql) {
-	int64_t sum = -1;
+//! The identities of the facts' unwritten conjuncts for `sql` (none when the facts are refused).
+std::vector<Identity> FactsIdentities(duckdb::Connection &con, const std::string &sql) {
+	std::vector<Identity> out;
 	try {
 		con.context->RunFunctionInTransaction([&] {
 			auto plan = qod::PlanForFacts(*con.context, sql);
 			auto facts = qod::DescribePlanFacts(*con.context, plan, {}, {});
-			sum = 0;
-			// Refused facts describe no operator: nothing is counted (the statement never splits).
 			auto operators = facts.GetOptional("operators", qod::JsonValue::Kind::ARRAY);
 			for (auto &op : operators ? operators->array : std::vector<qod::JsonValue> {}) {
-				auto count = op.GetOptional("unwritten", qod::JsonValue::Kind::INTEGER);
-				sum += count ? count->integer : 0;
+				auto table = op.GetOptional("table", qod::JsonValue::Kind::STRING);
+				auto where = table ? LastPart(table->string) : op.Get("type", qod::JsonValue::Kind::STRING).string;
+				for (auto &identity : IdentitiesOf(op, where)) {
+					out.push_back(identity);
+				}
 			}
 		});
 	} catch (std::exception &ex) {
 		Expect(false, "the facts of " + sql + ": " + ex.what());
 	}
-	return sum;
+	return out;
 }
 
-//! G1 and G2: the conjuncts no term carries are counted, on a get and on a filter op, alike in the facts and in the
-//! report, so a join's statistics range DuckDB 2.0.1 adds in a form no term carries counts as one the facts lack.
+int64_t ReportUnwritten(const Ops &ops) {
+	return static_cast<int64_t>(ReportIdentities(ops).size());
+}
+
+int64_t FactsUnwritten(duckdb::Connection &con, const std::string &sql) {
+	return static_cast<int64_t>(FactsIdentities(con, sql).size());
+}
+
+//! The identities found at `where`.
+std::vector<Identity> At(const std::vector<Identity> &identities, const std::string &where) {
+	std::vector<Identity> out;
+	for (auto &identity : identities) {
+		if (identity.where == where) {
+			out.push_back(identity);
+		}
+	}
+	return out;
+}
+
+bool Holds(const std::vector<Identity> &identities, const std::string &id) {
+	for (auto &identity : identities) {
+		if (identity.id == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+std::string Shown(const std::vector<Identity> &identities) {
+	std::string out = "[";
+	for (auto &identity : identities) {
+		out += (out.size() > 1 ? ", " : "") + identity.where + " " + identity.kind + " " + identity.columns + " " +
+		       identity.id.substr(0, 8);
+	}
+	return out + "]";
+}
+
+//! The identity rule H1 gives a conjunct whose text (columns already named) is `text`.
+std::string IdOfText(const std::string &text) {
+	return qod::Hex(qod::Sha256(text).data(), 16);
+}
+
+//! G1, G2 and H1: each conjunct no term carries is identified, on a get and on a filter op, alike in the facts and in
+//! the report, so a join's statistics range DuckDB 2.0.1 adds in a form no term carries shows as one the facts lack.
 void UnwrittenConjuncts() {
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);
@@ -912,74 +998,122 @@ void UnwrittenConjuncts() {
 	ExpectOk(con, "CREATE TABLE f AS SELECT i % 500 AS k FROM range(100000) t(i)", "f");
 	ExpectOk(con, "CREATE TABLE tt AS SELECT (i % 1000)::BIGINT AS k, i AS v FROM range(50000) t(i)", "tt");
 	ExpectOk(con, "CREATE TABLE uu AS SELECT (i * 2)::BIGINT AS k FROM range(1000) t(i)", "uu");
+	ExpectOk(con, "CREATE TABLE t AS SELECT i AS x, i % 97 AS y FROM range(100000) t(i)", "t");
+	ExpectOk(con, "CREATE TABLE t2 AS SELECT i AS x, i - 50000 AS y FROM range(100000) t(i)", "t2");
+	ExpectOk(con, "CREATE TABLE u AS SELECT 1000 + i AS x FROM range(1000) t(i)", "u");
+	ExpectOk(con, "CREATE TABLE w AS SELECT CASE WHEN i % 10 = 0 THEN NULL ELSE i END AS x FROM range(100000) t(i)",
+	         "w");
 
-	// The statement's ranges in forms no term carries: more unwritten conjuncts in the task than in the facts.
-	auto more_than_facts = [&](const std::string &what, const std::string &sql) {
+	// The statement's ranges in forms no term carries: an identity in the task the facts do not hold.
+	auto beyond_facts = [&](const std::string &what, const std::string &sql) {
 		auto report = Measured(con, *measurer, sql);
 		Expect(report.has_value(), what + ": a report");
 		if (!report) {
 			return std::optional<Ops> {};
 		}
-		auto task = ReportUnwritten(*report);
-		auto facts = FactsUnwritten(con, sql);
-		Expect(facts >= 0 && task > facts,
-		       what + ": unwritten in the task " + std::to_string(task) + ", in the facts " + std::to_string(facts));
+		auto task = ReportIdentities(*report);
+		auto facts = FactsIdentities(con, sql);
+		bool beyond = false;
+		for (auto &identity : task) {
+			beyond = beyond || !Holds(facts, identity.id);
+		}
+		Expect(beyond, what + ": the task " + Shown(task) + ", the facts " + Shown(facts));
 		ExpectReadable(*report, what);
 		return report;
 	};
 	// (a) An expression key: the range lands in the scan as `(x + 1) <= 999`.
 	auto keyed =
-	    more_than_facts("an expression key", "SELECT count(*) FROM (SELECT x + 1 AS y FROM e) s JOIN c ON s.y = c.k");
+	    beyond_facts("an expression key", "SELECT count(*) FROM (SELECT x + 1 AS y FROM e) s JOIN c ON s.y = c.k");
 	if (keyed) {
-		int64_t scanned = -1;
-		for (auto &op : *keyed) {
-			scanned = op.table == "memory.main.e" ? op.unwritten : scanned;
-		}
-		Expect(scanned == 1, "the expression key's scan counts its range: " + std::to_string(scanned));
+		auto scanned = At(ReportIdentities(*keyed), "e");
+		Expect(scanned.size() == 1 && scanned[0].kind == "COMPARE_LESSTHANOREQUALTO" &&
+		           scanned[0].columns == R"(["x"])" && scanned[0].id == IdOfText("((x + 1) <= 999)"),
+		       "the expression key's scan lists its range: " + Shown(scanned));
 	}
 	// (b) A limit (late materialization keeps the range above a semi join), and (c), (d) compressed
 	// materialization's decompress cast over a join under an aggregate: a filter whose column traces to no scan.
-	auto untraced = [](const Ops &ops) {
+	auto untraced = [](const Ops &ops, const std::string &text) {
 		bool found = false;
 		for (size_t i = 0; i < ops.size(); i++) {
-			if (ops[i].kind != "filter") {
+			if (ops[i].kind != "filter" || !ops[i].terms.empty() || ops[i].unwritten.size() != 1) {
 				continue;
 			}
 			auto below = ChildrenOf(ops, i);
-			found = found || (below.size() == 1 && ops[below[0]].kind == "pass" && ops[i].terms.empty() &&
-			                  ops[i].unwritten == 1);
+			auto &entry = ops[i].unwritten[0];
+			found = found || (below.size() == 1 && ops[below[0]].kind == "pass" &&
+			                  entry.Get("id", qod::JsonValue::Kind::STRING).string == IdOfText(text) &&
+			                  entry.Get("kind", qod::JsonValue::Kind::STRING).string == "COMPARE_LESSTHANOREQUALTO" &&
+			                  qod::CanonicalJson(entry.Get("columns", qod::JsonValue::Kind::ARRAY)) == R"(["?"])");
 		}
 		return found;
 	};
-	auto limited = more_than_facts("a limit", "SELECT count(*) FROM (SELECT k FROM d LIMIT 900) s JOIN c ON s.k = c.k");
-	Expect(limited && untraced(*limited), "the range above the limit's rewrite counts");
-	auto compressed = more_than_facts(
+	auto limited = beyond_facts("a limit", "SELECT count(*) FROM (SELECT k FROM d LIMIT 900) s JOIN c ON s.k = c.k");
+	Expect(limited && untraced(*limited, "(CAST(? AS BIGINT) <= 999)"), "the range above the limit's rewrite");
+	auto compressed = beyond_facts(
 	    "compressed materialization",
 	    "SELECT count(*) FROM (SELECT g.pk FROM (SELECT ps.pk, count(*) c FROM ps JOIN x ON ps.pk = x.pk GROUP BY "
 	    "ps.pk) g LEFT JOIN y ON g.pk = y.pk) p JOIN part ON p.pk = part.pk WHERE part.sz IN (1, 4, 9, 15, 23, 36, 45, "
 	    "49)");
-	Expect(compressed && untraced(*compressed), "the decompressed range over a join counts");
-	auto smaller = more_than_facts("the smaller form", "SELECT count(*) FROM f JOIN (SELECT tt.k, sum(tt.v) AS s FROM "
-	                                                   "tt JOIN uu ON tt.k = uu.k GROUP BY tt.k) a ON f.k = a.k");
-	Expect(smaller && untraced(*smaller), "the decompressed range over a join counts, in the smaller form");
+	Expect(compressed && untraced(*compressed, "(CAST(? AS BIGINT) <= 999)"),
+	       "the decompressed range over a join (d): CAST(? AS BIGINT) <= 999");
+	auto smaller = beyond_facts("the smaller form", "SELECT count(*) FROM f JOIN (SELECT tt.k, sum(tt.v) AS s FROM "
+	                                                "tt JOIN uu ON tt.k = uu.k GROUP BY tt.k) a ON f.k = a.k");
+	Expect(smaller && untraced(*smaller, "(CAST(? AS BIGINT) <= 499)"),
+	       "the decompressed range over a join, in the smaller form");
 
-	// A user's LIKE counts once, alike on both sides; an optional IN in a scan counts nothing.
+	// The reviewer's repro: the facts' scan of t holds the user's `abs(y) < 1000`; the task's statistics drop it as
+	// always true and add `(x + 1) BETWEEN 1000 AND 1999`. One each, so a count cancelled; the identities differ.
 	{
-		auto sql = "SELECT k FROM n WHERE name LIKE '%7%'";
+		auto sql = "SELECT count(*) FROM (SELECT x + 1 AS k FROM t WHERE abs(y) < 1000) s JOIN u ON s.k = u.x";
 		auto report = Measured(con, *measurer, sql);
-		auto task = report ? ReportUnwritten(*report) : -1;
-		auto facts = FactsUnwritten(con, sql);
-		Expect(task == 1 && facts == 1,
-		       "a LIKE counts once on both sides: task " + std::to_string(task) + ", facts " + std::to_string(facts));
+		auto task = report ? At(ReportIdentities(*report), "t") : std::vector<Identity> {};
+		auto facts = At(FactsIdentities(con, sql), "t");
+		Expect(facts.size() == 1 && facts[0].id == IdOfText("(abs(y) < 1000)") && facts[0].columns == R"(["y"])",
+		       "the facts' scan of t lists the user's conjunct: " + Shown(facts));
+		Expect(task.size() == 1 && task[0].kind == "COMPARE_BETWEEN" && task[0].columns == R"(["x"])" &&
+		           task[0].id == IdOfText("((x + 1) BETWEEN 1000 AND 1999)") && !Holds(facts, task[0].id),
+		       "the task's scan of t lists the added range, which the facts do not hold: " + Shown(task));
 	}
-	{
-		auto sql = "SELECT v FROM c WHERE v > 5 AND k IN (3, 70, 900)";
+	// A user's conjunct both keep (y holding negative values, so no statistics turn abs(y) into y), and a LIKE, which
+	// DuckDB rewrites to contains() on both sides, have the same identity on both sides.
+	for (auto &[sql, table, text] : std::vector<std::tuple<std::string, std::string, std::string>> {
+	         {"SELECT count(*) FROM t2 WHERE abs(y) < 1000", "t2", "(abs(y) < 1000)"},
+	         {"SELECT k FROM n WHERE name LIKE '%7%'", "n", "contains(name, '7')"}}) {
 		auto report = Measured(con, *measurer, sql);
-		int64_t scanned = -1;
-		for (auto &op : report ? *report : Ops {}) {
-			scanned = op.table == "memory.main.c" ? op.unwritten : scanned;
-		}
-		Expect(scanned == 0, "an optional IN counts nothing in the scan: " + std::to_string(scanned));
+		auto task = report ? At(ReportIdentities(*report), table) : std::vector<Identity> {};
+		auto facts = At(FactsIdentities(con, sql), table);
+		Expect(task.size() == 1 && facts.size() == 1 && task[0].id == facts[0].id && task[0].id == IdOfText(text),
+		       sql + ": one identity, alike on both sides: task " + Shown(task) + ", facts " + Shown(facts));
+	}
+	// The stage writer's cut on a column holding a NULL, `(x < b OR x IS NULL)`: one OR on x. On a column holding
+	// none, DuckDB's statistics fold it into the term `x < b`, with nothing unwritten.
+	{
+		auto report = Measured(con, *measurer, "SELECT count(*) FROM w WHERE (x < 50000 OR x IS NULL)");
+		auto task = report ? At(ReportIdentities(*report), "w") : std::vector<Identity> {};
+		Expect(task.size() == 1 && task[0].kind == "CONJUNCTION_OR" && task[0].columns == R"(["x"])",
+		       "a NULL-holding cut is one OR on x: " + Shown(task));
+		report = Measured(con, *measurer, "SELECT count(*) FROM t WHERE (x < 50000 OR x IS NULL)");
+		auto terms = report ? TermsOf(*report, "memory.main.t") : std::string("?");
+		task = report ? At(ReportIdentities(*report), "t") : std::vector<Identity> {};
+		Expect(terms == R"([{"column":"x","op":"<","type":"BIGINT","value":"50000"}])" && task.empty(),
+		       "a NULL-free cut folds into its term: " + terms + ", unwritten " + Shown(task));
+	}
+	// A HAVING term: the facts' filter operator writes it (its column by id) and also lists it as unwritten, its
+	// column printed `?` as the task writer, which cannot trace past the aggregate, prints it: one identity.
+	{
+		auto sql = "SELECT k, count(*) AS n FROM c GROUP BY k HAVING count(*) > 50";
+		auto report = Measured(con, *measurer, sql);
+		auto task = report ? At(ReportIdentities(*report), "filter") : std::vector<Identity> {};
+		auto facts = At(FactsIdentities(con, sql), "filter");
+		Expect(task.size() == 1 && facts.size() == 1 && task[0].id == facts[0].id && task[0].columns == R"(["?"])" &&
+		           task[0].id == IdOfText("(? > 50)"),
+		       "a HAVING term's identity, alike: task " + Shown(task) + ", facts " + Shown(facts));
+	}
+	// An optional IN in a scan lists nothing.
+	{
+		auto report = Measured(con, *measurer, "SELECT v FROM c WHERE v > 5 AND k IN (3, 70, 900)");
+		auto scanned = report ? At(ReportIdentities(*report), "c") : std::vector<Identity> {};
+		Expect(report && scanned.empty(), "an optional IN lists nothing in the scan: " + Shown(scanned));
 	}
 
 	// G2: a widening cast of a bare integral column (compressed materialization's decompress cast) is seen through
@@ -988,7 +1122,7 @@ void UnwrittenConjuncts() {
 	auto filter_of = [&](const std::string &sql, int64_t &unwritten) {
 		auto report = Measured(con, *measurer, sql);
 		auto filter = report ? FindKind(*report, "filter") : -1;
-		unwritten = filter >= 0 ? report->at(static_cast<size_t>(filter)).unwritten : -1;
+		unwritten = filter >= 0 ? static_cast<int64_t>(report->at(static_cast<size_t>(filter)).unwritten.size()) : -1;
 		return filter >= 0 ? TermsAt(*report, static_cast<size_t>(filter)) : std::string("?");
 	};
 	int64_t count = -1;
@@ -1004,9 +1138,9 @@ void UnwrittenConjuncts() {
 	       "a widening cast in a projection names its column: " + terms + ", unwritten " + std::to_string(count));
 	terms = filter_of("SELECT kt FROM (SELECT CAST(k AS TINYINT) AS kt FROM si) WHERE kt <= 49", count);
 	Expect(terms.empty() && count == 1,
-	       "a narrowing cast names no column, and counts: " + terms + ", unwritten " + std::to_string(count));
+	       "a narrowing cast names no column, and is listed: " + terms + ", unwritten " + std::to_string(count));
 	// The facts push that filter into the get as `CAST(k AS BIGINT) <= 49` and name no column through the cast: one
-	// unwritten, more than the task's 0, which G3 reads as no difference.
+	// unwritten, which the task, writing its term, does not list (H2 reads it as no difference).
 	auto facts = FactsUnwritten(con, "SELECT kb FROM (SELECT CAST(k AS BIGINT) AS kb FROM si) WHERE kb <= 49");
 	auto facts_filters =
 	    FactsFiltersOf(con, "SELECT kb FROM (SELECT CAST(k AS BIGINT) AS kb FROM si) WHERE kb <= 49", "si");

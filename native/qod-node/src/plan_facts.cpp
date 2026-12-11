@@ -18,6 +18,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -31,6 +32,7 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
@@ -199,13 +201,56 @@ bool IsRuntimeFilter(const Expression &expr) {
 	       name == TableFilterPrefixRangeFun::Name;
 }
 
+//! At most this many filters and projections are walked to trace a column to its get (TaskTracedName).
+constexpr size_t kMaxTracedHops = 1024;
+
+//! What a column reference is called in an unwritten conjunct's text: the name the terms would use, none when the
+//! writer cannot name it (shown as `?`). Asked only of a BOUND_REF or a BOUND_COLUMN_REF.
+using RefName = std::function<std::optional<std::string>(const Expression &)>;
+
+//! The identity of a conjunct no term carries (rule H1): {"id", "kind", "columns"}. Its text is DuckDB's ToString of
+//! the conjunct with every alias cleared and every column reference replaced by a reference printing `ref_name`'s
+//! name, or `?`, so no binding, table index or position shows and the facts' logical conjunct and a task's physical
+//! one read alike; `id` is the lowercase hex of the first 16 bytes of its SHA-256, `kind` the name of the root's
+//! ExpressionType enum value (EnumUtil: CONJUNCTION_OR, COMPARE_BETWEEN, BOUND_FUNCTION; ExpressionTypeToString would
+//! answer OR, BETWEEN) and `columns` the names it printed, distinct and sorted.
+JsonValue UnwrittenEntry(const Expression &conjunct, const RefName &ref_name) {
+	std::set<std::string> columns;
+	auto text = conjunct.Copy();
+	std::function<void(unique_ptr<Expression> &)> rename = [&](unique_ptr<Expression> &e) {
+		auto expression_class = e->GetExpressionClass();
+		if (expression_class == ExpressionClass::BOUND_REF || expression_class == ExpressionClass::BOUND_COLUMN_REF) {
+			auto name = ref_name(*e);
+			auto shown = name ? *name : std::string("?");
+			columns.insert(shown);
+			e = make_uniq<BoundReferenceExpression>(Identifier(shown), e->GetReturnType(), 0);
+			return;
+		}
+		e->ClearAlias();
+		ExpressionIterator::EnumerateChildren(*e, [&](unique_ptr<Expression> &child) { rename(child); });
+	};
+	rename(text);
+	auto digest = Sha256(text->ToString());
+	std::vector<JsonValue> names;
+	for (auto &name : columns) {
+		names.push_back(JsonString(name));
+	}
+	// The kind is read from the renamed conjunct, so a bare column (a mark join's result) reads BOUND_REF on both
+	// sides.
+	return JsonObject({{"columns", JsonArray(std::move(names))},
+	                   {"id", JsonString(Hex(digest.data(), 16))},
+	                   {"kind", JsonString(EnumUtil::ToChars<ExpressionType>(text->GetExpressionType()))}});
+}
+
 //! The column-against-constant conjuncts of `expr`, each naming its column as `column_of` does; anything else is
 //! left out: a scan's filter only narrows what the manager reads, and a filter operator's term only narrows a key
 //! range's dimension read, so a conjunct left out never loses a row. Each conjunct left out (the top-level ANDs split,
-//! an optional or a runtime filter aside) adds one to `unwritten`, the one count the facts and a task's report both
-//! keep, so a filter DuckDB adds in a form no term carries still shows as one (rule G1).
-void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vector<JsonValue> &out,
-                   int64_t &unwritten) {
+//! an optional or a runtime filter aside) adds its identity (UnwrittenEntry, its column references named by
+//! `ref_name`) to `unwritten`, the one list the facts and a task's report both keep, so a filter DuckDB adds in a form
+//! no term carries shows as one the facts lack (rule H1). With `unnamed_terms`, a conjunct written as a term whose
+//! column `ref_name` names nothing adds its identity too (the facts' filter operator, rule H refinement).
+void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, const RefName &ref_name,
+                   std::vector<JsonValue> &out, std::vector<JsonValue> &unwritten, bool unnamed_terms) {
 	if (ExpressionFilter::IsRootOptionalExpression(expr) || IsRuntimeFilter(expr)) {
 		return;
 	}
@@ -213,7 +258,7 @@ void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vec
 	auto expression_class = expr.GetExpressionClass();
 	if (type == ExpressionType::CONJUNCTION_AND && expression_class == ExpressionClass::BOUND_CONJUNCTION) {
 		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-			ConjunctFacts(*child, column_of, out, unwritten);
+			ConjunctFacts(*child, column_of, ref_name, out, unwritten, unnamed_terms);
 		}
 		return;
 	}
@@ -229,8 +274,11 @@ void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vec
 			                         lower.Cast<BoundConstantExpression>().GetValue()));
 			out.push_back(Comparison(*column, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<",
 			                         upper.Cast<BoundConstantExpression>().GetValue()));
+			if (unnamed_terms && !ref_name(BoundBetweenExpression::Input(between))) {
+				unwritten.push_back(UnwrittenEntry(expr, ref_name));
+			}
 		} else {
-			unwritten++;
+			unwritten.push_back(UnwrittenEntry(expr, ref_name));
 		}
 		return;
 	}
@@ -258,8 +306,11 @@ void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vec
 		if (column && !constant->GetValue().IsNull() &&
 		    (op == "=" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
 			out.push_back(Comparison(*column, op, constant->GetValue()));
+			if (unnamed_terms && !ref_name(*column_side)) {
+				unwritten.push_back(UnwrittenEntry(expr, ref_name));
+			}
 		} else {
-			unwritten++;
+			unwritten.push_back(UnwrittenEntry(expr, ref_name));
 		}
 		return;
 	}
@@ -278,16 +329,62 @@ void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vec
 			value_type = value.type().ToString();
 		}
 		if (!column) {
-			unwritten++;
+			unwritten.push_back(UnwrittenEntry(expr, ref_name));
 			return;
 		}
 		out.push_back(JsonObject({{column->first, column->second},
 		                          {"op", JsonString("in")},
 		                          {"type", JsonString(value_type)},
 		                          {"values", JsonArray(std::move(values))}}));
+		if (unnamed_terms && !ref_name(*children[0])) {
+			unwritten.push_back(UnwrittenEntry(expr, ref_name));
+		}
 		return;
 	}
-	unwritten++;
+	unwritten.push_back(UnwrittenEntry(expr, ref_name));
+}
+
+//! The name the task writer (task_report.cpp, TracedColumnName) would give the column `binding` of `op`'s output,
+//! mirrored on the logical plan: traced through filters, and projections passing it on as a bare column reference, to
+//! a get, named as the get names that column; none for a virtual column, a struct field the get extracts, or a column
+//! that traces anywhere else. No cast is seen through: rule G2 is the task writer's alone.
+std::optional<std::string> TaskTracedName(const LogicalOperator &op, ColumnBinding binding) {
+	const LogicalOperator *at = &op;
+	for (size_t hops = 0; hops <= kMaxTracedHops; hops++) {
+		switch (at->type) {
+		case LogicalOperatorType::LOGICAL_GET: {
+			auto &get = at->Cast<LogicalGet>();
+			auto &ids = get.GetColumnIds();
+			auto slot = binding.column_index.GetIndex();
+			if (binding.table_index.index != get.table_index.index || slot >= ids.size() ||
+			    ids[slot].IsVirtualColumn() || ids[slot].HasChildren()) {
+				return std::nullopt;
+			}
+			auto name = get.GetColumnName(ids[slot]).GetIdentifierName();
+			return name.empty() ? std::nullopt : std::optional<std::string>(name);
+		}
+		case LogicalOperatorType::LOGICAL_FILTER:
+			if (at->children.size() != 1) {
+				return std::nullopt;
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			auto &projection = at->Cast<LogicalProjection>();
+			auto column = binding.column_index.GetIndex();
+			if (binding.table_index.index != projection.table_index.index || at->children.size() != 1 ||
+			    column >= projection.expressions.size() ||
+			    projection.expressions[column]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return std::nullopt;
+			}
+			binding = projection.expressions[column]->Cast<BoundColumnRefExpression>().Binding();
+			break;
+		}
+		default:
+			return std::nullopt;
+		}
+		at = at->children[0].get();
+	}
+	return std::nullopt;
 }
 
 struct Lineage {
@@ -769,14 +866,23 @@ private:
 				}
 				return std::make_pair(std::string("col"), JsonInt(IdOfRef(e)));
 			};
+			// An unwritten conjunct's text names a column as the task writer would (TaskTracedName), and a term whose
+			// column it would not name is listed as unwritten too, so a task's identity of the same conjunct is
+			// found here (rule H refinement).
+			RefName traced = [&op](const Expression &e) -> std::optional<std::string> {
+				if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF || op.children.size() != 1) {
+					return std::nullopt;
+				}
+				return TaskTracedName(*op.children[0], e.Cast<BoundColumnRefExpression>().Binding());
+			};
 			std::vector<JsonValue> terms;
-			int64_t unwritten = 0;
+			std::vector<JsonValue> unwritten;
 			for (auto &expr : op.expressions) {
-				ConjunctFacts(*expr, by_id, terms, unwritten);
+				ConjunctFacts(*expr, by_id, traced, terms, unwritten, true);
 			}
 			out["terms"] = JsonArray(std::move(terms));
-			if (unwritten > 0) {
-				out["unwritten"] = JsonInt(unwritten);
+			if (!unwritten.empty()) {
+				out["unwritten"] = JsonArray(std::move(unwritten));
 			}
 			break;
 		}
@@ -866,8 +972,8 @@ private:
 		    },
 		    is_masked);
 		out["filters"] = JsonArray(std::move(filters.terms));
-		if (filters.unwritten > 0) {
-			out["unwritten"] = JsonInt(filters.unwritten);
+		if (!filters.unwritten.empty()) {
+			out["unwritten"] = JsonArray(std::move(filters.unwritten));
 		}
 		out["keys"] = JsonArray({});
 		gets_.push_back(id);
@@ -1103,7 +1209,7 @@ WrittenTerms ColumnTerms(const Expression &expr,
 		}
 		return std::make_pair(std::string("column"), JsonString(*name));
 	};
-	ConjunctFacts(expr, by_name, out.terms, out.unwritten);
+	ConjunctFacts(expr, by_name, name_of, out.terms, out.unwritten, false);
 	return out;
 }
 
@@ -1114,8 +1220,12 @@ WrittenTerms ScanFilterTerms(const TableFilterSet &filters, const vector<ColumnI
 	for (auto &entry : filters) {
 		idx_t slot = entry.GetIndex();
 		if (entry.Filter().filter_type != TableFilterType::EXPRESSION_FILTER) {
-			// A legacy filter (DuckDB 2.0.1 plans make none; an extension might): one conjunct no term carries.
-			out.unwritten++;
+			// A legacy filter (DuckDB 2.0.1 plans make none, and the facts refuse one; an extension might): one
+			// conjunct no term carries, identified by its filter type alone.
+			auto kind = std::string(EnumUtil::ToChars<TableFilterType>(entry.Filter().filter_type));
+			out.unwritten.push_back(JsonObject({{"columns", JsonArray({JsonString("?")})},
+			                                    {"id", JsonString(Hex(Sha256("legacy " + kind).data(), 16))},
+			                                    {"kind", JsonString(kind)}}));
 			continue;
 		}
 		auto &filter = *ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr;
@@ -1138,7 +1248,9 @@ WrittenTerms ScanFilterTerms(const TableFilterSet &filters, const vector<ColumnI
 		for (auto &term : written.terms) {
 			out.terms.push_back(std::move(term));
 		}
-		out.unwritten += written.unwritten;
+		for (auto &entry : written.unwritten) {
+			out.unwritten.push_back(std::move(entry));
+		}
 	}
 	return out;
 }

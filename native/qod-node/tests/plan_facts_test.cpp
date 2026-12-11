@@ -1044,22 +1044,29 @@ int main() {
 	changed.object.erase("hash");
 	Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(changed)))) == first.object.at("hash").string,
 	       "estimates are left out of the hash");
-	// Rule G1: a conjunct no term carries is unwritten_sum on its get or filter operator, and left out of the hash.
+	// Rules G1 and H1: a conjunct no term carries is listed on its get or filter operator by its identity, and left out
+	// of the hash.
 	auto unwritten = FactsOf(con, "SELECT k FROM t WHERE k < 50 AND v::VARCHAR LIKE '%7%'");
-	int64_t unwritten_sum = 0;
+	std::vector<qod::JsonValue> entries;
 	for (auto &op : unwritten.object.at("operators").array) {
 		auto found = op.object.find("unwritten");
-		unwritten_sum += found == op.object.end() ? 0 : found->second.integer;
+		for (auto &entry : found == op.object.end() ? std::vector<qod::JsonValue> {} : found->second.array) {
+			entries.push_back(entry);
+		}
 	}
-	Expect(unwritten_sum == 1, "a LIKE no term carries counts once: " + std::to_string(unwritten_sum));
-	auto recounted = unwritten;
-	for (auto &op : recounted.object.at("operators").array) {
-		op.object["unwritten"] = qod::JsonInt(7);
+	Expect(entries.size() == 1 && entries[0].object.at("kind").string == "BOUND_FUNCTION" &&
+	           qod::CanonicalJson(entries[0].object.at("columns")) == R"(["v"])" &&
+	           entries[0].object.at("id").string ==
+	               qod::Hex(qod::Sha256("contains(CAST(v AS VARCHAR), '7')").data(), 16),
+	       "a LIKE no term carries is listed once: " + qod::CanonicalJson(qod::JsonArray(entries)));
+	auto relisted = unwritten;
+	for (auto &op : relisted.object.at("operators").array) {
+		op.object["unwritten"] = qod::JsonArray({});
 	}
-	recounted.object.erase("hash");
-	Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(recounted)))) ==
+	relisted.object.erase("hash");
+	Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(relisted)))) ==
 	           unwritten.object.at("hash").string,
-	       "the unwritten counts are left out of the hash");
+	       "the unwritten lists are left out of the hash");
 	auto answer = qod::ParseJson([&] {
 		std::string text;
 		con.context->RunFunctionInTransaction(
