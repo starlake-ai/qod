@@ -16,9 +16,11 @@ import java.util.Locale
   * do not (a long IN list as a mark join over a chunk scan, a filter over a row number as an
   * aggregate). What guards a task's figure (amendment E): a window bounds a region, so a filter
   * above it keys apart from its input; a task's target teaches only where its parent's key is the
-  * facts target's parent's ([[ofTask]]); and a rewrite that scans a table twice leaves neither scan
-  * a leaf. The excluded optimizers were audited against DuckDB 2.0.1 for a rewrite that changes a
-  * target's rows and leaves its parent's key alone (the in-stage learning task 6 report).
+  * facts target's parent's ([[ofTask]]); a rewrite that scans a table twice leaves neither scan a
+  * leaf; and nothing of a statement teaches when a task's filter statistics may move one of its
+  * predicates ([[statisticsMayMove]]). The excluded optimizers were audited against DuckDB 2.0.1
+  * for a rewrite that changes a target's rows and leaves its parent's key alone (the in-stage
+  * learning task 6 report).
   *
   * The rules, one function each way ([[ofFacts]], [[ofTask]]):
   *   - A get is the region of itself (`Get(id)`, its facts id). A filter, an inner join and a cross
@@ -62,8 +64,9 @@ final case class Keyed(key: ResultKey, target: Boolean)
   * exchange), so the stage's figure is the sum of its tasks'; whether its rows may teach (not an
   * exchange input, no dynamic filter from outside its subtree on any operator of it, no early limit
   * above it, not on the probe side of a join that ends on an empty build side when that side or the
-  * join reported no rows, not streamed in the final stage, and, for a target, its parent's key the
-  * facts target's parent's); and whether it is an exchange input.
+  * join reported no rows, not streamed in the final stage, for a target, its parent's key the facts
+  * target's parent's, and no predicate of the statement a task's filter statistics may move); and
+  * whether it is an exchange input.
   */
 final case class TaskKeyed(
     key: ResultKey,
@@ -303,7 +306,9 @@ object ResultKey:
     * among the stage's own operators but operators passing rows on, a share's replacement read
     * where its consumer stands and a materialized CTE in no stage passed through from its body. Any
     * optimizer the facts call leaves out that moves a predicate or an operator around a target
-    * changes that parent, or makes it keyless.
+    * changes that parent, or makes it keyless. Nothing of a statement teaches when a task's filter
+    * statistics may move a predicate the facts do not show moved ([[statisticsMayMove]], amendment
+    * E4).
     */
   def ofTask(
       facts: PlanFacts,
@@ -449,15 +454,89 @@ object ResultKey:
           .flatMap(factsTarget.get)
           .exists(t => inStage(t) && agree(taskAbove(i), factsAbove(t)))
       val finalStage = stage.id == graph.finalStage
+      val moves      = statisticsMayMove(facts, graph)
       (0 until n).flatMap { i =>
         keys(i).map { k =>
           val teaches =
-            !input(i) && !filtered(i) && !cutShort(i) && !(finalStage && ops(i).streamed) &&
-              (!target(i) || agrees(i))
+            !moves && !input(i) && !filtered(i) && !cutShort(i) &&
+              !(finalStage && ops(i).streamed) && (!target(i) || agrees(i))
           i -> TaskKeyed(k, target(i), split(i), teaches, input(i))
         }
       }.toMap
     }
+
+  /** Whether a task of `graph` may have DuckDB's filter statistics pass move a predicate the facts
+    * do not show moved, so that no in-stage figure of the statement teaches (amendment E4). The
+    * pass runs in every task and never in the facts call (`facts_plan.cpp` leaves out statistics
+    * propagation): `FilterStatisticsOptimizer` (`filter_statistics.cpp`) starts only on a plan that
+    * holds, after the filter pushdown, a filter over more than one table binding; it simplifies
+    * every expression of the plan against the tables' statistics (a disjunct proven false, a
+    * COALESCE child proven NULL), and once a filter's bindings shrank it runs the filter pushdown
+    * again, and the join order later places a join condition left with one side's columns in that
+    * side: what is left of a predicate lands in a lower operator, a scan included, and a target
+    * below reads fewer rows under the parent it had.
+    *
+    * A task's statement is the facts' plan rendered again, so what starts the pass is in the facts.
+    * They list a filter's column-against-constant conjuncts and drop any other (`plan_facts.cpp`,
+    * `ConjunctFacts`), so they cannot tell a filter of terms alone from one holding a predicate
+    * over several tables: every filter that may hold a predicate over several bindings counts, one
+    * over a single table's rows never ([[manyBindings]]). A join condition that is a comparison, of
+    * columns or of expressions, stays a join condition when the task's pushdown takes the join
+    * apart again (`LogicalComparisonJoin::ExtractJoinConditions`), so it starts nothing, and the
+    * pass simplifies it only once a filter that counts started it. An expression condition and an
+    * any join's condition may come back as a filter over the join (an IN the pushdown defers,
+    * `pushdown_cross_product.cpp`), and count. The statement's own operators count, and those of
+    * the shares the graph runs, which the stage writer renders in its tasks.
+    */
+  def statisticsMayMove(facts: PlanFacts, graph: StageGraph): Boolean =
+    val shared = graph.shared.flatMap(facts.share(_).toList)
+    val roots  = facts.root :: shared.flatMap(s => s.cover :: s.consumers.map(_.replacement))
+    val seen   = scala.collection.mutable.Set.empty[Int]
+    def visit(id: Int): Unit = if seen.add(id) then facts.op(id).children.foreach(visit)
+    roots.foreach(visit)
+    def mayFilter(c: Condition): Boolean = c.op == "expr" || c.left.isEmpty || c.right.isEmpty
+    seen.exists { id =>
+      val op = facts.op(id)
+      op.body match
+        case _: OpBody.Filter    => op.children.headOption.forall(manyBindings(facts, _))
+        case j: OpBody.Join      => j.conditions.exists(mayFilter)
+        case d: OpBody.DelimJoin => d.conditions.exists(mayFilter)
+        case _: OpBody.AnyJoin   => true
+        case _                   => false
+    }
+
+  /** Whether a filter over facts operator `id` may hold a predicate over more than one table
+    * binding (`filter_statistics.cpp` `HasMultipleBindings`), in the task too: its statement is the
+    * facts' plan rendered again, whose filter pushdown carries a filter through what passes column
+    * references on. A get, a dummy scan and a delim get answer one binding; a projection, a filter,
+    * an order, a top-n, a limit and a distinct may hand on their child's (pushdown goes through a
+    * projection's expressions), a set operation any of its children's, a materialized CTE its
+    * body's, a CTE reference its definition's, a semi or anti join its kept side's; an aggregate
+    * answers one binding each for its groups, its calls and its `GROUPING()` calls, and pushdown
+    * carries a predicate on its groups, if it has any, into its child; any other operator (a join
+    * of another type, a cross product, a window, an empty result) may answer several.
+    */
+  private def manyBindings(facts: PlanFacts, id: Int, seen: Set[Int] = Set.empty): Boolean =
+    val op                        = facts.op(id)
+    def at(i: Int): Boolean       = seen(i) || manyBindings(facts, i, seen + id)
+    def child(slot: Int): Boolean = op.children.lift(slot).forall(at)
+    op.body match
+      case _: OpBody.Get | OpBody.DummyScan | _: OpBody.DelimGet => false
+      case OpBody.Projection | _: OpBody.Filter | _: OpBody.Order | _: OpBody.TopN |
+          _: OpBody.Limit | _: OpBody.Distinct =>
+        child(0)
+      case _: OpBody.SetOperation    => op.children.isEmpty || op.children.exists(at)
+      case _: OpBody.MaterializedCte => child(1)
+      case OpBody.CteRef(cteId)      => facts.cteDefinition(cteId).forall(at)
+      case a: OpBody.Aggregate       =>
+        List(a.groups, a.aggregates, a.groupingCalls).count(_.nonEmpty) > 1 ||
+        a.groups.nonEmpty && child(0)
+      case j: OpBody.Join =>
+        j.joinType match
+          case "semi" | "anti"             => child(0)
+          case "right_semi" | "right_anti" => child(1)
+          case _                           => true
+      case _ => true
 
   /** Whether `child` is the probe side (child 0) of `p`, a join that ends on an empty build side
     * (amendment D; whatever its physical type, conservatively) or a cross product (which finishes

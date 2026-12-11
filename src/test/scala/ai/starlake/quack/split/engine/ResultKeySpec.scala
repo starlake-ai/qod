@@ -161,11 +161,14 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     var matched  = 0
     var taught   = 0
     val refused  = scala.collection.mutable.ListBuffer.empty[String]
+    val moving   = scala.collection.mutable.ListBuffer.empty[String]
     val checked  = (1 to 22).map(i => f"q$i%02d").flatMap { q =>
       val facts = TpchStageGraphsSpec.facts(q)
       Try(TpchStageGraphsSpec.planned(q)._2).toOption.map { graph =>
         val keyed   = ofFacts(facts)
         val targets = ResultKey.targets(facts)
+        val moves   = statisticsMayMove(facts, graph)
+        if moves then moving += q
         graph.stages.foreach { stage =>
           val (reported, ids) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L)
           // No limit cut a task short: what keeps a target from teaching is then its parent.
@@ -173,17 +176,20 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
           val mine = stage.ops.map(_.op).toSet
           val task = ofTask(facts, graph, stage, ops)
           task.foreach { (i, k) =>
+            if moves then k.teaches shouldBe false
             if ids(i) >= 0 then
               compared += 1
               withClue(s"$q stage ${stage.id} op ${ids(i)}: ") {
                 keyed.get(ids(i)).map(_.key) shouldBe Some(k.key)
                 // A target of the stage's own operators is the same operator in both trees, and
-                // teaches: its parent is the facts target's, or both are at the stage's top.
+                // teaches unless a task's statistics may move a predicate of the statement (E4):
+                // its parent is the facts target's, or both are at the stage's top.
                 if k.target && !k.input then
                   targets.get(k.key).filter(mine).foreach { id =>
                     matched += 1
                     id shouldBe ids(i)
                     if k.teaches then taught += 1
+                    else if moves then ()
                     else
                       // Refused only under an operator the task could not key (a scan two of
                       // the stage's reads of one table could claim alike leaves none, D7).
@@ -198,12 +204,16 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     }
     info(
       s"${checked.size} TPC-H queries planned, $compared keyed operators compared, " +
-        s"$matched task targets matched, $taught taught, refused: ${refused.mkString(" ")}"
+        s"$matched task targets matched, $taught taught, refused: ${refused.mkString(" ")}; " +
+        s"statistics may move a predicate in ${moving.mkString(" ")}"
     )
     checked.size should be >= 15
     compared should be > 100
     matched should be > 50
-    taught should be > 200
+    taught should be > 140
+    // q07 and q19: an OR over two tables JOIN_ORDER made an expression condition; q16, q20, q22:
+    // a filter over a mark join; q18: a HAVING over an aggregate (amendment E4).
+    moving.toList shouldBe List("q07", "q16", "q18", "q19", "q20", "q22")
   }
 
   "a task's scan" should "take no leaf when its table matches two of the stage's reads alike" in {
@@ -437,8 +447,9 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val (stage, gr) = oneStage(f, List(x, y, j, w, p, f), List(x, y))
     val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
     val task        = ofTask(facts, gr, stage, ops)
-    task(ids.indexOf(f.op)) shouldBe TaskKeyed(above, true, false, true, false)
-    task(ids.indexOf(j.op)) shouldBe TaskKeyed(joined, true, false, true, false)
+    // Neither teaches: a filter over the window's rows may hold a predicate over both tables (E4).
+    task(ids.indexOf(f.op)) shouldBe TaskKeyed(above, true, false, false, false)
+    task(ids.indexOf(j.op)) shouldBe TaskKeyed(joined, true, false, false, false)
   }
 
   "a task whose plan moved a target" should "not teach a scan under a long IN list's mark join" in {
@@ -492,7 +503,9 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     )
     val keyed = ofTask(facts, gr, stage, ops)
     keyed(2) shouldBe TaskKeyed(joined, true, false, false, false)
-    keyed.collect { case (i, k) if k.teaches => i }.toSet shouldBe Set(3, 4)
+    // The scans' parent is the facts targets', but a filter over the window's rows may hold a
+    // predicate over both tables, so nothing teaches (E4).
+    keyed.collect { case (i, k) if k.teaches => i } shouldBe empty
   }
 
   it should "teach at a stage's top only what the facts hold at its top" in {
@@ -512,6 +525,192 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     dropped(0).teaches shouldBe false
   }
 
+  /** Whether facts of `shape`, over a large get x and a small get y, may have a task's statistics
+    * move a predicate (amendment E4); `taking` the shares the graph runs.
+    */
+  private def mayMove(shape: (FactsBuilder, Node, Node) => PlanFacts, taking: List[Int] = Nil) =
+    val b = new FactsBuilder
+    val x = b.get("x", BigCols, 1000L)
+    val y = b.get("y", SmallCols, 100L)
+    statisticsMayMove(shape(b, x, y), StageGraph(Nil, Nil, 0, taking))
+
+  private def termOn(col: Int): FilterTerm = FilterTerm(col, "=", "BIGINT", List("1"))
+
+  "a filter a task's statistics may simplify" should "keep its statement from teaching" in {
+    // (a.x = 1 OR b.y = 2) over a LEFT join, as qod-node describes it: a filter with no term, an OR
+    // being none, over a join whose rows hold both tables' columns.
+    def shaped(filtered: Boolean) =
+      val b           = new FactsBuilder
+      val a           = b.get("a", BigCols, 100000L)
+      val y           = b.get("b", SmallCols, 1000L)
+      val lj          = b.join("left", a, y, List(a.cols(1) -> y.cols(0)), 100000L)
+      val root        = if filtered then b.filter(lj, 50000L) else lj
+      val facts       = b.build(root)
+      val (stage, gr) = oneStage(root, List(a, y, lj) ++ Option.when(filtered)(root), List(a, y))
+      (facts, stage, gr, a)
+    // The task's statistics proved b.y = 2 false and the filter pushdown they rerun moved a.x = 1
+    // into a's scan: no filter is left, and the scan reads a hundredth of the table, under the
+    // join the facts hold over the get.
+    val ops = Vector(
+      ReportedOp("join", "HASH_JOIN", 2, 1000L, join = Some("LEFT")),
+      scanOf("a", 1000L),
+      scanOf("b", 1000L)
+    )
+    val (facts, stage, gr, a) = shaped(filtered = true)
+    val keyed                 = ofTask(facts, gr, stage, ops)
+    keyed(1).key shouldBe Region(Map(Get(a.op) -> 1))
+    keyed(1).target shouldBe true
+    keyed.filter(_._2.teaches) shouldBe empty
+    statisticsMayMove(facts, gr) shouldBe true
+    // Without the filter, the same task teaches: each target's parent is the facts target's.
+    val (plain, plainStage, plainGraph, _) = shaped(filtered = false)
+    statisticsMayMove(plain, plainGraph) shouldBe false
+    ofTask(plain, plainGraph, plainStage, ops).filterNot(_._2.teaches) shouldBe empty
+  }
+
+  it should "count a filter of terms alone over several tables' rows, the facts not telling it" in {
+    // plan_facts.cpp lists a filter's column-against-constant conjuncts and drops any other, so a
+    // filter of terms alone reads as one that also holds a predicate over several tables.
+    def over(child: (FactsBuilder, Node, Node) => Node) =
+      mayMove { (b, x, y) =>
+        val c = child(b, x, y)
+        b.unchecked(b.filter(c, 10L, List(termOn(c.cols.head))))
+      }
+    def on(b: FactsBuilder, x: Node, y: Node) = List(x.cols(1) -> y.cols(0))
+    // One table's rows, or an aggregate's of one binding with no group to push a predicate into:
+    // a predicate there, or wherever the task's filter pushdown carries it, holds one binding.
+    over((_, x, _) => x) shouldBe false
+    over((b, x, _) => b.projection(x, List(x.cols(1)))) shouldBe false
+    over((b, x, y) => b.join("semi", x, y, on(b, x, y), 100L)) shouldBe false
+    over((b, x, y) => b.join("right_anti", y, x, List(y.cols(0) -> x.cols(1)), 100L))
+      .shouldBe(false)
+    over((b, x, y) =>
+      b.aggregate(
+        b.join("inner", x, y, on(b, x, y), 100L),
+        Nil,
+        List(("count_star", None, false)),
+        1L
+      )
+    ) shouldBe false
+    over((b, x, _) => b.aggregate(x, List(x.cols(1)), Nil, 10L)) shouldBe false
+    over { (b, x, y) =>
+      val l = b.projection(x, List(x.cols(1)))
+      b.setOperation("union", all = true, List(l, b.projection(y, List(y.cols(0)))), 9L)
+    } shouldBe false
+    over((b, x, _) => b.limit(b.filter(x, 50L), 5L)) shouldBe false
+    // Rows holding several bindings: an outer, inner or mark join, a cross product, an aggregate
+    // with groups and calls, a window; and what pushdown goes through to such rows: a projection,
+    // a limit, a union's child, a CTE's definition, an aggregate's groups.
+    over((b, x, y) => b.join("left", x, y, on(b, x, y), 100L)) shouldBe true
+    over((b, x, y) => b.join("inner", x, y, on(b, x, y), 100L)) shouldBe true
+    over((b, x, y) => b.join("mark", x, y, on(b, x, y), 100L)) shouldBe true
+    over((b, x, _) => b.aggregate(x, List(x.cols(1)), List(("count_star", None, false)), 10L))
+      .shouldBe(true)
+    over((b, x, _) => b.window(x, List(List(x.cols(1))))) shouldBe true
+    over((b, x, y) => b.projection(b.join("inner", x, y, on(b, x, y), 100L), List(x.cols(1))))
+      .shouldBe(true)
+    over { (b, x, y) =>
+      val l = b.projection(b.join("inner", x, y, on(b, x, y), 100L), List(x.cols(1)))
+      b.setOperation("union", all = true, List(l, b.projection(y, List(y.cols(0)))), 9L)
+    } shouldBe true
+    over((b, x, y) =>
+      b.aggregate(b.join("inner", x, y, on(b, x, y), 100L), List(x.cols(1)), Nil, 9L)
+    )
+      .shouldBe(true)
+    def overRef(definition: (FactsBuilder, Node, Node) => Node) =
+      mayMove { (b, x, y) =>
+        val d = definition(b, x, y)
+        b.unchecked(b.materializedCte(3, d, b.filter(b.cteRef(3, d), 10L)))
+      }
+    overRef((b, x, _) => b.projection(x, List(x.cols(1)))) shouldBe false
+    overRef((b, x, y) => b.join("inner", x, y, on(b, x, y), 100L)) shouldBe true
+    over((b, x, y) => b.limit(b.join("full", x, y, on(b, x, y), 100L), 5L)) shouldBe true
+    mayMove { (b, x, y) =>
+      val j     = b.join("inner", x, y, on(b, x, y), 100L)
+      val f     = b.filter(j, 10L)
+      val facts = b.unchecked(f)
+      facts.copy(operators =
+        facts.operators.updated(j.op, facts.op(j.op).copy(body = OpBody.CrossProduct))
+      )
+    } shouldBe true
+  }
+
+  it should "count a join condition statistics may simplify, in the statement or a share" in {
+    // A comparison, of columns or of expressions, comes back as a join condition and starts no
+    // statistics pass; an expression condition or an any join may come back as a filter.
+    def joinedBy(conditions: (Node, Node) => List[Condition]) =
+      mayMove((b, x, y) => b.build(b.joinOn("inner", x, y, conditions(x, y), 100L)))
+    def equal(x: Node, y: Node) =
+      Condition(
+        "=",
+        Some(FactKey.Col(x.cols(1), None)),
+        Some(FactKey.Col(y.cols(0), None)),
+        Some("BIGINT"),
+        Nil
+      )
+    joinedBy((x, y) => List(equal(x, y))) shouldBe false
+    joinedBy((x, y) => List(equal(x, y).copy(op = "<"))) shouldBe false
+    joinedBy((x, y) =>
+      List(equal(x, y), Condition("expr", None, None, None, List(x.cols(3), y.cols(1))))
+    )
+      .shouldBe(true)
+    joinedBy((x, y) =>
+      List(equal(x, y).copy(left = Some(FactKey.Expr(List(x.cols(1), x.cols(3)), "BIGINT"))))
+    ) shouldBe false
+    mayMove { (b, x, y) =>
+      val j     = b.join("inner", x, y, List(x.cols(1) -> y.cols(0)), 100L)
+      val facts = b.unchecked(j)
+      facts.copy(operators =
+        facts.operators.updated(j.op, facts.op(j.op).copy(body = OpBody.AnyJoin("inner", Nil)))
+      )
+    } shouldBe true
+    // A share's cover, the OR of its parts' predicates over their join, counts once a plan runs it.
+    def shared(taking: List[Int]) =
+      mayMove(
+        { (b, x, y) =>
+          val j     = b.join("inner", x, y, List(x.cols(1) -> y.cols(0)), 100L)
+          val cx    = b.get("x", BigCols, 1000L)
+          val cy    = b.get("y", SmallCols, 100L)
+          val cover = b.filter(b.join("inner", cx, cy, List(cx.cols(1) -> cy.cols(0)), 100L), 50L)
+          val gx    = b.get("x", BigCols, 1000L)
+          val comp  = b.projection(gx, List(gx.cols(0)))
+          b.uncheckedShared(j, List(Share(0, 9, cover.op, List(ShareConsumer(j.op, comp.op, Nil)))))
+        },
+        taking
+      )
+    shared(Nil) shouldBe false
+    shared(List(0)) shouldBe true
+  }
+
+  it should "keep the targets of a statement whose region a filter tops from teaching" in {
+    // DuckDB keeps (x.v > 1 OR y.s = 'a') over the inner join it cannot split, after JOIN_ORDER
+    // too; a task's statistics can prune either side and move the rest into a scan.
+    val b           = new FactsBuilder
+    val x           = b.get("x", BigCols, 1000L)
+    val y           = b.get("y", SmallCols, 100L)
+    val j           = b.join("inner", x, y, List(x.cols(1) -> y.cols(0)), 100L)
+    val f           = b.filter(j, 50L)
+    val facts       = b.build(f)
+    val (stage, gr) = oneStage(f, List(x, y, j, f), List(x, y))
+    val ops         = Vector(
+      ReportedOp("join", "HASH_JOIN", 2, 50L, join = Some("INNER")),
+      scanOf("x", 50L),
+      scanOf("y", 100L)
+    )
+    ofTask(facts, gr, stage, ops).filter(_._2.teaches) shouldBe empty
+    // A filter over each get and an equality join: nothing a task's statistics can move.
+    val c           = new FactsBuilder
+    val cx          = c.get("x", BigCols, 1000L)
+    val fx          = c.filter(cx, 500L, List(termOn(cx.cols(3))))
+    val cy          = c.get("y", SmallCols, 100L)
+    val cj          = c.join("inner", fx, cy, List(cx.cols(1) -> cy.cols(0)), 100L)
+    val plain       = c.build(cj)
+    val (ps, pg)    = oneStage(cj, List(cx, fx, cy, cj), List(cx, cy))
+    val (pOps, ids) = TaskReportFixture.reportOf(plain, pg, ps, _ => 10L)
+    ofTask(plain, pg, ps, pOps).filterNot(_._2.teaches) shouldBe empty
+    ofTask(plain, pg, ps, pOps).size shouldBe ids.size
+  }
+
   "every recorded TPC-DS facts tree" should "key its gets and give no key two targets" in {
     val described = TpcdsSf1000.Queries.flatMap(q =>
       PlanFacts
@@ -519,7 +718,13 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
         .toOption
         .collect { case FactsAnswer.Described(f) => q -> f }
     )
-    info(s"${described.size} TPC-DS facts trees read")
+    val moving = described.collect {
+      case (q, f) if statisticsMayMove(f, StageGraph(Nil, Nil, 0, Nil)) => q
+    }
+    info(
+      s"${described.size} TPC-DS facts trees read; statistics may move a predicate in " +
+        s"${moving.size}: ${moving.mkString(" ")}"
+    )
     described.size should be > 0
     described.foreach { (q, facts) =>
       val keyed = ofFacts(facts)
