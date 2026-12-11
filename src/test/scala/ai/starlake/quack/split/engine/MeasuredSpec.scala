@@ -533,8 +533,8 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
   /** A fact stage whose first join a task withholds (the q14 / q38 regression): `fact` (1,000,000
     * rows) joined to `dim`, a filtered dimension (10,000 rows), into `first` (1,000,000), under
     * `second`, its join to `other` (1,000), (1,000,000), under `root`, a projection with no parent.
-    * DuckDB pushes `second`'s dynamic filter into the fact scan, so no task's figure of `first`
-    * teaches; `dim`'s does, being the build side no dynamic filter reaches.
+    * DuckDB pushes `second`'s dynamic filter into the fact scan, so no task's figure of `first` is
+    * reported; `dim`'s is, being the build side no dynamic filter reaches.
     */
   private final case class Withheld(
       facts: PlanFacts,
@@ -613,24 +613,120 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     taught.keySet shouldBe Set(join.op)
   }
 
-  it should "decide on its operator's figure as measured, whether or not that figure teaches" in {
-    // A snowflake dimension under the withheld join: `days` joined to `months`. The dimension
-    // join's own figure feeds the withheld join and does not teach; `days`'s feeds the dimension
-    // join, which its tasks measured, and does: one pass over the figures as measured.
+  it should "drop the whole chain under an unmeasured operator, a snowflake dimension's join and its get alike" in {
+    // A snowflake dimension under the withheld join: `days` joined to `months`, then `first`
+    // joining the fact to it, under `second`, measured in its tasks. The dimension join's figure
+    // feeds the withheld join and does not teach, so neither does `days`'s, which feeds it.
     val b      = new FactsBuilder
     val fact   = b.get("big", BigCols, 1000000L)
     val days   = b.get("days", SmallCols, 10000L)
     val months = b.get("months", SmallCols, 100L)
     val dim    = b.join("inner", days, months, List(days.cols(0) -> months.cols(0)), 10000L)
     val first  = b.join("inner", fact, dim, List(fact.cols(1) -> dim.cols(0)), 1000000L)
-    val facts  = b.build(b.projection(first, first.cols))
+    val other  = b.get("items", SmallCols, 1000L)
+    val second = b.join("inner", first, other, List(fact.cols(3) -> other.cols(0)), 1000000L)
+    val facts  = b.build(b.projection(second, second.cols))
     val taught = Measured.corrections(
       facts,
       Sizes(facts),
       Nil,
-      Map(days.op -> 365.0, dim.op -> 365.0)
+      Map(days.op -> 365.0, dim.op -> 365.0, second.op -> 900000.0)
     )
-    taught.keySet shouldBe Set(days.op)
+    taught.keySet shouldBe Set(second.op)
+    // Measured at its exchange, the withheld join teaches the chain under it, whole.
+    Measured
+      .corrections(
+        facts,
+        Sizes(facts),
+        List(Observed(first.op, OpMode.Whole, 8, 380000L, 0L)),
+        Map(days.op -> 365.0, dim.op -> 365.0, second.op -> 900000.0)
+      )
+      .keySet shouldBe Set(days.op, dim.op, first.op, second.op)
+  }
+
+  it should "teach along a chain of figures that reaches an operator measured at its exchange" in {
+    // `top` (a join under a second join, `above`, nothing measures) measured at its exchange; `mid`
+    // feeds it and `get` feeds `mid`, each with a figure: both teach, through `mid`'s own.
+    val b       = new FactsBuilder
+    val get     = b.get("big", BigCols, 1000000L)
+    val small   = b.get("small", SmallCols, 1000L)
+    val mid     = b.join("inner", get, small, List(get.cols(1) -> small.cols(0)), 1000000L)
+    val third   = b.get("third", SmallCols, 1000L)
+    val top     = b.join("inner", mid, third, List(get.cols(3) -> third.cols(0)), 1000000L)
+    val other   = b.get("items", SmallCols, 1000L)
+    val above   = b.join("inner", top, other, List(get.cols(0) -> other.cols(0)), 1000000L)
+    val facts   = b.build(b.projection(above, above.cols))
+    val figures = Map(get.op -> 400000.0, mid.op -> 300000.0)
+    val atTop   = List(Observed(top.op, OpMode.Whole, 8, 200000L, 0L))
+    Measured.corrections(facts, Sizes(facts), atTop, figures).keySet shouldBe
+      Set(get.op, mid.op, top.op)
+    // With `top` unmeasured, the chain feeds nothing measured and teaches nothing.
+    Measured.corrections(facts, Sizes(facts), Nil, figures) shouldBe Map.empty
+  }
+
+  it should "teach under an aggregate its exchange measured as partials" in {
+    // A join feeding an aggregate run as a partial, under a join nothing measures: the partials
+    // bound the aggregate's rows from what is measured below it, so the join's figure teaches.
+    val b     = new FactsBuilder
+    val big   = b.get("big", BigCols, 1000000L)
+    val small = b.get("small", SmallCols, 1000L)
+    val join  = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), 1000000L)
+    val agg   = b.aggregate(join, List(big.cols(1)), List(("sum", Some(big.cols(2)), false)), 1000L)
+    val other = b.get("items", SmallCols, 1000L)
+    val above = b.join("inner", agg, other, List(agg.cols(0) -> other.cols(0)), 1000L)
+    val facts = b.build(b.projection(above, above.cols))
+    val figures = Map(join.op -> 50000.0)
+    Measured.corrections(facts, Sizes(facts), Nil, figures) shouldBe Map.empty
+    val partials = List(Observed(agg.op, OpMode.Partial, 8, 4000L, 0L))
+    Measured.corrections(facts, Sizes(facts), partials, figures).keySet should contain(join.op)
+  }
+
+  it should "teach under a top-n its exchange measured as partials" in {
+    // A join feeding a top-n run as a partial, under a count nothing measures: the top-n's rows are
+    // the least of its limit and its input, so the join's figure teaches.
+    val b       = new FactsBuilder
+    val big     = b.get("big", BigCols, 1000000L)
+    val small   = b.get("small", SmallCols, 1000L)
+    val join    = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), 1000000L)
+    val top     = b.topN(join, List(big.cols(2)), 100L)
+    val count   = b.aggregate(top, Nil, List(("count_star", None, false)), 1L)
+    val facts   = b.build(b.projection(count, count.cols))
+    val figures = Map(join.op -> 50000.0)
+    Measured.corrections(facts, Sizes(facts), Nil, figures) shouldBe Map.empty
+    val partials = List(Observed(top.op, OpMode.Partial, 8, 800L, 0L))
+    Measured.corrections(facts, Sizes(facts), partials, figures).keySet shouldBe Set(join.op)
+  }
+
+  it should "teach a CTE definition's figure when one of its reads feeds what is measured" in {
+    // `defn` (a join) defines a CTE, read by `read` under `use`, a join under `above`. The
+    // definition's rows feed its reads, not the materialized CTE above it.
+    val b       = new FactsBuilder
+    val big     = b.get("big", BigCols, 1000000L)
+    val small   = b.get("small", SmallCols, 1000L)
+    val defn    = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), 1000000L)
+    val read    = b.cteRef(0, defn)
+    val third   = b.get("third", SmallCols, 1000L)
+    val use     = b.join("inner", read, third, List(read.cols(3) -> third.cols(0)), 1000000L)
+    val other   = b.get("items", SmallCols, 1000L)
+    val above   = b.join("inner", use, other, List(read.cols(0) -> other.cols(0)), 1000000L)
+    val cte     = b.materializedCte(0, defn, above)
+    val facts   = b.build(b.projection(cte, cte.cols))
+    val figures = Map(defn.op -> 50000.0)
+    // Its read feeds `use`, which nothing measures.
+    Measured.corrections(facts, Sizes(facts), Nil, figures) shouldBe Map.empty
+    // `use` measured at its exchange, or holding a figure that teaches (`above` carries the
+    // answer, past the materialized CTE and the projection).
+    Measured
+      .corrections(
+        facts,
+        Sizes(facts),
+        List(Observed(use.op, OpMode.Whole, 8, 40000L, 0L)),
+        figures
+      )
+      .keySet should contain(defn.op)
+    Measured
+      .corrections(facts, Sizes(facts), Nil, figures + (use.op -> 40000.0))
+      .keySet shouldBe Set(defn.op, use.op)
   }
 
   "a re-plan" should "repeat the move an overrun ended on only when it moves the same root, in the same mode, by the same kind" in {
