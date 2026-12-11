@@ -197,24 +197,32 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
   /** The pool's meters in a `/metrics` scrape taken past [[EngineBenchmark.ScrapeSharedMs]] since
     * the last one, so never shared; the last scrape's while no statement ran since.
     */
-  def meters(): Meters =
-    current.getOrElse {
-      val wait = scrapedAt + ScrapeSharedMs - System.currentTimeMillis()
-      if wait > 0 then Thread.sleep(wait)
-      val res = http.send(
-        HttpRequest
-          .newBuilder(URI.create(r.url + "/metrics"))
-          .timeout(Duration.ofSeconds(60))
-          .build(),
-        HttpResponse.BodyHandlers.ofString()
-      )
-      scrapedAt = System.currentTimeMillis()
-      if res.statusCode() != 200 then
-        throw new IllegalStateException(s"GET /metrics answered ${res.statusCode()}")
-      val m = EngineBenchmark.meters(res.body(), r.tenant, r.pool)
-      current = Some(m)
-      m
-    }
+  def meters(): Meters = current.getOrElse(scrape())
+
+  private def scrape(): Meters =
+    val wait = scrapedAt + ScrapeSharedMs - System.currentTimeMillis()
+    if wait > 0 then Thread.sleep(wait)
+    val res = http.send(
+      HttpRequest
+        .newBuilder(URI.create(r.url + "/metrics"))
+        .timeout(Duration.ofSeconds(60))
+        .build(),
+      HttpResponse.BodyHandlers.ofString()
+    )
+    scrapedAt = System.currentTimeMillis()
+    if res.statusCode() != 200 then
+      throw new IllegalStateException(s"GET /metrics answered ${res.statusCode()}")
+    val m = EngineBenchmark.meters(res.body(), r.tenant, r.pool)
+    current = Some(m)
+    m
+
+  /** The pool's meters once they count `tasks` task reports past `from` ([[settle]]), within
+    * [[SettleMs]]; `name`'s shortfall logged.
+    */
+  def settled(name: String, from: Meters, tasks: Int): Meters =
+    val (now, short) = settle(from, tasks, meters(), () => scrape(), SettleMs)
+    short.foreach(s => log(s"$name: $s"))
+    now
 
   /** Kills every active statement of the pool that opens with `sql`'s first line. */
   def kill(sql: String): Unit =
@@ -363,18 +371,23 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     chosen.foreach { (name, sql) =>
       val keep  = keeps(name)
       var known = history(sql).flatMap(historyId).toSet
+      // The last statement's meters, settled: no scrape unless this is the first.
+      val start = meters()
       (1 to r.warmups).foreach(_ => query(sql, keep = false, r.splitBoundSec))
       // The warm-ups' rows, set aside so that none is read as a measured run's. A row still owed
       // (a short wait, or a measured run that read none) may land in any later run's wait, so every
       // later run of the statement fails its label instead of taking it.
       val warmedUp = awaitArrived(sql, known, r.warmups)
       known ++= warmedUp.flatMap(historyId)
-      var owed   = owes(false, r.warmups, warmedUp.size)
-      val before = meters()
+      var owed = owes(false, r.warmups, warmedUp.size)
+      // The warm-ups' tasks counted, so that none falls in the measured runs' meters.
+      val before = settled(name, start, warmedUp.map(EngineTpchWorld.tasks(_).size).sum)
+      var ran    = 0
       val runs   = (1 to r.runs).toList.flatMap { run =>
         val outcome = query(sql, keep, r.splitBoundSec)
         val fresh   = awaitArrived(sql, known, 1)
         known ++= fresh.flatMap(historyId)
+        ran += fresh.map(EngineTpchWorld.tasks(_).size).sum
         val label = measuredRow(owed, fresh)
         owed = owes(owed, 1, fresh.size)
         outcome match
@@ -388,7 +401,7 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
             failure += s"$name run $run distributed: $other"
             None
       }
-      val delta = meters().minus(before)
+      val delta = settled(name, before, ran).minus(before)
       bases = (bases.keySet ++ delta.bases.keySet)
         .map(b => b -> (bases.getOrElse(b, 0.0) + delta.bases.getOrElse(b, 0.0)))
         .toMap

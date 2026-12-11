@@ -16,8 +16,9 @@ import scala.collection.mutable.ListBuffer
   * [[EngineBenchmark.Statements]], the warm-up runs ([[EngineBenchmark.warmups]], unmeasured), then
   * `runs` runs on the split pool and on the one-node pool, one CSV line each: the times, the node
   * the split pool's router picked, its run mode and reason, its stages and tasks, the bytes the
-  * statement read from files and the bytes its streams carried between nodes, the decision time and
-  * the streams `/metrics` counted over the statement's runs, and the rows.
+  * statement read from files and the bytes its streams carried between nodes, the decision time,
+  * the streams and the tasks' in-stage reports `/metrics` counted over the statement's runs, and
+  * the rows.
   *
   * Gates: every run answers as many rows on both pools, and each TPC-H query the same rows; under
   * the forced profile every TPC-H query is distributed; under the default profile each statement
@@ -91,6 +92,14 @@ class EngineBenchmarkSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     scrapedAt = System.currentTimeMillis()
     EngineBenchmark.meters(body, world.tenant, "split")
 
+  /** The split pool's meters once they count `tasks` task reports past `from` ([[settle]]), within
+    * [[SettleMs]]; `name`'s shortfall noted.
+    */
+  private def settled(name: String, from: Meters, tasks: Int): Meters =
+    val (now, short) = settle(from, tasks, meters(), () => meters(), SettleMs)
+    short.foreach(s => info(s"$name: $s"))
+    now
+
   "the engine benchmark" should "time each statement on the split pool against one node" in {
     val s        = config.toOption.get
     val chosen   = Statements.filter((name, _) => s.statements.forall(_.contains(name)))
@@ -98,6 +107,7 @@ class EngineBenchmarkSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     val rows     = ListBuffer.empty[Row]
     val failures = ListBuffer.empty[String]
     var bases    = Map.empty[String, Double]
+    var last     = Option.empty[Meters]
     val out      = s.out.toAbsolutePath
     Files.createDirectories(out.getParent)
     val fresh  = !Files.exists(out)
@@ -111,9 +121,13 @@ class EngineBenchmarkSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
         chosen.foreach { (name, sql) =>
           val keep           = tpch.contains(name)
           val (onSplit, one) = warmups(s)
-          (1 to onSplit).foreach(_ => timed("split", sql, keep = false))
+          val start          = last.getOrElse(meters())
+          // Each warm-up's history row, for its tasks: none falls in the measured runs' meters.
+          val warm = (1 to onSplit).toList.map { _ =>
+            world.recorded("split", sql)(timed("split", sql, keep = false))._2
+          }
           (1 to one).foreach(_ => timed("one", sql, keep = false))
-          val before = meters()
+          val before = settled(name, start, warm.map(tasks(_).size).sum)
           val runs   = (1 to s.runs).toList.map { run =>
             val wire  = world.relays.forwarded
             val seen  = world.history("split", sql).size
@@ -127,7 +141,9 @@ class EngineBenchmarkSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
               failures += s"$name run $run: $d"
             (run, split, one, sent, hist)
           }
-          val delta = meters().minus(before)
+          val after = settled(name, before, runs.map((_, _, _, _, hist) => tasks(hist).size).sum)
+          last = Some(after)
+          val delta = after.minus(before)
           bases = (bases.keySet ++ delta.bases.keySet)
             .map(b => b -> (bases.getOrElse(b, 0.0) + delta.bases.getOrElse(b, 0.0)))
             .toMap

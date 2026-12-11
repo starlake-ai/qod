@@ -276,19 +276,53 @@ object EngineBenchmark:
 
   // ---------- one line per measured run ----------
 
+  /** What the runs' tasks measured of themselves (`qod_engine_task_reports_total` and
+    * `qod_engine_measured_operators_total`): the tasks whose node answered a report and those it
+    * did not, and the operators their reports named that matched one of the plan and those that did
+    * not. An attempt counts them after its closes, so after its answer and its history row.
+    */
+  final case class InStageCounts(reported: Long, unreported: Long, matched: Long, unmatched: Long):
+    def minus(o: InStageCounts): InStageCounts =
+      InStageCounts(
+        reported - o.reported,
+        unreported - o.unreported,
+        matched - o.matched,
+        unmatched - o.unmatched
+      )
+
+    def plus(o: InStageCounts): InStageCounts =
+      InStageCounts(
+        reported + o.reported,
+        unreported + o.unreported,
+        matched + o.matched,
+        unmatched + o.unmatched
+      )
+
+    /** The tasks counted, reported or not. */
+    def tasks: Long = reported + unreported
+
+    /** The operators matched over those the reports named; None when they named none. */
+    def matchRate: Option[Double] =
+      Option.when(matched + unmatched > 0)(matched.toDouble / (matched + unmatched).toDouble)
+
+  object InStageCounts:
+    val Zero: InStageCounts = InStageCounts(0L, 0L, 0L, 0L)
+
   /** A statement's meters over its measured runs on the split pool ([[Meters.minus]] of the scrapes
-    * around them): the decision time's mean, the decisions timed, and the streams between nodes per
-    * run with their mean rate.
+    * around them, the warm-ups left out): the decision time's mean, the decisions timed, the
+    * streams between nodes per run with their mean rate, and what the runs' tasks measured of
+    * themselves, summed over the runs.
     */
   final case class StatementMeters(
       decideMs: Option[Double],
       decisions: Long,
       streamsPerRun: Option[Double],
-      streamMibPerSec: Option[Double]
+      streamMibPerSec: Option[Double],
+      inStage: InStageCounts
   )
 
   object StatementMeters:
-    val Empty: StatementMeters = StatementMeters(None, 0L, None, None)
+    val Empty: StatementMeters = StatementMeters(None, 0L, None, None, InStageCounts.Zero)
 
   /** One measured run of one statement, distributed and on one node. `oneMs` is None when the
     * one-node run did not finish within the bound or did not run (remote mode): the run is not
@@ -320,10 +354,15 @@ object EngineBenchmark:
       baselineMs: Option[Long] = None
   )
 
+  /** The CSV's columns. The meters (`decide_ms` to `stream_mib_per_sec`, `task_reports` to
+    * `ops_unmatched`) are the statement's over its measured runs, the same on each run's line; new
+    * columns go last, as a reader such as [[baseline]] finds them by name.
+    */
   val Header: String =
     "mode,scale,schema,profile,pass,nodes,target_partition_bytes,rtt_ms,statement,run,split_ms," +
       "one_ms,compared,node,run_mode,reason,stages,tasks,bytes_read,wire_bytes,decide_ms," +
-      "decisions,streams_per_run,stream_mib_per_sec,rows,baseline_one_ms"
+      "decisions,streams_per_run,stream_mib_per_sec,rows,baseline_one_ms,task_reports," +
+      "tasks_unreported,ops_matched,ops_unmatched"
 
   private def num(d: Double): String = f"$d%.3f"
 
@@ -354,7 +393,11 @@ object EngineBenchmark:
       r.meters.streamsPerRun.fold("")(num),
       r.meters.streamMibPerSec.fold("")(num),
       r.rows.toString,
-      r.baselineMs.fold("")(_.toString)
+      r.baselineMs.fold("")(_.toString),
+      r.meters.inStage.reported.toString,
+      r.meters.inStage.unreported.toString,
+      r.meters.inStage.matched.toString,
+      r.meters.inStage.unmatched.toString
     ).mkString(",")
 
   /** Each statement's one-node time from the CSV of an earlier run (`QOD_BENCH_ONE_NODE_BASELINE`),
@@ -406,14 +449,16 @@ object EngineBenchmark:
       .sum
 
   /** The split meters of one pool in a scrape: `qod_split_decide_duration_ms` (sum, count),
-    * `qod_engine_stream_bytes_per_sec` (sum, count) and `qod_split_decisions_total` by basis.
+    * `qod_engine_stream_bytes_per_sec` (sum, count), `qod_split_decisions_total` by basis, and
+    * `qod_engine_task_reports_total` and `qod_engine_measured_operators_total` by outcome.
     */
   final case class Meters(
       decideMsSum: Double,
       decisions: Double,
       streamRateSum: Double,
       streams: Double,
-      bases: Map[String, Double]
+      bases: Map[String, Double],
+      inStage: InStageCounts
   ):
     def minus(o: Meters): Meters =
       Meters(
@@ -424,7 +469,8 @@ object EngineBenchmark:
         (bases.keySet ++ o.bases.keySet)
           .map(b => b -> (bases.getOrElse(b, 0.0) - o.bases.getOrElse(b, 0.0)))
           .filter(_._2 > 0)
-          .toMap
+          .toMap,
+        inStage.minus(o.inStage)
       )
 
     /** These meters of `runs` measured runs. */
@@ -433,8 +479,42 @@ object EngineBenchmark:
         Option.when(decisions > 0)(decideMsSum / decisions),
         decisions.round,
         Option.when(runs > 0)(streams / runs),
-        Option.when(streams > 0)(streamRateSum / streams / Mib)
+        Option.when(streams > 0)(streamRateSum / streams / Mib),
+        inStage
       )
+
+  /** How long a scrape after a statement's runs waits for their tasks to be counted ([[counted]]),
+    * re-scraping past [[ScrapeSharedMs]] each time.
+    */
+  val SettleMs = 30000L
+
+  /** Whether `to` counts at least `tasks` more task reports than `from`, reported or not: an
+    * attempt counts its tasks after its closes, which can end after its history row lands, so a
+    * scrape taken once the rows are in may miss the last run's. Its history's tasks are what it
+    * counts.
+    */
+  def counted(from: Meters, to: Meters, tasks: Int): Boolean =
+    to.inStage.tasks - from.inStage.tasks >= tasks
+
+  /** The meters once they count `tasks` task reports past `from` ([[counted]]): `first`, else what
+    * `scrape` reads, again until they do or `withinMs` passed. The last meters read, and a note
+    * when they still fall short.
+    */
+  def settle(
+      from: Meters,
+      tasks: Int,
+      first: Meters,
+      scrape: () => Meters,
+      withinMs: Long
+  ): (Meters, Option[String]) =
+    val deadline = System.currentTimeMillis() + withinMs
+    var now      = first
+    while !counted(from, now, tasks) && System.currentTimeMillis() < deadline do now = scrape()
+    val short = Option.unless(counted(from, now, tasks))(
+      s"${now.inStage.tasks - from.inStage.tasks} task reports counted of $tasks after " +
+        s"${withinMs / 1000} s: the in-stage counters may miss a run's"
+    )
+    (now, short)
 
   val Bases: List[String] =
     List("shape_rate", "pool_rate", "default_rate", "gate", "cooling_down", "remembered")
@@ -446,7 +526,9 @@ object EngineBenchmark:
     List("shape_rate", "pool_rate").filter(bases.contains)
 
   def meters(scrape: String, tenant: String, pool: String): Meters =
-    val of = List("tenant" -> tenant, "pool" -> pool)
+    val of                                     = List("tenant" -> tenant, "pool" -> pool)
+    def outcome(name: String, o: String): Long =
+      sampled(scrape, name, (of :+ ("outcome" -> o))*).round
     Meters(
       sampled(scrape, "qod_split_decide_duration_ms_sum", of*),
       sampled(scrape, "qod_split_decide_duration_ms_count", of*),
@@ -455,7 +537,13 @@ object EngineBenchmark:
       Bases
         .map(b => b -> sampled(scrape, "qod_split_decisions_total", (of :+ ("basis" -> b))*))
         .filter(_._2 > 0)
-        .toMap
+        .toMap,
+      InStageCounts(
+        outcome("qod_engine_task_reports_total", "reported"),
+        outcome("qod_engine_task_reports_total", "unreported"),
+        outcome("qod_engine_measured_operators_total", "matched"),
+        outcome("qod_engine_measured_operators_total", "unmatched")
+      )
     )
 
   private val Mib = 1024.0 * 1024.0
@@ -671,13 +759,23 @@ object EngineBenchmark:
 
   // ---------- the summary ----------
 
+  /** What the tasks measured of themselves: the operators matched over those their reports named
+    * (`-` with none), then the tasks reported over those counted.
+    */
+  def inStageLine(c: InStageCounts): String =
+    val rate = c.matchRate.fold("-")(r => f"${r * 100}%.1f %%")
+    s"match $rate (${c.matched}/${c.matched + c.unmatched} ops, ${c.reported}/${c.tasks} " +
+      "tasks reported)"
+
   /** One line per round trip and statement: the medians (one node's over the compared runs), the
     * ratio of one node's time to the distributed one's, the run modes, the decision time, the
-    * streams between nodes and their rate against what the window allows at the round trip; then
-    * the count of plan drifts and the bases of the decisions.
+    * streams between nodes and their rate against what the window allows at the round trip, and the
+    * operators its tasks' reports matched ([[inStageLine]]); then those over every line, the count
+    * of plan drifts and the bases of the decisions.
     */
   def summary(rows: List[Row], bases: Map[String, Double]): List[String] =
-    val per = rows.groupBy(r => (r.rttMs, r.statement)).toList.sortBy((k, _) => k).map { (k, rs) =>
+    val groups = rows.groupBy(r => (r.rttMs, r.statement)).toList.sortBy((k, _) => k)
+    val per    = groups.map { (k, rs) =>
       val split                                  = median(rs.map(_.splitMs))
       val ones                                   = rs.flatMap(_.oneMs)
       val base                                   = rs.flatMap(_.baselineMs)
@@ -701,9 +799,14 @@ object EngineBenchmark:
         .map(r => f"streams ${m.streamsPerRun.getOrElse(0.0)}%.1f a run at $r%.1f MiB/s$bound")
         .toList
       (f"rtt ${k._1}%.2f ms ${k._2}: split $split ms, $one, engine $engine/${rs.size}" ::
-        others ++ decide ++ stream).mkString(", ")
+        others ++ decide ++ stream :+ inStageLine(m.inStage)).mkString(", ")
     }
+    val inStage =
+      groups.map((_, rs) => rs.head.meters.inStage).foldLeft(InStageCounts.Zero)(_.plus(_))
     val drifts = rows.count(_.reason.contains("plan_drift"))
     val basis  = bases.toList.sortBy(_._1).map((b, n) => s"$b ${n.round}").mkString(", ")
-    (per :+ s"plan_drift: $drifts of ${rows.size} runs") :+
+    per ++ List(
+      s"in-stage, all statements: ${inStageLine(inStage)}",
+      s"plan_drift: $drifts of ${rows.size} runs",
       s"decision bases: ${if basis.isEmpty then "none" else basis}"
+    )

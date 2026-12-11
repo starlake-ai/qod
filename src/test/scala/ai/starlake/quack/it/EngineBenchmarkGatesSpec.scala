@@ -313,6 +313,16 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       |qod_split_decisions_total{basis="default_rate",decision="split",pool="p",tenant="t"} 3.0
       |qod_split_decisions_total{basis="gate",decision="one_node",pool="p",tenant="t"} 1.0
       |qod_split_decisions_total{basis="shape_rate",decision="split",pool="other",tenant="t"} 7.0
+      |# TYPE qod_engine_task_reports_total counter
+      |qod_engine_task_reports_total{outcome="reported",pool="p",tenant="t"} 12.0
+      |qod_engine_task_reports_total{outcome="unreported",pool="p",tenant="t"} 2.0
+      |qod_engine_task_reports_total{outcome="reported",pool="other",tenant="t"} 40.0
+      |qod_engine_task_reports_total{outcome="reported",pool="p",tenant="u"} 50.0
+      |# TYPE qod_engine_measured_operators_total counter
+      |qod_engine_measured_operators_total{outcome="matched",pool="p",tenant="t"} 30.0
+      |qod_engine_measured_operators_total{outcome="unmatched",pool="p",tenant="t"} 10.0
+      |qod_engine_measured_operators_total{outcome="matched",pool="other",tenant="t"} 70.0
+      |qod_engine_measured_operators_total{outcome="unmatched",pool="p",tenant="u"} 9.0
       |""".stripMargin
 
   "the meters" should "sum a pool's samples of the decision time, the streams and the bases" in {
@@ -324,17 +334,102 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       decisions = 4.0,
       streamRateSum = 4.194304e8,
       streams = 4.0,
-      bases = Map("default_rate" -> 3.0, "gate" -> 1.0)
+      bases = Map("default_rate" -> 3.0, "gate" -> 1.0),
+      inStage = InStageCounts(reported = 12L, unreported = 2L, matched = 30L, unmatched = 10L)
     )
   }
 
+  they should "read the in-stage counters by tenant, pool and outcome, a reported task never an unreported one" in {
+    def reports(outcome: String, tenant: String = "t", pool: String = "p") =
+      sampled(
+        scrape,
+        "qod_engine_task_reports_total",
+        "tenant"  -> tenant,
+        "pool"    -> pool,
+        "outcome" -> outcome
+      )
+    reports("reported") shouldBe 12.0
+    reports("unreported") shouldBe 2.0
+    reports("reported", pool = "other") shouldBe 40.0
+    reports("reported", tenant = "u") shouldBe 50.0
+    reports("unreported", pool = "other") shouldBe 0.0
+    // Without an outcome, both: the outcome label is what keeps them apart.
+    sampled(scrape, "qod_engine_task_reports_total", "tenant" -> "t", "pool" -> "p") shouldBe 14.0
+    sampled(
+      scrape,
+      "qod_engine_measured_operators_total",
+      "tenant"  -> "t",
+      "pool"    -> "p",
+      "outcome" -> "matched"
+    ) shouldBe 30.0
+    meters(scrape, "t", "other").inStage shouldBe InStageCounts(40L, 0L, 70L, 0L)
+    meters(scrape, "u", "p").inStage shouldBe InStageCounts(50L, 0L, 0L, 9L)
+    meters("", "t", "p").inStage shouldBe InStageCounts.Zero
+  }
+
   they should "give a statement's decision time, decisions and streams over its runs" in {
-    val before = Meters(100.0, 2.0, 1.048576e8, 1.0, Map("default_rate" -> 2.0))
-    val after  = meters(scrape, "t", "p")
-    val delta  = after.minus(before)
-    delta shouldBe Meters(50.0, 2.0, 3.145728e8, 3.0, Map("default_rate" -> 1.0, "gate" -> 1.0))
-    delta.of(runs = 2) shouldBe StatementMeters(Some(25.0), 2L, Some(1.5), Some(100.0))
-    Meters(0, 0, 0, 0, Map.empty).of(3) shouldBe StatementMeters(None, 0L, Some(0.0), None)
+    val before = Meters(
+      100.0,
+      2.0,
+      1.048576e8,
+      1.0,
+      Map("default_rate" -> 2.0),
+      InStageCounts(4L, 1L, 10L, 6L)
+    )
+    val after = meters(scrape, "t", "p")
+    val delta = after.minus(before)
+    delta shouldBe Meters(
+      50.0,
+      2.0,
+      3.145728e8,
+      3.0,
+      Map("default_rate" -> 1.0, "gate" -> 1.0),
+      InStageCounts(8L, 1L, 20L, 4L)
+    )
+    delta.of(runs = 2) shouldBe
+      StatementMeters(Some(25.0), 2L, Some(1.5), Some(100.0), InStageCounts(8L, 1L, 20L, 4L))
+    Meters(0, 0, 0, 0, Map.empty, InStageCounts.Zero).of(3) shouldBe
+      StatementMeters(None, 0L, Some(0.0), None, InStageCounts.Zero)
+  }
+
+  they should "give a statement's match rate, none when its reports named no operator" in {
+    InStageCounts(8L, 1L, 20L, 4L).matchRate shouldBe Some(20.0 / 24.0)
+    InStageCounts(8L, 1L, 0L, 3L).matchRate shouldBe Some(0.0)
+    InStageCounts(8L, 1L, 0L, 0L).matchRate shouldBe None
+    InStageCounts(8L, 1L, 20L, 4L).tasks shouldBe 9L
+    InStageCounts(1L, 2L, 3L, 4L).plus(InStageCounts(10L, 20L, 30L, 40L)) shouldBe
+      InStageCounts(11L, 22L, 33L, 44L)
+    inStageLine(
+      InStageCounts(8L, 1L, 21L, 3L)
+    ) shouldBe "match 87.5 % (21/24 ops, 8/9 tasks reported)"
+    inStageLine(InStageCounts.Zero) shouldBe "match - (0/0 ops, 0/0 tasks reported)"
+  }
+
+  they should "wait for every run's tasks to be counted, an attempt counting its own after its history row" in {
+    def at(tasks: Long) = Meters(0, 0, 0, 0, Map.empty, InStageCounts(tasks, 0L, 0L, 0L))
+    val from            = at(10L)
+    counted(from, at(15L), 5) shouldBe true
+    counted(from, at(16L), 5) shouldBe true
+    counted(from, at(14L), 5) shouldBe false
+    counted(from, from, 0) shouldBe true
+    // Unreported tasks count too.
+    counted(from, Meters(0, 0, 0, 0, Map.empty, InStageCounts(10L, 5L, 0L, 0L)), 5) shouldBe true
+    // Scraped again until counted: all of them are by the second scrape after the first read.
+    val scrapes  = Iterator(at(12L), at(15L), at(99L))
+    var read     = 0
+    def scrape() =
+      read += 1
+      scrapes.next()
+    settle(from, 5, at(11L), () => scrape(), withinMs = 60000L) shouldBe ((at(15L), None))
+    read shouldBe 2
+    // Counted at once: no scrape.
+    settle(from, 5, at(15L), () => fail("scraped"), withinMs = 60000L) shouldBe ((at(15L), None))
+    // Never counted: the last scrape, and a note, once the time is up.
+    val (last, short) = settle(from, 5, at(11L), () => at(12L), withinMs = 0L)
+    last shouldBe at(11L)
+    short shouldBe Some(
+      "1 task reports counted of 5 after 0 s: the in-stage counters may miss a run's"
+    )
   }
 
   they should "name the bases only a learned rate gives" in {
@@ -410,19 +505,45 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
       tasks = 5,
       bytesRead = Some(123L),
       wireBytes = Some(456L),
-      meters = StatementMeters(Some(31.25), 5L, Some(6.0), Some(512.5)),
+      meters = StatementMeters(
+        Some(31.25),
+        5L,
+        Some(6.0),
+        Some(512.5),
+        InStageCounts(reported = 14L, unreported = 1L, matched = 40L, unmatched = 3L)
+      ),
       rows = 4
     )
     csv(r) shouldBe
       "local,1.0,main,forced,,4,65536,2.000,q01,1,812,1500,true,quack--t--lake--split--2,engine,," +
-      "2,5,123,456,31.250,5,6.000,512.500,4,"
+      "2,5,123,456,31.250,5,6.000,512.500,4,,14,1,40,3"
     csv(r).split(",", -1).length shouldBe Header.split(",").length
-    Header should endWith(",rows,baseline_one_ms")
+    Header should endWith(
+      ",rows,baseline_one_ms,task_reports,tasks_unreported,ops_matched,ops_unmatched"
+    )
     csv(
       row("q14", 1, 900, None, "one_node", Some("one_node_cheaper")).copy(baselineMs = Some(870))
     ) shouldBe
       "remote,1000,by_key,,learn-off,4,,0.000,q14,1,900,,false,n1,one_node,one_node_cheaper,2,5,,," +
-      ",0,,,1,870"
+      ",0,,,1,870,0,0,0,0"
+    // The new columns are found by name, after every earlier one.
+    val cols  = Header.split(",", -1).zipWithIndex.toMap
+    val cells = csv(r).split(",", -1)
+    List("task_reports", "tasks_unreported", "ops_matched", "ops_unmatched").map(c =>
+      cells(cols(c))
+    ) shouldBe List("14", "1", "40", "3")
+    cells(cols("baseline_one_ms")) shouldBe ""
+    cells(cols("one_ms")) shouldBe "1500"
+  }
+
+  it should "carry the in-stage counters read from a scrape into its columns" in {
+    val before = meters(scrape, "t", "p").copy(inStage = InStageCounts(2L, 0L, 5L, 5L))
+    val m      = meters(scrape, "t", "p").minus(before).of(runs = 2)
+    val cols   = Header.split(",", -1).zipWithIndex.toMap
+    val cells  = csv(row("q01", 1, 100, Some(200), "engine", None, m)).split(",", -1)
+    List("task_reports", "tasks_unreported", "ops_matched", "ops_unmatched").map(c =>
+      cells(cols(c))
+    ) shouldBe List("10", "2", "25", "5")
   }
 
   "the decisions" should "be judged run by run against the expectation" in {
@@ -549,8 +670,10 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
     )
   }
 
-  "the summary" should "give each statement's medians, decision time and streams, then the drifts and the bases" in {
-    val q01   = StatementMeters(Some(40.0), 3L, Some(4.0), Some(50.0))
+  "the summary" should "give each statement's medians, decision time, streams and match rate, then the match rate over all, the drifts and the bases" in {
+    val q01 =
+      StatementMeters(Some(40.0), 3L, Some(4.0), Some(50.0), InStageCounts(30L, 0L, 45L, 15L))
+    val q04   = StatementMeters.Empty.copy(inStage = InStageCounts(9L, 1L, 15L, 0L))
     val lines = summary(
       List(
         row("q01", 1, 100, Some(200), "engine", None, q01, rtt = 2),
@@ -558,18 +681,28 @@ class EngineBenchmarkGatesSpec extends AnyFlatSpec with Matchers:
         row("q01", 3, 110, Some(210), "engine", None, q01, rtt = 2),
         row("q02", 1, 300, None, "one_node", Some("plan_drift"), rtt = 2),
         row("q03", 1, 50, Some(50), "one_node", None),
-        row("q04", 1, 100, None, "engine", None).copy(baselineMs = Some(300))
+        row("q04", 1, 100, None, "engine", None, q04).copy(baselineMs = Some(300))
       ),
       Map("gate" -> 1.0, "default_rate" -> 3.0)
     )
     lines shouldBe List(
-      "rtt 0.00 ms q03: split 50 ms, one node 50 ms, x1.00, engine 0/1, one_node 1",
-      "rtt 0.00 ms q04: split 100 ms, one node 300 ms (baseline), x3.00, engine 1/1",
+      "rtt 0.00 ms q03: split 50 ms, one node 50 ms, x1.00, engine 0/1, one_node 1, " +
+        "match - (0/0 ops, 0/0 tasks reported)",
+      "rtt 0.00 ms q04: split 100 ms, one node 300 ms (baseline), x3.00, engine 1/1, " +
+        "match 100.0 % (15/15 ops, 9/10 tasks reported)",
       "rtt 2.00 ms q01: split 110 ms, one node 210 ms, x1.91, engine 3/3, decide 40.0 ms (3), " +
-        "streams 4.0 a run at 50.0 MiB/s (window 2000 MiB/s)",
-      "rtt 2.00 ms q02: split 300 ms, one node not compared, engine 0/1, one_node plan_drift 1",
+        "streams 4.0 a run at 50.0 MiB/s (window 2000 MiB/s), " +
+        "match 75.0 % (45/60 ops, 30/30 tasks reported)",
+      "rtt 2.00 ms q02: split 300 ms, one node not compared, engine 0/1, one_node plan_drift 1, " +
+        "match - (0/0 ops, 0/0 tasks reported)",
+      // q01's counters once, though three of its runs carry them.
+      "in-stage, all statements: match 80.0 % (60/75 ops, 39/40 tasks reported)",
       "plan_drift: 1 of 6 runs",
       "decision bases: default_rate 3, gate 1"
     )
-    summary(Nil, Map.empty) shouldBe List("plan_drift: 0 of 0 runs", "decision bases: none")
+    summary(Nil, Map.empty) shouldBe List(
+      "in-stage, all statements: match - (0/0 ops, 0/0 tasks reported)",
+      "plan_drift: 0 of 0 runs",
+      "decision bases: none"
+    )
   }
