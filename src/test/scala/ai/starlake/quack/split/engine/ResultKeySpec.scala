@@ -1245,10 +1245,12 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     same.teaching(same.ops) shouldBe same.differs
     // The filter combiner writes a pushed range's pair as one BETWEEN, or as = when its bounds are
     // equal (filter_combiner.cpp 205-221): the reviewer's rename, both columns aliased m, and a
-    // join on a key all 55000. Held alike, each differs.
+    // join on a key all 55000. A join's range takes <= too, its upper bound. Held alike, each
+    // differs.
     val between = entry("(?m BETWEEN 50000 AND 59999)", "COMPARE_BETWEEN", "?m")
     val equal   = entry("(?k = 55000)", "COMPARE_EQUAL", "?k")
-    List(between, equal).foreach { e =>
+    val atMost  = entry("(?k <= 59999)", "COMPARE_LESSTHANOREQUALTO", "?k")
+    List(between, equal, atMost).foreach { e =>
       val combined = limitJoined("inner", e)
       withClue(e.kind)(combined.teaching(combined.ops) shouldBe combined.differs)
     }

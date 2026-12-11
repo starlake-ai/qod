@@ -1358,27 +1358,33 @@ int main() {
 
 	// A client that stops reading: the root pipeline streams a union's child 0 (many row groups, so its first chunk
 	// comes at once) while its child 1 still runs, and the close cancels it. Every operator that reports another count
-	// than a run read to its end must be one that does not teach. Whether child 1 is cut depends on thread scheduling,
-	// so the check holds either way; the count of operators cut short is shown.
+	// than a run read to its end must be one that does not teach. Whether child 1 is cut depends on thread scheduling:
+	// a close that cut nothing short is tried again, up to five times, so the check is never vacuous; the count of
+	// operators cut short is shown.
 	{
 		ExpectOk(con, "CREATE TABLE big AS SELECT i AS k FROM range(3000000) t(i)", "a table of many row groups");
 		auto sql = "SELECT k FROM big UNION ALL SELECT count(*) FROM range(30000000) b(v) JOIN range(20000000) c(v) "
 		           "ON b.v = c.v";
-		auto cut = Measured(con, *measurer, sql, Reading::FIRST_CHUNK);
 		auto whole = Measured(con, *measurer, sql, Reading::STREAMED);
-		Expect(cut.has_value() && whole.has_value() && cut->size() == whole->size(), "an early close reports");
-		if (cut && whole && cut->size() == whole->size()) {
-			int64_t cut_short = 0;
-			bool taught_cut = false;
-			for (size_t i = 0; i < cut->size(); i++) {
-				if (cut->at(i).rows != whole->at(i).rows) {
-					cut_short++;
-					taught_cut = taught_cut || Teaches(*cut, i);
+		bool reported = whole.has_value();
+		int64_t cut_short = 0;
+		for (int attempt = 0; attempt < 5 && reported && cut_short == 0; attempt++) {
+			auto cut = Measured(con, *measurer, sql, Reading::FIRST_CHUNK);
+			reported = cut.has_value() && cut->size() == whole->size();
+			if (reported) {
+				bool taught_cut = false;
+				for (size_t i = 0; i < cut->size(); i++) {
+					if (cut->at(i).rows != whole->at(i).rows) {
+						cut_short++;
+						taught_cut = taught_cut || Teaches(*cut, i);
+					}
 				}
+				Expect(!taught_cut, "no operator that teaches reports a count the close cut short");
 			}
-			Expect(!taught_cut, "no operator that teaches reports a count the close cut short");
-			std::cout << "early close: " << cut_short << " operator(s) cut short" << std::endl;
 		}
+		Expect(reported, "an early close reports");
+		Expect(cut_short > 0, "an early close cuts an operator short");
+		std::cout << "early close: " << cut_short << " operator(s) cut short" << std::endl;
 	}
 
 	// Delim joins (decorrelated subqueries planned without CTEs): a sink whose inner join is on the root pipeline.

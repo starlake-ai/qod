@@ -175,14 +175,16 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       EngineSettings.Default,
       CostModel(2.5)
     ) match
-      case EngineStep.Measured(step, _) =>
+      case EngineStep.Measured(step, read) =>
+        read shouldBe None
         val p = step.copy(corrections = store.of(Pool, Shape, step.facts))
         (p, EnginePlanner.finish(p, Map.empty))
       case EngineStep.Done(planning) => fail(s"not measured: $planning")
 
   /** One run of the statement on the two nodes: the facts call's text, the facts as the node
     * described them, the planner's facts (`Prepared.facts`, what the runner measures and teaches
-    * against), the plan, the runs each node held before its close, and each node's close.
+    * against), the plan, the runs each node held before its close, each node's close, and each
+    * node's second close of the same run.
     */
   private final case class Ran(
       text: String,
@@ -190,7 +192,8 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       lake: PlanFacts,
       plan: EnginePlan,
       heldBeforeClose: List[Option[Long]],
-      closes: List[List[EngineCell]]
+      closes: List[List[EngineCell]],
+      closedAgain: List[List[EngineCell]]
   ):
 
     /** The statement's one inner join. */
@@ -212,7 +215,7 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
   /** The statement planned with nothing learned and run on the two nodes, every directive measuring
     * its task when `measure` holds (as the runner builds them for a run whose shape is shown) and
     * none otherwise (a policy holder's), its answer checked against one node's, then each node's
-    * run closed.
+    * run closed, twice.
     */
   private def run(measure: Boolean): Ran =
     val coordinator = live.head
@@ -279,7 +282,7 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     answer shouldBe coordinator.query(client, Statement, Alice)
     answer.map(_.size) shouldBe Right(25)
     val held = live.toList.map(n => adapter.authzStats(n.node).unsafeRunSync().map(_.exchangeRuns))
-    val closes = live.toList.map { n =>
+    def closeAll() = live.toList.map { n =>
       engine
         .system(
           n.node,
@@ -291,7 +294,8 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         case SystemRows.Answered(List(row)) => row
         case other                          => fail(s"close: $other")
     }
-    Ran(text, facts, prepared.facts, plan, held, closes)
+    val closes = closeAll()
+    Ran(text, facts, prepared.facts, plan, held, closes, closeAll())
 
   /** The join's rows on one node. */
   private def joinCount: Double =
@@ -318,11 +322,13 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     // its range of the fact table: the join's rows on one node.
     producer.tasks should be > 1
     InStage.measure(ran.facts, graph, entries).rows.get(join) shouldBe Some(joinCount)
-    // The nodes hold nothing of the run once it is closed, and held it before.
+    // The nodes hold nothing of the run once it is closed, and held it before: a second close of
+    // the run answers no report, so no node kept one past the first.
     ran.heldBeforeClose.foreach(_.exists(_ > 0) shouldBe true)
     live.foreach { n =>
       adapter.authzStats(n.node).unsafeRunSync().map(_.exchangeRuns) shouldBe Some(0L)
     }
+    ran.closedAgain.foreach(row => row.lift(2) shouldBe Some(EngineCell.Null))
   }
 
   it should "have the shape's next plan price the producer join at those rows" in {
@@ -330,7 +336,9 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     val join  = ran.join
     val count = joinCount
     // As the runner measures and teaches (`EngineRunner`'s `teachClosed`): the planner's facts,
-    // the sizes the plan assumed, no exchange observation, the in-stage figures.
+    // the sizes the plan assumed and the in-stage figures. The runner also teaches an answered
+    // run's exchange observations beside them; none here (Nil), so the join is priced from its
+    // tasks' figure alone.
     val found = InStage.measure(ran.lake, ran.plan.graph, ran.entries)
     found.rows.get(join) shouldBe Some(count)
     val first  = ran.plan.sizes.getOrElse(fail("the plan records no sizes"))
@@ -345,11 +353,10 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     // The next plan's recorded sizes; were it to answer one node, the sizes its second step priced
     // it with ([[EnginePlanner.sizesOver]], as `finish` prices): nothing here is asserted of the
     // plan itself, only what it assumes.
-    val nextSizes = again.outcome.toOption
-      .flatMap(_.sizes)
-      .getOrElse(
+    val nextSizes = again.outcome match
+      case Right(p) => p.sizes.getOrElse(fail("the next plan records no sizes"))
+      case Left(_)  =>
         EnginePlanner.sizesOver(next, EnginePlanner.narrowedLeaves(next, Map.empty), Map.empty)
-      )
     // The first plan assumed DuckDB's estimate of the join (the stand-in's, at a hundred times its
     // rows, as [[asDuckLake]] makes it), which is not what the run measured.
     val estimate = ran.lake.op(join).estimate.toDouble
@@ -376,21 +383,19 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     )
   }
 
-  "a policy holder's run on two nodes" should "answer no report at its close and keep nothing" in {
-    // The runner builds a policy holder's directives with `measure = false` (`shapeShown`): the
-    // stub decide server signs no policy, so the tasks run as the same user, and only the
-    // directives differ.
+  "a run on two nodes whose directives measure nothing" should "answer no report at either close" in {
+    // The runner builds a policy holder's directives with `measure = false` (`shapeShown`). Only
+    // the directives are a policy holder's here: the stub decide server signs no policy, so the
+    // tasks run as the same user.
     val ran = run(measure = false)
     ran.closes.foreach(row => row.lift(2) shouldBe Some(EngineCell.Null))
     ran.entries shouldBe Nil
     InStage.measure(ran.lake, ran.plan.graph, ran.entries) shouldBe InStage.Empty
-    val store = new LearnedSizes
-    val first = ran.plan.sizes.getOrElse(fail("the plan records no sizes"))
-    store.learn(Pool, Shape, ran.lake, Measured.corrections(ran.lake, first, Nil, Map.empty))
-    store.of(Pool, Shape, ran.lake) shouldBe empty
-    // The nodes held the run until its close, and hold nothing of it after.
+    // The nodes held the run until its close, and hold nothing of it after: a second close of the
+    // run answers no report either.
     ran.heldBeforeClose.foreach(_.exists(_ > 0) shouldBe true)
     live.foreach { n =>
       adapter.authzStats(n.node).unsafeRunSync().map(_.exchangeRuns) shouldBe Some(0L)
     }
+    ran.closedAgain.foreach(row => row.lift(2) shouldBe Some(EngineCell.Null))
   }

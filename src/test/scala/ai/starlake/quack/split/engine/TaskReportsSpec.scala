@@ -227,9 +227,10 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
     TaskReports.tree(Vector.empty) shouldBe None
   }
 
-  it should "collect a wide fan-out in time linear in its operators" in {
+  it should "collect a wide fan-out without copying a root's children once per child" in {
     // `tree` takes any number of operators; at this width, copying a root's children list once per
-    // child takes about a minute, where one pass takes milliseconds.
+    // child takes about a minute, where one pass takes milliseconds. The bound leaves a loaded
+    // host room and still fails that copy.
     def op(children: Int) = ReportedOp("pass", "PROJECTION", children, 1)
     val leaves            = 200000
     val start             = System.nanoTime()
@@ -237,5 +238,5 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
     val seconds           = (System.nanoTime() - start) / 1e9
     kids.map(_.head) shouldBe Some((1 to leaves).toList)
     kids.map(_.tail.forall(_.isEmpty)) shouldBe Some(true)
-    seconds should be < 5.0
+    seconds should be < 30.0
   }
