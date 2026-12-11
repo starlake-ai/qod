@@ -423,16 +423,18 @@ class SqlParserAclBypassSpec extends AnyFunSuite with Matchers:
     e.accesses.map(_.table) should contain(TableRef("db", "main", "t"))
   }
 
-  test("a four-part (nested schema) name is a qualification error, never a three-part ref") {
+  test("a four-part (nested schema) name preserves its catalog and dotted schema path in DuckDB") {
     val e = extracted("SELECT * FROM db.finance.reports.r")
-    e.qualificationErrors should contain(DenyReason.NestedSchemaRef("db.finance.reports.r"))
+    e.qualificationErrors shouldBe empty
+    e.accesses.map(_.table) should contain(TableRef("db", "finance.reports", "r"))
     e.accesses.map(_.table) should not contain TableRef("finance", "reports", "r")
   }
 
-  test("a four-part DML target is a qualification error too") {
-    extracted("INSERT INTO db.finance.reports.r VALUES (1)").qualificationErrors should contain(
-      DenyReason.NestedSchemaRef("db.finance.reports.r")
-    )
+  test("a four-part DML target preserves its catalog and dotted schema path in DuckDB") {
+    val e = extracted("INSERT INTO db.finance.reports.r VALUES (1)")
+    e.qualificationErrors shouldBe empty
+    e.accesses.map(_.table) should contain(TableRef("db", "finance.reports", "r"))
+    e.accesses.map(_.table) should not contain TableRef("finance", "reports", "r")
   }
 
   // The generic dialect maps names through the ANSI mapper: the guard must hold there too, or
