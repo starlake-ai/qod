@@ -697,36 +697,78 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     Measured.corrections(facts, Sizes(facts), partials, figures).keySet shouldBe Set(join.op)
   }
 
-  it should "teach a CTE definition's figure when one of its reads feeds what is measured" in {
-    // `defn` (a join) defines a CTE, read by `read` under `use`, a join under `above`. The
-    // definition's rows feed its reads, not the materialized CTE above it.
+  it should "teach a CTE definition's figure only when every one of its reads feeds what is measured" in {
+    // `defn` (a join) defines a CTE read twice, by `read1` under `use1` and by `read2` under
+    // `use2`, both joined by `above`. The definition's rows feed its reads, not the materialized
+    // CTE above it, and each read would move the join over it.
     val b       = new FactsBuilder
     val big     = b.get("big", BigCols, 1000000L)
     val small   = b.get("small", SmallCols, 1000L)
     val defn    = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), 1000000L)
-    val read    = b.cteRef(0, defn)
+    val read1   = b.cteRef(0, defn)
     val third   = b.get("third", SmallCols, 1000L)
-    val use     = b.join("inner", read, third, List(read.cols(3) -> third.cols(0)), 1000000L)
-    val other   = b.get("items", SmallCols, 1000L)
-    val above   = b.join("inner", use, other, List(read.cols(0) -> other.cols(0)), 1000000L)
+    val use1    = b.join("inner", read1, third, List(read1.cols(3) -> third.cols(0)), 1000000L)
+    val read2   = b.cteRef(0, defn)
+    val fourth  = b.get("fourth", SmallCols, 1000L)
+    val use2    = b.join("inner", read2, fourth, List(read2.cols(3) -> fourth.cols(0)), 1000000L)
+    val above   = b.join("inner", use1, use2, List(read1.cols(0) -> read2.cols(0)), 1000000L)
     val cte     = b.materializedCte(0, defn, above)
     val facts   = b.build(b.projection(cte, cte.cols))
     val figures = Map(defn.op -> 50000.0)
-    // Its read feeds `use`, which nothing measures.
+    def at(nodes: Node*) = nodes.toList.map(n => Observed(n.op, OpMode.Whole, 8, 40000L, 0L))
+    // Its reads feed joins nothing measures.
     Measured.corrections(facts, Sizes(facts), Nil, figures) shouldBe Map.empty
-    // `use` measured at its exchange, or holding a figure that teaches (`above` carries the
-    // answer, past the materialized CTE and the projection).
+    // One read's join measured at its exchange, the other's not: the other would move.
+    Measured.corrections(facts, Sizes(facts), at(use1), figures).keySet should not contain defn.op
+    // Both measured at their exchanges.
+    Measured.corrections(facts, Sizes(facts), at(use1, use2), figures).keySet should contain(
+      defn.op
+    )
+    // Or holding figures that teach, `above` carrying the answer past the materialized CTE and the
+    // projection; one of them alone is not enough.
     Measured
-      .corrections(
-        facts,
-        Sizes(facts),
-        List(Observed(use.op, OpMode.Whole, 8, 40000L, 0L)),
-        figures
-      )
-      .keySet should contain(defn.op)
+      .corrections(facts, Sizes(facts), Nil, figures + (use1.op -> 40000.0))
+      .keySet shouldBe Set(use1.op)
     Measured
-      .corrections(facts, Sizes(facts), Nil, figures + (use.op -> 40000.0))
-      .keySet shouldBe Set(defn.op, use.op)
+      .corrections(facts, Sizes(facts), Nil, figures + (use1.op -> 40000.0) + (use2.op -> 40000.0))
+      .keySet shouldBe Set(defn.op, use1.op, use2.op)
+  }
+
+  it should "drop every figure under a share's compensation" in {
+    // Two filtered sums put together by a union, and one share of both: a cover summing under the
+    // OR of the filters, each compensation a projection over a filter of its read of the cover.
+    // A compensation's root hangs from no parent: its rows feed the part it replaces.
+    val b      = new FactsBuilder
+    val blocks = List(0, 1).map { _ =>
+      val g = b.get("big", BigCols, 1000000L)
+      b.aggregate(b.filter(g, 100000L), Nil, List(("sum", Some(g.cols(2)), false)), 1L)
+    }
+    val root  = b.setOperation("union", all = true, blocks, 2L)
+    val get   = b.get("big", BigCols, 1000000L)
+    val cover = b.aggregate(
+      b.filter(get, 200000L),
+      Nil,
+      blocks.map(_ => ("sum", Some(get.cols(2)), false)),
+      1L
+    )
+    val parts = blocks.zipWithIndex.map { (block, i) =>
+      val read        = b.cteRef(0, cover)
+      val kept        = b.filter(read, 1L)
+      val (top, from) = b.compensation(kept, block, List(Some(read.cols(i))))
+      (read, kept, ShareConsumer(block.op, top.op, from))
+    }
+    val facts           = b.buildShared(root, List(Share(0, 0, cover.op, parts.map(_._3))))
+    val inCompensations = parts.map(p => p._2.op -> 1.0).toMap
+    Measured.corrections(facts, Sizes(facts), Nil, inCompensations) shouldBe Map.empty
+    // The cover's reads sit in the compensations, so its figure is dropped too, unless every read
+    // is measured at an exchange.
+    val coverFigure = Map(cover.op -> 1.0)
+    Measured.corrections(facts, Sizes(facts), Nil, coverFigure) shouldBe Map.empty
+    val reads = parts.map(p => Observed(p._1.op, OpMode.Whole, 8, 1L, 0L))
+    Measured.corrections(facts, Sizes(facts), reads, coverFigure).keySet should contain(cover.op)
+    Measured
+      .corrections(facts, Sizes(facts), reads.take(1), coverFigure)
+      .keySet should not contain cover.op
   }
 
   "a re-plan" should "repeat the move an overrun ended on only when it moves the same root, in the same mode, by the same kind" in {

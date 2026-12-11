@@ -1357,10 +1357,11 @@ covers every task, then teaches its rows and the exchange only its bytes per row
 figure is known beside the exchanges' and taught as its rows over its base in the sizes the attempt
 was planned with (`Measured.corrections`). An in-stage figure teaches only when the operator its
 rows feed (its parent, seen through projections, orders, windows and a materialized CTE above its
-body; a CTE's definition feeds its reads) is measured at an exchange, in any mode, carries the
-statement's answer, or holds an in-stage figure that teaches by the same rule, decided from the
-answer down: so no unmeasured operator is moved by a figure below it while an operator measured
-above it is taught over the move. Matching is bounded: a key past
+body; a CTE's definition feeds every one of its reads) is measured at an exchange, in any mode,
+carries the statement's answer, or holds an in-stage figure that teaches by the same rule, decided
+from the answer down: so no unmeasured operator is moved by a figure below it while an operator
+measured above it is taught over the move. No figure under a share's compensation teaches.
+Matching is bounded: a key past
 `ResultKey.MaxKeyNodes` (1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so
 its operator and every one
 above it have no key and teach nothing; one measurement (one attempt's facts tree and every report)

@@ -203,12 +203,14 @@ object Measured:
     * in `measured` (counted at an exchange, in any mode), carries the facts' answer, or holds one
     * of `figures` that teaches by the same rule. The operator its rows feed is its parent, past any
     * that passes its input's rows on: a projection, an order or a window ([[counted]]), or a
-    * materialized CTE above its body. A CTE's definition feeds its reads instead, and is fed when
-    * one of them is measured or feeds an operator that is. The operator carrying the answer is the
-    * root, or the one below it past operators that pass their rows on; a share's compensation,
-    * whose root hangs from no parent, reads as such a root. Every dependency of an operator is an
-    * operator of a higher id (parents follow their children, a CTE's reads its definition), so the
-    * answer is decided from the root down, once per operator.
+    * materialized CTE above its body. A CTE's definition feeds every one of its reads instead, and
+    * is fed only when each is measured or feeds an operator that is. The operator carrying the
+    * answer is the root, or the one below it past operators that pass their rows on. No operator of
+    * a share's compensation is fed: its root, which hangs from no parent, feeds the part of the
+    * statement it replaces, an operator of a lower id the order below does not reach, so its
+    * figures are dropped whole. Every other dependency of an operator is an operator of a higher id
+    * (parents follow their children, a CTE's reads its definition), so the answer is decided from
+    * the root down, once per operator.
     */
   private def feeds(facts: PlanFacts, figures: Set[Int], measured: Set[Int]): Int => Boolean =
     val ops    = facts.operators
@@ -227,6 +229,14 @@ object Measured:
     ) ++ facts.shares.map(_.cteId)
     val definitions =
       ctes.flatMap(c => facts.cteDefinition(c).map(_ -> reads.getOrElse(c, Vector.empty))).toMap
+    // Every operator of a share's compensation: its root and what lies under it.
+    val compensated = scala.collection.mutable.Set.empty[Int]
+    @scala.annotation.tailrec
+    def under(pending: List[Int]): Unit = pending match
+      case Nil        => ()
+      case id :: more =>
+        under(if compensated.add(id) then facts.op(id).children ++ more else more)
+    under(facts.shares.flatMap(_.consumers.map(_.replacement)))
     // `p` passes on the rows of its child `child`.
     def passes(p: Int, child: Int): Boolean =
       facts.op(p).body match
@@ -247,8 +257,9 @@ object Measured:
           // A cycle, which checked facts cannot hold, feeds nothing.
           memo(id) = false
           val f = definitions.get(id) match
-            case Some(rs) => rs.exists(r => measured(r) || fed(r))
-            case None     =>
+            case _ if compensated(id) => false
+            case Some(rs)             => rs.nonEmpty && rs.forall(r => measured(r) || fed(r))
+            case None                 =>
               parent.get(id) match
                 case None                     => true
                 case Some(p) if measured(p)   => true
