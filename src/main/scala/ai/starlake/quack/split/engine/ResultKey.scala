@@ -65,9 +65,10 @@ final case class Keyed(key: ResultKey, target: Boolean)
   * exchange input, no dynamic filter from outside its subtree on any operator of it, no early limit
   * above it, not on the probe side of a join that ends on an empty build side when that side or the
   * join reported no rows, not streamed in the final stage, for a target, its parent's key the facts
-  * target's parent's, no predicate of the statement a task's filter statistics may move, and no
-  * scan below whose static filters differ from its facts get's, unless only by a key range a join
-  * between them may have pushed into it, rule F3); and whether it is an exchange input.
+  * target's parent's, no predicate of the statement a task's filter statistics may move, and no key
+  * at or below it whose scans' and filters' terms differ from the facts', unless only by a key
+  * range a join above that key, and below it or itself, may have pushed in, rules F3 to F6); and
+  * whether it is an exchange input.
   */
 final case class TaskKeyed(
     key: ResultKey,
@@ -311,19 +312,32 @@ object ResultKey:
     * statistics may move a predicate the facts do not show moved ([[statisticsMayMove]], amendment
     * E4).
     *
-    * Rule F3: the full statistics pass a task runs and the facts call does not pushes into each
-    * side of an inner, semi or right semi join on two bare integral columns the other side's key
-    * range (`propagate_join.cpp` 210-232, 429-476), down to a scan holding no static filter. So a
-    * table scan's `terms` are compared with its facts get's pushed filters as multisets, once the
-    * stage writer's bounds for task `task` (its index in `stage`: its range of the cut, each keep)
-    * that the scan holds are set aside, compared by value. Alike, nothing changes. Extra `>=` or
-    * `<=` terms on one integral column alone, every facts term held, leave every operator from the
-    * scan up to, not including, the topmost ancestor join that may have derived them unable to
-    * teach: one the task reports inner, semi or right semi whose facts join of the same key
-    * compares two bare columns, one of which may stand for that column through copies and join
-    * pairs (a range a join derives reaches the scans of lower joins on the same key through their
-    * pairs, so the nearest such join may itself have lost rows). Any other difference leaves the
-    * scan and every operator above it unable to teach.
+    * Rules F3 to F6: the full statistics pass a task runs and the facts call does not pushes into
+    * each side of an inner, semi or right semi join on two bare integral columns the other side's
+    * key range (`propagate_join.cpp` 210-232, 429-476): into the scan's static filters when the
+    * scan holds none, else into a FILTER operator above it (`pushdown_get.cpp` 152-155), which keys
+    * as the scan does. So the terms are compared per key (F4), as multisets: those of every task
+    * operator holding the key (a table scan's static filter terms and every filter's terms) against
+    * those of the facts operators of `stage` holding it (a get's pushed `filters` and every
+    * filter's `terms`, a filter's column named as its get names it when it traces there through
+    * filters and projections, as qod-node names a task filter's, the term left out otherwise), once
+    * the stage writer's bounds for task `task` (its index in `stage`: its range of the cut, each
+    * keep) are set aside from a get's key, compared by value. A key with no get (a region over a
+    * join, a HAVING filter's key) is compared by the same rule over its filters' terms alone: a
+    * HAVING term names an aggregate's result, which traces to no scan, so it is left out on both
+    * sides. Alike, nothing changes. Extra `>=` or `<=` terms on one integral column alone, every
+    * facts term held, leave every operator holding the key, and those above them up to, not
+    * including, the topmost ancestor join that may have derived them, unable to teach: one the task
+    * reports inner, semi or right semi whose facts join of the same key compares two bare columns,
+    * one of which may stand for that column of a get of the key through copies and join pairs. The
+    * topmost, not the nearest (F5): a join's range is pushed into its whole child subtree, where
+    * the filter combiner carries it across a lower join's pair on the same key to that join's other
+    * side, so a lower join of the same key may have lost rows too. Any other difference leaves
+    * every operator holding the key and every operator above them unable to teach. A facts term the
+    * task lacks reads as such a difference (F6), though DuckDB's filter combiner can keep a cut's
+    * tighter bound alone and the statistics pass can drop a filter the table's statistics prove
+    * always true (`filter_combiner.cpp`, `propagate_get.cpp` 198-242): strict, which only loses
+    * figures; to relax once the live match rate is measured.
     */
   def ofTask(
       facts: PlanFacts,
@@ -471,26 +485,40 @@ object ResultKey:
           .exists(t => inStage(t) && agree(taskAbove(i), factsAbove(t)))
       val finalStage = stage.id == graph.finalStage
       val moves      = statisticsMayMove(facts, graph)
-      // Rule F3: a scan whose static filters are not its facts get's, the stage writer's own bounds
-      // for this task set aside. A key range on one integral column that a join of the task may
-      // have derived from its other side's statistics (propagate_join.cpp,
-      // CreateFilterFromJoinStats) leaves that join and what lies above it as planned: nothing
-      // teaches from the scan up to the topmost such join. Anything else leaves the rows of every
-      // operator above the scan unknown.
-      val unlike  = new Array[Boolean](n)
-      val reaches = Reaches(facts, graph)
-      leaves.foreach { (i, g) =>
-        facts.op(g).body match
-          case get: OpBody.Get =>
-            val writer = stage.reads.find(_.op == g).toList.flatMap(writerTerms(_, task))
-            termsAgainst(get.filters, ops(i).terms, writer) match
-              case Terms.Same      => ()
-              case Terms.Other     => upFrom(i, -1, parent, unlike)
-              case Terms.Ranged(c) =>
-                val joins = ancestors(i, parent)
-                  .filter(p => narrowsBy(facts, tree, ops(p), keys(p), reaches, g, c))
+      // Rules F3 and F4: per key, the terms of the task's scans and filters holding it against the
+      // facts' gets and filters of this stage holding it, the stage writer's own bounds for this
+      // task set aside. A key range on one integral column that a join of the task may have derived
+      // from its other side's statistics (propagate_join.cpp, CreateFilterFromJoinStats) leaves
+      // that join and what lies above it as planned: nothing teaches from the key's operators up to
+      // the topmost such join. Anything else leaves the rows of every operator above them unknown.
+      val unlike    = new Array[Boolean](n)
+      val reaches   = Reaches(facts, graph)
+      val factsHeld = termsByKey(facts, graph, stage, tree)
+      (0 until n).groupBy(keys(_)).foreach {
+        case (Some(k), held) =>
+          val own = held.toList.flatMap(i =>
+            if ops(i).kind == "get" || ops(i).kind == "filter" then ops(i).terms else Nil
+          )
+          val writer = k match
+            case Region(m) if m.size == 1 =>
+              m.head match
+                case (Get(g), 1) => stage.reads.find(_.op == g).toList.flatMap(writerTerms(_, task))
+                case _           => Nil
+            case _ => Nil
+          termsAgainst(factsHeld.getOrElse(k, Nil), own, writer) match
+            case Terms.Same      => ()
+            case Terms.Other     => held.foreach(upFrom(_, -1, parent, unlike))
+            case Terms.Ranged(c) =>
+              val gets = k match
+                case Region(m) => m.keys.collect { case Get(g) => g }.toList
+                case _         => Nil
+              held.foreach { i =>
+                val joins = ancestors(i, parent).filter(p =>
+                  gets.exists(g => narrowsBy(facts, tree, ops(p), keys(p), reaches, g, c))
+                )
                 upFrom(i, joins.lastOption.getOrElse(-1), parent, unlike)
-          case _ => ()
+              }
+        case _ => ()
       }
       (0 until n).flatMap { i =>
         keys(i).map { k =>
@@ -502,7 +530,75 @@ object ResultKey:
       }.toMap
     }
 
-  /** How a task scan's terms compare with its facts get's pushed filters (rule F3). */
+  /** The terms the facts hold per key among `stage`'s operators (rule F4): each get's pushed
+    * `filters` and each filter operator's `terms`, a filter's column named as its get names it when
+    * it traces to one ([[tracedName]]) and the term left out otherwise, as qod-node leaves out a
+    * task filter's term whose column traces to no scan.
+    */
+  private def termsByKey(
+      facts: PlanFacts,
+      graph: StageGraph,
+      stage: Stage,
+      tree: FactsTree
+  ): Map[ResultKey, List[GetFilter]] =
+    val inStage  = stage.ops.map(_.op).toSet
+    val replaced = graph.shared
+      .flatMap(facts.share(_).toList)
+      .flatMap(_.consumers.map(c => c.op -> c.replacement))
+      .toMap
+    facts.operators.indices
+      .filter(inStage)
+      .flatMap { j =>
+        tree.keys(j).map { k =>
+          val terms = facts.op(j).body match
+            case g: OpBody.Get    => g.filters
+            case f: OpBody.Filter =>
+              f.terms.flatMap(t =>
+                tracedName(facts, stage, replaced, j, t.column, 0)
+                  .map(GetFilter(_, t.op, t.typeName, t.values))
+              )
+            case _ => Nil
+          k -> terms
+        }
+      }
+      .groupMapReduce(_._1)(_._2)(_ ++ _)
+
+  /** The name the get under facts operator `above` gives column `col` of `above`'s input, as
+    * qod-node's `TracedColumnName` reads a task filter's input: down through filters (which answer
+    * their input's columns) and projections passing the column on as a bare reference (`from`) to
+    * the get that reads it, never through any other operator, a stage input (a task reads an
+    * exchange there) or a share's consumer's compensation past its own operators; none when the
+    * column traces to no get's own column.
+    */
+  @annotation.tailrec
+  private def tracedName(
+      facts: PlanFacts,
+      stage: Stage,
+      replaced: Map[Int, Int],
+      above: Int,
+      col: Int,
+      hops: Int
+  ): Option[String] =
+    val below = facts.op(above).children match
+      case List(c) if !stage.inputs.exists(i => i.op == above && i.slot == 0) =>
+        Some(replaced.getOrElse(c, c))
+      case _ => None
+    below match
+      case Some(b) if hops <= facts.operators.size =>
+        val op     = facts.op(b)
+        val column = facts.columns.lift(col).filter(_ => op.output.contains(col))
+        op.body match
+          case _: OpBody.Get =>
+            column.filterNot(_.virtual).flatMap(_.source).filter(_.op == b).map(_.column)
+          case _: OpBody.Filter  => tracedName(facts, stage, replaced, b, col, hops + 1)
+          case OpBody.Projection =>
+            column.flatMap(_.from) match
+              case Some(from) => tracedName(facts, stage, replaced, b, from, hops + 1)
+              case None       => None
+          case _ => None
+      case _ => None
+
+  /** How a key's task terms compare with the facts' (rules F3 and F4). */
   private enum Terms:
     case Same
     case Ranged(column: String)
@@ -569,8 +665,8 @@ object ResultKey:
       case -1 => ts
       case at => ts.patch(at, Nil, 1)
 
-  /** A task scan's `terms` against its facts get's `filters` as multisets (rule F3), once the
-    * writer's bounds for the task that the scan holds are set aside (a bound DuckDB merged into a
+  /** A key's task terms against its facts terms as multisets (rules F3 and F4), once the writer's
+    * bounds for the task that the task terms hold are set aside (a bound DuckDB merged into a
     * tighter one is not the writer's, so it stays): alike; a difference that is only extra `>=` or
     * `<=` terms on one integral column, with every facts term held, which a join's statistics may
     * have added (`Ranged`); anything else.

@@ -10,9 +10,10 @@ import io.circe.Json
   * each facts get as a table scan of its table reading its output columns, the columns its pushed
   * filters name and its read's cut and keep columns (a scan's columns read hold its filter-only
   * ones), its terms the get's pushed filters and the bounds the stage writer adds for task `task`
-  * (its read's keep bounds and its range of the cut), an n-ary union all as DuckDB's nested binary
-  * unions, the rows from `rows`. Answers the report and, per reported operator, the facts id it
-  * stands for (-1 for the producer's wrapper, an input scan or a union DuckDB adds).
+  * (its read's keep bounds and its range of the cut), each filter's terms the facts filter's whose
+  * column traces to a scan through filters and projections, an n-ary union all as DuckDB's nested
+  * binary unions, the rows from `rows`. Answers the report and, per reported operator, the facts id
+  * it stands for (-1 for the producer's wrapper, an input scan or a union DuckDB adds).
   */
 object TaskReportFixture:
 
@@ -52,6 +53,25 @@ object TaskReportFixture:
         filtered = filtered,
         terms = g.filters ++ read.toList.flatMap(writerTerms(_, task))
       )
+    // A filter's terms as qod-node reports them (task_report.cpp FilterTerms): each facts term
+    // whose column traces, as the task renders the plan, down through filters and projections
+    // copying it to a get's own column, named as that get names it; any other left out.
+    def traced(above: Int, col: Int, hops: Int): Option[String] =
+      val input = stage.inputs.exists(i => i.op == above && i.slot == 0)
+      facts.op(above).children match
+        case List(c) if !input && hops <= facts.operators.size =>
+          val b      = replaced.getOrElse(c, c)
+          val below  = facts.op(b)
+          val column = facts.columns.lift(col).filter(_ => below.output.contains(col))
+          below.body match
+            case _: OpBody.Get =>
+              column.filterNot(_.virtual).flatMap(_.source).filter(_.op == b).map(_.column)
+            case _: OpBody.Filter  => traced(b, col, hops + 1)
+            case OpBody.Projection => column.flatMap(_.from).flatMap(traced(b, _, hops + 1))
+            case _                 => None
+        case _ => None
+    def filterTerms(id: Int, f: OpBody.Filter): List[GetFilter] =
+      f.terms.flatMap(t => traced(id, t.column, 0).map(GetFilter(_, t.op, t.typeName, t.values)))
     def visit(at: Int): Vector[(ReportedOp, Int)] =
       val id = replaced.getOrElse(at, at)
       val op = facts.op(id)
@@ -75,8 +95,9 @@ object TaskReportFixture:
               ((ReportedOp("union", "UNION", 2, rows(id)) -> id) +: nested) ++ kids.last
             case _ =>
               val self = op.body match
-                case g: OpBody.Get       => scan(id, g)
-                case _: OpBody.Filter    => ReportedOp("filter", "FILTER", n, rows(id))
+                case g: OpBody.Get    => scan(id, g)
+                case f: OpBody.Filter =>
+                  ReportedOp("filter", "FILTER", n, rows(id), terms = filterTerms(id, f))
                 case OpBody.Projection   => ReportedOp("pass", "PROJECTION", n, rows(id))
                 case OpBody.CrossProduct => ReportedOp("cross", "CROSS_PRODUCT", n, rows(id))
                 case j: OpBody.Join      =>

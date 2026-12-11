@@ -163,6 +163,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val refused  = scala.collection.mutable.ListBuffer.empty[String]
     val moving   = scala.collection.mutable.ListBuffer.empty[String]
     val bounded  = scala.collection.mutable.ListBuffer.empty[String]
+    var termed   = 0
     val checked  = (1 to 22).map(i => f"q$i%02d").flatMap { q =>
       val facts = TpchStageGraphsSpec.facts(q)
       Try(TpchStageGraphsSpec.planned(q)._2).toOption.map { graph =>
@@ -176,6 +177,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
           val ops  = reported.map(_.copy(early = false))
           val mine = stage.ops.map(_.op).toSet
           val task = ofTask(facts, graph, stage, 0, ops)
+          termed += ops.count(o => o.kind == "filter" && o.terms.nonEmpty)
           // Each task's scans hold its own cut bounds, set aside alike (rule F3): every task
           // teaches as task 0 does.
           (1 until stage.tasks).foreach { t =>
@@ -226,7 +228,8 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       s"${checked.size} TPC-H queries planned, $compared keyed operators compared, " +
         s"$matched task targets matched, $taught taught, refused: ${refused.mkString(" ")}; " +
         s"statistics may move a predicate in ${moving.mkString(" ")}; cut reads whose column " +
-        s"the facts bound too: ${bounded.size} ${bounded.mkString(" ")}"
+        s"the facts bound too: ${bounded.size} ${bounded.mkString(" ")}; task filters holding " +
+        s"terms: $termed"
     )
     checked.size should be >= 15
     compared should be > 100
@@ -890,6 +893,74 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       ops(ids.indexOf(bb.op)).copy(terms = List(bigint("k", "<=", 999L)))
     )
     teachingOf(ofTask(facts, gr, stage, 0, bOnly), ids) shouldBe Set(a.op, e.op, top.op, agg.op)
+  }
+
+  "a key's filter terms" should "silence a range kept in a filter over its scan" in {
+    // Slip A (rule F4): d's scan holds its own terms, so DuckDB keeps the join's range in a FILTER
+    // above it (pushdown_get.cpp 152-155), keyed as the scan is.
+    val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner", List(bigint("x", "=", 1L)))
+    val (ops, ids)                       = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val at                               = ids.indexOf(d.op)
+    val range  = ReportedOp("filter", "FILTER", 1, 9L, terms = List(bigint("k", "<=", 999L)))
+    val ranged = ops.patch(at, List(range), 0)
+    val keyed  = ofTask(facts, gr, stage, 0, ranged)
+    keyed(at).key shouldBe Region(Map(Get(d.op) -> 1))
+    keyed(at).target shouldBe true
+    keyed(at).teaches shouldBe false
+    keyed(at + 1).teaches shouldBe false
+    teachingOf(keyed, ids.patch(at, List(-1), 0)) shouldBe Set(c.op, j.op, agg.op)
+    // The same FILTER holding any other term: nothing up d's chain teaches.
+    val other = ops.patch(at, List(range.copy(terms = List(bigint("g", "<=", 999L)))), 0)
+    teachingOf(ofTask(facts, gr, stage, 0, other), ids.patch(at, List(-1), 0)) shouldBe Set(c.op)
+  }
+
+  it should "teach a facts filter's term the task holds alike, in its filter or its scan" in {
+    val b           = new FactsBuilder
+    val c           = b.get("c", BigCols, 100000L)
+    val d           = b.get("d", BigCols, 1000L)
+    val f           = b.filter(d, 100L, List(FilterTerm(d.cols(1), "=", "BIGINT", List("5"))))
+    val j           = b.join("inner", c, f, List(c.cols(0) -> d.cols(0)), 100L)
+    val agg         = b.aggregate(j, Nil, List(("count_star", None, false)), 1L)
+    val facts       = b.build(agg)
+    val (stage, gr) = oneStage(agg, List(c, d, f, j, agg), List(c, d))
+    val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val (fi, di)    = (ids.indexOf(f.op), ids.indexOf(d.op))
+    ops(fi).terms shouldBe List(bigint("g", "=", 5L))
+    val all = Set(c.op, d.op, f.op, j.op, agg.op)
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe all
+    // DuckDB pushed the term into the scan: the key holds it all the same.
+    val moved =
+      ops.updated(fi, ops(fi).copy(terms = Nil)).updated(di, ops(di).copy(terms = ops(fi).terms))
+    teachingOf(ofTask(facts, gr, stage, 0, moved), ids) shouldBe all
+    // Another constant: nothing up d's chain teaches.
+    val other = ops.updated(fi, ops(fi).copy(terms = List(bigint("g", "=", 6L))))
+    teachingOf(ofTask(facts, gr, stage, 0, other), ids) shouldBe Set(c.op)
+  }
+
+  it should "silence the chain of a key over a join whose filter holds an extra term" in {
+    // A filter over a semi join: its key is a region over the join's, no get's. A filter over an
+    // inner join would keep the whole statement from teaching (E4).
+    val b           = new FactsBuilder
+    val c           = b.get("c", BigCols, 100000L)
+    val d           = b.get("d", BigCols, 1000L)
+    val sj          = b.join("semi", c, d, List(c.cols(0) -> d.cols(0)), 1000L)
+    val f           = b.filter(sj, 500L)
+    val agg         = b.aggregate(f, Nil, List(("count_star", None, false)), 1L)
+    val facts       = b.build(agg)
+    val (stage, gr) = oneStage(agg, List(c, d, sj, f, agg), List(c, d))
+    val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val fi          = ids.indexOf(f.op)
+    statisticsMayMove(facts, gr) shouldBe false
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(c.op, d.op, sj.op, f.op, agg.op)
+    val extra = ops.updated(fi, ops(fi).copy(terms = List(bigint("g", "=", 5L))))
+    val keyed = ofTask(facts, gr, stage, 0, extra)
+    keyed(fi).key shouldBe Region(
+      Map(ResultKey.Join("semi", Region(Map(Get(c.op) -> 1)), Region(Map(Get(d.op) -> 1))) -> 1)
+    )
+    teachingOf(keyed, ids) shouldBe Set(c.op, d.op, sj.op)
+    // A key range there too: no get of the key, so no join explains it.
+    val ranged = ops.updated(fi, ops(fi).copy(terms = List(bigint("k", "<=", 999L))))
+    teachingOf(ofTask(facts, gr, stage, 0, ranged), ids) shouldBe Set(c.op, d.op, sj.op)
   }
 
   "every recorded TPC-DS facts tree" should "key its gets and give no key two targets" in {
