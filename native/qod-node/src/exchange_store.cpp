@@ -10,6 +10,15 @@ namespace qod {
 
 using namespace duckdb;
 
+namespace {
+
+//! The reasons a close writes for an entry with no report.
+bool IsUnreportedReason(const std::string &reason) {
+	return reason == "mismatch" || reason == "too_large" || reason == "no_profile" || reason == "failed";
+}
+
+} // namespace
+
 ExchangeStore::ExchangeStore(DatabaseInstance &db) : buffers_(BufferManager::GetBufferManager(db)) {
 }
 
@@ -152,14 +161,54 @@ size_t ExchangeStore::DropLocked(const std::string &run, int64_t closed_until) {
 		runs_.erase(registered);
 	}
 	owners_.erase(run);
+	entries_.erase(run);
+	report_bytes_.erase(run);
 	auto &until = closed_[run];
 	until = std::max(until, closed_until);
 	return dropped;
 }
 
-size_t ExchangeStore::Close(const std::string &run, int64_t now) {
+Closed ExchangeStore::Close(const std::string &run, int64_t now) {
 	std::lock_guard<std::mutex> lock(mutex_);
-	return DropLocked(run, now + kClosedRunMs);
+	Closed closed;
+	auto held = entries_.find(run);
+	if (held != entries_.end()) {
+		closed.entries = std::move(held->second);
+	}
+	closed.partitions = DropLocked(run, now + kClosedRunMs);
+	return closed;
+}
+
+void ExchangeStore::Report(const std::string &run, const Principal &principal, TaskEntry entry) noexcept {
+	try {
+		if (!entry.unreported.empty()) {
+			entry.report.clear();
+			if (!IsUnreportedReason(entry.unreported)) {
+				entry.unreported = "failed";
+			}
+		} else if (entry.report.empty()) {
+			entry.unreported = "failed";
+		}
+		std::lock_guard<std::mutex> lock(mutex_);
+		auto owner = owners_.find(run);
+		if (closed_.count(run) != 0 || owner == owners_.end() || owner->second != principal) {
+			return;
+		}
+		auto &held = entries_[run];
+		if (held.size() >= kMaxTaskEntriesPerRun) {
+			return;
+		}
+		auto &bytes = report_bytes_[run];
+		if (entry.report.size() > kMaxReportBytes || entry.report.size() > kMaxReportBytesPerRun - bytes) {
+			entry.report.clear();
+			entry.unreported = "too_large";
+		}
+		auto size = entry.report.size();
+		held.push_back(std::move(entry));
+		bytes += size;
+	} catch (...) {
+		// An entry the store cannot keep is dropped: measuring never fails a task.
+	}
 }
 
 size_t ExchangeStore::Open(const std::string &run, int64_t expires, const std::vector<ExchangeOpening> &exchanges,

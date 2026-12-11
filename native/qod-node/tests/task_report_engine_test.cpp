@@ -292,11 +292,176 @@ void SendImpostor() {
 	Expect(other >= 0 && report->at(other).kind == "other", "an in-out function named qod_exchange_send is no send");
 }
 
+// ---- through qod-node's hooks: a measured stage task, and the close that answers its report ----------------------
+
+const std::string kMeasuredRun = "0123456789abcdef0123456789abcdef";
+const std::string kFailedRun = "1123456789abcdef0123456789abcdef";
+const std::string kPolicyRun = "2123456789abcdef0123456789abcdef";
+
+//! A producer task: the rows of memory.main.t per group of g, sent to the 2 partitions of exchange `exchange`.
+std::string GroupedSend(const std::string &run, int64_t exchange) {
+	return "SELECT * FROM system.main.qod_exchange_send((SELECT g AS c0, count(*) AS c1, g % 2 AS p FROM "
+	       "memory.main.t GROUP BY g), " +
+	       Quoted(run) + ", [" + std::to_string(exchange) + "])";
+}
+
+std::string CloseReports(const std::string &run) {
+	return "SELECT reports FROM system.main.qod_exchange_close(" + Quoted(run) + ")";
+}
+
+//! The entries of a close's `reports` cell, or none when it is not a JSON array.
+std::vector<qod::JsonValue> EntriesOf(const Answer &closed) {
+	if (closed.rows.size() != 1 || closed.rows[0].size() != 1 || closed.rows[0][0] == "NULL") {
+		return {};
+	}
+	try {
+		auto parsed = qod::ParseJson(closed.rows[0][0]);
+		return parsed.kind == qod::JsonValue::Kind::ARRAY ? parsed.array : std::vector<qod::JsonValue> {};
+	} catch (std::exception &) {
+		return {};
+	}
+}
+
+//! A node with memory.main.t, created by the system principal on `system`.
+void TableOn(duckdb::Connection &system) {
+	TagAsQuackSession(system);
+	Install(system, HandleFor("system", false, true), "the system principal");
+	ExpectOk(system, "CREATE TABLE memory.main.t AS SELECT i AS k, i % 7 AS g FROM range(5000) t(i)", "a table");
+}
+
+//! A measured producer task through qod-node's hooks: the install of its handle turns the profiler on (printing
+//! nothing), the task's statement, the first after the session call and never the call itself, is described when it
+//! is prepared and its rows read when it ends, after which the profiler settings are what they were; a later
+//! statement under the same handle is not measured. The system principal's close answers the report once.
+void MeasuredTask() {
+	Node node;
+	duckdb::Connection user(node.db);
+	TagAsQuackSession(user);
+	duckdb::Connection system(node.db);
+	TableOn(system);
+	auto &config = user.context->config;
+	auto format = config.profiler_print_format;
+	auto tracked = config.tracked_metrics;
+	auto directive = qod_test::StageDirectiveJson(kMeasuredRun, {{4, 2}}, {}, qod_test::DefaultStageClock(), "lz4",
+	                                              "{\"stage\":0,\"task\":1}");
+	Install(user, HandleFor("u-1", false, false, "stage", directive), "a measured producer");
+	Expect(config.enable_profiler && config.profiler_print_format == "no_output",
+	       "a measured handle's install turns the profiler on, printing nothing");
+	auto answered = ExpectOk(user, GroupedSend(kMeasuredRun, 4), "the task");
+	Expect(!config.enable_profiler && config.profiler_print_format == format && config.tracked_metrics == tracked,
+	       "the task's end puts the profiler settings back as they were");
+	ExpectOk(user, "SELECT count(*) FROM memory.main.t", "a second statement under the task's handle");
+	Expect(!config.enable_profiler, "a second statement under the task's handle is not profiled");
+	Install(user, HandleFor("u-1"), "an ordinary statement");
+	ExpectOk(user, "SELECT 1", "an ordinary statement");
+	Expect(!config.enable_profiler, "the profiler is off again");
+
+	auto closed = ExpectOk(system, CloseReports(kMeasuredRun), "close");
+	auto entries = EntriesOf(closed);
+	Expect(entries.size() == 1, "the close answers one entry, the task's: " +
+	                                (closed.rows.empty() ? std::string("no row") : closed.rows[0][0]));
+	if (entries.size() == 1) {
+		auto &entry = entries[0];
+		auto stage = entry.GetOptional("stage", qod::JsonValue::Kind::INTEGER);
+		auto task = entry.GetOptional("task", qod::JsonValue::Kind::INTEGER);
+		auto report = entry.GetOptional("report", qod::JsonValue::Kind::OBJECT);
+		Expect(stage && stage->integer == 0 && task && task->integer == 1, "the report names its task");
+		Expect(report && !entry.GetOptional("unreported", qod::JsonValue::Kind::STRING), "the task reported");
+		const qod::JsonValue *ops = report ? report->GetOptional("ops", qod::JsonValue::Kind::ARRAY) : nullptr;
+		bool send = false, scan = false, groups = false;
+		for (auto &op : ops ? ops->array : std::vector<qod::JsonValue> {}) {
+			auto kind = op.Get("kind", qod::JsonValue::Kind::STRING).string;
+			auto rows = op.Get("rows", qod::JsonValue::Kind::INTEGER).integer;
+			auto table = op.GetOptional("table", qod::JsonValue::Kind::STRING);
+			send = send || kind == "send";
+			scan = scan || (kind == "get" && table && table->string == "memory.main.t" && rows == 5000);
+			groups = groups || (kind == "aggregate" && rows == 7);
+		}
+		// The session call's plan is a scan of qod_session: it holds neither a send nor the table.
+		Expect(send && scan, "the report describes the task's statement, not the session call");
+		Expect(groups, "the aggregate's 7 groups");
+		Expect(ops && !ops->array.empty() && ops->array[0].Get("kind", qod::JsonValue::Kind::STRING).string == "send" &&
+		           ops->array[0].Get("rows", qod::JsonValue::Kind::INTEGER).integer ==
+		               static_cast<int64_t>(answered.rows.size()),
+		       "the send is the report's root, the result collector left out, with the rows of the task's answer");
+	}
+	auto again = ExpectOk(system, CloseReports(kMeasuredRun), "again");
+	Expect(again.rows.size() == 1 && again.rows[0][0] == "NULL", "the entries went with the first close");
+}
+
+//! A measured task that fails while it runs reports nothing but why: `failed`.
+void FailedTask() {
+	Node node;
+	duckdb::Connection user(node.db);
+	TagAsQuackSession(user);
+	duckdb::Connection system(node.db);
+	TableOn(system);
+	auto directive = qod_test::StageDirectiveJson(kFailedRun, {{5, 1}}, {}, qod_test::DefaultStageClock(), "lz4",
+	                                              "{\"stage\":3,\"task\":2}");
+	Install(user, HandleFor("u-1", false, false, "stage", directive), "a measured producer that fails");
+	auto failed = Run(user, "SELECT * FROM system.main.qod_exchange_send((SELECT CAST('x' || k AS BIGINT) AS c0, "
+	                        "0::BIGINT AS p FROM memory.main.t), " +
+	                            Quoted(kFailedRun) + ", [5])");
+	Expect(!failed.error.empty(), "the task fails while it runs");
+	Expect(!user.context->config.enable_profiler, "a failed task's end puts the profiler settings back");
+	auto closed = ExpectOk(system, CloseReports(kFailedRun), "close");
+	Expect(closed.rows.size() == 1 && closed.rows[0][0] == "[{\"stage\":3,\"task\":2,\"unreported\":\"failed\"}]",
+	       "a failed task's entry says why it has no report: " +
+	           (closed.rows.empty() ? std::string("no row") : closed.rows[0][0]));
+}
+
+//! A principal holding row or column policies is never measured, whatever its directive says: the install leaves the
+//! profiler off, the task runs as one node runs it, and the close answers no report.
+void PolicyHoldersUnmeasured() {
+	Node node;
+	duckdb::Connection system(node.db);
+	TableOn(system);
+	// The node's own clock: a policy holder's task binds its policies only under it (stage_functions_engine_test).
+	duckdb::Connection setup(node.db);
+	auto own = ExpectOk(setup, "SELECT current_setting('TimeZone'), current_setting('Calendar')", "the node's clock");
+	if (own.rows.size() != 1) {
+		Expect(false, "the node's clock reads one row");
+		return;
+	}
+	auto clock = qod_test::DefaultStageClock();
+	clock.time_zone = own.rows[0][0];
+	clock.calendar = own.rows[0][1];
+	struct Holder {
+		std::string what;
+		std::vector<qod::RowPolicy> rows;
+		std::vector<qod::ColumnPolicy> columns;
+		int64_t exchange;
+	};
+	std::vector<Holder> holders {{"a row policy holder", {{"r1", "memory", "main", "t", "g < 3"}}, {}, 6},
+	                             {"a column policy holder", {}, {{"c1", "memory", "main", "t", "k", "deny", ""}}, 7}};
+	for (auto &h : holders) {
+		duckdb::Connection user(node.db);
+		TagAsQuackSession(user);
+		qod_test::MintSpec spec;
+		spec.principal_id = "u-2";
+		spec.exp = now_ms + 60000;
+		spec.task = "stage";
+		spec.stage =
+		    qod_test::StageDirectiveJson(kPolicyRun, {{h.exchange, 2}}, {}, clock, "lz4", "{\"stage\":0,\"task\":0}");
+		spec.row_policies = h.rows;
+		spec.column_policies = h.columns;
+		Install(user, qod_test::MintWith(spec), h.what + "'s measured producer");
+		Expect(!user.context->config.enable_profiler, h.what + "'s install leaves the profiler off");
+		auto sent = ExpectOk(user, GroupedSend(kPolicyRun, h.exchange), h.what + "'s task");
+		Expect(!sent.rows.empty(), h.what + "'s task sends its rows");
+	}
+	auto closed = ExpectOk(system, CloseReports(kPolicyRun), "close");
+	Expect(closed.rows.size() == 1 && closed.rows[0][0] == "NULL", "a policy holder's task reports nothing");
+}
+
 } // namespace
 
 int main() {
 	StageRelations();
 	SendImpostor();
+	MeasuredTask();
+	FailedTask();
+	PolicyHoldersUnmeasured();
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);

@@ -88,7 +88,8 @@ void StoreUnit(duckdb::DuckDB &db) {
 	duckdb::ColumnDataCollection kept(buffers, types);
 	kept.Append(chunk);
 	store.Append(kOtherRun, 3, 0, qod_test::kNode, kept);
-	Expect(store.Close(kRun, 1000) == 1 && store.Rows(kRun, 0, 1) == 0 && store.Partition(kRun, 0, 1) == nullptr,
+	Expect(store.Close(kRun, 1000).partitions == 1 && store.Rows(kRun, 0, 1) == 0 &&
+	           store.Partition(kRun, 0, 1) == nullptr,
 	       "closing a run drops its partitions");
 	Expect(store.Rows(kOtherRun, 3, 0) == 5, "closing a run leaves the others");
 
@@ -200,6 +201,124 @@ void SenderCounts(duckdb::DuckDB &db) {
 	store.Close(kSendersRun, 0);
 	Expect(complete(0, {}) && !complete(0, {{qod_test::kNode, 3}, {kOtherNode, 2}}),
 	       "closing a run drops its counts");
+}
+
+const std::string kReportRun = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c";
+const std::string kUnheldRun = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d";
+const std::string kManyRun = "6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e";
+const std::string kLargeRun = "8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f";
+const std::string kExpiredRun = "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a";
+
+qod::TaskEntry Entry(int64_t stage, int64_t task, const std::string &report, const std::string &unreported = "") {
+	qod::TaskEntry entry;
+	entry.stage = stage;
+	entry.task = task;
+	entry.report = report;
+	entry.unreported = unreported;
+	return entry;
+}
+
+// The entries of the tasks a run measured (node protocol 15): kept for the principal that holds the run until it
+// closes, never for a closed run or a run another principal or nobody holds; at most kMaxTaskEntriesPerRun of them; a
+// report past kMaxReportBytes, or past what the run's reports may take together, kept as unreported "too_large"; an
+// entry that holds no report and no reason the close could write kept as unreported "failed". The close answers them
+// once; an expiry drops them with the run.
+void TaskEntries(duckdb::DuckDB &db) {
+	qod::ExchangeStore store(*db.instance);
+	qod::Principal alice {"u-1", "alice", "acme", false, false};
+	qod::Principal bob {"u-2", "bob", "acme", false, false};
+	const std::string ops = "{\"ops\":[]}";
+
+	store.Report(kUnheldRun, alice, Entry(0, 0, ops));
+	Expect(store.Close(kUnheldRun, 0).entries.empty(), "a run nobody holds keeps no entry");
+
+	Expect(store.Claim(kReportRun, alice), "alice holds the run");
+	store.Report(kReportRun, bob, Entry(0, 1, ops));
+	store.Report(kReportRun, alice, Entry(0, 0, ops));
+	store.Report(kReportRun, alice, Entry(1, 0, "", "mismatch"));
+	store.Report(kReportRun, alice, Entry(1, 1, std::string(qod::kMaxReportBytes + 1, 'x')));
+	store.Report(kReportRun, alice, Entry(1, 2, ops, "no_profile"));
+	store.Report(kReportRun, alice, Entry(1, 3, ""));
+	store.Report(kReportRun, alice, Entry(1, 4, "", "\"},{\"x"));
+	auto closed = store.Close(kReportRun, 0);
+	auto &got = closed.entries;
+	Expect(got.size() == 6,
+	       "every entry of the run's holder, none of another principal's: " + std::to_string(got.size()));
+	if (got.size() == 6) {
+		Expect(got[0].stage == 0 && got[0].task == 0 && got[0].report == ops && got[0].unreported.empty(),
+		       "a report is kept as it is");
+		Expect(got[1].stage == 1 && got[1].task == 0 && got[1].report.empty() && got[1].unreported == "mismatch",
+		       "an unreported entry keeps its reason");
+		Expect(got[2].task == 1 && got[2].report.empty() && got[2].unreported == "too_large",
+		       "a report past kMaxReportBytes is kept as too_large");
+		Expect(got[3].task == 2 && got[3].report.empty() && got[3].unreported == "no_profile",
+		       "an entry with a reason holds no report");
+		Expect(got[4].task == 3 && got[4].report.empty() && got[4].unreported == "failed",
+		       "an entry with neither a report nor a reason is kept as failed");
+		Expect(got[5].task == 4 && got[5].report.empty() && got[5].unreported == "failed",
+		       "a reason the close could not write is kept as failed");
+	}
+	Expect(store.Close(kReportRun, 0).entries.empty(), "the entries went with the first close");
+	store.Report(kReportRun, alice, Entry(2, 0, ops));
+	Expect(store.Close(kReportRun, 0).entries.empty(), "a closed run keeps no entry");
+
+	Expect(store.Claim(kManyRun, alice), "alice holds another run");
+	for (size_t i = 0; i < qod::kMaxTaskEntriesPerRun + 5; i++) {
+		store.Report(kManyRun, alice, Entry(0, static_cast<int64_t>(i), "", "mismatch"));
+	}
+	auto many = store.Close(kManyRun, 0).entries;
+	Expect(many.size() == qod::kMaxTaskEntriesPerRun &&
+	           many.back().task == static_cast<int64_t>(qod::kMaxTaskEntriesPerRun) - 1,
+	       "at most kMaxTaskEntriesPerRun entries, the first ones");
+
+	// What the run's reports take together stays within what the manager reads of a close answer: past it, a report
+	// is kept as too_large.
+	Expect(store.Claim(kLargeRun, alice), "alice holds a third run");
+	auto large = std::string(qod::kMaxReportBytes, 'x');
+	auto fits = qod::kMaxReportBytesPerRun / qod::kMaxReportBytes;
+	for (size_t i = 0; i < fits + 2; i++) {
+		store.Report(kLargeRun, alice, Entry(0, static_cast<int64_t>(i), large));
+	}
+	auto kept = store.Close(kLargeRun, 0).entries;
+	size_t reported = 0, bytes = 0;
+	for (auto &entry : kept) {
+		reported += entry.report.empty() ? 0 : 1;
+		bytes += entry.report.size();
+	}
+	Expect(kept.size() == fits + 2 && reported == fits && bytes <= qod::kMaxReportBytesPerRun &&
+	           kept.back().unreported == "too_large",
+	       "the reports past what a run's reports may take together are kept as too_large");
+
+	Expect(store.Claim(kExpiredRun, alice), "alice holds a fourth run");
+	store.Open(kExpiredRun, 100, {}, 0);
+	store.Report(kExpiredRun, alice, Entry(0, 0, ops));
+	Expect(store.Expire(100) == 1, "the run expires");
+	Expect(store.Close(kExpiredRun, 200).entries.empty(), "an expiry drops the run's entries");
+}
+
+//! qod_exchange_close's reports: NULL for a run that measured nothing, else every entry as one JSON array, a report
+//! as the object it is, an unreported entry with its reason.
+void CloseAnswers(Node &node, duckdb::Connection &system) {
+	const std::string run = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b";
+	const std::string empty = "6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c";
+	qod::Principal alice {"u-1", "alice", "acme", false, false};
+	auto &store = node.exchange->Store();
+	Expect(store.Claim(run, alice) && store.Claim(empty, alice), "alice holds both runs");
+	store.Report(run, alice, Entry(2, 1, "{\"ops\":[]}"));
+	store.Report(run, alice, Entry(3, 0, "", "mismatch"));
+	auto closed = ExpectOk(system, "SELECT * FROM system.main.qod_exchange_close(" + Quoted(run) + ")", "a close");
+	Expect(
+	    closed.rows.size() == 1 && closed.rows[0].size() == 3 && closed.rows[0][0] == run && closed.rows[0][1] == "0" &&
+	        closed.rows[0][2] ==
+	            "[{\"stage\":2,\"task\":1,\"report\":{\"ops\":[]}},{\"stage\":3,\"task\":0,\"unreported\":"
+	            "\"mismatch\"}]",
+	    "a close answers the run's reports: " + (closed.rows.empty() ? std::string("no row") : closed.rows[0].back()));
+	auto none = ExpectOk(system, "SELECT * FROM system.main.qod_exchange_close(" + Quoted(empty) + ")", "a close");
+	Expect(none.rows.size() == 1 && none.rows[0].size() == 3 && none.rows[0][2] == "NULL",
+	       "a close answers NULL reports for a run that measured nothing");
+	auto named = ExpectOk(system, "SELECT reports FROM system.main.qod_exchange_close(" + Quoted(run) + ")",
+	                      "the close's third column is reports");
+	Expect(named.rows.size() == 1 && named.rows[0][0] == "NULL", "a second close answers no reports");
 }
 
 //! The buffer-managed bytes of every ColumnDataCollection of the database, in memory or spilled.
@@ -774,6 +893,7 @@ int main() {
 	Node node;
 	StoreUnit(node.db);
 	SenderCounts(node.db);
+	TaskEntries(node.db);
 
 	duckdb::Connection user(node.db);
 	TagAsQuackSession(user);
@@ -985,6 +1105,9 @@ int main() {
 	StageSettingsPinned(node.db, superuser);
 
 	PolicyHolders(node);
+
+	Install(system, HandleFor("system", false, true), "the system principal for the close's reports");
+	CloseAnswers(node, system);
 
 	// The writer's checks bind task statements with no directive; they never run.
 	Install(system, HandleFor("system", false, true), "the system principal again");

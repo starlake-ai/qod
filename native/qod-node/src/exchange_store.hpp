@@ -12,6 +12,9 @@
 // node for its own tasks' sends that name no receiver), so that a reader checks each sender's rows against that
 // sender's own count (Complete): one sender's shortfall and another's excess never cancel.
 //
+// A measured stage task (node protocol 15) leaves an entry under its run (Report): its report or why it has none,
+// which the run's close answers and which Close and Expire drop with the run's rows.
+//
 // A run dropped by Close or Expire stays closed for kClosedRunMs, or until its registration would have expired
 // when that is later: nothing is appended to it, opened for it or claimed for it meanwhile, so a sender that
 // outlives its run leaves nothing behind and every attempt runs under a run id of its own. A partition a reader
@@ -45,6 +48,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace qod {
 
@@ -54,6 +58,30 @@ constexpr const char *kExchangeIncomplete = "QoD: exchange_incomplete";
 
 //! How long a run dropped by Close or Expire stays closed, at least (ms).
 constexpr int64_t kClosedRunMs = 60LL * 60 * 1000;
+
+//! What a measured stage task left for its run's close (node protocol 15): its report (task_report.hpp), or why it
+//! has none.
+struct TaskEntry {
+	int64_t stage = 0;
+	int64_t task = 0;
+	//! ReportJson's text; empty when unreported.
+	std::string report;
+	//! mismatch | too_large | no_profile | failed; empty when reported.
+	std::string unreported;
+};
+
+//! The most entries one run keeps, and the most bytes one report and all of a run's reports together take: the close
+//! answers them as one text, which the manager reads up to 16 MiB (TaskReports.MaxTextBytes), so the reports keep 1
+//! MiB of it for the entries' own members.
+constexpr size_t kMaxTaskEntriesPerRun = 1024;
+constexpr size_t kMaxReportBytes = 1024 * 1024;
+constexpr size_t kMaxReportBytesPerRun = 15 * 1024 * 1024;
+
+//! What a close dropped: the partitions the run held, and its tasks' entries in the order they came.
+struct Closed {
+	size_t partitions = 0;
+	std::vector<TaskEntry> entries;
+};
 
 class ExchangeStore {
 public:
@@ -91,9 +119,17 @@ public:
 	bool Complete(const std::string &run, int64_t exchange, int64_t partition,
 	              const std::vector<StageSender> &senders) const;
 
-	//! Drops every partition of `run`, its registration and its principal, and keeps it closed (kClosedRunMs from
-	//! `now`, or its registration's expiry when later); answers how many partitions it held.
-	size_t Close(const std::string &run, int64_t now);
+	//! Drops every partition of `run`, its registration, its principal and its tasks' entries, and keeps it closed
+	//! (kClosedRunMs from `now`, or its registration's expiry when later); answers how many partitions it held and
+	//! the entries.
+	Closed Close(const std::string &run, int64_t now);
+
+	//! Keeps `entry` under `run` until the run closes or expires, when `principal` holds the run (Claim): nothing for
+	//! a run another principal or nobody holds, a closed run, or past kMaxTaskEntriesPerRun entries. A report past
+	//! kMaxReportBytes, or past kMaxReportBytesPerRun with the run's other reports, is kept as unreported "too_large";
+	//! an entry with a reason keeps no report, and one whose reason is not one the close writes, or that holds neither
+	//! a report nor a reason, is kept as unreported "failed". Never throws.
+	void Report(const std::string &run, const Principal &principal, TaskEntry entry) noexcept;
 
 	//! Registers `run` until `expires` (ms since the epoch): each exchange of `exchanges` with the partitions
 	//! this node owns and the nodes that send to it. Opening a run again adds its new exchanges and keeps the
@@ -175,6 +211,9 @@ private:
 	std::map<std::string, int64_t> closed_;
 	//! Each run's principal.
 	std::map<std::string, Principal> owners_;
+	//! Each run's task entries (Report), and the bytes their reports take together.
+	std::map<std::string, std::vector<TaskEntry>> entries_;
+	std::map<std::string, size_t> report_bytes_;
 };
 
 } // namespace qod

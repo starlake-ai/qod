@@ -533,14 +533,16 @@ int main(int argc, char **argv) {
 
 	// ---- qod_exchange_close drops the run's rows and keeps it closed: no task, stream or open takes it again.
 	auto closed = ExpectOk(system, Close(kRun), "the system principal's close");
-	Expect(closed.rows.size() == 1 && closed.rows[0][0] == kRun && closed.rows[0][1] == "2",
-	       "a close answers how many partitions it dropped");
+	Expect(closed.rows.size() == 1 && closed.rows[0].size() == 3 && closed.rows[0][0] == kRun &&
+	           closed.rows[0][1] == "2" && closed.rows[0][2] == "NULL",
+	       "a close answers how many partitions it dropped, and no reports for a run that measured nothing");
 	Expect(!exchange.Store().IsOpen(kRun, now_ms) && exchange.Store().IsClosed(kRun),
 	       "a closed run is no longer open, and is closed");
 	Install(user, Consumer(kRun, 1, 0, 500), "a consumer after the close");
 	ExpectRefused(user, Input(kRun, 1, 0), "QoD: qod_input runs only in the stage task", "a closed run's partition");
 	auto again = ExpectOk(system, Close(kRun), "a second close");
-	Expect(again.rows.size() == 1 && again.rows[0][1] == "0", "closing a closed run drops nothing");
+	Expect(again.rows.size() == 1 && again.rows[0].size() == 3 && again.rows[0][1] == "0" && again.rows[0][2] == "NULL",
+	       "closing a closed run drops nothing and answers no reports");
 	Install(user, Producer(kRun, 1, 2, {self_target}), "a producer after the close");
 	ExpectRefused(user, Send(kRun, 1, 2, 10), "QoD: qod_exchange_send runs only in the stage task",
 	              "a task naming a closed run");

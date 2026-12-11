@@ -70,8 +70,8 @@ public:
 	Opened Open(const std::string &directive);
 
 	//! qod_exchange_close: drops `run` with every row it holds and keeps it closed (ExchangeStore::Close); answers
-	//! how many partitions it held.
-	size_t Close(const std::string &run);
+	//! how many partitions it held and its tasks' entries.
+	Closed Close(const std::string &run);
 
 	//! A stream's admission, before any row is read: `credential` verified under this node's key, naming
 	//! `partition`, its run open here with its sender and the partition registered. Throws

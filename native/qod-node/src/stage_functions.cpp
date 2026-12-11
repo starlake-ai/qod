@@ -630,8 +630,8 @@ unique_ptr<FunctionData> OpenBind(ClientContext &context, TableFunctionBindInput
 unique_ptr<FunctionData> CloseBind(ClientContext &context, TableFunctionBindInput &input,
                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto data = ControlBind(context, input, kExchangeCloseFunction);
-	return_types = {LogicalType::VARCHAR, LogicalType::BIGINT};
-	names = {Identifier("run"), Identifier("partitions")};
+	return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR};
+	names = {Identifier("run"), Identifier("partitions"), Identifier("reports")};
 	return std::move(data);
 }
 
@@ -659,6 +659,21 @@ void OpenScan(ClientContext &context, TableFunctionInput &input, DataChunk &outp
 	output.CheckCardinality(1);
 }
 
+//! A close's reports: [{"stage":s,"task":t,"report":{...}}, {"stage":s,"task":t,"unreported":"<reason>"}...], each
+//! report the JSON ReportJson wrote, each reason one of the words ExchangeStore::Report keeps.
+std::string ReportsJson(const std::vector<TaskEntry> &entries) {
+	std::string text = "[";
+	for (size_t i = 0; i < entries.size(); i++) {
+		auto &entry = entries[i];
+		text += i == 0 ? "{" : ",{";
+		text += "\"stage\":" + std::to_string(entry.stage) + ",\"task\":" + std::to_string(entry.task);
+		text +=
+		    entry.unreported.empty() ? ",\"report\":" + entry.report : ",\"unreported\":\"" + entry.unreported + "\"";
+		text += "}";
+	}
+	return text + "]";
+}
+
 void CloseScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<ControlState>();
 	if (state.done) {
@@ -666,9 +681,10 @@ void CloseScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 	}
 	state.done = true;
 	auto &data = input.bind_data->Cast<ControlBindData>();
-	auto dropped = data.exchange->Close(data.argument);
+	auto closed = data.exchange->Close(data.argument);
 	output.data[0].Append(Value(data.argument));
-	output.data[1].Append(Value::BIGINT(static_cast<int64_t>(dropped)));
+	output.data[1].Append(Value::BIGINT(static_cast<int64_t>(closed.partitions)));
+	output.data[2].Append(closed.entries.empty() ? Value(LogicalType::VARCHAR) : Value(ReportsJson(closed.entries)));
 	output.CheckCardinality(1);
 }
 

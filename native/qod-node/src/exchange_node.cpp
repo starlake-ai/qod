@@ -34,7 +34,7 @@ ExchangeNode::Opened ExchangeNode::Open(const std::string &directive) {
 	return opened;
 }
 
-size_t ExchangeNode::Close(const std::string &run) {
+Closed ExchangeNode::Close(const std::string &run) {
 	return store_->Close(run, Now());
 }
 

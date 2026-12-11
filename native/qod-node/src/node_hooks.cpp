@@ -16,6 +16,7 @@
 #include "plan_facts.hpp"
 #include "plan_write.hpp"
 #include "stage_functions.hpp"
+#include "task_report.hpp"
 #endif
 
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
@@ -23,14 +24,17 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
@@ -117,13 +121,19 @@ public:
 	}
 
 	//! Installs or refreshes `handle` (already verified for this node). Throws PermissionException
-	//! when it may not install here, or was used before.
-	void Install(NodeAuthz &authz, const Handle &handle, const std::string &text) {
+	//! when it may not install here, or was used before. With the distributed engine, ends what an earlier
+	//! handle armed and arms a measured stage task (Arm): the task's report goes to `exchange`'s store.
+	void Install(ClientContext &context, NodeAuthz &authz, const Handle &handle, const std::string &text,
+	             const std::shared_ptr<ExchangeNode> &exchange) {
 		std::lock_guard<std::mutex> guard(lock_);
 		// The same CALL bound again (DuckDB rebinds a prepared statement when the catalog changed).
 		if (installed_ && current_.nonce == handle.nonce) {
 			return;
 		}
+#ifdef QOD_NODE_ENGINE
+		// Whatever an earlier handle armed is over, whether this one installs or not: its statement, if any, ran.
+		Disarm(context);
+#endif
 		auto refusal = RefreshRefusal(installed_ ? &current_ : nullptr, handle);
 		if (!refusal.empty()) {
 			throw PermissionException(kHandleRefused + refusal);
@@ -146,6 +156,10 @@ public:
 		                      handle.stage};
 		installed_ = true;
 		authz_ = &authz;
+#ifdef QOD_NODE_ENGINE
+		exchange_ = exchange;
+		Arm(context, handle);
+#endif
 	}
 
 	//! Called first by every qod_session bind: until this prelude succeeds whole (Install, then
@@ -274,6 +288,9 @@ public:
 	//! The manager's prelude: the handle's own install step.
 	void AdmitPrelude() {
 		std::lock_guard<std::mutex> guard(lock_);
+#ifdef QOD_NODE_ENGINE
+		prelude_ = true;
+#endif
 		pending_ = Admitted {"",
 		                     current_.principal.id,
 		                     current_.policy_version,
@@ -284,6 +301,20 @@ public:
 		                     current_.column_policies,
 		                     current_.task,
 		                     current_.stage};
+	}
+
+	//! A statement other than the prelude is planned (post_bind, pre_optimize). When the measured statement's plan
+	//! was already described, DuckDB threw that plan away and plans again (another state asked for a rebind at
+	//! OnFinalizePrepare, which DuckDB does not call for the new plan): the plan that runs is not the one described,
+	//! so the task reports mismatch, never another plan's rows.
+	void Planning() {
+		std::lock_guard<std::mutex> guard(lock_);
+#ifdef QOD_NODE_ENGINE
+		if (measuring_ && !prelude_ && measuring_->plan) {
+			measuring_->plan.reset();
+			measuring_->failure = "mismatch";
+		}
+#endif
 	}
 
 	//! True when the current statement already runs under a verdict for the plan `fingerprint`
@@ -348,12 +379,18 @@ public:
 #endif
 	}
 
+	//! A measured stage task's statement ends: its report (or why it has none) goes to its run, and the profiler
+	//! settings go back to what they were before its handle's install. The prelude's end does neither.
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = false;
 		pending_.reset();
 		answer_ = nullptr;
 #ifdef QOD_NODE_ENGINE
+		if (measuring_ && !prelude_) {
+			EndMeasuring(context, error);
+		}
+		prelude_ = false;
 		settings_pin_.reset();
 		clock_pin_.reset();
 #endif
@@ -420,6 +457,9 @@ public:
 		if (!refusal.empty()) {
 			throw PermissionException(refusal);
 		}
+#ifdef QOD_NODE_ENGINE
+		DescribeMeasured(prepared_statement);
+#endif
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
 
@@ -452,6 +492,132 @@ private:
 		Admitted admitted;
 	};
 
+#ifdef QOD_NODE_ENGINE
+	//! A measured stage task (node protocol 15, D2): armed at its handle's install, its statement's plan described
+	//! at OnFinalizePrepare, its report stored at that statement's QueryEnd. The profiler settings the connection
+	//! held before the install are kept here and put back by Disarm.
+	struct Measuring {
+		std::string run;
+		StageMeasure task;
+		//! The task's principal: the store keeps its report only for a run this principal holds.
+		Principal principal;
+		bool enable_profiler = false;
+		std::string print_format;
+		vector<string> tracked;
+		//! The statement's plan (DescribePlan), once described.
+		std::optional<std::vector<ReportOp>> plan;
+		//! Why the statement has no report though it was planned (too_large, failed, mismatch); empty otherwise.
+		std::string failure;
+	};
+
+	//! Turns DuckDB's profiler on for a measured stage task's statement, the next to start on this connection: the
+	//! profiler reads its settings when a statement starts (QueryProfiler::StartQuery, Initialize), and this runs in
+	//! the session call's bind, which started unprofiled. Never for a principal holding row or column policies,
+	//! whatever the directive says: a handle naming a policy snapshot, or any policy. No SET runs: no session
+	//! setting moves, and nothing prints (no_output). A failure leaves the task unmeasured, the settings as they were.
+	void Arm(ClientContext &context, const Handle &handle) {
+		if (!exchange_ || handle.task != "stage" || !handle.stage.measure || !handle.policy_bundle.empty() ||
+		    !handle.row_policies.empty() || !handle.column_policies.empty()) {
+			return;
+		}
+		auto &config = ClientConfig::GetConfig(context);
+		try {
+			Measuring measuring;
+			measuring.run = handle.stage.run;
+			measuring.task = *handle.stage.measure;
+			measuring.principal = handle.principal;
+			measuring.enable_profiler = config.enable_profiler;
+			measuring.print_format = config.profiler_print_format;
+			measuring.tracked = config.tracked_metrics;
+			measuring_ = std::move(measuring);
+			config.enable_profiler = true;
+			config.profiler_print_format = "no_output";
+			config.tracked_metrics = {"operator.type", "operator.intermediate_rows"};
+		} catch (...) {
+			Disarm(context);
+		}
+	}
+
+	//! Puts the profiler settings back as they were before the measured handle's install, and ends the measuring.
+	//! Only moves: it does not throw.
+	void Disarm(ClientContext &context) {
+		if (!measuring_) {
+			return;
+		}
+		auto &config = ClientConfig::GetConfig(context);
+		config.enable_profiler = measuring_->enable_profiler;
+		config.profiler_print_format = std::move(measuring_->print_format);
+		config.tracked_metrics = std::move(measuring_->tracked);
+		measuring_.reset();
+	}
+
+	//! The measured task's plan, described once, when its statement is prepared: never the session call's (the
+	//! prelude), whose bind armed the measuring. Past the report's bounds it is too_large; any other failure, failed.
+	void DescribeMeasured(PreparedStatementData &prepared) {
+		if (!measuring_ || prelude_ || measuring_->plan || !measuring_->failure.empty() || !prepared.physical_plan) {
+			return;
+		}
+		try {
+			measuring_->plan = DescribePlan(prepared.physical_plan->Root());
+		} catch (std::length_error &) {
+			measuring_->failure = "too_large";
+		} catch (...) {
+			measuring_->failure = "failed";
+		}
+	}
+
+	//! The measured statement's entry: failed when the statement failed, the description's failure when it had one,
+	//! no_profile when the profiler holds no finalized tree, mismatch when that tree and the description do not
+	//! align, else the report.
+	TaskEntry MeasuredEntry(ClientContext &context, optional_ptr<ErrorData> error) {
+		TaskEntry entry;
+		entry.stage = measuring_->task.stage;
+		entry.task = measuring_->task.task;
+		if (error && error->HasError()) {
+			entry.unreported = "failed";
+			return entry;
+		}
+		if (!measuring_->failure.empty()) {
+			entry.unreported = measuring_->failure;
+			return entry;
+		}
+		try {
+			auto ops = std::move(*measuring_->plan);
+			bool profiled = false;
+			bool read = false;
+			context.client_data->profiler->GetFinalizedProfileUnderLock(
+			    [&](optional_ptr<const GatheredMetrics>, optional_ptr<const ProfilingNode> root) {
+				    profiled = root != nullptr;
+				    read = profiled && ReadCounts(*root, ops);
+			    });
+			if (!profiled) {
+				entry.unreported = "no_profile";
+			} else if (!read) {
+				entry.unreported = "mismatch";
+			} else {
+				entry.report = ReportJson(ops);
+			}
+		} catch (...) {
+			entry.report.clear();
+			entry.unreported = "failed";
+		}
+		return entry;
+	}
+
+	//! The measured statement ended: its entry goes to its run when it was planned (a statement refused before its
+	//! plan leaves none), then the profiler settings go back. Never throws, and the task's answer never depends on it.
+	void EndMeasuring(ClientContext &context, optional_ptr<ErrorData> error) {
+		try {
+			if (measuring_->plan || !measuring_->failure.empty()) {
+				exchange_->Store().Report(measuring_->run, measuring_->principal, MeasuredEntry(context, error));
+			}
+		} catch (...) {
+			// An entry that cannot be made is not kept: measuring never fails the task.
+		}
+		Disarm(context);
+	}
+#endif
+
 	std::mutex lock_;
 	bool installed_ = false;
 	Installed current_;
@@ -466,6 +632,12 @@ private:
 	std::unique_ptr<ClockPin> clock_pin_;
 	//! The default settings of the stage task statement running now (QueryBegin), none otherwise.
 	std::unique_ptr<SettingsPin> settings_pin_;
+	//! The measured stage task armed on this connection, until its statement ends or another handle installs.
+	std::optional<Measuring> measuring_;
+	//! Where a measured task's report goes: the node's exchange, set at each install.
+	std::shared_ptr<ExchangeNode> exchange_;
+	//! The statement running now is the manager's prelude (AdmitPrelude), never the measured one; reset at its end.
+	bool prelude_ = false;
 #endif
 	std::map<const PreparedStatementData *, Stored> prepared_;
 	//! The digest the user credential secrets were last made from, their prints (UserSecretPrints)
@@ -516,6 +688,15 @@ bool IsQuackSession(ClientContext &context) {
 
 // ---- qod_session ---------------------------------------------------------------------------------
 
+//! qod_session()'s registration: the node's authorization and its exchange, which keeps a measured stage task's
+//! report (null in a build without the engine).
+struct SessionTableInfo : public AuthzTableInfo {
+	SessionTableInfo(std::shared_ptr<NodeAuthz> authz_p, std::shared_ptr<ExchangeNode> exchange_p)
+	    : AuthzTableInfo(std::move(authz_p)), exchange(std::move(exchange_p)) {
+	}
+	std::shared_ptr<ExchangeNode> exchange;
+};
+
 struct SessionScanState : public GlobalTableFunctionState {
 	bool done = false;
 };
@@ -523,7 +704,8 @@ struct SessionScanState : public GlobalTableFunctionState {
 //! Installs at bind, so the statement's own post_bind already finds its principal.
 unique_ptr<FunctionData> SessionBind(ClientContext &context, TableFunctionBindInput &input,
                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto &authz = *input.info->Cast<AuthzTableInfo>().authz;
+	auto &info = input.info->Cast<SessionTableInfo>();
+	auto &authz = *info.authz;
 	// First: whatever fails below, no statement runs on this connection until a prelude succeeds whole.
 	context.registered_state->GetOrCreate<SessionState>(SessionState::kKey)->BeginPrelude();
 	if (input.inputs.size() != 1 || input.inputs[0].IsNull()) {
@@ -576,7 +758,7 @@ unique_ptr<FunctionData> SessionBind(ClientContext &context, TableFunctionBindIn
 		                          std::string("its task needs the distributed engine, which this node was built without"));
 	}
 #endif
-	session->Install(authz, handle, text);
+	session->Install(context, authz, handle, text, info.exchange);
 	// Decision 16: no replacement scan for a user session, whatever the spelling (FROM 'x.parquet',
 	// FROM "s3://b/x"); such a user reads a file through a reader function, which the parse screen
 	// judges. No SQL setting reaches this field, and a refresh keeps the same principal.
@@ -1041,6 +1223,7 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 		session->AdmitPrelude();
 		return;
 	}
+	session->Planning();
 	auto privileged = installed.principal.superuser || installed.principal.system;
 	Described described;
 	try {
@@ -1277,18 +1460,18 @@ std::shared_ptr<ExchangeNode> RegisterNodeAuthz(DatabaseInstance &db, std::share
                                                PlanDecider decider) {
 	ExtensionLoader loader(db, "qod_node");
 
-	TableFunction session("qod_session", {LogicalType::VARCHAR}, SessionScan, SessionBind, SessionInit);
-	session.function_info = make_shared_ptr<AuthzTableInfo>(authz);
-	loader.RegisterFunction(session);
-
-	// The distributed engine's exchange over this database's exchange store, which qod_authz_stats reports on; none
-	// in a build without the engine (Windows).
+	// The distributed engine's exchange over this database's exchange store, which qod_authz_stats reports on and
+	// which keeps a measured stage task's report; none in a build without the engine (Windows).
 	std::shared_ptr<ExchangeNode> exchange;
 #ifdef QOD_NODE_ENGINE
 	auto clock = [authz]() { return authz->Now(); };
 	exchange =
 	    std::make_shared<ExchangeNode>(authz->NodeId(), authz->NodeKey(), clock, std::make_shared<ExchangeStore>(db));
 #endif
+
+	TableFunction session("qod_session", {LogicalType::VARCHAR}, SessionScan, SessionBind, SessionInit);
+	session.function_info = make_shared_ptr<SessionTableInfo>(authz, exchange);
+	loader.RegisterFunction(session);
 
 	TableFunction stats("qod_authz_stats", vector<LogicalType>(), StatsScan, StatsBind, StatsInit);
 	stats.function_info = make_shared_ptr<StatsTableInfo>(authz, exchange);
