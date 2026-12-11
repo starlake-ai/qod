@@ -118,17 +118,18 @@ object EngineRunning:
   * included) ends the run as a kill does, never as a failed task: it does not run again and cools
   * nothing. Nothing of the writer's answer, a task's SQL or a node's error is logged or returned.
   * Every task of a run whose shape is shown measures the rows of its operators, which its node
-  * answers at the close. Each attempt teaches `learned` ([[LearnedSizes]]), which the decider plans
-  * the shape's next run with, once, after its closes ended, at every end (design: Phase 5, D6;
-  * in-stage learning, D9): the figures its tasks reported ([[InStage]]) with what its producing
-  * stages sent when it answered (taught once its answer is closed) or overran, alone when it was
-  * killed, failed or timed out; and counts what its tasks reported, once (D11). A close whose
-  * reports cannot be read is logged at ERROR by run id alone, at most once a minute, and measuring
-  * never fails a run, a close or an answer: `measure` reads the figures ([[InStage.measure]] by
-  * default), and one that fails or overflows its thread's stack teaches nothing, logged without its
-  * message; the reports its tasks' nodes answered are counted reported all the same. An attempt
-  * holds its reports until it teaches and drops them then ([[EngineRunner.HeldReports]], which
-  * `heldReports` makes for each attempt). `run` never fails.
+  * answers at the close, unless the engine's `measure` setting is off, when no task measures and no
+  * in-stage figure teaches or is counted, as for a policy holder's run. Each attempt teaches
+  * `learned` ([[LearnedSizes]]), which the decider plans the shape's next run with, once, after its
+  * closes ended, at every end (design: Phase 5, D6; in-stage learning, D9): the figures its tasks
+  * reported ([[InStage]]) with what its producing stages sent when it answered (taught once its
+  * answer is closed) or overran, alone when it was killed, failed or timed out; and counts what its
+  * tasks reported, once (D11). A close whose reports cannot be read is logged at ERROR by run id
+  * alone, at most once a minute, and measuring never fails a run, a close or an answer: `measure`
+  * reads the figures ([[InStage.measure]] by default), and one that fails or overflows its thread's
+  * stack teaches nothing, logged without its message; the reports its tasks' nodes answered are
+  * counted reported all the same. An attempt holds its reports until it teaches and drops them then
+  * ([[EngineRunner.HeldReports]], which `heldReports` makes for each attempt). `run` never fails.
   */
 final class EngineRunner(
     split: SplitConfig,
@@ -325,6 +326,13 @@ final class EngineRunner(
       */
     private val closedTaught = new AtomicBoolean(false)
 
+    /** Whether the attempt's tasks measure their operators: a run whose shape is shown, while the
+      * engine's `measure` setting is on ([[EngineConfig.measure]]). Off, every directive asks no
+      * measure, no report is kept and nothing in-stage is taught or counted; what the attempt's
+      * exchanges and answer teach is unchanged.
+      */
+    private val measuring = r.shapeShown && engine.measure
+
     /** The overrun that ended this attempt's stages, with the state they reached: what it re-plans
       * from.
       */
@@ -343,7 +351,7 @@ final class EngineRunner(
       * ([[SplitDecider.FailureLog.note]]).
       */
     private def keepReports(rows: List[List[EngineCell]]): Unit =
-      if r.shapeShown then
+      if measuring then
         rows.headOption.flatMap(_.lift(2)) match
           case Some(EngineCell.Text(text)) =>
             TaskReports.parse(text) match
@@ -369,7 +377,7 @@ final class EngineRunner(
       * it to escape).
       */
     private def figuresOf(taken: List[TaskEntry]): InStage.Result =
-      if !r.shapeShown then InStage.Empty
+      if !measuring then InStage.Empty
       else
         try
           TooDeep.orElse {
@@ -410,16 +418,17 @@ final class EngineRunner(
             }
           }
           val ran = runTasks.get.size.toLong + (if finalRan.get then 1L else 0L)
-          quietly("metrics")(
-            instruments.inStage(
-              tenant,
-              pool,
-              found.matched,
-              found.unmatched,
-              reported,
-              math.max(0L, ran - reported)
+          if measuring then
+            quietly("metrics")(
+              instruments.inStage(
+                tenant,
+                pool,
+                found.matched,
+                found.unmatched,
+                reported,
+                math.max(0L, ran - reported)
+              )
             )
-          )
       }.handleError(e => failureLog("learn", e))
 
     /** The run's record: its stage count, its tasks and, when its shape is shown, its profile for
@@ -603,7 +612,7 @@ final class EngineRunner(
         expires,
         signer,
         compression,
-        r.shapeShown
+        measuring
       )
       val pin = planned.snapshot.fold(IO.unit)(s =>
         IO.blocking {

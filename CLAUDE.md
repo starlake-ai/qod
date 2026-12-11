@@ -1161,7 +1161,8 @@ holds (default true; every replica must agree). Every node of the pool that may 
 exchange (`exchange=true`, Linux and macOS builds), else every statement runs on one node with
 `no_exchange`: a Windows pool never distributes. Config: the `split` block (`QOD_SPLIT_*`: the gate,
 the rule and the cooldown) and the `engine` block (`QOD_ENGINE_*`: the planner's stages, workers,
-broadcast and partition sizes, and `QOD_ENGINE_RUN_TIMEOUT_SEC`).
+broadcast and partition sizes, `QOD_ENGINE_RUN_TIMEOUT_SEC`, and `QOD_ENGINE_MEASURE`, whether
+tasks measure their operators' rows, "In-stage figures" below).
 `QOD_ENGINE_EXCHANGE_COMPRESSION` (`lz4` by default, `zstd` or `none`) compresses exchange streams; a
 profile's exchange carries `wireBytes`, the bytes on the wire, beside `bytes`. `wireBytes` is summed
 over every stream: a partition sent to several nodes counts once per node, so `wireBytes` can exceed
@@ -1313,7 +1314,10 @@ task of a run whose shape is shown asks its node to measure it (the directive's 
 qod-node section), each node's close answers the reports of the tasks it ran, and the runner keeps
 them (`TaskReports.parse`: at most 16 MiB of text, `TaskReports.MaxOps` (4096) operators and 256
 levels a report; reports a close answered that cannot be read teach nothing and are logged at ERROR
-by run id alone, at most once a minute). One set of rules keys the facts tree and every task's
+by run id alone, at most once a minute). With the engine's `measure` setting off
+(`QOD_ENGINE_MEASURE`, default true), no directive asks a task to measure, so no task reports and no
+in-stage figure teaches or is counted, while what exchanges and answers teach goes on
+(`QOD_SPLIT_LEARN` gates the rates, not this). One set of rules keys the facts tree and every task's
 reported tree by what an operator computes (`ResultKey`): a region of inner joins, cross products
 and filters by the multiset of its leaves, so a task whose DuckDB ordered its joins otherwise keys
 alike; any other join by its kind and its two sides (a right join as a left one swapped, a full
@@ -1341,12 +1345,12 @@ the key and every operator above. No in-stage figure of a statement teaches when
 shares its run takes included, hold a filter over an operator that may answer more than one table
 binding (a join other than semi or anti, a delim join of any type, an any join, a cross product, a
 window, an empty result, a set operation with no child, an aggregate holding more than one of
-groups, calls and `GROUPING()` calls, each also when it lies below what hands its child's
-bindings on: a projection, a filter, an order, a top-n, a limit, a distinct, a set operation, a CTE,
-a semi or anti join's kept side, an aggregate with groups), so a HAVING over a GROUP BY with
-aggregate calls silences the whole statement; or a join or delim join with a condition that is no
-comparison (an expression, or one missing a side); or an any join. DuckDB's filter statistics pass,
-which tasks run and the facts call does not, may then move a predicate below a target
+groups, calls and `GROUPING()` calls, each also when it lies below what hands its child's bindings
+on: a projection, a filter, an order, a top-n, a limit, a distinct, a set operation, a CTE, a semi
+or anti join's kept side, an aggregate with groups), so a HAVING over a GROUP BY with aggregate
+calls silences the whole statement; or a join or delim join with a condition that is no comparison
+(an expression, or one missing a side); or an any join. DuckDB's filter statistics pass, which tasks
+run and the facts call does not, may then move a predicate below a target
 (`ResultKey.statisticsMayMove`). A stage teaches only when every one of its tasks reported, once
 each, and only for operators of its own `ops` not run there as a partial: summed over its tasks when
 the operator's subtree reads a split input (a get read by a cut, the input of a hash or range
@@ -1367,19 +1371,19 @@ answer (the root, past operators that pass their rows on, none of them measured)
 in-stage figure that teaches, and when every operator of the facts with its `OperatorSignature`,
 which reads back what is learned of it, is fed the same way. A CTE's definition teaches only when
 every one of its reads is measured or fed. The figures are settled from the answer down, and again
-until none drops, at most `Measured.MaxSettleRounds` (8) times, past which only those measured
-whole teach. So no unmeasured operator is moved by an in-stage figure that stands for no exchange
-while an operator measured above it is taught over the move; a root's count, or an overrun's,
-stands for its exchange's figure and teaches as that figure would. No figure under a share's
-compensation teaches: a conservative choice, as the part it replaces is not judged. Matching is
-bounded: a key past `ResultKey.MaxKeyNodes` (1024) operators or `ResultKey.MaxKeyDepth` (128)
-levels is not built, so its operator and every one above it have no key and teach nothing; one
-measurement (one attempt's facts tree and every report) spends at most `ResultKey.MaxMeasureWork`
-(`MaxKeyNodes` times `TaskReports.MaxOps`) of key work, past which it answers nothing, no in-stage
-figure and no operator counted either way; with no report it keys nothing. A measurement that fails,
-or overflows its thread's stack (`TooDeep`), teaches no in-stage figure and is logged without its
-message; the attempt's exchange observations still teach, and the tasks that reported are counted
-all the same. An attempt holds its reports from its closes until it teaches and drops them then
+until none drops, at most `Measured.MaxSettleRounds` (8) times, past which only those measured whole
+teach. So no unmeasured operator is moved by an in-stage figure that stands for no exchange while an
+operator measured above it is taught over the move; a root's count, or an overrun's, stands for its
+exchange's figure and teaches as that figure would. No figure under a share's compensation teaches:
+a conservative choice, as the part it replaces is not judged. Matching is bounded: a key past
+`ResultKey.MaxKeyNodes` (1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so
+its operator and every one above it have no key and teach nothing; one measurement (one attempt's
+facts tree and every report) spends at most `ResultKey.MaxMeasureWork` (`MaxKeyNodes` times
+`TaskReports.MaxOps`) of key work, past which it answers nothing, no in-stage figure and no operator
+counted either way; with no report it keys nothing. A measurement that fails, or overflows its
+thread's stack (`TooDeep`), teaches no in-stage figure and is logged without its message; the
+attempt's exchange observations still teach, and the tasks that reported are counted all the same.
+An attempt holds its reports from its closes until it teaches and drops them then
 (`EngineRunner.HeldReports`); a close that answers later keeps nothing. Known and accepted: reports
 live in memory, on each node until the run's close or expiry (at most 1024 entries, 1 MiB a report
 and 15 MiB of reports per run on a node) and in the manager from each node's close until the attempt

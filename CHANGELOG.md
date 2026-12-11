@@ -134,6 +134,8 @@
   measured. Reports stay in memory, on each node until the run's close (at most 1024 reports, 1 MiB
   each and 15 MiB per run) and in the manager until the attempt has taught them, so a run of many
   tasks holds all of their reports until then.
+  `QOD_ENGINE_MEASURE=false` (`quack-on-demand.engine.measure`, default true) turns measuring off:
+  no task measures, and only exchanges and answers teach.
 - **Two counters for what a distributed run's tasks measure.** Per tenant and pool, once per
   attempt: `qod_engine_task_reports_total{outcome=reported|unreported}` counts each task the
   attempt ran by whether its node answered a report of it, and

@@ -1337,8 +1337,8 @@ final case class SplitConfig(
   require(gateTimeoutMs >= 1 && gateTimeoutMs <= 60000, "split: gateTimeoutMs must be in 1..60000")
 
 /** Tuning of the distributed SELECT engine (design: distributed SELECT engine, "Planner" and
-  * "Run"): the planner's bounds, the run's time limit, how exchange streams are compressed and the
-  * largest dimension the planner reads a key range from.
+  * "Run"): the planner's bounds, the run's time limit, how exchange streams are compressed, the
+  * largest dimension the planner reads a key range from and whether tasks measure their operators.
   */
 final case class EngineConfig(
     @field @ConfigField(
@@ -1382,7 +1382,14 @@ final case class EngineConfig(
           "system principal at the run's snapshot, to learn the range of join keys it keeps from " +
           "a large table; 0 reads none."
     )
-    dimensionMaxBytes: Long = 67108864L
+    dimensionMaxBytes: Long = 67108864L,
+    @field @ConfigField(
+      envVar = "QOD_ENGINE_MEASURE",
+      description =
+        "Whether each task of a distributed run measures its operators' rows, which teach the " +
+          "shape's next plan beside its exchanges; false measures nothing in the tasks."
+    )
+    measure: Boolean = true
 ):
   require(maxStages >= 2, "engine: maxStages must be >= 2")
   require(maxWorkers >= 2 && maxWorkers <= 256, "engine: maxWorkers must be in 2..256")

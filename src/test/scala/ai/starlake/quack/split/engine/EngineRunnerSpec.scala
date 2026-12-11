@@ -1706,6 +1706,23 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.lessons shouldBe empty
   }
 
+  it should "ask no task to measure while the engine's measure setting is off, and teach only what its exchanges sent" in {
+    // Its closes answer reports all the same: none is kept, nothing in-stage teaches or is counted.
+    val off = new Harness(engine = EngineConfig(measure = false), closeReports = reporting(1234L))
+    off.answeredAndClosed()
+    off.nodes.taskCalls.asScala.toList should not be empty
+    off.nodes.taskCalls.asScala.toList.forall(_._2.stage.forall(_.measure.isEmpty)) shouldBe true
+    off.finalSent.asScala.head._3.stage.flatMap(_.measure) shouldBe None
+    // What the exchanges alone teach: the same run, measuring, whose closes answer no report.
+    val bare = new Harness()
+    bare.answeredAndClosed()
+    eventually(bare.lessons.size shouldBe 1)
+    eventually(off.lessons.size shouldBe 1)
+    off.lessons.asScala.toList shouldBe bare.lessons.asScala.toList
+    off.meters(EngineInstruments.TaskReports) shouldBe empty
+    off.meters(EngineInstruments.MeasuredOperators) shouldBe empty
+  }
+
   it should "teach the rows its closes reported with what its exchanges sent, once, after its answer is closed" in {
     val h        = new Harness(closeReports = reporting(1234L))
     val expected = reportedOf(_ => true)

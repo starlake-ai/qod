@@ -57,15 +57,31 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.engine.runTimeoutSec shouldBe 3600
     cfg.engine.exchangeCompression shouldBe "lz4"
     cfg.engine.dimensionMaxBytes shouldBe 67108864L
+    cfg.engine.measure shouldBe true
 
   it should "honor camelCase overlays" in:
     val cfg = ConfigSource
-      .string("""quack-on-demand { engine { maxStages = 8, broadcastMaxBytes = 1024 } }""")
+      .string(
+        """quack-on-demand { engine { maxStages = 8, broadcastMaxBytes = 1024, measure = false } }"""
+      )
       .withFallback(ConfigSource.default)
       .at("quack-on-demand")
       .loadOrThrow[ManagerConfig]
     cfg.engine.maxStages shouldBe 8
     cfg.engine.broadcastMaxBytes shouldBe 1024L
+    cfg.engine.measure shouldBe false
+
+  it should "turn in-stage measuring off from QOD_ENGINE_MEASURE" in:
+    import com.typesafe.config.ConfigFactory
+    def measure(env: String) =
+      val conf = ConfigFactory
+        .parseString(env)
+        .withFallback(ConfigFactory.parseResources("application.conf"))
+        .withFallback(ConfigFactory.defaultReference())
+        .resolve()
+      ConfigSource.fromConfig(conf).at("quack-on-demand").loadOrThrow[ManagerConfig].engine.measure
+    measure("QOD_ENGINE_MEASURE = false") shouldBe false
+    measure("QOD_ENGINE_MEASURE = true") shouldBe true
 
   it should "refuse values the planner cannot use" in:
     an[IllegalArgumentException] should be thrownBy EngineConfig(maxStages = 1)
@@ -105,7 +121,8 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
       "targetPartitionBytes" -> "QOD_ENGINE_TARGET_PARTITION_BYTES",
       "runTimeoutSec"        -> "QOD_ENGINE_RUN_TIMEOUT_SEC",
       "exchangeCompression"  -> "QOD_ENGINE_EXCHANGE_COMPRESSION",
-      "dimensionMaxBytes"    -> "QOD_ENGINE_DIMENSION_MAX_BYTES"
+      "dimensionMaxBytes"    -> "QOD_ENGINE_DIMENSION_MAX_BYTES",
+      "measure"              -> "QOD_ENGINE_MEASURE"
     ).foreach((key, env) => conf should include(key + " = ${?" + env + "}"))
 
   "EngineSettings.of" should "read the engine block and the two split settings it shares" in:
