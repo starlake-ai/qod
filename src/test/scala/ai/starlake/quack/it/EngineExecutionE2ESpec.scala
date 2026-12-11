@@ -807,6 +807,19 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
       .map(l => l.substring(l.lastIndexOf(' ') + 1).toDouble)
       .sum
 
+  /** Until the task reports `split` counted since `from`, reported or not, reach `tasks`, within 30
+    * s, then that they are exactly `tasks`. An attempt counts its tasks when it teaches, after its
+    * closes and its lessons, so every run whose tasks are counted has taught its shape.
+    */
+  private def taught(from: String, tasks: Int): Unit =
+    def counted(scrape: String) =
+      sampled(scrape, "qod_engine_task_reports_total", "tenant" -> Acme, "pool" -> "split")
+    val deadline = System.nanoTime() + 30.seconds.toNanos
+    var now      = freshScrape()
+    while counted(now) - counted(from) < tasks && System.nanoTime() < deadline do
+      now = freshScrape()
+    counted(now) - counted(from) shouldBe tasks.toDouble
+
   it should "count runs, their stages and tasks, and the decision's fallbacks in the metrics" in {
     // Deltas between two fresh scrapes around this case's own statements, so it holds run alone:
     // one run that completes and one statement the decision keeps on one node (exchange_type).
@@ -837,11 +850,14 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
     // broadcast, and their producers pass the guard's 64 MiB. Planned again from what they sent,
     // they move otherwise (the runner takes no plan that repeats the move), `big` kept at its 6,000
     // rows: a plan that beats one node, which reads all of `big`'s files.
+    val start           = freshScrape()
     val rare            = Overrun(1)
     val (rareOut, rRow) = recorded("split", rare)(alice("split", rare))
     same(rareOut, alice("one", rare), ordered = false)
     rareOut.map(_.takeWhile(_ != ',')) shouldBe List("30")
     withClue(s"reason ${reason(rRow)}: ")(runMode(rRow) shouldBe "engine")
+    // The rare run taught once its answer was closed: its lessons are in place.
+    taught(start, tasksOf(rRow).size)
     val common        = Overrun(0)
     val before        = freshScrape()
     val (answer, row) = recorded("split", common)(alice("split", common))
@@ -871,8 +887,10 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
       .flatMap(_.hcursor.downField("profile").downField("tasks").as[List[Json]].toOption)
       .getOrElse(fail(s"no profile tasks: $rb"))
     tasksOf(row).size should be > drawn.size
-    // Every node released both attempts' exchanges.
+    // Every node released both attempts' exchanges, and both attempts taught: the first at its
+    // overrun, the second once its answer was closed.
     holdings.nothingHeld("split", 3, 30.seconds)
+    taught(before, tasksOf(row).size)
     // The shape's next run is planned from what the overrun and the second attempt measured: it
     // runs distributed, and nothing overruns.
     val (again, againRow) = recorded("split", common)(alice("split", common))

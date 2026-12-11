@@ -163,13 +163,40 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     meters() shouldBe before
 
   it should "report every task and match most of its operators" in {
-    val Meters(reported, unreported, matched, unmatched) = meters()
+    // Its own runs of the 22, read as deltas: it holds run alone. A run counts its tasks once its
+    // answer is closed, after its closes: from meters that no earlier run still moves, until the
+    // 22 runs' tasks are all counted.
+    var before = meters()
+    var still  = meters()
+    while still != before do
+      before = still
+      still = meters()
+    val ran = TpchLake.Queries.map { q =>
+      withClue(s"$q: ") {
+        val sql      = marked(q, "reports")
+        val (_, row) = world.recorded("split", sql)(alice("split", sql))
+        (runMode(row), reason(row)) shouldBe ("engine", None)
+        tasks(row).size
+      }
+    }.sum
+    nothingHeld()
+    def since(m: Meters) = Meters(
+      m.reported - before.reported,
+      m.unreported - before.unreported,
+      m.matched - before.matched,
+      m.unmatched - before.unmatched
+    )
+    val deadline = System.nanoTime() + 60.seconds.toNanos
+    var now      = since(meters())
+    while now.reported + now.unreported < ran && System.nanoTime() < deadline do
+      now = since(meters())
+    val Meters(reported, unreported, matched, unmatched) = now
     val rate                                             = matched / (matched + unmatched)
     info(
       f"tasks reported $reported%.0f, unreported $unreported%.0f; " +
         f"operators matched $matched%.0f, unmatched $unmatched%.0f; rate ${rate * 100}%.1f %%"
     )
-    reported should be > 0.0
+    reported shouldBe ran.toDouble
     unreported shouldBe 0.0
     rate should be >= MatchFloor
   }
