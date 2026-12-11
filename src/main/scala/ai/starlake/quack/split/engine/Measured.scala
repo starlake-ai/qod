@@ -81,17 +81,36 @@ object Measured:
     *     zero would replace one learned before);
     *   - for an aggregate run as a partial, its partials' rows over what the bounded sizes price
     *     them at before any learned factor ([[Sizes.pricedPartials]], counted once the aggregate's
-    *     rows are corrected).
+    *     rows are corrected);
+    *   - and every in-stage figure ([[InStage]]) not measured at an exchange, as rows over its base
+    *     in those bounded sizes. An operator measured both in its tasks and at its exchange keeps
+    *     the exchange's figure (D9); the in-stage ones are known like the exchanges', so each
+    *     figure is taught relative to the measured rows below it (Markl et al., VLDB 2005).
     *
     * Every figure is taught over the sizes the next plan of the shape reads back, so that plan
     * assumes what the run measured ([[Sizes]]).
     *
-    * An observation of no row, or of a partial that is not an aggregate's, teaches nothing.
+    * An observation or an in-stage figure of no row, or an observation of a partial that is not an
+    * aggregate's, teaches nothing.
     */
   def corrections(facts: PlanFacts, sizes: Sizes, observed: List[Observed]): Map[Int, Correction] =
-    val seen       = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
-    val whole      = seen.filter(_.mode != OpMode.Partial)
-    val measured   = whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap
+    corrections(facts, sizes, observed, Map.empty)
+
+  /** [[corrections]] with `inStage`, the rows a run's tasks measured, by facts operator. */
+  def corrections(
+      facts: PlanFacts,
+      sizes: Sizes,
+      observed: List[Observed],
+      inStage: Map[Int, Double]
+  ): Map[Int, Correction] =
+    val seen      = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
+    val whole     = seen.filter(_.mode != OpMode.Partial)
+    val exchanged = whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap
+    // An operator measured in a task and at its exchange keeps the exchange's figure (D9).
+    val inside = inStage.filter((id, r) =>
+      r > 0 && id >= 0 && id < facts.operators.size && !exchanged.contains(id)
+    )
+    val measured   = inside ++ exchanged
     val known      = sizes.withKnown(measured)
     val aggregates = seen
       .filter(_.mode == OpMode.Partial)
@@ -126,8 +145,10 @@ object Measured:
     val partials = aggregates.map { (o, _, child) =>
       o.op -> Correction(partial = Some(o.rows / within.pricedPartials(o.op, child, o.tasks)))
     }
-    (rows ++ bounds ++ partials).foldLeft(Map.empty[Int, Correction]) { case (acc, (id, c)) =>
-      Correction.merge(acc, Map(id -> c))
+    val insideRows =
+      inside.toList.map((id, r) => id -> Correction(rows = Some(r / within.base(id))))
+    (rows ++ insideRows ++ bounds ++ partials).foldLeft(Map.empty[Int, Correction]) {
+      case (acc, (id, c)) => Correction.merge(acc, Map(id -> c))
     }
 
   /** The rows aggregate `a` outputs, as its partials `o` prove them: `o.rows` rows from `o.tasks`

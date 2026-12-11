@@ -462,6 +462,38 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     next.rows(n.above.op) shouldBe (30000.0 +- 1e-6)
   }
 
+  "in-stage figures" should "be taught over their base, the exchange's figure kept where both exist" in {
+    val n         = narrowedRead
+    val joinOnly  = n.observed.filter(_.op == n.join.op)
+    val exchanges = Measured.corrections(n.facts, n.sizes, n.observed)
+    val both      = Measured.corrections(
+      n.facts,
+      n.sizes,
+      joinOnly,
+      Map(n.join.op -> 99999.0, n.filter.op -> 150000.0)
+    )
+    // The join: its exchange's 30,000 rows win over its tasks' conflicting 99,999, over the base
+    // the filter's in-stage figure gives it (D9: in-stage figures are known): as when only its
+    // exchange measured it, the filter known at 150,000, and as when both were measured at their
+    // exchanges; 30,000 over a base of 37,500, never 99,999 over it.
+    val exchangeOnly =
+      Measured.corrections(n.facts, n.sizes, joinOnly, Map(n.filter.op -> 150000.0))
+    both(n.join.op).rows shouldBe exchangeOnly(n.join.op).rows
+    both(n.join.op).rows shouldBe exchanges(n.join.op).rows
+    both(n.join.op).rows.get shouldBe (0.8 +- 1e-12)
+    // The filter: as if its exchange had measured it at 150,000 rows.
+    both(n.filter.op).rows shouldBe exchanges(n.filter.op).rows
+    // So the next plan of the shape assumes both back.
+    val next = Sizes(
+      n.facts,
+      n.sizes.kept,
+      Correction.merge(n.sizes.corrections, both),
+      keptUntil = n.sizes.keptUntil
+    )
+    next.rows(n.filter.op) shouldBe (150000.0 +- 1e-6)
+    next.rows(n.join.op) shouldBe (30000.0 +- 1e-6)
+  }
+
   "a re-plan" should "repeat the move an overrun ended on only when it moves the same root, in the same mode, by the same kind" in {
     Measured.sameMove(Graph, Graph, 0) shouldBe true
     Measured.sameMove(Graph, Graph, 1) shouldBe true
