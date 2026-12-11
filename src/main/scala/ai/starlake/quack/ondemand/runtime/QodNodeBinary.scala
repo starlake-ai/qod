@@ -34,7 +34,7 @@ object QodNodeBinary extends LazyLogging:
 
   /** The node protocol this manager speaks (`QOD_NODE_PROTOCOL` in native/qod-node/CMakeLists.txt).
     */
-  val Protocol: Int = 14
+  val Protocol: Int = 15
 
   val EnvVar: String = "QOD_NODE_BIN"
 

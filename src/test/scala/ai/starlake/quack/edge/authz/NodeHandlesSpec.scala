@@ -28,7 +28,7 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
 
   private def golden(key: String): String =
     Files
-      .readAllLines(Paths.get("native/qod-node/tests/golden/handle-v12.txt"))
+      .readAllLines(Paths.get("native/qod-node/tests/golden/handle-v13.txt"))
       .asScala
       .collectFirst { case l if l.startsWith(s"$key=") => l.drop(key.length + 1) }
       .get
@@ -68,13 +68,13 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
     golden("readOnly") shouldBe "crm,erp_pg"
   }
 
-  it should "write handle version 12, which a protocol 13 node refuses" in {
-    // A protocol 13 node refuses range exchanges, ignores a directive's compression and answers no
-    // wire column; it refuses every handle whose v is not 11, the probe's included: so it stays
-    // unroutable.
+  it should "write handle version 13, which a protocol 14 node refuses" in {
+    // A protocol 14 node ignores a directive's measure, so a measured task runs unmeasured and its
+    // close answers no reports; it refuses every handle whose v is not 12, the probe's included: so
+    // it stays unroutable.
     val minted =
       NodeHandles.mint("s" * 32, "n", "r", Alice, "p", 0L, Ctx0, "", "", Set.empty, 1000L)
-    HandleInspector.payload(minted.text).hcursor.get[Int]("v") shouldBe Right(12)
+    HandleInspector.payload(minted.text).hcursor.get[Int]("v") shouldBe Right(13)
   }
 
   it should "write an ordinary statement's task as empty, and a planning call's as plan" in {

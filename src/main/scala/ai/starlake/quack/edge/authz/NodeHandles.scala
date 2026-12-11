@@ -85,11 +85,13 @@ object NodeHandles:
     * another under the prefix, never serves. Version 12 is node protocol 14's: a stage graph may
     * hold range exchanges and a stage directive names its compression, and a protocol 13 node
     * refuses range exchanges, ignores a directive's compression and answers no wire column, so such
-    * a node never serves. This keeps an older node unhealthy and never routed to on every backend
-    * (Kubernetes pods and fleet servers are not checked by
-    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+    * a node never serves. Version 13 is node protocol 15's: a stage directive may ask its task to
+    * measure, and a protocol 14 node ignores a directive's `measure`, so a measured task runs
+    * unmeasured and its close answers no reports: such a node never serves. This keeps an older
+    * node unhealthy and never routed to on every backend (Kubernetes pods and fleet servers are not
+    * checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 12
+  val Version: Int = 13
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024
