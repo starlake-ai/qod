@@ -404,7 +404,7 @@ final class EngineRunner(
           val reported = InStage.reported(graph, taken)
           r.shape.foreach { shape =>
             quietly("learn") {
-              val corrections = Measured.corrections(planned.facts, sizes, observed, found.rows)
+              val corrections = Measured.corrections(planned.facts, sizes, observed, found)
               if corrections.nonEmpty then
                 learned.learn(r.poolKey, shape, planned.facts, corrections)
             }
@@ -738,7 +738,7 @@ final class EngineRunner(
           planned.facts,
           sizes,
           Measured.observed(graph, state, Some(o.exchange)),
-          closedFigures.get.rows
+          closedFigures.get
         )
       ).handleError { e =>
         failureLog("replan", e)

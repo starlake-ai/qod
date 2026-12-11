@@ -771,6 +771,110 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       .keySet should not contain cover.op
   }
 
+  it should "teach only when every operator signed as its own is fed, as what is learned of one is read by all" in {
+    // Two channels reading the same filtered dimension, so two gets with one signature: `days1`
+    // under `join1`, measured at its exchange, and `days2` under `withheld`, which nothing
+    // measures, under `join2`, measured at its exchange.
+    val b    = new FactsBuilder
+    def days = b.get(
+      "days",
+      SmallCols,
+      10000L,
+      filters = List(GetFilter("s", "=", "VARCHAR", List("x")))
+    )
+    val fact1    = b.get("big", BigCols, 1000000L)
+    val days1    = days
+    val join1    = b.join("inner", fact1, days1, List(fact1.cols(1) -> days1.cols(0)), 1000000L)
+    val fact2    = b.get("big", BigCols, 1000000L)
+    val days2    = days
+    val withheld = b.join("inner", fact2, days2, List(fact2.cols(1) -> days2.cols(0)), 1000000L)
+    val items    = b.get("items", SmallCols, 1000L)
+    val join2    =
+      b.join("inner", withheld, items, List(fact2.cols(3) -> items.cols(0)), 1000000L)
+    val root = b.setOperation(
+      "union",
+      all = true,
+      List(b.projection(join1, List(join1.cols(0))), b.projection(join2, List(join2.cols(0)))),
+      2000000L
+    )
+    val facts = b.build(root)
+    OperatorSignature.of(facts)(days1.op) shouldBe OperatorSignature.of(facts)(days2.op)
+    def at(nodes: Node*) = nodes.toList.map(n => Observed(n.op, OpMode.Whole, 8, 25000L, 0L))
+    val figures          = Map(days1.op -> 250.0)
+    // `days1`'s figure would reach `days2` and move the join nothing measures.
+    Measured
+      .corrections(facts, Sizes(facts), at(join1, join2), figures)
+      .keySet should not contain days1.op
+    // Once that join is measured too, both gets are fed.
+    Measured
+      .corrections(facts, Sizes(facts), at(join1, join2, withheld), figures)
+      .keySet should contain(days1.op)
+  }
+
+  it should "teach a producing stage's root its tasks measured as its exchange would, and what feeds it" in {
+    // A dimension joined in its own stage (`build`, the stage's root) and broadcast into `probe`, a
+    // join under `top`: an attempt that ended before any exchange was observed.
+    val b       = new FactsBuilder
+    val days    = b.get("days", SmallCols, 10000L)
+    val months  = b.get("months", SmallCols, 100L)
+    val build   = b.join("inner", days, months, List(days.cols(0) -> months.cols(0)), 10000L)
+    val fact    = b.get("big", BigCols, 1000000L)
+    val probe   = b.join("inner", fact, build, List(fact.cols(1) -> build.cols(0)), 1000000L)
+    val items   = b.get("items", SmallCols, 1000L)
+    val top     = b.join("inner", probe, items, List(fact.cols(3) -> items.cols(0)), 1000000L)
+    val facts   = b.build(b.projection(top, top.cols))
+    val figures = Map(days.op -> 365.0, build.op -> 365.0)
+    Measured
+      .corrections(facts, Sizes(facts), Nil, figures, Set(build.op))
+      .keySet shouldBe Set(days.op, build.op)
+    // Not standing for its exchange, the root feeds a join nothing measures.
+    Measured.corrections(facts, Sizes(facts), Nil, figures) shouldBe Map.empty
+  }
+
+  it should "keep an overrun root's count over its extrapolated exchange figure under a reader mid-plan" in {
+    // `root`, whose exchange overran, feeds `reader`, a join under `top`: nothing above it ran.
+    val b       = new FactsBuilder
+    val big     = b.get("big", BigCols, 1000000L)
+    val small   = b.get("small", SmallCols, 1000L)
+    val root    = b.join("inner", big, small, List(big.cols(1) -> small.cols(0)), 100000L)
+    val other   = b.get("items", SmallCols, 1000L)
+    val reader  = b.join("inner", root, other, List(big.cols(3) -> other.cols(0)), 100000L)
+    val third   = b.get("third", SmallCols, 1000L)
+    val top     = b.join("inner", reader, third, List(big.cols(0) -> third.cols(0)), 100000L)
+    val facts   = b.build(b.projection(top, top.cols))
+    val overrun = List(Observed(root.op, OpMode.Whole, 8, 80000L, 0L, extrapolated = true))
+    val yielded = Measured.corrections(facts, Sizes(facts), overrun, Map(root.op -> 40000.0))
+    val exact   = Measured.corrections(
+      facts,
+      Sizes(facts),
+      List(Observed(root.op, OpMode.Whole, 8, 40000L, 0L)),
+      Map.empty
+    )
+    yielded(root.op).rows shouldBe exact(root.op).rows
+    yielded(root.op).rows should not be Measured
+      .corrections(facts, Sizes(facts), overrun, Map.empty)(root.op)
+      .rows
+  }
+
+  it should "not read an operator as carrying the answer past a measured materialized CTE" in {
+    // A materialized CTE at the top, measured at its exchange, over its body `join`: `big`'s rows
+    // feed the join, which nothing measures; the CTE is taught over it.
+    val b       = new FactsBuilder
+    val defn    = b.get("d", SmallCols, 100L)
+    val big     = b.get("big", BigCols, 1000000L)
+    val read    = b.cteRef(0, defn)
+    val join    = b.join("inner", big, read, List(big.cols(1) -> read.cols(0)), 50000L)
+    val cte     = b.materializedCte(0, defn, join)
+    val facts   = b.build(b.projection(cte, cte.cols))
+    val atCte   = List(Observed(cte.op, OpMode.Whole, 8, 40000L, 0L))
+    val figures = Map(big.op -> 400000.0)
+    Measured.corrections(facts, Sizes(facts), atCte, figures).keySet should not contain big.op
+    // The join measured in its tasks, under the measured CTE, feeds it through its own figure.
+    Measured
+      .corrections(facts, Sizes(facts), atCte, figures + (join.op -> 40000.0))
+      .keySet should contain allOf (big.op, join.op)
+  }
+
   "a re-plan" should "repeat the move an overrun ended on only when it moves the same root, in the same mode, by the same kind" in {
     Measured.sameMove(Graph, Graph, 0) shouldBe true
     Measured.sameMove(Graph, Graph, 1) shouldBe true

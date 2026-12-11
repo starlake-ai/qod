@@ -1675,7 +1675,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
 
   /** What an attempt that teaches no exchange figure teaches of `keep`'s reports. */
   private def inStageOnly(keep: TaskEntry => Boolean): Map[Int, Correction] =
-    Measured.corrections(Facts, Sizes(Facts), Nil, reportedOf(keep).rows)
+    Measured.corrections(Facts, Sizes(Facts), Nil, reportedOf(keep))
 
   private def stageAndTask(sql: String): (Int, Int) =
     (sql.drop(1).takeWhile(_ != 'T').toInt, sql.dropWhile(_ != 'T').drop(1).toInt)
@@ -1763,6 +1763,29 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     inStageOnly(ofStage(0)) should not be empty
     h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(ofStage(0)))
     h.reports("reported") shouldBe reportedOf(ofStage(0)).reported.toDouble
+  }
+
+  it should "teach a killed attempt's producing stage whose reader is mid-plan, through its root" in {
+    // q03's stage 0 broadcasts its customer read into stage 1's join, under another join: with no
+    // exchange observed and stage 1 never run, the read's figure is the root its exchange would
+    // have carried, and teaches.
+    val h = new Harness(
+      writer = IO.pure(SystemRows.Answered(written(Partials))),
+      task = (_, p, sql) => if sql.startsWith("S0") then IO.pure(sentAll(p)) else IO.never,
+      killed = IO.sleep(300.millis),
+      graph = Partials,
+      facts = PartialsFacts,
+      closeReports = reporting(1234L, ofStage(0), PartialsFacts, Partials)
+    )
+    h.run() shouldBe a[SplitRunResult.Killed]
+    val stage0 = reportedOf(ofStage(0), PartialsFacts, Partials)
+    val root   = Partials.stages.head.root
+    stage0.roots shouldBe Set(root)
+    val taught = Measured.corrections(PartialsFacts, Sizes(PartialsFacts), Nil, stage0)
+    taught.keySet should contain(root)
+    // Without the root standing for its exchange, the join it feeds is measured by nothing.
+    Measured.corrections(PartialsFacts, Sizes(PartialsFacts), Nil, stage0.rows) shouldBe Map.empty
+    h.lessons.asScala.toList shouldBe List("shape" -> taught)
   }
 
   it should "teach a failed attempt's reported stages once, and no exchange figure" in {

@@ -18,12 +18,12 @@ import scala.jdk.CollectionConverters.*
   * past `broadcastMaxBytes`. The plans with the key ranges of `key-ranges.tsv` are written beside
   * them, `target/learned-sizes/<query>.txt`, for review.
   *
-  * And what in-stage figures teach beside the exchanges' ([[InStage]]): q14 and q38 planned with
-  * nothing learned, the reports their tasks would answer synthesized from what SF1000 runs of those
-  * graphs measured, each scan marked with the topmost join whose dynamic filter reaches it, as
-  * qod-node marks it (`task_report.cpp`), taught, and planned again. A figure below a join such a
-  * mark withholds, whose operator above is taught, must not move that join: both queries plan what
-  * their exchange figures alone give.
+  * And what in-stage figures teach beside the exchanges' ([[InStage]]): q14, q38 and q87 planned
+  * with nothing learned, the reports their tasks would answer synthesized from what SF1000 runs of
+  * those graphs measured (q87, which no run profiled, from q38's branches), each scan marked with
+  * the topmost join whose dynamic filter reaches it, as qod-node marks it (`task_report.cpp`),
+  * taught, and planned again. A figure below a join such a mark withholds, whose operator above is
+  * taught, must not move that join: each query plans what its exchange figures alone give.
   */
 class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
 
@@ -484,7 +484,7 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
         marked(TaskReportFixture.entries(facts, warm.graph, taskRows(facts, warm.graph, totals)))
       val found = InStage.measure(facts, warm.graph, reports)
       val off   = Measured.corrections(facts, sizes, observed)
-      val on    = Measured.corrections(facts, sizes, observed, found.rows)
+      val on    = Measured.corrections(facts, sizes, observed, found)
       // Some in-stage figure teaches: the case cannot pass with none taught.
       withClue(s"$q: ")((on.keySet -- off.keySet) should not be empty)
       val exchangesOnly = planned(q, learnedBack(facts, off))

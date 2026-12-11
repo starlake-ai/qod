@@ -342,7 +342,7 @@ class InStageLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     val found = InStage.measure(ran.lake, ran.plan.graph, ran.entries)
     found.rows.get(join) shouldBe Some(count)
     val first  = ran.plan.sizes.getOrElse(fail("the plan records no sizes"))
-    val taught = Measured.corrections(ran.lake, first, Nil, found.rows)
+    val taught = Measured.corrections(ran.lake, first, Nil, found)
     val store  = new LearnedSizes
     store.learn(Pool, Shape, ran.lake, taught)
     // The next statement of the shape: the decider hands the planner's first step what the store

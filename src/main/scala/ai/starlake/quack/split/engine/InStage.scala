@@ -13,10 +13,19 @@ package ai.starlake.quack.split.engine
   */
 object InStage:
 
-  /** The figures, and for the meters: targets matched and unmatched, and tasks that reported. */
-  final case class Result(rows: Map[Int, Double], matched: Long, unmatched: Long, reported: Long)
+  /** The figures, and for the meters: targets matched and unmatched, and tasks that reported.
+    * `roots`: the operators among the figures that a producing stage (any but the final one)
+    * measured as its root's counted operator ([[Measured.counted]]), the rows its exchange carries.
+    */
+  final case class Result(
+      rows: Map[Int, Double],
+      matched: Long,
+      unmatched: Long,
+      reported: Long,
+      roots: Set[Int]
+  )
 
-  val Empty: Result = Result(Map.empty, 0, 0, 0)
+  val Empty: Result = Result(Map.empty, 0, 0, 0, Set.empty)
 
   /** One stage's share of a [[Result]]. */
   private final case class StageFigures(
@@ -46,11 +55,16 @@ object InStage:
         val perStage = graph.stages.map(stage => figures(context, stage, reports))
         if context.exceeded then Empty
         else
+          val roots = graph.stages.zip(perStage).flatMap { (stage, f) =>
+            val root = Measured.counted(facts, stage.root)
+            Option.when(stage.id != graph.finalStage && f.rows.contains(root))(root)
+          }
           Result(
             perStage.flatMap(_.rows).toMap,
             perStage.map(_.matched).sum,
             perStage.map(_.unmatched).sum,
-            perStage.map(_.reported).sum
+            perStage.map(_.reported).sum,
+            roots.toSet
           )
 
   /** One stage's figures from its tasks' reports; nothing once the measurement's work is spent. */
