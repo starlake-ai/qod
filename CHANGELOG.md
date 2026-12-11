@@ -129,8 +129,8 @@
 - **Two counters for what a distributed run's tasks measure.** Per tenant and pool, once per
   attempt: `qod_engine_task_reports_total{outcome=reported|unreported}` counts each task the
   attempt ran by whether its node answered a report of it, and
-  `qod_engine_measured_operators_total{outcome=matched|unmatched}` each operator those reports name
-  by whether it matched one of the plan's. Neither counts a policy holder's runs.
+  `qod_engine_measured_operators_total{outcome=matched|unmatched}` each operator those reports key
+  as a target by whether it matched one of the plan's. Neither counts a policy holder's runs.
 - **A run re-plans once when an exchange overruns.** When a broadcast passes its limit (see
   Changed) or a gather of an aggregate's partials passes its own, the attempt ends; the statement is
   then planned again with what the attempt measured and runs a second attempt on the same nodes,
@@ -247,8 +247,7 @@
   did not cure them.
 - **A task orders its joins over exchange inputs by their sizes.** qod-node gives DuckDB each
   exchange partition's row count, which the task's directive already counts, where DuckDB read every
-  input of a stage as one row and could order a task's joins as if each were tiny. A node of an
-  earlier build runs the same statements without the estimate.
+  input of a stage as one row and could order a task's joins as if each were tiny.
 - Restart every node after upgrading: node protocol 15.
 - **The statement history applies its filters with Apply or Enter.** The user and SQL filters
   waited for the Refresh button at the top of the page. The Nodes page links to the statement

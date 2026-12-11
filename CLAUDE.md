@@ -249,7 +249,7 @@ policies, whatever the directive says. Only the task's own statement is measured
 measuring with no report): its physical plan is described when it is prepared and the profiler's
 finished tree read when it ends, aligned operator by operator (`task_report.hpp`). The report lists
 each operator in pre-order with its kind, DuckDB's operator type, its child count and its rows; a
-scan's table, columns read and the columns its pushed filters
+join's type; a scan's table, columns read and the columns its pushed filters
 name, or a `qod_input`'s exchange; an aggregate's groups and sets; a limit's or top-n's constants;
 `early` on a limit, which may stop reading its input early; `filteredBy`, the operator that cuts
 this one's rows while it runs (a join's filter pushdown or a top-n's dynamic filter on a scan, or,
@@ -1263,82 +1263,87 @@ statement shape (at most `LearnedSizes.MaxShapesPerPool`, 1000 shapes per pool, 
 used forgotten first), then `OperatorSignature` (an operator's kind, what it computes, its output
 types and its inputs' signatures; never a constant, an IN list's length, a LIMIT count, an estimate
 or a column id), each figure of a `Correction` the latest measurement of it. Each attempt teaches
-once, after its closes ended, at every end (an answered one once its answer is closed, never while
-it streams): what its tasks measured inside their stages ("In-stage figures" below) and, when it
-answered or ended on an overrun, every producing stage whose tasks all answered (and the
-overrun's, scaled to its tasks) (`Measured`). An aggregate run as a partial bounds its
-own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a grouping-sets
+once, after its closes ended (an answered one once its answer is closed, never while it streams), at
+every end but one: a run whose fiber is cancelled with no answer open closes its nodes and neither
+teaches nor counts. It teaches what its tasks measured inside their stages ("In-stage figures"
+below) and, when it answered or ended on an overrun, every producing stage whose tasks all
+answered, the overrun's scaled to its tasks (`Measured`). An aggregate run as a partial bounds
+its own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a grouping-sets
 aggregate's within `s / t`, or one row when none of its sets is the finest grouping, and `s` times
-its sets), the aggregates bounded bottom-up; partials scaled from the tasks that answered an
-overrun (`Observed.extrapolated`) bound them from below only, since the tasks still running may
-hold groups the answered ones did not; and it teaches its partials' rows over what the plan
-priced them at before any learned factor (`Sizes.pricedPartials`). A root run whole or as a final
-teaches its rows (below a projection, an order or a window, which keep their input's rows, those of
-the first operator that is none of them) over what the plan assumed from its inputs, with every
-operator the run measured counted at its measured rows and the aggregates' bounds in place; and its
-bytes per row, only from an exchange that carried at least 2048 rows (`Measured.RowsPerChunk`) per
-chunk collection its producers opened, since DuckDB counts a whole chunk at its allocation. Each
-producer task's answer reports those collections in its last column (qod-node's `qod_exchange_send`,
-one per thread and partition it sends to and one more after each flush); when a node of an earlier
-build writes the run's stages, its tasks answer without the count, which teaches rows but no width
-(a node of an earlier build running this release's task fails at bind instead). Each figure is
-taught over the sizes the attempt was planned with (`EnginePlan.sizes`, its kept shares included),
-so the shape's next plan with the same shares assumes back what the run measured. An attempt killed,
-failed or timed out teaches only the in-stage figures of its stages whose every task reported; a
-re-planned run's first attempt has taught from its overrun already, after its closes, and its
-re-plan plans with what that attempt measured, in-stage figures included. The decider reads what
-was learned once the planner's first step has measured the facts and sets it on that step's answer (`Prepared.corrections`); the second step prices every operator
-through `Sizes`: DuckDB's estimate scaled by what its inputs learned or a key range kept, then by
-its own correction, each cap the larger of its bound and the estimate, a limit or a top-n never
-under the smaller of its estimate and its input's rows past its offset, so a plan with nothing
-learned and no key range plans on the estimates. A key range's kept share ("Key ranges" below)
-scales only its get and the operators between it and its join (`Sizes.keptUntil`): that join and
-everything above it read the fact as if the get kept every file, since the range drops only rows
-that join drops anyway and DuckDB's estimate of the join already counts the dimension's filter. The
-search multiplies an aggregate's priced partials by its learned factor, never past its input's rows,
-and an aggregate whose rows a run measured or corrected has its partials priced as groups DuckDB
-knows (each task at most its rows and the groups), never at the expected rows of groups it does not
-("The cost model" above); it prices an operator's bytes at its learned bytes per row in place of its
-type widths. One node's seconds read none of it. A statement with no shape reads and teaches
-nothing; a policy holder's run teaches nothing, and a get its policies mask or filter signs apart,
-as does every operator above it. A read of the store that fails plans the statement without what was
-learned, logged at ERROR.
+its sets), the aggregates bounded bottom-up; partials scaled from the tasks that answered an overrun
+(`Observed.extrapolated`) bound them from below only, since the tasks still running may hold groups
+the answered ones did not; and it teaches its partials' rows over what the plan priced them at
+before any learned factor (`Sizes.pricedPartials`). A root run whole or as a final teaches its rows
+(below a projection, an order or a window, which keep their input's rows, those of the first
+operator that is none of them) over what the plan assumed from its inputs, with every operator the
+run measured counted at its measured rows and the aggregates' bounds in place; and its bytes per
+row, only from an exchange that carried at least 2048 rows (`Measured.RowsPerChunk`) per chunk
+collection its producers opened, since DuckDB counts a whole chunk at its allocation. Each producer
+task's answer reports those collections in its last column (qod-node's `qod_exchange_send`, one per
+thread and partition it sends to and one more after each flush); an answer without the count, which
+no node of this protocol sends, is still read and teaches rows but no width (`EngineNodes.sent`).
+Each figure is taught over the sizes the attempt was planned with (`EnginePlan.sizes`, its kept
+shares included), so the shape's next plan with the same shares assumes back what the run measured.
+An attempt killed, failed or timed out teaches only the in-stage figures of its stages whose every
+task reported; a re-planned run's first attempt has taught from its overrun already, after its
+closes, and its re-plan plans with what that attempt measured, in-stage figures included. The
+decider reads what was learned once the planner's first step has measured the facts and sets it on
+that step's answer (`Prepared.corrections`); the second step prices every operator through `Sizes`:
+DuckDB's estimate scaled by what its inputs learned or a key range kept, then by its own correction,
+each cap the larger of its bound and the estimate, a limit or a top-n never under the smaller of its
+estimate and its input's rows past its offset, so a plan with nothing learned and no key range plans
+on the estimates. A key range's kept share ("Key ranges" below) scales only its get and the
+operators between it and its join (`Sizes.keptUntil`): that join and everything above it read the
+fact as if the get kept every file, since the range drops only rows that join drops anyway and
+DuckDB's estimate of the join already counts the dimension's filter. The search multiplies an
+aggregate's priced partials by its learned factor, never past its input's rows, and an aggregate
+whose rows a run measured or corrected has its partials priced as groups DuckDB knows (each task at
+most its rows and the groups), never at the expected rows of groups it does not ("The cost model"
+above); it prices an operator's bytes at its learned bytes per row in place of its type widths. One
+node's seconds read none of it. A statement with no shape reads and teaches nothing; a policy
+holder's run teaches nothing, and a get its policies mask or filter signs apart, as does every
+operator above it. A read of the store that fails plans the statement without what was learned,
+logged at ERROR.
 
 **In-stage figures** (`split.engine.TaskReports`, `ResultKey`, `InStage`; node protocol 15). A run
 also learns the rows of every operator its tasks measured, not only what crossed an exchange. Every
 task of a run whose shape is shown asks its node to measure it (the directive's `measure`, see the
 qod-node section), each node's close answers the reports of the tasks it ran, and the runner keeps
 them (`TaskReports.parse`: at most 16 MiB of text, `TaskReports.MaxOps` (4096) operators and 256
-levels a report; reports a close answered that cannot be read teach nothing and are logged at ERROR by
-run id alone, at most once a minute). One set of rules keys the facts tree and every task's reported
-tree by what an operator computes (`ResultKey`): a region of inner joins, cross products and filters
-by the multiset of its leaves, so a task whose DuckDB ordered its joins otherwise keys alike; any
-other join by its kind and its two sides (a right join as a left one swapped, a full join's sides in
-a canonical order; a single, delim, as-of or any join has no key); an aggregate or a distinct by its
-group and set counts and its child; a limit and a top-n by their constants and their child; a union
-all by its children. A projection, an order and a window pass their child's key on and are never
-targets (a window bounds a region, so a filter above it keys apart from its input), as does a facts
-materialized CTE, a CTE reference takes its definition's key, and an operator with no key makes
-every one above it keyless. A task's leaves are its table scans, each matched to one facts get among
-its stage's reads by table, then by the columns it reads, then by the columns its filters name, the
-cut and keep columns set aside (none or several, or a get two scans claim: no leaf), and its
-`qod_input` scans, which stand for the facts operator feeding their exchange and never teach (that
-figure is the exchange's); any other leaf (a CTE scan, a column data scan, a delim scan) and a
-materialized CTE DuckDB made in the task have no key. Only a key's target teaches,
-its topmost operator that does not pass rows on, when every such operator of the key lies on one
-chain, and only where the key above it in the task is the key above the facts target (both at the
-top of their stage counts). An operator's rows do not teach under a limit that may stop early,
-under a dynamic filter from outside its subtree (`filteredBy`), on the probe side of a join that
-skips its probe on an empty build (inner, right, semi, right semi, right anti, a cross product) when
-that build or the join reported no rows, or streamed in the final stage, whose client may stop
-reading. Nor do they where a key's filter terms or conjunct identities in the task differ from the
-facts' once the stage writer's own bounds for that task are set aside: a key range DuckDB derived
-from a join's statistics silences that key up to the topmost join that may have pushed it, and any
-other difference silences the key and every operator above. No in-stage figure of a statement
-teaches when its facts, the shares its run takes included, hold a filter over an operator that may
-answer more than one table's columns, a join or delim join with a condition that is not a plain
-comparison of its two sides, or an any join, since DuckDB's filter statistics pass, which tasks run
-and the facts call does not, may then move a predicate below a target
+levels a report; reports a close answered that cannot be read teach nothing and are logged at ERROR
+by run id alone, at most once a minute). One set of rules keys the facts tree and every task's
+reported tree by what an operator computes (`ResultKey`): a region of inner joins, cross products
+and filters by the multiset of its leaves, so a task whose DuckDB ordered its joins otherwise keys
+alike; any other join by its kind and its two sides (a right join as a left one swapped, a full
+join's sides in a canonical order; a single, delim, as-of or any join has no key); an aggregate or a
+distinct by its group and set counts and its child; a limit and a top-n by their constants and their
+child; a union all by its children. A projection, an order and a window pass their child's key on
+and are never targets (a window bounds a region, so a filter above it keys apart from its input), as
+does a facts materialized CTE, a CTE reference takes its definition's key, and an operator with no
+key makes every one above it keyless. A task's leaves are its table scans, each matched to one facts
+get among its stage's reads by table, then by the columns it reads, then by the columns its filters
+name, the cut and keep columns set aside (none or several, or a get two scans claim: no leaf), and
+its `qod_input` scans, which stand for the facts operator feeding their exchange and never teach
+(that figure is the exchange's); any other leaf (a CTE scan, a column data scan, a delim scan) and a
+materialized CTE DuckDB made in the task have no key. Only a key's target teaches, its topmost
+operator that does not pass rows on, when every such operator of the key lies on one chain, and only
+where the key above it in the task is the key above the facts target (both at the top of their stage
+counts). An operator's rows do not teach under a limit that may stop early, under a dynamic filter
+from outside its subtree (`filteredBy`), on the probe side of a join that skips its probe on an
+empty build (inner, right, semi, right semi, right anti, a cross product) when that build or the
+join reported no rows, or streamed in the final stage, whose client may stop reading. Nor do they
+where a key's filter terms or conjunct identities in the task differ from the facts' once the stage
+writer's own bounds for that task are set aside: a key range DuckDB derived from a join's statistics
+silences that key up to the topmost join that may have pushed it, and any other difference silences
+the key and every operator above. No in-stage figure of a statement teaches when its facts, the
+shares its run takes included, hold a filter over an operator that may answer more than one table
+binding (a join other than semi or anti, a cross product, a window, an aggregate holding more than
+one of groups, calls and `GROUPING()` calls, each also when it lies below what hands its child's
+bindings on: a projection, a filter, an order, a top-n, a limit, a distinct, a set operation, a CTE,
+a semi or anti join's kept side, an aggregate with groups), so a HAVING over a GROUP BY with
+aggregate calls silences the whole statement; or a join or delim join with a condition that is no
+comparison (an expression, or one missing a side); or an any join. DuckDB's filter statistics pass,
+which tasks run and the facts call does not, may then move a predicate below a target
 (`ResultKey.statisticsMayMove`). A stage teaches only when every one of its tasks reported, once
 each, and only for operators of its own `ops` not run there as a partial: summed over its tasks when
 the operator's subtree reads a split input (a get read by a cut, the input of a hash or range
@@ -1346,19 +1351,21 @@ exchange), else taken once when every task reports the same rows, and never a fi
 operator measured both in its tasks and at its exchange keeps the exchange's figure; every in-stage
 figure is known beside the exchanges' and taught as its rows over its base in the sizes the attempt
 was planned with (`Measured.corrections`). Matching is bounded: a key past `ResultKey.MaxKeyNodes`
-(1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so its operator and every
-one above it have no key and teach nothing; one measurement (one attempt's facts tree and every
-report) spends at most `ResultKey.MaxMeasureWork` (`MaxKeyNodes` times `TaskReports.MaxOps`) of key
-work, past which it answers nothing, no in-stage figure and no operator counted either way; with no
-report it keys nothing. A measurement that fails, or overflows its thread's stack (`TooDeep`),
-teaches nothing and is logged without its message; the tasks that reported are counted all the
-same. An attempt holds its reports from its closes until it teaches and drops them then
-(`EngineRunner.HeldReports`); a close that answers later keeps nothing. Known and accepted: reports
-live in memory, on each node until the run's close or expiry (at most 1024 entries, 1 MiB a report
-and 15 MiB of reports per run on a node) and in the manager from the attempt's closes until it
-teaches (each node's close at most 16 MiB of text, each report at most `TaskReports.MaxOps`
-operators), so a run of many tasks holds every one of their reports until then. A policy holder's
-tasks measure nothing, so its runs teach no in-stage figure.
+(1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so its operator and every one
+above it have no key and teach nothing; one measurement (one attempt's facts tree and every report)
+spends at most `ResultKey.MaxMeasureWork` (`MaxKeyNodes` times `TaskReports.MaxOps`) of key work,
+past which it answers nothing, no in-stage figure and no operator counted either way; with no report
+it keys nothing. A measurement that fails, or overflows its thread's stack (`TooDeep`), teaches no
+in-stage figure and is logged without its message; the attempt's exchange observations still teach,
+and the tasks that reported are counted all the same. An attempt holds its reports from its closes
+until it teaches and drops them then (`EngineRunner.HeldReports`); a close that answers later keeps
+nothing. Known and accepted: reports live in memory, on each node until the run's close or expiry
+(at most 1024 entries, 1 MiB a report and 15 MiB of reports per run on a node) and in the manager
+from each node's close until the attempt teaches (each node's close at most 16 MiB of text, each
+report at most `TaskReports.MaxOps` operators), so the workers' from the end of the stages and,
+for an answered run, until the client closes the answer: a run of many tasks holds every one of
+their reports until then. A policy holder's tasks measure nothing, so its runs teach no in-stage
+figure.
 
 **Key ranges** (`split.engine.KeyRanges`, `KeyRangeSql`, `Leaves.narrowed`). For each equality join
 that restricts a large fact get (above `QOD_SPLIT_SMALL_TABLE_BYTES`, its key a plain unmasked
@@ -1451,8 +1458,7 @@ hashes on the column keys every call shares, and gathers when they share none. W
 unknown, an aggregate's partials are priced at their expected rows ("The cost model" above: the
 assumed bound plus 1% (`CostModel.UnknownGroupsWeight`) of the gap up to the most the input allows),
 so a plan that gathers them into one task pays for the chance that they do not shrink. The stage
-graph stays format 3: a writer of an earlier build refuses a partial hashed on some of its groups
-(`bad stage graph`), an error and never a wrong answer. The planner trace is a test tool:
+graph stays format 3. The planner trace is a test tool:
 `QOD_PLAN_TRACE=q51,q97 sbt "testOnly *TpcdsPlanTraceSpec"` writes `target/plan-trace/<query>.txt`
 for each TPC-DS query it names (the alternatives each search priced, then the planner's answer),
 planned from the recorded SF1000 facts as `TpcdsKeyRangesSpec` plans them; with no `QOD_PLAN_TRACE`
@@ -1477,9 +1483,10 @@ exact row estimate, so a task orders its joins over exchange inputs by their siz
 function's one row); each task runs once in a run, so no node sends a
 partition the same rows twice; the final stage runs on the
 coordinator through the door's own node call, so its bytes reach the client as the node wrote them;
-every node is closed with `qod_exchange_close('<run>')` as the system principal on every end, an
-answered run's once its answer is closed, and each close answers the reports of the run's measured
-tasks there, which the attempt teaches once its closes ended ("In-stage figures" above). Each
+every node is closed with `qod_exchange_close('<run>')` as the system principal on every end, the
+workers once the stages end and the coordinator once the answer is closed or the run ends without
+one, and each close answers the reports of the run's measured tasks on that node, which the attempt
+teaches once its closes ended ("In-stage figures" above). Each
 receiver's credential is minted under that node's key (`ExchangeTokens`, the format qod-node's
 `exchange_tokens.hpp` reads). A run that ends before the answer's first byte reruns the statement on
 one node (`engine_rerun`) under its reason (`task_failed`, `task_refused`, `exchange_incomplete`,
@@ -1592,13 +1599,14 @@ selection. Meters, per tenant and pool:
 `qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
 `qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition that carried at least
 one 4 MiB flow-control window: its bytes over the task's time, a lower bound of the stream's rate),
-`qod_engine_writer_refusals_total{code}`, and, counted once per attempt after its closes,
-`qod_engine_task_reports_total{outcome=reported|unreported}` (each task the attempt ran, the final
-one included: `reported` when its node's close answered a report of it, whether or not measuring it
-was then abandoned, else `unreported`, a task whose node stored a reason or nothing, or whose close
-failed or answered reports that cannot be read) and `qod_engine_measured_operators_total{outcome=matched|unmatched}` (each target a report
-keys, exchange inputs aside: `matched` when one target of the plan has its key; an operator with no
-key counts neither way, and a measurement past its work bound counts none), all `EngineInstruments`,
+`qod_engine_writer_refusals_total{code}`, and, counted once per attempt after its closes (never for
+a run cancelled with no answer open), `qod_engine_task_reports_total{outcome=reported|unreported}`
+(each task the attempt ran, the final one included: `reported` when its node's close answered a
+report of it, whether or not measuring it was then abandoned, else `unreported`, a task whose node
+stored a reason or nothing, or whose close failed or answered reports that cannot be read) and
+`qod_engine_measured_operators_total{outcome=matched|unmatched}` (each target a report keys,
+exchange inputs aside: `matched` when one target of the plan has its key; an operator with no key
+counts neither way, and a measurement past its work bound counts none), all `EngineInstruments`,
 beside `qod_split_decisions_total`,
 `qod_split_fallback_total{reason}` (the decider's reasons, `timeout` for either decision bound among
 them, and the run's, `run_timeout` included), `qod_split_gain` and `qod_split_decide_duration_ms`
