@@ -241,9 +241,11 @@ object TaskReportFixture:
   /** An unwritten conjunct as qod-node writes it. */
   def unwrittenJson(u: Unwritten): Json =
     Json.obj(
-      "columns" -> Json.arr(u.columns.map(Json.fromString)*),
-      "id"      -> Json.fromString(u.id),
-      "kind"    -> Json.fromString(u.kind)
+      List(
+        "columns" -> Json.arr(u.columns.map(Json.fromString)*),
+        "id"      -> Json.fromString(u.id),
+        "kind"    -> Json.fromString(u.kind)
+      ) ++ Option.when(u.opaque)("opaque" -> Json.True).toList*
     )
 
   /** A term as qod-node writes it (`plan_facts.cpp` `Comparison`, or an `in` list). */

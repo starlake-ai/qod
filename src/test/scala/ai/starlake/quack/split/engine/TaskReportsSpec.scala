@@ -138,6 +138,10 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
     val unnamed = s""","unwritten":[{"columns":["?"],"id":"$id","kind":"COMPARE_EQUAL"}]"""
     val TaskEntry.Reported(one) = TaskReports.parse(report(unnamed)).toOption.get.head: @unchecked
     one.ops(0).unwritten shouldBe List(Unwritten(id, "COMPARE_EQUAL", List("?")))
+    val shut =
+      s""","unwritten":[{"columns":["?"],"id":"$id","kind":"COMPARE_EQUAL","opaque":true}]"""
+    val TaskEntry.Reported(opaque) = TaskReports.parse(report(shut)).toOption.get.head: @unchecked
+    opaque.ops(0).unwritten shouldBe List(Unwritten(id, "COMPARE_EQUAL", List("?"), opaque = true))
     List(
       "null",
       "3",
@@ -145,12 +149,16 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
       s"""[{"columns":[],"id":"${id}0","kind":"COMPARE_EQUAL"}]""",
       s"""[{"columns":[],"id":"$id","kind":"equal"}]""",
       s"""[{"columns":[1],"id":"$id","kind":"COMPARE_EQUAL"}]""",
-      s"""[{"id":"$id","kind":"COMPARE_EQUAL"}]"""
+      s"""[{"id":"$id","kind":"COMPARE_EQUAL"}]""",
+      s"""[{"columns":[],"id":"$id","kind":"COMPARE_EQUAL","opaque":null}]""",
+      s"""[{"columns":[],"id":"$id","kind":"COMPARE_EQUAL","opaque":"true"}]"""
     ).foreach(bad =>
       withClue(bad)(TaskReports.parse(report(s""","unwritten":$bad""")) shouldBe Left("unreadable"))
     )
-    TaskReports.parse(TaskReportFixture.json(List(TaskEntry.Reported(one)))) shouldBe
-      Right(List(TaskEntry.Reported(one)))
+    List(one, opaque).foreach(r =>
+      TaskReports.parse(TaskReportFixture.json(List(TaskEntry.Reported(r)))) shouldBe
+        Right(List(TaskEntry.Reported(r)))
+    )
   }
 
   it should "refuse a malformed term, or an operator no conjunct is written with" in {

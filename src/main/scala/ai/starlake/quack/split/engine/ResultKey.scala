@@ -68,8 +68,8 @@ final case class Keyed(key: ResultKey, target: Boolean)
   * target's parent's, no predicate of the statement a task's filter statistics may move, and no key
   * at or below it whose scans' and filters' terms differ from the facts', unless only by a key
   * range a join above that key, and below it or itself, may have pushed in, nor that holds a
-  * conjunct no term carries that the facts do not, rules F3 to H3); and whether it is an exchange
-  * input.
+  * conjunct no term carries that the facts do not, an opaque one, or an untraced range under a join
+  * that may push one, rules F3 to I2); and whether it is an exchange input.
   */
 final case class TaskKeyed(
     key: ResultKey,
@@ -353,6 +353,13 @@ object ResultKey:
     * added. The stage writer's own (a NULL range's OR, `IS NOT NULL`, `false`) are first set aside
     * from a get's key where the task holds one of that shape ([[withoutWriters]]). One only the
     * facts hold is no difference: the statistics pass may drop one proven always true.
+    *
+    * Rule I2: an untraced column prints as `?` and its alias, so two untraced columns of one alias
+    * still print alike, and a join's statistics range copies the join condition's alias: a task
+    * `>=` or `<=` on an untraced column, under an ancestor join that may push a range, differs
+    * whatever the facts hold. An opaque task conjunct (a reference with no alias, rule I1) differs
+    * too. So a task filter over a shared scan's compensation, whose references carry no alias,
+    * never teaches when it lists one.
     */
   def ofTask(
       facts: PlanFacts,
@@ -523,8 +530,11 @@ object ResultKey:
           val (blind, orsHeld) = read.fold((listed, false))(withoutWriters(_, task, listed))
           val writer           = read.toList.flatMap(writerTerms(_, task, folded = !orsHeld))
           val factsKey         = factsHeld.getOrElse(k, Held.None)
+          val pushable         = held.exists(i => ancestors(i, parent).exists(p => mayPush(ops(p))))
           val verdict          =
-            if blind.map(_.id).diff(factsKey.ids).nonEmpty then Terms.Other
+            if blind.exists(distrusted(_, pushable)) ||
+              blind.map(_.id).diff(factsKey.ids).nonEmpty
+            then Terms.Other
             else termsAgainst(factsKey.terms, own, writer)
           verdict match
             case Terms.Same      => ()
@@ -705,7 +715,9 @@ object ResultKey:
     * a bound (`x < b OR x IS NULL`: an OR on the cut column) or neither (`IS NOT NULL` on it).
     * Answers what is left and whether an OR of the writer's was among them: when none was, a NULL
     * range's bounds may have been folded into terms (DuckDB folds the OR on a column holding no
-    * NULLs).
+    * NULLs). Residual (M6.10): a shape matches whoever wrote it, so beside the user's own conjunct
+    * of a writer's shape on the cut column (an OR, `IS NOT NULL`), the user's may be the one set
+    * aside and the writer's, which no facts hold, left to differ: an over-refusal only.
     */
   private def withoutWriters(
       read: StageRead,
@@ -730,6 +742,17 @@ object ResultKey:
         case -1 => (left, ors)
         case at => (left.patch(at, Nil, 1), ors || kind == "CONJUNCTION_OR")
     }
+
+  /** Whether task conjunct `u` reads as a difference whatever the facts hold (rule I2): `opaque`
+    * (its text tells nothing), or, when `pushable` (an ancestor of the key's operators may push a
+    * range, [[mayPush]]), a `>=` or `<=` on a column that traces to no scan (`?`-prefixed): a
+    * join's statistics write exactly that (`propagate_join.cpp` `CreateFilterFromJoinStats`), and
+    * its column, carrying the join condition's alias, can print as a dropped user conjunct did.
+    */
+  private def distrusted(u: Unwritten, pushable: Boolean): Boolean =
+    u.opaque || pushable &&
+      (u.kind == "COMPARE_GREATERTHANOREQUALTO" || u.kind == "COMPARE_LESSTHANOREQUALTO") &&
+      u.columns.exists(_.startsWith("?"))
 
   /** Whether task operator `op` may push a key range into a scan below it from its other side's
     * statistics: a join that may ([[joinPushes]]), or a delim join (reported `other`), which holds

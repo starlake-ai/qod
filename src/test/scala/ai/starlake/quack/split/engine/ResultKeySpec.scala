@@ -816,13 +816,15 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     teachingOf(ofTask(facts, gr, stage, 0, ranged), ids) shouldBe Set(c.op)
   }
 
-  /** c cut on k into [0, 500) and 500 on with the NULLs. */
+  /** c cut on k into below 500 with the NULLs, and 500 on: the NULLs go to the first range, which
+    * has no lower bound, as `StageGraph`'s `rangesOk` requires.
+    */
   private val cutOnKey = CutSpec(
     "k",
     "BIGINT",
     Vector(
-      RangeSpec(Some("0"), Some("500"), nulls = false),
-      RangeSpec(Some("500"), None, nulls = true)
+      RangeSpec(None, Some("500"), nulls = true),
+      RangeSpec(Some("500"), None, nulls = false)
     )
   )
 
@@ -833,28 +835,25 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       val (ops, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, t)
       withClue(s"task $t: ")(teachingOf(ofTask(facts, gr, stage, t, ops), ids) shouldBe all)
     }
-    // Task 0's bounds read as task 1's, whose range holds the NULLs and so adds no term: k < 500
-    // is no range a join derives, so nothing above c teaches.
+    // Task 0's report read as task 1's: its range holds the NULLs, so its bound rides an OR on k,
+    // which is no writer's in task 1, and no join explains it: nothing above c teaches.
     val (first, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 0)
     teachingOf(ofTask(facts, gr, stage, 1, first), ids) shouldBe Set(d.op)
     // Bounds compared by value: integral text written otherwise is the same bound.
-    val (signed, _) = withTerms(facts, gr, stage, 0, c)(_ =>
-      List(
-        bigint("k", ">=", 0L).copy(values = List("+0")),
-        bigint("k", "<", 500L).copy(values = List("0500"))
-      )
+    val (signed, _) = withTerms(facts, gr, stage, 1, c)(_ =>
+      List(bigint("k", ">=", 500L).copy(values = List("+0500")))
     )
-    teachingOf(ofTask(facts, gr, stage, 0, signed), ids) shouldBe all
+    teachingOf(ofTask(facts, gr, stage, 1, signed), ids) shouldBe all
     // A facts term alike a bound of a range holding the NULLs is the get's own, never set aside.
     val (own, ownStage, ownGraph, oc, od, oj, oagg) =
       joinedOnKey(
         "inner",
         tasks = 2,
         cut = Some(cutOnKey),
-        cFilters = List(bigint("k", ">=", 500L))
+        cFilters = List(bigint("k", "<", 500L))
       )
-    val (held, heldIds) = TaskReportFixture.reportOf(own, ownGraph, ownStage, _ => 10L, 1)
-    teachingOf(ofTask(own, ownGraph, ownStage, 1, held), heldIds) shouldBe Set(
+    val (held, heldIds) = TaskReportFixture.reportOf(own, ownGraph, ownStage, _ => 10L, 0)
+    teachingOf(ofTask(own, ownGraph, ownStage, 0, held), heldIds) shouldBe Set(
       oc.op,
       od.op,
       oj.op,
@@ -864,10 +863,9 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
 
   it should "read a cut bound merged tighter as a range the join explains" in {
     val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner", tasks = 2, cut = Some(cutOnKey))
-    // Task 0's k < 500 merged with a key range k <= 400 into the tighter bound alone.
-    val (ops, ids) =
-      withTerms(facts, gr, stage, 0, c)(_ => List(bigint("k", ">=", 0L), bigint("k", "<=", 400L)))
-    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(d.op, j.op, agg.op)
+    // Task 1's k >= 500 merged with a key range k >= 600 into the tighter bound alone.
+    val (ops, ids) = withTerms(facts, gr, stage, 1, c)(_ => List(bigint("k", ">=", 600L)))
+    teachingOf(ofTask(facts, gr, stage, 1, ops), ids) shouldBe Set(d.op, j.op, agg.op)
   }
 
   it should "teach nothing up its chain for a range under a left join alone" in {
@@ -997,7 +995,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
   private val AbsG    = entry("(abs(g) < 1000)", "COMPARE_LESSTHAN", "g")
   private val Between = entry("((k + 1) BETWEEN 1000 AND 1999)", "COMPARE_BETWEEN", "k")
   private val PlusOne = entry("((k + 1) <= 999)", "COMPARE_LESSTHANOREQUALTO", "k")
-  private val Unnamed = entry("(? = 5)", "COMPARE_EQUAL", "?")
+  private val Unnamed = entry("(?g = 5)", "COMPARE_EQUAL", "?g")
 
   /** `ops` with report operator `i` listing `entries` as its unwritten conjuncts. */
   private def listing(ops: Vector[ReportedOp], i: Int, entries: Unwritten*): Vector[ReportedOp] =
@@ -1042,39 +1040,39 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
   }
 
   it should "set aside the stage writer's own conjunct only where the task holds it" in {
-    // Task 1's range holds the NULLs: k >= 500 OR k IS NULL, an OR on the cut column.
+    // Task 0's range holds the NULLs: k < 500 OR k IS NULL, an OR on the cut column.
     val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner", tasks = 2, cut = Some(cutOnKey))
     val all                              = Set(c.op, d.op, j.op, agg.op)
-    val (ops, ids)                       = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 1)
+    val (ops, ids)                       = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 0)
     val ci                               = ids.indexOf(c.op)
     val or                               = ops(ci).unwritten
     or.map(u => u.kind -> u.columns) shouldBe List("CONJUNCTION_OR" -> List("k"))
-    teachingOf(ofTask(facts, gr, stage, 1, ops), ids) shouldBe all
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe all
     // The writer's OR gone (proven always true) and a blind conjunct there: nothing to set aside.
-    teachingOf(ofTask(facts, gr, stage, 1, listing(ops, ci, PlusOne)), ids) shouldBe Set(d.op)
+    teachingOf(ofTask(facts, gr, stage, 0, listing(ops, ci, PlusOne)), ids) shouldBe Set(d.op)
     // An OR on another column is not the writer's.
     val elsewhere = entry("((g < 5) OR (g IS NULL))", "CONJUNCTION_OR", "g")
-    teachingOf(ofTask(facts, gr, stage, 1, listing(ops, ci, elsewhere)), ids) shouldBe Set(d.op)
-    // Task 0's range holds no NULLs: the writer adds no OR there.
-    val (first, _) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 0)
-    first(ci).unwritten shouldBe Nil
-    teachingOf(ofTask(facts, gr, stage, 0, first), ids) shouldBe all
-    teachingOf(ofTask(facts, gr, stage, 0, listing(first, ci, or*)), ids) shouldBe Set(d.op)
+    teachingOf(ofTask(facts, gr, stage, 0, listing(ops, ci, elsewhere)), ids) shouldBe Set(d.op)
+    // Task 1's range holds no NULLs: the writer adds no OR there.
+    val (last, _) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 1)
+    last(ci).unwritten shouldBe Nil
+    teachingOf(ofTask(facts, gr, stage, 1, last), ids) shouldBe all
+    teachingOf(ofTask(facts, gr, stage, 1, listing(last, ci, or*)), ids) shouldBe Set(d.op)
   }
 
   it should "set aside a NULL range's bound DuckDB folded into a term" in {
-    // On a column with no NULLs DuckDB folds k >= 500 OR k IS NULL into the term k >= 500 (I6.4).
+    // On a column with no NULLs DuckDB folds k < 500 OR k IS NULL into the term k < 500 (I6.4).
     val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner", tasks = 2, cut = Some(cutOnKey))
-    val (ops, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 1, nullFree = true)
+    val (ops, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 0, nullFree = true)
     val ci         = ids.indexOf(c.op)
     ops(ci).unwritten shouldBe Nil
-    ops(ci).terms shouldBe List(bigint("k", ">=", 500L))
-    teachingOf(ofTask(facts, gr, stage, 1, ops), ids) shouldBe Set(c.op, d.op, j.op, agg.op)
-    // Both forms at once: the OR is the writer's, so the term is not; it reads as a join's range,
-    // which the join explains (F5), so only c stops teaching.
-    val both = listing(ops, ci, TaskReportFixture.writerEntries(stage.reads.head, 1)*)
+    ops(ci).terms shouldBe List(bigint("k", "<", 500L))
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(c.op, d.op, j.op, agg.op)
+    // Both forms at once: the OR is the writer's, so the term is not; k < 500 is no range a join
+    // derives (its are >= and <=), so nothing above c teaches.
+    val both = listing(ops, ci, TaskReportFixture.writerEntries(stage.reads.head, 0)*)
     both(ci).unwritten.map(_.kind) shouldBe List("CONJUNCTION_OR")
-    teachingOf(ofTask(facts, gr, stage, 1, both), ids) shouldBe Set(d.op, j.op, agg.op)
+    teachingOf(ofTask(facts, gr, stage, 0, both), ids) shouldBe Set(d.op)
   }
 
   it should "silence a blind filter above a limit the facts do not hold" in {
@@ -1120,8 +1118,8 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
   it should "silence a cast range under an aggregate that no writer names" in {
     // (d) An aggregate over a join, joined on its group key: the top join's range on the group
     // lands as a FILTER over the lower join, under the aggregate, behind compressed
-    // materialization's cast. Over a join the column traces to no scan, so qod-node lists it as
-    // (CAST(? AS BIGINT) <= 999), which the facts do not hold.
+    // materialization's cast. Over a join the column traces to no scan, and the cast's reference
+    // has no alias, so qod-node lists it as (CAST(? AS BIGINT) <= 999), opaque (rule I1).
     val b           = new FactsBuilder
     val a           = b.get("a", List("pk" -> "BIGINT", "v" -> "BIGINT"), 100000L)
     val bb          = b.get("b", List("pk" -> "BIGINT", "w" -> "BIGINT"), 100000L)
@@ -1137,7 +1135,8 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val (ops, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
     val lowAt      = ids.indexOf(low.op)
     teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe all.map(_.op).toSet
-    val cast              = entry("(CAST(? AS BIGINT) <= 999)", "COMPARE_LESSTHANOREQUALTO", "?")
+    val cast =
+      entry("(CAST(? AS BIGINT) <= 999)", "COMPARE_LESSTHANOREQUALTO", "?").copy(opaque = true)
     val (blind, blindIds) = filterAbove(ops, ids, lowAt, Nil, List(cast))
     teachingOf(ofTask(facts, gr, stage, 0, blind), blindIds) shouldBe Set(a.op, bb.op, e.op)
   }
@@ -1188,6 +1187,80 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     under("RESULT_COLLECTOR") should contain(j.op)
     under("LEFT_DELIM_JOIN") shouldBe Set(c.op)
     under("RIGHT_DELIM_JOIN") shouldBe Set(c.op)
+  }
+
+  /** The reviewer's shape (rule I): `count(*)` over c `joinType` join of a filter, holding `entry`
+    * in the facts, over a limit over d, joined on c.k = d.k; the task's report as the facts hold
+    * it, and what teaches when the filter's key differs: c and the limit (d never teaches, under a
+    * limit).
+    */
+  private final case class LimitJoined(
+      facts: PlanFacts,
+      stage: Stage,
+      graph: StageGraph,
+      ops: Vector[ReportedOp],
+      ids: Vector[Int],
+      filterAt: Int,
+      all: Set[Int],
+      differs: Set[Int]
+  ):
+    def teaching(report: Vector[ReportedOp]): Set[Int] =
+      teachingOf(ofTask(facts, graph, stage, 0, report), ids)
+
+  private def limitJoined(joinType: String, entry: Unwritten): LimitJoined =
+    val b           = new FactsBuilder
+    val c           = b.get("c", BigCols, 100000L)
+    val d           = b.get("d", BigCols, 1000L)
+    val lim         = b.limit(d, 900L)
+    val f           = b.filter(lim, 450L)
+    val j           = b.join(joinType, c, f, List(c.cols(0) -> d.cols(0)), 450L)
+    val agg         = b.aggregate(j, Nil, List(("count_star", None, false)), 1L)
+    val facts       = unwrittenAt(b.build(agg), f.op, entry)
+    val (stage, gr) = oneStage(agg, List(c, d, lim, f, j, agg), List(c, d))
+    val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    ops(ids.indexOf(f.op)).unwritten shouldBe List(entry)
+    val all = Set(c.op, lim.op, f.op, j.op, agg.op)
+    LimitJoined(facts, stage, gr, ops, ids, ids.indexOf(f.op), all, Set(c.op, lim.op))
+
+  private val AtLeastM = entry("(?m >= 50000)", "COMPARE_GREATERTHANOREQUALTO", "?m")
+  private val AtLeastK = entry("(?k >= 50000)", "COMPARE_GREATERTHANOREQUALTO", "?k")
+
+  "an untraced range under a join that may push one" should "differ, its id held or not" in {
+    // The reviewer's repro: the task's statistics dropped the user's m >= 50000 above the limit and
+    // the join added k >= 50000; neither column traces to a scan.
+    val repro = limitJoined("inner", AtLeastM)
+    repro.teaching(listing(repro.ops, repro.filterAt, AtLeastK)) shouldBe repro.differs
+    // The user's own m >= 50000 held alike reads so too: a join may have pushed it.
+    repro.teaching(repro.ops) shouldBe repro.differs
+    // Under a left join, the user's held alike teaches, and the swap differs by id alone (H2).
+    val left = limitJoined("left", AtLeastM)
+    left.teaching(left.ops) shouldBe left.all
+    left.teaching(listing(left.ops, left.filterAt, AtLeastK)) shouldBe left.differs
+    // The facts holding the same k >= 50000: an inner join may have pushed the task's, so it
+    // differs all the same.
+    val same = limitJoined("inner", AtLeastK)
+    same.teaching(same.ops) shouldBe same.differs
+    // A kind no join's statistics write, or a traced column, held alike, teaches.
+    val above = limitJoined("inner", entry("(?k > 49999)", "COMPARE_GREATERTHAN", "?k"))
+    above.teaching(above.ops) shouldBe above.all
+    val traced = limitJoined("inner", PlusOne)
+    traced.teaching(traced.ops) shouldBe traced.all
+  }
+
+  it should "teach when no join above it may push a range" in {
+    val left = limitJoined("left", AtLeastK)
+    left.teaching(left.ops) shouldBe left.all
+  }
+
+  "an opaque conjunct" should "differ in a task, and be no difference in the facts alone" in {
+    // In a task, even under a join that pushes none, and even with an id the facts hold.
+    val left = limitJoined("left", Unnamed)
+    left.teaching(left.ops) shouldBe left.all
+    left.teaching(listing(left.ops, left.filterAt, Unnamed.copy(opaque = true))) shouldBe
+      left.differs
+    // In the facts alone (a shared scan's compensation): the task lists none, no difference.
+    val shared = limitJoined("inner", Unnamed.copy(opaque = true))
+    shared.teaching(listing(shared.ops, shared.filterAt)) shouldBe shared.all
   }
 
   "a target whose parent DuckDB replaced" should "not teach, by its parent alone" in {

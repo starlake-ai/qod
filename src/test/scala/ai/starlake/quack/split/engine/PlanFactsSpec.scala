@@ -579,14 +579,21 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
       )
     def entry(id: String, kind: String, columns: Json): Json =
       Json.obj("columns" -> columns, "id" -> s(id), "kind" -> s(kind))
-    val id    = "1da886e3b4ebd47b054fcc26cd6a6013"
-    val or    = entry(id, "CONJUNCTION_OR", Json.arr(s("k")))
-    val blind = entry("d06de4465462bbeb0b9b791d5a006056", "COMPARE_GREATERTHAN", Json.arr(s("?")))
-    val read  = described(withEntries(Some(Json.arr(or, or)), Some(Json.arr(blind))))
+    val id     = "1da886e3b4ebd47b054fcc26cd6a6013"
+    val or     = entry(id, "CONJUNCTION_OR", Json.arr(s("k")))
+    val blind  = entry("d06de4465462bbeb0b9b791d5a006056", "COMPARE_GREATERTHAN", Json.arr(s("?m")))
+    val shut   = entry(id, "COMPARE_LESSTHANOREQUALTO", Json.arr(s("?")))
+    val opaque = shut.mapObject(_.add("opaque", b(true)))
+    val read   = described(withEntries(Some(Json.arr(or, or)), Some(Json.arr(blind, opaque))))
     read.op(0).unwritten shouldBe List.fill(2)(Unwritten(id, "CONJUNCTION_OR", List("k")))
-    read.op(1).unwritten shouldBe
-      List(Unwritten("d06de4465462bbeb0b9b791d5a006056", "COMPARE_GREATERTHAN", List("?")))
+    read.op(1).unwritten shouldBe List(
+      Unwritten("d06de4465462bbeb0b9b791d5a006056", "COMPARE_GREATERTHAN", List("?m")),
+      Unwritten(id, "COMPARE_LESSTHANOREQUALTO", List("?"), opaque = true)
+    )
     described(withEntries(None, None)).operators.map(_.unwritten) shouldBe Vector(Nil, Nil)
+    val flat =
+      described(withEntries(Some(Json.arr(shut.mapObject(_.add("opaque", b(false))))), None))
+    flat.op(0).unwritten.map(_.opaque) shouldBe List(false)
     val bad = List(
       Json.Null,
       i(1),
@@ -595,7 +602,10 @@ class PlanFactsSpec extends AnyFlatSpec with Matchers:
       Json.arr(entry(id, "or", Json.arr())),
       Json.arr(entry(id, "", Json.arr())),
       Json.arr(entry(id, "CONJUNCTION_OR", Json.arr(i(1)))),
-      Json.arr(Json.obj("id" -> s(id), "kind" -> s("CONJUNCTION_OR")))
+      Json.arr(Json.obj("id" -> s(id), "kind" -> s("CONJUNCTION_OR"))),
+      Json.arr(shut.mapObject(_.add("opaque", Json.Null))),
+      Json.arr(shut.mapObject(_.add("opaque", s("true")))),
+      Json.arr(shut.mapObject(_.add("opaque", i(1))))
     )
     bad.foreach { entries =>
       withClue(entries.noSpaces)(

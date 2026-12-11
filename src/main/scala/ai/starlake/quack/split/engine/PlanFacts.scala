@@ -43,11 +43,19 @@ final case class GetFilter(column: String, op: String, typeName: String, values:
 
 /** A filter conjunct qod-node could not write as a term (rule H1, `plan_facts.cpp`
   * `UnwrittenEntry`): `id`, the lowercase hex of the first 16 bytes of the SHA-256 of DuckDB's text
-  * of it, each column reference printed as the name the terms would use or `?`; `kind`, the DuckDB
-  * `ExpressionType` name of its root (`CONJUNCTION_OR`, `COMPARE_BETWEEN`, ...); `columns`, the
-  * names it printed. `id` alone identifies it; `kind` and `columns` are its shape.
+  * of it, each column reference printed as the name the terms would use or, untraced, `?` followed
+  * by its DuckDB alias (rule I1: `?m`); `kind`, the DuckDB `ExpressionType` name of its root
+  * (`CONJUNCTION_OR`, `COMPARE_BETWEEN`, ...); `columns`, the names it printed. `id` alone
+  * identifies it; `kind` and `columns` are its shape. `opaque` (written only when true): a
+  * reference had no alias, so the text tells nothing, and `id` is salted per call and equals no
+  * other entry's.
   */
-final case class Unwritten(id: String, kind: String, columns: List[String])
+final case class Unwritten(
+    id: String,
+    kind: String,
+    columns: List[String],
+    opaque: Boolean = false
+)
 
 object Unwritten:
   private val Id   = "[0-9a-f]{32}".r
@@ -430,15 +438,19 @@ object PlanFacts:
     }
   }
 
-  /** An `unwritten` entry: a malformed `id` or `kind` is refused. */
+  /** An `unwritten` entry: a malformed `id` or `kind` is refused; `opaque` false when absent, a
+    * value that is no boolean (`null` included) refused.
+    */
   given Decoder[Unwritten] = Decoder.instance { c =>
     for
       id      <- c.get[String]("id")
       kind    <- c.get[String]("kind")
       columns <- c.get[List[String]]("columns")
-      entry   <- Either.cond(
+      opaque  <-
+        if c.downField("opaque").focus.isEmpty then Right(false) else c.get[Boolean]("opaque")
+      entry <- Either.cond(
         Unwritten.readable(id, kind),
-        Unwritten(id, kind, columns),
+        Unwritten(id, kind, columns, opaque),
         DecodingFailure("unwritten entry out of range", c.history)
       )
     yield entry
