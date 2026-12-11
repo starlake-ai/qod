@@ -21,7 +21,7 @@ import ai.starlake.quack.ondemand.state.InMemorySplitPinStore
 import ai.starlake.quack.ondemand.telemetry.StatementTask
 import ai.starlake.quack.route.PoolSnapshot
 import ai.starlake.quack.split.*
-import cats.effect.IO
+import cats.effect.{Deferred, IO, Outcome}
 import cats.effect.kernel.DeferredSource
 import cats.effect.unsafe.implicits.global
 import ch.qos.logback.classic.Logger as LogbackLogger
@@ -109,9 +109,13 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     */
   private def sentAll(p: NodePrincipal): TaskAnswer = sending(p, 1L << 20)
 
-  /** Names each text, and keeps every expiry it was asked to sign. */
-  private final class Signer(expiries: ConcurrentLinkedQueue[java.lang.Long])
-      extends ExchangeSigner:
+  /** Names each text, and keeps every expiry it was asked to sign; a credential for an exchange
+    * `fails` holds throws.
+    */
+  private final class Signer(
+      expiries: ConcurrentLinkedQueue[java.lang.Long],
+      fails: Int => Boolean = _ => false
+  ) extends ExchangeSigner:
     def open(node: String, run: String, exchanges: List[ExchangeOpening], expires: Long): String =
       expiries.add(expires)
       s"open:$node:${exchanges.map(_.exchange).mkString(",")}"
@@ -123,6 +127,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         partitions: List[Int],
         expires: Long
     ): String =
+      if fails(exchange) then throw new IllegalStateException(s"no credential for $exchange")
       expiries.add(expires)
       s"cred:$receiver:$sender:$exchange"
 
@@ -132,7 +137,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       open: String => IO[SystemRows],
       task: (String, NodePrincipal, String) => IO[TaskAnswer],
       /** Node id to the `reports` text its close answers; None: NULL, as a node that held none. */
-      closeReports: String => Option[String]
+      closeReports: String => Option[String],
+      /** What a node's close waits for before it answers, by node id. */
+      closeWait: String => IO[Unit]
   ) extends EngineNodes:
     val systemCalls = new ConcurrentLinkedQueue[(String, Option[String], String)]()
     val taskCalls   = new ConcurrentLinkedQueue[(String, NodePrincipal, String)]()
@@ -148,7 +155,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         (if sql.contains("qod_plan_write(") then writer
          else if sql.contains("qod_exchange_open(") then open(node.nodeId)
          else
-           IO.pure(
+           closeWait(node.nodeId) *> IO.pure(
              SystemRows.Answered(
                List(
                  List(
@@ -200,6 +207,12 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       pinDelayMs: String => Long = _ => 0L,
       /** Node id to the `reports` text its close answers; None: NULL. */
       closeReports: String => Option[String] = _ => None,
+      /** What a node's close waits for before it answers, by node id. */
+      closeWait: String => IO[Unit] = _ => IO.unit,
+      /** Runs at each reading of the run's clock, before it moves. */
+      onClock: () => Unit = () => (),
+      /** The exchanges whose credentials cannot be signed. */
+      credentialFails: Int => Boolean = _ => false,
       failureLog: SplitDecider.FailureLog = SplitDecider.FailureLog.run,
       /** What the runner measures its closes' reports with ([[InStage.measure]]). */
       measure: (PlanFacts, StageGraph, List[TaskEntry]) => InStage.Result = InStage.measure,
@@ -207,7 +220,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       val attempts: ConcurrentLinkedQueue[EngineRunner.HeldReports] = new ConcurrentLinkedQueue()
   ):
     val tracker     = new NodeLoadTracker
-    val nodes       = new Nodes(tracker, writer, open, task, closeReports)
+    val nodes       = new Nodes(tracker, writer, open, task, closeReports, closeWait)
     val callers     = new SplitCallers
     val pins        = new InMemorySplitPinStore()
     val stats       = new ShapeStats()
@@ -227,7 +240,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       split = SplitConfig(),
       engine = engine,
       nodes = nodes,
-      signer = new Signer(expiries),
+      signer = new Signer(expiries, credentialFails),
       exchangeAddress = exchangeOf,
       callers = callers,
       pins = new ai.starlake.quack.ondemand.state.SplitPinStore:
@@ -247,7 +260,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       instruments = new EngineInstruments(registry),
       splitInstruments = new SplitInstruments(registry),
       // Every reading a second after the last, so each task lasts a second.
-      clock = () => ticks.addAndGet(1000L),
+      clock = () => {
+        onClock(); ticks.addAndGet(1000L)
+      },
       newRunId = () => {
         val i = runIds.getAndIncrement(); if i == 0 then RunId else f"$i%032x"
       },
@@ -274,6 +289,10 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     val pool = PoolSnapshot(Key, (0 until nodeCount).map(node).toList, Map.empty)
 
     def run(preferred: RunningNode = node(0)): SplitRunResult[String] =
+      runIO(preferred).unsafeRunSync()
+
+    /** The run, not yet started: a fiber of it can be cancelled. */
+    def runIO(preferred: RunningNode = node(0)): IO[SplitRunResult[String]] =
       val slot = tracker.tryReserve(preferred.nodeId).getOrElse(fail("no slot"))
       runner
         .run(
@@ -308,7 +327,6 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             IO(finalSent.add((n.nodeId, sql, p))) *> IO(pinsAtFinal.set(pins.runIds)) *>
               finalAnswer(interrupt)
         )
-        .unsafeRunSync()
 
     def allReleased: Boolean =
       (0 until nodeCount).forall(i => tracker.snapshot(s"n$i").held == 0)
@@ -1837,6 +1855,118 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     // A close answering after the teach keeps nothing: nothing would teach it.
     h.attempts.peek().keep(TaskReportFixture.entries(Facts, Graph, (_, _, _) => 1L))
     h.attempts.peek().held shouldBe None
+  }
+
+  it should "teach a run cancelled as its final stage answers only once the coordinator's close has answered" in
+    // The cancel lands while the final stage's call, which cannot be cancelled, waits for its
+    // answer. Whether the run then ends cancelled (its cancel closing the answer beside its own
+    // close of every node) or answered (closed here), every close of the coordinator waits for the
+    // one close that reads its reports, and the attempt teaches after it. Repeated: which close
+    // reaches the coordinator first is a race.
+    (1 to 8).foreach { attempt =>
+      withClue(s"attempt $attempt: ") {
+        val entered  = Deferred.unsafe[IO, Unit]
+        val answer   = Deferred.unsafe[IO, Unit]
+        val released = Deferred.unsafe[IO, Unit]
+        val h        = new Harness(
+          finalAnswer =
+            _ => entered.complete(()) *> answer.get.as(NodeOutcome.Ok("rows", 15L, () => ())),
+          closeReports = reporting(1234L),
+          closeWait = n => if n == "n0" then released.get else IO.unit
+        )
+        val counted = (for
+          run        <- h.runIO().start
+          _          <- entered.get
+          cancelling <- run.cancel.start
+          _          <- IO.sleep(50.millis)
+          _          <- answer.complete(())
+          // An answered run's answer is closed as soon as the run ends; a cancelled run's ends
+          // once its closes have, so this waits on it apart.
+          closing <- run.join.flatMap {
+            case Outcome.Succeeded(result) =>
+              result.flatMap {
+                case SplitRunResult.Answered(_, close, _, _, _) => IO(close())
+                case other                                      => IO(fail(s"not answered: $other"))
+              }
+            case _ => IO.unit
+          }.start
+          // Every close of the coordinator now waits for the one that has not answered.
+          _      <- IO.sleep(300.millis)
+          before <- IO(h.reports("reported") + h.reports("unreported"))
+          _      <- released.complete(())
+          _      <- closing.joinWithNever
+          _      <- cancelling.join
+        yield before).unsafeRunSync()
+        counted shouldBe 0.0
+        eventually(h.reports("reported") shouldBe Graph.taskCount.toDouble)
+        h.reports("unreported") shouldBe 0.0
+        h.lessons.size shouldBe 1
+        eventually(h.allReleased shouldBe true)
+      }
+    }
+
+  it should "teach a run whose fiber is cancelled with no answer open its reported stages, once, after its closes" in {
+    val busy = Deferred.unsafe[IO, Unit]
+    val h    = new Harness(
+      task = (_, p, sql) =>
+        if sql.startsWith("S0") then IO.pure(sentAll(p))
+        else busy.complete(()) *> IO.never[TaskAnswer],
+      closeReports = reporting(1234L, ofStage(0))
+    )
+    (for
+      run <- h.runIO().start
+      _   <- busy.get
+      _   <- run.cancel
+    yield ()).unsafeRunSync()
+    h.nodes.calls("qod_exchange_close").distinct.size shouldBe 3
+    h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(ofStage(0)))
+    h.reports("reported") shouldBe reportedOf(ofStage(0)).reported.toDouble
+    h.allReleased shouldBe true
+    h.pinCalls.asScala.toList shouldBe List(s"pin $RunId", s"unpin $RunId")
+  }
+
+  it should "teach an attempt that fails outside its tasks its reported stages once, and no exchange figure" in {
+    // Stage 1's credentials cannot be signed: building its first task's directive throws once every
+    // task of stage 0 answered, and the run ends through its failure handler.
+    val h = new Harness(credentialFails = _ == 1, closeReports = reporting(1234L, ofStage(0)))
+    h.run() match
+      case SplitRunResult.Rerun(EngineReasons.TaskFailed, _) => ()
+      case other                                             => fail(s"not a failed run: $other")
+    h.nodes.taskCalls.asScala.toList.map(_._3).filterNot(_.startsWith("S0")) shouldBe empty
+    h.nodes.calls("qod_exchange_close").distinct.size shouldBe 3
+    h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(ofStage(0)))
+    h.reports("reported") shouldBe reportedOf(ofStage(0)).reported.toDouble
+    h.allReleased shouldBe true
+  }
+
+  it should "teach an attempt stopped before its final stage is sent its reported stages once, sending nothing" in {
+    // The kill lands once the stages have ended (the run's first two waits on it never end): the
+    // final stage's watch reads it before the send, which the run's clock holds back until then.
+    val waits                           = new java.util.concurrent.atomic.AtomicInteger(0)
+    val ended                           = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val held                            = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val producers: TaskEntry => Boolean = {
+      case TaskEntry.Reported(r) => r.stage != Graph.finalStage
+      case _                     => false
+    }
+    val h = new Harness(
+      killed = IO.defer(if waits.incrementAndGet() < 3 then IO.never else IO.unit),
+      closeWait = _ => IO(ended.set(true)),
+      onClock = () =>
+        if ended.get && !held.getAndSet(true) then
+          val deadline = System.nanoTime() + 2.seconds.toNanos
+          while waits.get < 3 && System.nanoTime() < deadline do Thread.sleep(5)
+          Thread.sleep(100),
+      closeReports = reporting(1234L, producers)
+    )
+    h.run() shouldBe a[SplitRunResult.Killed]
+    waits.get shouldBe 3
+    h.finalSent shouldBe empty
+    h.nodes.calls("qod_exchange_close").distinct.size shouldBe 3
+    h.lessons.asScala.toList shouldBe List("shape" -> inStageOnly(producers))
+    h.reports("reported") shouldBe reportedOf(producers).reported.toDouble
+    h.reports("unreported") shouldBe 0.0
+    h.allReleased shouldBe true
   }
 
   it should "keep what its closes answer until it takes them, and nothing a close answers after" in {

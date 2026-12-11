@@ -357,14 +357,18 @@ final class EngineRunner(
                 )
           case _ => ()
 
-    /** The attempt's in-stage figures ([[InStage]]), measured once, from every report its closes
-      * answered: read only after its closes ended, first by [[teachClosed]], which drops the
-      * reports once it has them, and then by the re-plan ([[again]]), which reads the figures kept
-      * here. None for a policy holder's run, and none, the failure logged without its message, when
-      * they cannot be measured, an overflow of the thread's stack included ([[TooDeep]]: fatal to
-      * the runtime were it to escape).
+    /** The attempt's in-stage figures ([[InStage]]), as its teach ([[teachClosed]]) measured them
+      * from every report its closes answered: what the re-plan ([[again]]), which follows that
+      * teach, reads. Empty until then, and for a policy holder's run.
       */
-    private lazy val closedFigures: InStage.Result =
+    private val closedFigures = new AtomicReference[InStage.Result](InStage.Empty)
+
+    /** The in-stage figures of `taken`, the reports the attempt's closes answered: none for a
+      * policy holder's run, and none, the failure logged without its message, when they cannot be
+      * measured, an overflow of the thread's stack included ([[TooDeep]]: fatal to the runtime were
+      * it to escape).
+      */
+    private def figuresOf(taken: List[TaskEntry]): InStage.Result =
       if !r.shapeShown then InStage.Empty
       else
         try
@@ -376,7 +380,7 @@ final class EngineRunner(
               "the attempt teaches none of its reports"
             )
             InStage.Empty
-          }(measure(planned.facts, graph, entries.read))
+          }(measure(planned.facts, graph, taken))
         catch
           case NonFatal(e) =>
             failureLog("measure", e)
@@ -386,15 +390,18 @@ final class EngineRunner(
       * its in-stage figures with `observed`, the exchange observations its end teaches (what its
       * producing stages sent when it answered or overran; Nil when it was killed, failed or timed
       * out), and the meters; once per attempt, at its first end, so a later end teaches and counts
-      * nothing more. The reports are dropped once measured and counted: none outlives the teach,
-      * which for an answered attempt waits for its answer's close. Nothing for a policy holder's
-      * run; a statement with no shape is counted and teaches nothing. Never fails.
+      * nothing more. It takes the reports before it measures them, so none outlives the teach,
+      * which for an answered attempt waits for its answer's close, and keeps the figures for the
+      * re-plan ([[closedFigures]]). Nothing for a policy holder's run; a statement with no shape is
+      * counted and teaches nothing. Never fails.
       */
     private def teachClosed(observed: => List[Observed]): IO[Unit] =
       IO {
         if r.shapeShown && closedTaught.compareAndSet(false, true) then
-          val found    = closedFigures
-          val reported = InStage.reported(graph, entries.take())
+          val taken    = entries.take()
+          val found    = figuresOf(taken)
+          val reported = InStage.reported(graph, taken)
+          closedFigures.set(found)
           r.shape.foreach { shape =>
             quietly("learn") {
               val corrections = Measured.corrections(planned.facts, sizes, observed, found.rows)
@@ -499,29 +506,38 @@ final class EngineRunner(
       runTasks.updateAndGet(_ :+ run): Unit
       taskMeter(t.status)
 
-    /** Node `n` closed, once: its exchanges and their rows dropped. Never fails. */
+    /** Node `n` closed, once: its exchanges and their rows dropped, and its reports kept. Never
+      * fails. The first close of a node makes the call; every later one waits for that call to end,
+      * so whatever follows a close (a teach) follows the call that read the node's reports. The
+      * call cannot be cancelled and is bounded (`systemWithin`), so no close waits forever.
+      */
     private val closedNodes =
-      new java.util.concurrent.ConcurrentHashMap[String, java.lang.Boolean]()
+      new java.util.concurrent.ConcurrentHashMap[String, Deferred[IO, Unit]]()
     private def close(node: RunningNode): IO[Unit] =
-      IO.uncancelable(_ =>
-        IO.defer(
-          if closedNodes.putIfAbsent(node.nodeId, java.lang.Boolean.TRUE) != null then IO.unit
-          else
-            nodes
-              .system(
-                node,
-                None,
-                s"SELECT * FROM system.main.qod_exchange_close(${SqlLiterals.duckdbLiteral(runId)})",
-                systemWithin
-              )
-              .attempt
-              .flatMap {
-                case Right(SystemRows.Answered(rows)) => IO(quietly("reports")(keepReports(rows)))
-                case Right(_) => IO(failureLog("close", EngineRunner.CloseFailed))
-                case Left(e)  => IO(failureLog("close", e))
-              }
+      Deferred[IO, Unit].flatMap { mine =>
+        IO.uncancelable(_ =>
+          IO.defer {
+            val first = closedNodes.putIfAbsent(node.nodeId, mine)
+            if first != null then first.get
+            else
+              nodes
+                .system(
+                  node,
+                  None,
+                  s"SELECT * FROM system.main.qod_exchange_close(${SqlLiterals.duckdbLiteral(runId)})",
+                  systemWithin
+                )
+                .attempt
+                .flatMap {
+                  case Right(SystemRows.Answered(rows)) =>
+                    IO(quietly("reports")(keepReports(rows)))
+                  case Right(_) => IO(failureLog("close", EngineRunner.CloseFailed))
+                  case Left(e)  => IO(failureLog("close", e))
+                }
+                .guarantee(mine.complete(()).void)
+          }
         )
-      )
+      }
     private val closeWorkers: IO[Unit] = claimed.tail.toList.parTraverse_(c => close(c._1))
     private val closeAll: IO[Unit]     = claimed.toList.parTraverse_(c => close(c._1))
 
@@ -679,7 +695,12 @@ final class EngineRunner(
                     ended[A](EngineReasons.TaskFailed, record())
                   )
                 }
-                .onCancel(closeAnswer *> closeAll)
+                // With no answer open, the cancel's end teaches; an open answer's close does.
+                .onCancel(
+                  closeAnswer *> closeAll *> IO.defer(
+                    IO.whenA(answered.get.isEmpty)(teachClosed(Nil))
+                  )
+                )
                 .guaranteeCase {
                   // An answer releases the pin when it is closed (`finished`).
                   case Outcome.Succeeded(result) =>
@@ -715,7 +736,7 @@ final class EngineRunner(
           planned.facts,
           sizes,
           Measured.observed(graph, state, Some(o.exchange)),
-          closedFigures.rows
+          closedFigures.get.rows
         )
       ).handleError { e =>
         failureLog("replan", e)
@@ -995,8 +1016,8 @@ final class EngineRunner(
       }
 
     /** The run's end once its final stage answered, `stopped` naming a kill's or the deadline's end
-      * when either came first. An answer runs `release` when it is closed, after its closes and
-      * what they taught with `state`, the stages' answers.
+      * when either came first. An answer runs `release` when it is closed, after its closes, and
+      * then teaches what they answered with `state`, the stages' answers: the teach needs no pin.
       */
     private def settled[A](
         answer: Either[Throwable, NodeOutcome[A]],
@@ -1030,7 +1051,7 @@ final class EngineRunner(
                   close()
                 finally
                   releaseCaller()
-                  (closeAll *> teachClosed(Measured.observed(graph, state, None)) *> release)
+                  (closeAll *> release *> teachClosed(Measured.observed(graph, state, None)))
                     .unsafeRunAndForget()(using
                       cats.effect.unsafe.implicits.global
                     )
@@ -1167,9 +1188,8 @@ object EngineRunner:
     * the attempt teaches and dropped then ([[take]]), so a report lives no longer than its
     * attempt's teach, though the attempt does: an answered one for as long as its answer is held, a
     * re-planned one for as long as the attempt after it. A close that answers after the teach keeps
-    * nothing, as nothing would teach it. One can: a statement cancelled as its final stage answers
-    * closes its answer, whose close of every node then runs beside the cancel's own, and when the
-    * cancel's takes the coordinator first, the answer's teaches at once, before that close answers.
+    * nothing, as nothing would teach it. None does: every end closes every node before it teaches,
+    * and a close of a node another end is closing waits for that close's answer.
     */
   final class HeldReports:
     private val entries = new AtomicReference[Option[List[TaskEntry]]](Some(Nil))
