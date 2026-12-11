@@ -1044,6 +1044,22 @@ int main() {
 	changed.object.erase("hash");
 	Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(changed)))) == first.object.at("hash").string,
 	       "estimates are left out of the hash");
+	// Rule G1: a conjunct no term carries is unwritten_sum on its get or filter operator, and left out of the hash.
+	auto unwritten = FactsOf(con, "SELECT k FROM t WHERE k < 50 AND v::VARCHAR LIKE '%7%'");
+	int64_t unwritten_sum = 0;
+	for (auto &op : unwritten.object.at("operators").array) {
+		auto found = op.object.find("unwritten");
+		unwritten_sum += found == op.object.end() ? 0 : found->second.integer;
+	}
+	Expect(unwritten_sum == 1, "a LIKE no term carries counts once: " + std::to_string(unwritten_sum));
+	auto recounted = unwritten;
+	for (auto &op : recounted.object.at("operators").array) {
+		op.object["unwritten"] = qod::JsonInt(7);
+	}
+	recounted.object.erase("hash");
+	Expect(qod::Hex(qod::Sha256(qod::CanonicalJson(qod::WithoutUnhashed(recounted)))) ==
+	           unwritten.object.at("hash").string,
+	       "the unwritten counts are left out of the hash");
 	auto answer = qod::ParseJson([&] {
 		std::string text;
 		con.context->RunFunctionInTransaction(

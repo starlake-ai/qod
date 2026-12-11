@@ -450,6 +450,9 @@ if(QOD_NODE_TESTS)
   qod_node_test(enforcement_extension_test)
   add_test(NAME enforcement_extensions COMMAND enforcement_extension_test)
   set_tests_properties(enforcement_extensions PROPERTIES SKIP_RETURN_CODE 77)
+  # The optimizer extensions each extension a node may load registers, among those installed here (no INSTALL).
+  qod_node_test(optimizer_extension_census_test)
+  add_test(NAME optimizer_extension_census COMMAND optimizer_extension_census_test)
   find_package(Threads REQUIRED)
   # A real HTTP server on 127.0.0.1 for the decide client's tests, on every platform.
   add_library(qod_node_test_http STATIC tests/test_http_server.cpp)

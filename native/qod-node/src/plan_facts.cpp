@@ -6,6 +6,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/function/scalar/tablefilter_functions.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -187,18 +188,32 @@ JsonValue Comparison(const std::pair<std::string, JsonValue> &column, const std:
 	                   {"value", JsonString(value.ToString())}});
 }
 
+//! Whether `expr` is a filter DuckDB fills while the statement runs (a join's or a top-n's dynamic filter, a bloom
+//! filter, a prefix range): not a conjunct of the statement's own, so never counted.
+bool IsRuntimeFilter(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName();
+	return name == TableFilterDynamicFun::Name || name == TableFilterBloomFilterFun::Name ||
+	       name == TableFilterPrefixRangeFun::Name;
+}
+
 //! The column-against-constant conjuncts of `expr`, each naming its column as `column_of` does; anything else is
 //! left out: a scan's filter only narrows what the manager reads, and a filter operator's term only narrows a key
-//! range's dimension read, so a conjunct left out never loses a row.
-void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vector<JsonValue> &out) {
-	if (ExpressionFilter::IsRootOptionalExpression(expr)) {
+//! range's dimension read, so a conjunct left out never loses a row. Each conjunct left out (the top-level ANDs split,
+//! an optional or a runtime filter aside) adds one to `unwritten`, the one count the facts and a task's report both
+//! keep, so a filter DuckDB adds in a form no term carries still shows as one (rule G1).
+void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vector<JsonValue> &out,
+                   int64_t &unwritten) {
+	if (ExpressionFilter::IsRootOptionalExpression(expr) || IsRuntimeFilter(expr)) {
 		return;
 	}
 	auto type = expr.GetExpressionType();
 	auto expression_class = expr.GetExpressionClass();
 	if (type == ExpressionType::CONJUNCTION_AND && expression_class == ExpressionClass::BOUND_CONJUNCTION) {
 		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-			ConjunctFacts(*child, column_of, out);
+			ConjunctFacts(*child, column_of, out, unwritten);
 		}
 		return;
 	}
@@ -214,50 +229,65 @@ void ConjunctFacts(const Expression &expr, const ColumnSide &column_of, std::vec
 			                         lower.Cast<BoundConstantExpression>().GetValue()));
 			out.push_back(Comparison(*column, BoundBetweenExpression::UpperInclusive(between) ? "<=" : "<",
 			                         upper.Cast<BoundConstantExpression>().GetValue()));
+		} else {
+			unwritten++;
 		}
 		return;
 	}
 	if (expression_class == ExpressionClass::BOUND_FUNCTION && BoundComparisonExpression::IsComparison(expr)) {
 		auto &compared = expr.Cast<BoundFunctionExpression>();
+		auto &left = BoundComparisonExpression::Left(compared);
+		auto &right = BoundComparisonExpression::Right(compared);
 		ExpressionType comparison;
 		auto constant = ExpressionFilter::TryGetColumnConstantComparison(compared, comparison);
-		if (!constant) {
-			return;
+		const Expression *column_side = nullptr;
+		if (constant) {
+			column_side = constant.get() == &left ? &right : &left;
+		} else if (right.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && BoundCastExpression::IsCast(left)) {
+			// A cast column side, which only a writer that sees through a cast (a task's filter op, rule G2) names.
+			constant = right.Cast<BoundConstantExpression>();
+			column_side = &left;
+			comparison = compared.GetExpressionType();
+		} else if (left.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && BoundCastExpression::IsCast(right)) {
+			constant = left.Cast<BoundConstantExpression>();
+			column_side = &right;
+			comparison = FlipComparisonExpression(compared.GetExpressionType());
 		}
-		auto &left = BoundComparisonExpression::Left(compared);
-		auto &column_side = constant.get() == &left ? BoundComparisonExpression::Right(compared) : left;
-		auto op = ComparisonName(comparison);
-		auto column = column_of(column_side);
+		auto op = constant ? ComparisonName(comparison) : std::string();
+		auto column = column_side ? column_of(*column_side) : std::nullopt;
 		if (column && !constant->GetValue().IsNull() &&
 		    (op == "=" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
 			out.push_back(Comparison(*column, op, constant->GetValue()));
+		} else {
+			unwritten++;
 		}
 		return;
 	}
 	if (type == ExpressionType::COMPARE_IN && expression_class == ExpressionClass::BOUND_OPERATOR) {
 		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-		if (children.size() < 2) {
-			return;
-		}
-		auto column = column_of(*children[0]);
-		if (!column) {
-			return;
-		}
+		auto column = children.size() < 2 ? std::nullopt : column_of(*children[0]);
 		std::vector<JsonValue> values;
 		std::string value_type;
-		for (idx_t i = 1; i < children.size(); i++) {
+		for (idx_t i = 1; column && i < children.size(); i++) {
 			if (!IsValue(*children[i])) {
-				return;
+				column = std::nullopt;
+				break;
 			}
 			auto &value = children[i]->Cast<BoundConstantExpression>().GetValue();
 			values.push_back(JsonString(value.ToString()));
 			value_type = value.type().ToString();
 		}
+		if (!column) {
+			unwritten++;
+			return;
+		}
 		out.push_back(JsonObject({{column->first, column->second},
 		                          {"op", JsonString("in")},
 		                          {"type", JsonString(value_type)},
 		                          {"values", JsonArray(std::move(values))}}));
+		return;
 	}
+	unwritten++;
 }
 
 struct Lineage {
@@ -740,10 +770,14 @@ private:
 				return std::make_pair(std::string("col"), JsonInt(IdOfRef(e)));
 			};
 			std::vector<JsonValue> terms;
+			int64_t unwritten = 0;
 			for (auto &expr : op.expressions) {
-				ConjunctFacts(*expr, by_id, terms);
+				ConjunctFacts(*expr, by_id, terms, unwritten);
 			}
 			out["terms"] = JsonArray(std::move(terms));
+			if (unwritten > 0) {
+				out["unwritten"] = JsonInt(unwritten);
+			}
 			break;
 		}
 		default:
@@ -831,7 +865,10 @@ private:
 			    return get.GetColumnName(index).GetIdentifierName();
 		    },
 		    is_masked);
-		out["filters"] = JsonArray(std::move(filters));
+		out["filters"] = JsonArray(std::move(filters.terms));
+		if (filters.unwritten > 0) {
+			out["unwritten"] = JsonInt(filters.unwritten);
+		}
 		out["keys"] = JsonArray({});
 		gets_.push_back(id);
 	}
@@ -1056,9 +1093,9 @@ bool ScansPolicyTable(LogicalOperator &op, const std::vector<ColumnPolicy> &colu
 
 } // namespace
 
-std::vector<JsonValue> ColumnTerms(const Expression &expr,
-                                   const std::function<std::optional<std::string>(const Expression &)> &name_of) {
-	std::vector<JsonValue> out;
+WrittenTerms ColumnTerms(const Expression &expr,
+                         const std::function<std::optional<std::string>(const Expression &)> &name_of) {
+	WrittenTerms out;
 	ColumnSide by_name = [&name_of](const Expression &e) -> std::optional<std::pair<std::string, JsonValue>> {
 		auto name = name_of(e);
 		if (!name) {
@@ -1066,35 +1103,42 @@ std::vector<JsonValue> ColumnTerms(const Expression &expr,
 		}
 		return std::make_pair(std::string("column"), JsonString(*name));
 	};
-	ConjunctFacts(expr, by_name, out);
+	ConjunctFacts(expr, by_name, out.terms, out.unwritten);
 	return out;
 }
 
-std::vector<JsonValue> ScanFilterTerms(const TableFilterSet &filters, const vector<ColumnIndex> &ids,
-                                       const std::function<std::optional<std::string>(const ColumnIndex &)> &name_of,
-                                       const std::function<bool(const std::string &)> &skip) {
-	std::vector<JsonValue> out;
+WrittenTerms ScanFilterTerms(const TableFilterSet &filters, const vector<ColumnIndex> &ids,
+                             const std::function<std::optional<std::string>(const ColumnIndex &)> &name_of,
+                             const std::function<bool(const std::string &)> &skip) {
+	WrittenTerms out;
 	for (auto &entry : filters) {
 		idx_t slot = entry.GetIndex();
+		if (entry.Filter().filter_type != TableFilterType::EXPRESSION_FILTER) {
+			// A legacy filter (DuckDB 2.0.1 plans make none; an extension might): one conjunct no term carries.
+			out.unwritten++;
+			continue;
+		}
+		auto &filter = *ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr;
 		// A slot that reads part of its column (a struct field the scan extracts, which DuckDB 2.0.1 filters through a
 		// bare reference to the field) filters that field, not the column: struct filters are left out.
-		if (slot >= ids.size() || ids[slot].IsVirtualColumn() || ids[slot].HasChildren()) {
-			continue;
+		std::optional<std::string> column_name;
+		if (slot < ids.size() && !ids[slot].IsVirtualColumn() && !ids[slot].HasChildren()) {
+			column_name = name_of(ids[slot]);
 		}
-		auto column_name = name_of(ids[slot]);
-		if (!column_name || skip(*column_name)) {
-			continue;
+		if (column_name && skip(*column_name)) {
+			column_name = std::nullopt;
 		}
-		auto terms = ColumnTerms(*ExpressionFilter::GetExpressionFilter(entry.Filter(), "plan facts").expr,
-		                         [&column_name](const Expression &e) -> std::optional<std::string> {
-			                         if (!IsBareColumn(e)) {
-				                         return std::nullopt;
-			                         }
-			                         return column_name;
-		                         });
-		for (auto &term : terms) {
-			out.push_back(std::move(term));
+		// A filter left out still counts its conjuncts (none names a column then).
+		auto written = ColumnTerms(filter, [&column_name](const Expression &e) -> std::optional<std::string> {
+			if (!column_name || !IsBareColumn(e)) {
+				return std::nullopt;
+			}
+			return column_name;
+		});
+		for (auto &term : written.terms) {
+			out.terms.push_back(std::move(term));
 		}
+		out.unwritten += written.unwritten;
 	}
 	return out;
 }
@@ -1109,6 +1153,9 @@ JsonValue WithoutUnhashed(const JsonValue &facts) {
 		// Whether a get is row-filtered follows the caller's row policies, which the writer's describe does not pass:
 		// the facts call's hash and the writer's must agree.
 		out.object.erase("rowFiltered");
+		// The conjuncts no term carries are counted for a task's measured figures (rule G1), never read by the planner:
+		// they do not move what the hash covers, and the goldens, written without what the hash leaves out, keep none.
+		out.object.erase("unwritten");
 		for (auto &member : out.object) {
 			member.second = WithoutUnhashed(member.second);
 		}

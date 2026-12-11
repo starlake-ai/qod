@@ -20,6 +20,8 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/set/physical_cte.hpp"
 #include "duckdb/parallel/pipeline_broadcast_exchange.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 
@@ -107,18 +109,18 @@ void DescribeScan(const duckdb::PhysicalTableScan &scan, ReportOp &out) {
 		}
 		// Its static filters' terms, as the facts write a get's: what DuckDB added in the task (a join's statistics
 		// range) shows beside the facts' own. A join's or a top-n's dynamic filter is no term (filteredBy says it), and
-		// an exchange's scan is no table's.
-		if (!exchange) {
-			out.terms = ScanFilterTerms(
-			    *scan.table_filters, scan.column_ids,
-			    [&scan](const duckdb::ColumnIndex &column) -> std::optional<std::string> {
-				    if (column.GetPrimaryIndex() >= scan.names.size()) {
-					    return std::nullopt;
-				    }
-				    return scan.names[column.GetPrimaryIndex()];
-			    },
-			    [](const std::string &) { return false; });
-		}
+		// an exchange's scan is no table's: its filters name no column, so each counts as unwritten.
+		auto written = ScanFilterTerms(
+		    *scan.table_filters, scan.column_ids,
+		    [&scan, exchange](const duckdb::ColumnIndex &column) -> std::optional<std::string> {
+			    if (exchange || column.GetPrimaryIndex() >= scan.names.size()) {
+				    return std::nullopt;
+			    }
+			    return scan.names[column.GetPrimaryIndex()];
+		    },
+		    [](const std::string &) { return false; });
+		out.terms = std::move(written.terms);
+		out.unwritten = written.unwritten;
 	}
 }
 
@@ -153,9 +155,31 @@ std::optional<std::string> ScanColumnName(const duckdb::PhysicalTableScan &scan,
 	return scan.names[column.GetPrimaryIndex()];
 }
 
+//! The bare reference under `expr` when `expr` is one, or a cast of one from an integral type to a wider integral type
+//! that holds every value of it (compressed materialization's decompress cast, rule G2): such a cast keeps the
+//! column's values and their order, so a term on it is a term on the column. None otherwise.
+const duckdb::BoundReferenceExpression *ReferenceUnder(const duckdb::Expression &expr) {
+	if (expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_REF) {
+		return &expr.Cast<duckdb::BoundReferenceExpression>();
+	}
+	if (!duckdb::BoundCastExpression::IsCast(expr)) {
+		return nullptr;
+	}
+	auto &cast = expr.Cast<duckdb::BoundFunctionExpression>();
+	auto &child = duckdb::BoundCastExpression::Child(cast);
+	auto &source = child.GetReturnType();
+	auto &target = duckdb::BoundCastExpression::TargetType(cast);
+	if (child.GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF || !source.IsIntegral() ||
+	    !target.IsIntegral() || (source.IsSigned() && !target.IsSigned()) ||
+	    duckdb::GetTypeIdSize(target.InternalType()) <= duckdb::GetTypeIdSize(source.InternalType())) {
+		return nullptr;
+	}
+	return &child.Cast<duckdb::BoundReferenceExpression>();
+}
+
 //! The name of column `index` of `op`'s output, traced down through filters (which answer their input's columns) and
-//! projections that pass it on as a bare reference to the table scan that reads it, as that scan names it; none when
-//! it does not trace to one.
+//! projections that pass it on as a bare reference (or a widening cast of one, ReferenceUnder) to the table scan that
+//! reads it, as that scan names it; none when it does not trace to one.
 std::optional<std::string> TracedColumnName(const PhysicalOperator &op, idx_t index) {
 	const PhysicalOperator *at = &op;
 	for (size_t hops = 0; hops <= kMaxReportDepth; hops++) {
@@ -170,11 +194,12 @@ std::optional<std::string> TracedColumnName(const PhysicalOperator &op, idx_t in
 			break;
 		case PhysicalOperatorType::PROJECTION: {
 			auto &list = at->Cast<duckdb::PhysicalProjection>().select_list;
-			if (children.size() != 1 || index >= list.size() || !list[index] ||
-			    list[index]->GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
+			auto *reference =
+			    children.size() == 1 && index < list.size() && list[index] ? ReferenceUnder(*list[index]) : nullptr;
+			if (!reference) {
 				return std::nullopt;
 			}
-			index = list[index]->Cast<duckdb::BoundReferenceExpression>().Index();
+			index = reference->Index();
 			break;
 		}
 		default:
@@ -186,18 +211,20 @@ std::optional<std::string> TracedColumnName(const PhysicalOperator &op, idx_t in
 }
 
 //! A filter operator's terms: the column-against-constant conjuncts of its expression, each column named as the table
-//! scan below it names it when the column traces there, else left out (only a comparison is lost).
-std::vector<JsonValue> FilterTerms(const duckdb::PhysicalFilter &filter) {
+//! scan below it names it when the column (or a widening cast of it, ReferenceUnder) traces there, else left out and
+//! counted as unwritten (past a limit, a join, an exchange's read).
+WrittenTerms FilterTerms(const duckdb::PhysicalFilter &filter) {
 	auto children = filter.GetChildren();
 	if (!filter.expression || children.size() != 1) {
 		return {};
 	}
 	auto &input = children[0].get();
 	return ColumnTerms(*filter.expression, [&input](const duckdb::Expression &e) -> std::optional<std::string> {
-		if (e.GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
+		auto *reference = ReferenceUnder(e);
+		if (!reference) {
 			return std::nullopt;
 		}
-		return TracedColumnName(input, e.Cast<duckdb::BoundReferenceExpression>().Index());
+		return TracedColumnName(input, reference->Index());
 	});
 }
 
@@ -224,7 +251,11 @@ void Describe(const PhysicalOperator &op, int64_t parent, size_t depth, Walk &wa
 			break;
 		case PhysicalOperatorType::FILTER:
 			out.kind = "filter";
-			out.terms = FilterTerms(op.Cast<duckdb::PhysicalFilter>());
+			{
+				auto written = FilterTerms(op.Cast<duckdb::PhysicalFilter>());
+				out.terms = std::move(written.terms);
+				out.unwritten = written.unwritten;
+			}
 			break;
 		case PhysicalOperatorType::PROJECTION:
 			out.kind = "pass";
@@ -582,6 +613,9 @@ std::string ReportJson(const std::vector<ReportOp> &ops) {
 		}
 		if (!op.terms.empty()) {
 			out["terms"] = JsonArray(op.terms);
+		}
+		if (op.unwritten > 0) {
+			out["unwritten"] = JsonInt(op.unwritten);
 		}
 		if (op.exchange >= 0) {
 			out["exchange"] = JsonInt(op.exchange);
