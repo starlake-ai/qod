@@ -494,6 +494,17 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     next.rows(n.join.op) shouldBe (30000.0 +- 1e-6)
   }
 
+  it should "teach nothing of no row, nor of an operator the facts do not hold" in {
+    val n = narrowedRead
+    Measured.corrections(n.facts, n.sizes, Nil, Map(n.filter.op -> 0.0)) shouldBe Map.empty
+    Measured.corrections(
+      n.facts,
+      n.sizes,
+      Nil,
+      Map(-1 -> 5.0, n.facts.operators.size -> 5.0)
+    ) shouldBe Map.empty
+  }
+
   "a re-plan" should "repeat the move an overrun ended on only when it moves the same root, in the same mode, by the same kind" in {
     Measured.sameMove(Graph, Graph, 0) shouldBe true
     Measured.sameMove(Graph, Graph, 1) shouldBe true

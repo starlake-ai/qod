@@ -14,20 +14,28 @@ object InStage:
 
   val Empty: Result = Result(Map.empty, 0, 0, 0)
 
+  /** One stage's share of a [[Result]]. */
+  private final case class StageFigures(
+      rows: Map[Int, Double],
+      matched: Long,
+      unmatched: Long,
+      reported: Long
+  )
+
   def measure(facts: PlanFacts, graph: StageGraph, entries: List[TaskEntry]): Result =
     val reports  = entries.collect { case TaskEntry.Reported(r) => r }
     val targets  = ResultKey.targets(facts)
     val perStage = graph.stages.map { stage =>
-      val own     = reports.filter(_.stage == stage.id)
-      val keyed   = own.map(r => r -> ResultKey.ofTask(facts, graph, stage, r.task, r.ops))
-      val counted = keyed.foldLeft((0L, 0L)) { case ((m, u), (_, ks)) =>
+      val own   = reports.filter(_.stage == stage.id)
+      val keyed = own.map(r => r -> ResultKey.ofTask(facts, graph, stage, r.task, r.ops))
+      val (matched, unmatched) = keyed.foldLeft((0L, 0L)) { case ((m, u), (_, ks)) =>
         val ts = ks.values.filter(k => k.target && !k.input).toList
         (m + ts.count(k => targets.contains(k.key)), u + ts.count(k => !targets.contains(k.key)))
       }
-      val complete = (0 until stage.tasks).forall(t => own.exists(_.task == t)) &&
-        own.map(_.task).distinct.size == stage.tasks
-      val partial = stage.ops.collect { case StageOp(op, OpMode.Partial) => op }.toSet
-      val mine    = stage.ops.map(_.op).toSet
+      // Every task index of the stage exactly once: a duplicate or a stray index teaches nothing.
+      val complete = own.map(_.task).sorted == (0 until stage.tasks).toList
+      val partial  = stage.ops.collect { case StageOp(op, OpMode.Partial) => op }.toSet
+      val mine     = stage.ops.map(_.op).toSet
       val figures: Map[Int, Double] =
         if !complete then Map.empty
         else
@@ -51,11 +59,11 @@ object InStage:
             }
             .filter(_._2 > 0)
             .toMap
-      (figures, counted, own.size.toLong)
+      StageFigures(figures, matched, unmatched, own.size.toLong)
     }
     Result(
-      perStage.flatMap(_._1).toMap,
-      perStage.map(_._2._1).sum,
-      perStage.map(_._2._2).sum,
-      perStage.map(_._3).sum
+      perStage.flatMap(_.rows).toMap,
+      perStage.map(_.matched).sum,
+      perStage.map(_.unmatched).sum,
+      perStage.map(_.reported).sum
     )

@@ -56,6 +56,17 @@ class InStageSpec extends AnyFlatSpec with Matchers:
   private def entries(r: (Int, Int, Int) => Long = rows) =
     TaskReportFixture.entries(facts, graph, r)
 
+  /** Every task reported, task `task` of stage 0 with its aggregates grouping on 9 columns: its
+    * aggregate keys apart from the facts', so the join under it has a parent of another key there.
+    */
+  private def regrouped(task: Int): List[TaskEntry] = entries().map {
+    case TaskEntry.Reported(r) if r.stage == 0 && r.task == task =>
+      TaskEntry.Reported(
+        r.copy(ops = r.ops.map(o => if o.kind == "aggregate" then o.copy(groups = Some(9)) else o))
+      )
+    case e => e
+  }
+
   "a stage's figures" should "sum over its tasks where its input is cut, and take a whole one once" in {
     val got = InStage.measure(facts, graph, entries()).rows
     got(j.op) shouldBe 80.0
@@ -100,17 +111,37 @@ class InStageSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "count targets matched and unmatched, exchange inputs aside, and the tasks that reported" in {
-    val odd = entries().map {
-      case TaskEntry.Reported(r) if r.stage == 0 && r.task == 0 =>
-        TaskEntry.Reported(
-          r.copy(ops =
-            r.ops.map(o => if o.kind == "aggregate" then o.copy(groups = Some(9)) else o)
-          )
-        )
-      case e => e
-    }
-    val got = InStage.measure(facts, graph, odd)
+    val got = InStage.measure(facts, graph, regrouped(task = 0))
     // Targets: big, f, j and the aggregate in each producer task (task 0's aggregate keyed apart),
     // and the final's aggregate; the final's input is no target.
     (got.matched, got.unmatched, got.reported) shouldBe (8L, 1L, 3L)
+  }
+
+  it should "take none for a target that teaches in only some of its stage's tasks" in {
+    // Task 1's join is under an aggregate of another key (amendment E2): it does not teach there,
+    // so the stage keeps no figure for it, neither task 0's 30 rows nor the sum of both tasks'.
+    val got = InStage.measure(facts, graph, regrouped(task = 1)).rows
+    got.get(j.op) shouldBe None
+    got(big.op) shouldBe 300.0
+    got(f.op) shouldBe 7.0
+  }
+
+  it should "teach nothing for a stage whose task indexes are not each of its tasks once" in {
+    // Task 0 reported twice and task 1 not at all: as many reports as tasks, one index missing.
+    val task0 = entries().collect {
+      case e @ TaskEntry.Reported(r) if r.stage == 0 && r.task == 0 => e
+    }
+    val doubled = entries().flatMap {
+      case TaskEntry.Reported(r) if r.stage == 0 && r.task == 1 => task0
+      case e                                                    => List(e)
+    }
+    InStage.measure(facts, graph, doubled).rows.keySet shouldBe Set(agg.op)
+  }
+
+  it should "take no figure of no row" in {
+    // The final task's aggregate answered no row: nothing to teach.
+    val none =
+      InStage.measure(facts, graph, entries((s, t, id) => if s == 1 then 0L else rows(s, t, id)))
+    none.rows.get(agg.op) shouldBe None
+    none.rows(j.op) shouldBe 80.0
   }
