@@ -494,6 +494,31 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     next.rows(n.join.op) shouldBe (30000.0 +- 1e-6)
   }
 
+  it should "keep its tasks' count over an exchange's figure extrapolated from an overrun, and the exchange's width" in {
+    val n        = narrowedRead
+    val filterAt = n.observed.filter(_.op == n.filter.op)
+    val joinAt   = n.observed.filter(_.op == n.join.op)
+    val counted  = Map(n.join.op -> 40000.0)
+    val yielded  = Measured.corrections(
+      n.facts,
+      n.sizes,
+      filterAt ++ joinAt.map(_.copy(extrapolated = true)),
+      counted
+    )
+    // The join's rows: its tasks' 40,000 over its base of 37,500, as when no exchange measured it.
+    val tasksOnly = Measured.corrections(n.facts, n.sizes, filterAt, counted)
+    yielded(n.join.op).rows shouldBe tasksOnly(n.join.op).rows
+    yielded(n.join.op).rows.get shouldBe (40000.0 / 37500.0 +- 1e-12)
+    // Its bytes per row still come from the exchange, which alone measures them.
+    val exchanges = Measured.corrections(n.facts, n.sizes, n.observed)
+    yielded(n.join.op).rowBytes shouldBe exchanges(n.join.op).rowBytes
+    yielded(n.filter.op) shouldBe exchanges(n.filter.op)
+    // An exchange's exact figure still wins over its tasks' count.
+    Measured
+      .corrections(n.facts, n.sizes, n.observed, counted)(n.join.op)
+      .rows shouldBe exchanges(n.join.op).rows
+  }
+
   it should "teach nothing of no row, nor of an operator the facts do not hold" in {
     val n = narrowedRead
     Measured.corrections(n.facts, n.sizes, Nil, Map(n.filter.op -> 0.0)) shouldBe Map.empty

@@ -84,8 +84,11 @@ object Measured:
     *     rows are corrected);
     *   - and every in-stage figure ([[InStage]]) not measured at an exchange, as rows over its base
     *     in those bounded sizes. An operator measured both in its tasks and at its exchange keeps
-    *     the exchange's figure (D9); the in-stage ones are known like the exchanges', so each
-    *     figure is taught relative to the measured rows below it (Markl et al., VLDB 2005).
+    *     the exchange's figure (D9), unless that figure is extrapolated from the tasks of an
+    *     overrun that answered: its tasks' own count, which covers every task, is then the exact
+    *     one, and the exchange teaches only its bytes per row. The in-stage figures are known like
+    *     the exchanges', so each figure is taught relative to the measured rows below it (Markl et
+    *     al., VLDB 2005).
     *
     * Every figure is taught over the sizes the next plan of the shape reads back, so that plan
     * assumes what the run measured ([[Sizes]]).
@@ -103,13 +106,16 @@ object Measured:
       observed: List[Observed],
       inStage: Map[Int, Double]
   ): Map[Int, Correction] =
-    val seen      = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
-    val whole     = seen.filter(_.mode != OpMode.Partial)
-    val exchanged = whole.map(o => counted(facts, o.op) -> o.rows.toDouble).toMap
+    val seen  = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
+    val whole = seen.filter(_.mode != OpMode.Partial)
+    val valid = inStage.filter((id, r) => r > 0 && id >= 0 && id < facts.operators.size)
+    // An exchange's figure extrapolated from an overrun's answered tasks yields its rows to the
+    // exact count of the same operator's tasks.
+    def yields(o: Observed) = o.extrapolated && valid.contains(counted(facts, o.op))
+    val exchanged           =
+      whole.filterNot(yields).map(o => counted(facts, o.op) -> o.rows.toDouble).toMap
     // An operator measured in a task and at its exchange keeps the exchange's figure (D9).
-    val inside = inStage.filter((id, r) =>
-      r > 0 && id >= 0 && id < facts.operators.size && !exchanged.contains(id)
-    )
+    val inside     = valid.filter((id, _) => !exchanged.contains(id))
     val measured   = inside ++ exchanged
     val known      = sizes.withKnown(measured)
     val aggregates = seen
@@ -139,7 +145,7 @@ object Measured:
       val c     = counted(facts, o.op)
       val chunk = o.collections.exists(n => n > 0 && o.rows >= n * RowsPerChunk)
       val width = Option.when(o.bytes > 0 && chunk)(o.bytes.toDouble / o.rows)
-      (c -> Correction(rows = Some(o.rows / within.base(c)))) ::
+      Option.unless(yields(o))(c -> Correction(rows = Some(o.rows / within.base(c)))).toList ++
         width.map(w => o.op -> Correction(rowBytes = Some(w))).toList
     }
     val partials = aggregates.map { (o, _, child) =>
