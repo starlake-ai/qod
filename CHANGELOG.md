@@ -123,9 +123,13 @@
   the plan, rows the client may stop reading, a key range DuckDB derived in the task from a join's
   statistics, and every figure of a statement whose filters DuckDB's statistics pass may move.
   A figure also teaches only when the operator its rows feed was measured at an exchange, carries
-  the answer, or holds a figure that teaches by the same rule: else the next plan would move that
-  operator by it while an operator measured above made up the difference, and could gather into
-  one task rows it believed few.
+  the answer, or holds a figure that teaches by the same rule, and when every other operator of the
+  statement learned under the same signature is fed the same way: else the next plan would move
+  that operator by it while an operator measured above made up the difference, and could gather
+  into one task rows it believed few. A producing stage's root whose tasks all reported counts as
+  measured at its exchange, so an attempt that observed no exchange still teaches its stages, and
+  an operator measured at its exchange always keeps its own figure. No figure under a shared scan's
+  compensation teaches.
   Measuring never changes a task's answer and never fails it. A policy holder's tasks are never
   measured. Reports stay in memory, on each node until the run's close (at most 1024 reports, 1 MiB
   each and 15 MiB per run) and in the manager until the attempt has taught them, so a run of many
