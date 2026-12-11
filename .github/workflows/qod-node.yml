@@ -341,6 +341,32 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/engine-differential.log"
           ! grep -Eq '!!! CANCELED !!!|\*\*\* ABORTED \*\*\*' "$RUNNER_TEMP/engine-differential.log"
 
+      # The in-stage learning's live test: a run on two qod-nodes that serve the exchange, every task
+      # measuring its operators, each node's close read and taught as the manager does. The runner's
+      # own build does not serve the exchange on Linux, so it runs the exchange build of the container
+      # step above (its rpath names $DUCKDB_HOME/lib, mounted at the same path). It uses the manager's
+      # native client, staged and preloaded as the row and column policy step does. A spec that
+      # cannot start the nodes cancels its tests, which fails this step.
+      - name: Live test of in-stage learning
+        if: matrix.platform == 'linux-x86_64'
+        env:
+          SBT_OPTS: '-Xss8M -Xmx4G'
+        run: |
+          set -euo pipefail
+          cache="$RUNNER_TEMP/manager-duckdb"
+          mkdir -p "$cache"
+          [ -e "$cache/$DUCKDB_VERSION" ] || ln -s "$DUCKDB_HOME" "$cache/$DUCKDB_VERSION"
+          export DUCKDB_CACHE_DIR="$cache"
+          export QOD_NODE_BIN="$PWD/native/qod-node/build-exchange/qod-node"
+          "$QOD_NODE_BIN" --build-info
+          mkdir -p src/main/resources/native/linux-x86_64
+          cp libquackwire/binaries/linux-x86_64/libquackwire.so src/main/resources/native/linux-x86_64/
+          cp libquackwire/binaries/VERSION src/main/resources/native/
+          sbt -no-colors 'set Compile / resourceGenerators := Seq.empty' \
+            'testOnly ai.starlake.quack.split.engine.InStageLiveSpec' \
+            2>&1 | tee "$RUNNER_TEMP/in-stage-live.log"
+          ! grep -Eq '!!! CANCELED !!!|\*\*\* ABORTED \*\*\*' "$RUNNER_TEMP/in-stage-live.log"
+
   windows:
     name: ${{ matrix.platform }}
     needs: pin
