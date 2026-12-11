@@ -398,10 +398,10 @@ final class EngineRunner(
     private def teachClosed(observed: => List[Observed]): IO[Unit] =
       IO {
         if r.shapeShown && closedTaught.compareAndSet(false, true) then
-          val taken    = entries.take()
-          val found    = figuresOf(taken)
-          val reported = InStage.reported(graph, taken)
+          val taken = entries.take()
+          val found = figuresOf(taken)
           closedFigures.set(found)
+          val reported = InStage.reported(graph, taken)
           r.shape.foreach { shape =>
             quietly("learn") {
               val corrections = Measured.corrections(planned.facts, sizes, observed, found.rows)
@@ -509,7 +509,9 @@ final class EngineRunner(
     /** Node `n` closed, once: its exchanges and their rows dropped, and its reports kept. Never
       * fails. The first close of a node makes the call; every later one waits for that call to end,
       * so whatever follows a close (a teach) follows the call that read the node's reports. The
-      * call cannot be cancelled and is bounded (`systemWithin`), so no close waits forever.
+      * call cannot be cancelled and is bounded (`systemWithin`), and its end frees the later closes
+      * whatever it was, a call that throws instead of returning included, so no close waits
+      * forever.
       */
     private val closedNodes =
       new java.util.concurrent.ConcurrentHashMap[String, Deferred[IO, Unit]]()
@@ -520,14 +522,14 @@ final class EngineRunner(
             val first = closedNodes.putIfAbsent(node.nodeId, mine)
             if first != null then first.get
             else
-              nodes
-                .system(
+              IO.defer(
+                nodes.system(
                   node,
                   None,
                   s"SELECT * FROM system.main.qod_exchange_close(${SqlLiterals.duckdbLiteral(runId)})",
                   systemWithin
                 )
-                .attempt
+              ).attempt
                 .flatMap {
                   case Right(SystemRows.Answered(rows)) =>
                     IO(quietly("reports")(keepReports(rows)))

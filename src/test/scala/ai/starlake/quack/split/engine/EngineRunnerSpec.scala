@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
+import scala.concurrent.Await
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -139,7 +140,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       /** Node id to the `reports` text its close answers; None: NULL, as a node that held none. */
       closeReports: String => Option[String],
       /** What a node's close waits for before it answers, by node id. */
-      closeWait: String => IO[Unit]
+      closeWait: String => IO[Unit],
+      /** The nodes whose close throws instead of returning its call, by node id. */
+      closeThrows: String => Boolean
   ) extends EngineNodes:
     val systemCalls = new ConcurrentLinkedQueue[(String, Option[String], String)]()
     val taskCalls   = new ConcurrentLinkedQueue[(String, NodePrincipal, String)]()
@@ -151,6 +154,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
         within: FiniteDuration
     ): IO[SystemRows] =
       // Past `within`, timed out, as the node's own call is.
+      if sql.contains("qod_exchange_close(") && closeThrows(node.nodeId) then
+        throw new IllegalStateException(s"no close call for ${node.nodeId}")
       IO(systemCalls.add((node.nodeId, use, sql))) *>
         (if sql.contains("qod_plan_write(") then writer
          else if sql.contains("qod_exchange_open(") then open(node.nodeId)
@@ -209,6 +214,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       closeReports: String => Option[String] = _ => None,
       /** What a node's close waits for before it answers, by node id. */
       closeWait: String => IO[Unit] = _ => IO.unit,
+      /** The nodes whose close throws instead of returning its call, by node id. */
+      closeThrows: String => Boolean = _ => false,
       /** Runs at each reading of the run's clock, before it moves. */
       onClock: () => Unit = () => (),
       /** The exchanges whose credentials cannot be signed. */
@@ -220,7 +227,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       val attempts: ConcurrentLinkedQueue[EngineRunner.HeldReports] = new ConcurrentLinkedQueue()
   ):
     val tracker     = new NodeLoadTracker
-    val nodes       = new Nodes(tracker, writer, open, task, closeReports, closeWait)
+    val nodes       = new Nodes(tracker, writer, open, task, closeReports, closeWait, closeThrows)
     val callers     = new SplitCallers
     val pins        = new InMemorySplitPinStore()
     val stats       = new ShapeStats()
@@ -1857,53 +1864,73 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     h.attempts.peek().held shouldBe None
   }
 
-  it should "teach a run cancelled as its final stage answers only once the coordinator's close has answered" in
+  it should "answer a run cancelled while its final stage waits, and teach once the coordinator's close has answered" in {
     // The cancel lands while the final stage's call, which cannot be cancelled, waits for its
-    // answer. Whether the run then ends cancelled (its cancel closing the answer beside its own
-    // close of every node) or answered (closed here), every close of the coordinator waits for the
-    // one close that reads its reports, and the attempt teaches after it. Repeated: which close
-    // reaches the coordinator first is a race.
-    (1 to 8).foreach { attempt =>
-      withClue(s"attempt $attempt: ") {
-        val entered  = Deferred.unsafe[IO, Unit]
-        val answer   = Deferred.unsafe[IO, Unit]
-        val released = Deferred.unsafe[IO, Unit]
-        val h        = new Harness(
-          finalAnswer =
-            _ => entered.complete(()) *> answer.get.as(NodeOutcome.Ok("rows", 15L, () => ())),
-          closeReports = reporting(1234L),
-          closeWait = n => if n == "n0" then released.get else IO.unit
-        )
-        val counted = (for
-          run        <- h.runIO().start
-          _          <- entered.get
-          cancelling <- run.cancel.start
-          _          <- IO.sleep(50.millis)
-          _          <- answer.complete(())
-          // An answered run's answer is closed as soon as the run ends; a cancelled run's ends
-          // once its closes have, so this waits on it apart.
-          closing <- run.join.flatMap {
-            case Outcome.Succeeded(result) =>
-              result.flatMap {
-                case SplitRunResult.Answered(_, close, _, _, _) => IO(close())
-                case other                                      => IO(fail(s"not answered: $other"))
-              }
-            case _ => IO.unit
-          }.start
-          // Every close of the coordinator now waits for the one that has not answered.
-          _      <- IO.sleep(300.millis)
-          before <- IO(h.reports("reported") + h.reports("unreported"))
-          _      <- released.complete(())
-          _      <- closing.joinWithNever
-          _      <- cancelling.join
-        yield before).unsafeRunSync()
-        counted shouldBe 0.0
-        eventually(h.reports("reported") shouldBe Graph.taskCount.toDouble)
-        h.reports("unreported") shouldBe 0.0
-        h.lessons.size shouldBe 1
-        eventually(h.allReleased shouldBe true)
+    // answer. On cats-effect 3.7 the run then ends answered: no unmasked step lies between the
+    // answer and the end of the attempt, so the cancel is never observed there, and the answer's
+    // close (here) is the only close of the coordinator. Pinned: that end, and that the attempt
+    // counts and teaches nothing while that close is held and every task once it has answered.
+    // Were a runtime to observe the cancel there, the run would end cancelled, closing the answer
+    // beside its own close of every node; this case then holds all the same.
+    val entered  = Deferred.unsafe[IO, Unit]
+    val answer   = Deferred.unsafe[IO, Unit]
+    val released = Deferred.unsafe[IO, Unit]
+    val h        = new Harness(
+      finalAnswer =
+        _ => entered.complete(()) *> answer.get.as(NodeOutcome.Ok("rows", 15L, () => ())),
+      closeReports = reporting(1234L),
+      closeWait = n => if n == "n0" then released.get else IO.unit
+    )
+    val (counted, cancelled) = (for
+      run        <- h.runIO().start
+      _          <- entered.get
+      cancelling <- run.cancel.start
+      _          <- IO.sleep(50.millis)
+      _          <- answer.complete(())
+      // An answered run's answer is closed as soon as the run ends; a cancelled run's ends once
+      // its closes have, so this waits on it apart.
+      closing <- run.join.flatMap {
+        case Outcome.Succeeded(result) =>
+          result.flatMap {
+            case SplitRunResult.Answered(_, close, _, _, _) => IO(close()).as(false)
+            case other                                      => IO(fail(s"not answered: $other"))
+          }
+        case _ => IO.pure(true)
+      }.start
+      // The coordinator's close is held: nothing is counted yet.
+      _         <- IO.sleep(300.millis)
+      before    <- IO(h.reports("reported") + h.reports("unreported"))
+      _         <- released.complete(())
+      cancelled <- closing.joinWithNever
+      _         <- cancelling.join
+    yield (before, cancelled)).unsafeRunSync()
+    cancelled shouldBe false
+    counted shouldBe 0.0
+    eventually(h.reports("reported") shouldBe Graph.taskCount.toDouble)
+    h.reports("unreported") shouldBe 0.0
+    h.lessons.size shouldBe 1
+    eventually(h.allReleased shouldBe true)
+  }
+
+  it should "end every later close of a node whose close call throws, and still teach" in {
+    // n1's close throws instead of returning its call. Its first close (the workers', once the
+    // stages end) logs it; every later one (the answer's close of every node) waits for that
+    // close, which must end all the same. Bounded: each close waits uncancelably, so a regression
+    // would hang the run, and this fails instead.
+    val h     = new Harness(closeThrows = _ == "n1", closeReports = reporting(1234L))
+    val ended = h
+      .runIO()
+      .flatMap {
+        case SplitRunResult.Answered(_, close, _, _, _) => IO(close())
+        case other                                      => IO(fail(s"not answered: $other"))
       }
-    }
+      .unsafeToFuture()
+    Await.result(ended, 10.seconds)
+    eventually(h.reports("reported") shouldBe Graph.taskCount.toDouble)
+    h.lessons.size shouldBe 1
+    eventually(h.allReleased shouldBe true)
+    h.nodes.calls("qod_exchange_close").sorted shouldBe List("n0", "n2")
+  }
 
   it should "teach a run whose fiber is cancelled with no answer open its reported stages, once, after its closes" in {
     val busy = Deferred.unsafe[IO, Unit]
