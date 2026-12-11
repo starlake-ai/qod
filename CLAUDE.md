@@ -192,12 +192,15 @@ again: a statement's success (`served`) clears a probe's failure but never admit
 inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
 withdraws nothing, so a serving node does not flap. A node started before session handles does not
 know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 12 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 14), and such a node
-refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
+`v` is 13 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 15), and such a node
+refuses every handle of another version, the probe's included (and a protocol 15 node refuses theirs).
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
 statement's plan facts (format 6, `kPlanFactsVersion`: each filter operator's
 column-against-constant conjuncts as `terms`, each get's `rowFiltered`, which the hash leaves out,
+each get's and filter's `unwritten`, the identity of every conjunct no term carries (another form, or
+a column that traces to no get; optional, written as a measured task's report writes it, and left out
+of the hash too),
 `merge` on a projection's column that is the first non-NULL of two columns of its own type
 (`COALESCE(a, b)` or its two `CASE` forms; "Windows and full joins split by key" below), and
 `shares`, the candidate shared scans ("Shared scans" below), described after the root;
@@ -234,7 +237,36 @@ exchange port (`--exchange-port`), which takes them only for a run the manager o
 `qod_exchange_open('<directive>')` (signed under that node's key) and drops them at
 `qod_exchange_close('<run>')` or the directive's expiry, after which the run takes nothing more there for
 an hour or its expiry, whichever is later (every attempt runs under a run id of its own); a stream cut
-short appends nothing, so its reader gets `exchange_incomplete` (`exchange_node.hpp`). Only Linux and
+short appends nothing, so its reader gets `exchange_incomplete` (`exchange_node.hpp`). A stage
+directive may also carry `measure` (`{stage, task}`, `StageMeasure`, node protocol 15), which the
+manager sets on every task of a run whose shape is shown (`EngineRun.shapeShown`), the final stage's
+included ("In-stage figures" below): when such a handle installs, qod-node turns DuckDB's profiler on
+for the task's next statement by its `ClientConfig` fields (no `SET` runs, so no session setting
+moves; output `no_output`, only operator types and rows tracked) and puts them back when that
+statement ends or another handle installs. It never arms for a handle carrying row or column
+policies, whatever the directive says. Only the task's own statement is measured, a SELECT binding
+`qod_input` or `qod_exchange_send` of the directive's run (another statement first ends the
+measuring with no report): its physical plan is described when it is prepared and the profiler's
+finished tree read when it ends, aligned operator by operator (`task_report.hpp`). The report lists
+each operator in pre-order with its kind, DuckDB's operator type, its child count and its rows; a
+scan's table, columns read and the columns its pushed filters
+name, or a `qod_input`'s exchange; an aggregate's groups and sets; a limit's or top-n's constants;
+`early` on a limit, which may stop reading its input early; `filteredBy`, the operator that cuts
+this one's rows while it runs (a join's filter pushdown or a top-n's dynamic filter on a scan, or,
+on every operator of its definition, a materialized CTE whose exchange stops that definition once no
+consumer reads it); `streamed` on the statement's root pipeline as DuckDB builds it, or anywhere in
+a later child of a union on it; and on a scan or a filter its `terms` and `unwritten`, written by the
+facts' own writers. The node keeps that report, or why it has none (`unreported`: `mismatch` when
+the profiled tree does not align with the description or the statement was planned again,
+`too_large` past `kMaxReportOps` (4096) operators, 256 levels, 1 MiB or the run's 15 MiB,
+`no_profile`, `failed`, a failed statement's included), under the run in its `ExchangeStore`, and
+only when the task's principal holds the run there: at most 1024 entries and 15 MiB of reports per
+run. It keeps them
+until the run's close or expiry (a run the node only claimed, 24 hours past its last task's handle
+expiry), and `qod_exchange_close('<run>')` answers them in a third column, `reports` (VARCHAR, a
+JSON array of `{stage, task, report}` and `{stage, task, unreported}`, NULL when the run held none;
+a task that stored nothing is absent). Measuring never changes a task's answer and never fails it.
+Only Linux and
 macOS builds serve the exchange (`QOD_NODE_EXCHANGE`, Arrow C++ with Flight from
 `native/qod-node/cmake/build-arrow-flight.sh`; marker `exchange=true`); Windows builds say
 `exchange=false`. Windows nodes carry no distributed engine at all (`QOD_NODE_ENGINE`, off and refused on
@@ -284,7 +316,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 14).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 15).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs
@@ -1230,9 +1262,11 @@ replica, so a restart forgets it and a replica learns only from its own runs: by
 statement shape (at most `LearnedSizes.MaxShapesPerPool`, 1000 shapes per pool, the least recently
 used forgotten first), then `OperatorSignature` (an operator's kind, what it computes, its output
 types and its inputs' signatures; never a constant, an IN list's length, a LIMIT count, an estimate
-or a column id), each figure of a `Correction` the latest measurement of it. At the end of each
-attempt that answered or ended on an overrun, every producing stage whose tasks all answered (and
-the overrun's, scaled to its tasks) teaches (`Measured`). An aggregate run as a partial bounds its
+or a column id), each figure of a `Correction` the latest measurement of it. Each attempt teaches
+once, after its closes ended, at every end (an answered one once its answer is closed, never while
+it streams): what its tasks measured inside their stages ("In-stage figures" below) and, when it
+answered or ended on an overrun, every producing stage whose tasks all answered (and the
+overrun's, scaled to its tasks) (`Measured`). An aggregate run as a partial bounds its
 own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a grouping-sets
 aggregate's within `s / t`, or one row when none of its sets is the finest grouping, and `s` times
 its sets), the aggregates bounded bottom-up; partials scaled from the tasks that answered an
@@ -1250,9 +1284,10 @@ build writes the run's stages, its tasks answer without the count, which teaches
 (a node of an earlier build running this release's task fails at bind instead). Each figure is
 taught over the sizes the attempt was planned with (`EnginePlan.sizes`, its kept shares included),
 so the shape's next plan with the same shares assumes back what the run measured. An attempt killed,
-failed or timed out teaches nothing; a re-planned run's first attempt has taught from its overrun
-already. The decider reads what was learned once the planner's first step has measured the facts and
-sets it on that step's answer (`Prepared.corrections`); the second step prices every operator
+failed or timed out teaches only the in-stage figures of its stages whose every task reported; a
+re-planned run's first attempt has taught from its overrun already, after its closes, and its
+re-plan plans with what that attempt measured, in-stage figures included. The decider reads what
+was learned once the planner's first step has measured the facts and sets it on that step's answer (`Prepared.corrections`); the second step prices every operator
 through `Sizes`: DuckDB's estimate scaled by what its inputs learned or a key range kept, then by
 its own correction, each cap the larger of its bound and the estimate, a limit or a top-n never
 under the smaller of its estimate and its input's rows past its offset, so a plan with nothing
@@ -1268,6 +1303,62 @@ type widths. One node's seconds read none of it. A statement with no shape reads
 nothing; a policy holder's run teaches nothing, and a get its policies mask or filter signs apart,
 as does every operator above it. A read of the store that fails plans the statement without what was
 learned, logged at ERROR.
+
+**In-stage figures** (`split.engine.TaskReports`, `ResultKey`, `InStage`; node protocol 15). A run
+also learns the rows of every operator its tasks measured, not only what crossed an exchange. Every
+task of a run whose shape is shown asks its node to measure it (the directive's `measure`, see the
+qod-node section), each node's close answers the reports of the tasks it ran, and the runner keeps
+them (`TaskReports.parse`: at most 16 MiB of text, `TaskReports.MaxOps` (4096) operators and 256
+levels a report; reports a close answered that cannot be read teach nothing and are logged at ERROR by
+run id alone, at most once a minute). One set of rules keys the facts tree and every task's reported
+tree by what an operator computes (`ResultKey`): a region of inner joins, cross products and filters
+by the multiset of its leaves, so a task whose DuckDB ordered its joins otherwise keys alike; any
+other join by its kind and its two sides (a right join as a left one swapped, a full join's sides in
+a canonical order; a single, delim, as-of or any join has no key); an aggregate or a distinct by its
+group and set counts and its child; a limit and a top-n by their constants and their child; a union
+all by its children. A projection, an order and a window pass their child's key on and are never
+targets (a window bounds a region, so a filter above it keys apart from its input), as does a facts
+materialized CTE, a CTE reference takes its definition's key, and an operator with no key makes
+every one above it keyless. A task's leaves are its table scans, each matched to one facts get among
+its stage's reads by table, then by the columns it reads, then by the columns its filters name, the
+cut and keep columns set aside (none or several, or a get two scans claim: no leaf), and its
+`qod_input` scans, which stand for the facts operator feeding their exchange and never teach (that
+figure is the exchange's); any other leaf (a CTE scan, a column data scan, a delim scan) and a
+materialized CTE DuckDB made in the task have no key. Only a key's target teaches,
+its topmost operator that does not pass rows on, when every such operator of the key lies on one
+chain, and only where the key above it in the task is the key above the facts target (both at the
+top of their stage counts). An operator's rows do not teach under a limit that may stop early,
+under a dynamic filter from outside its subtree (`filteredBy`), on the probe side of a join that
+skips its probe on an empty build (inner, right, semi, right semi, right anti, a cross product) when
+that build or the join reported no rows, or streamed in the final stage, whose client may stop
+reading. Nor do they where a key's filter terms or conjunct identities in the task differ from the
+facts' once the stage writer's own bounds for that task are set aside: a key range DuckDB derived
+from a join's statistics silences that key up to the topmost join that may have pushed it, and any
+other difference silences the key and every operator above. No in-stage figure of a statement
+teaches when its facts, the shares its run takes included, hold a filter over an operator that may
+answer more than one table's columns, a join or delim join with a condition that is not a plain
+comparison of its two sides, or an any join, since DuckDB's filter statistics pass, which tasks run
+and the facts call does not, may then move a predicate below a target
+(`ResultKey.statisticsMayMove`). A stage teaches only when every one of its tasks reported, once
+each, and only for operators of its own `ops` not run there as a partial: summed over its tasks when
+the operator's subtree reads a split input (a get read by a cut, the input of a hash or range
+exchange), else taken once when every task reports the same rows, and never a figure of no row. An
+operator measured both in its tasks and at its exchange keeps the exchange's figure; every in-stage
+figure is known beside the exchanges' and taught as its rows over its base in the sizes the attempt
+was planned with (`Measured.corrections`). Matching is bounded: a key past `ResultKey.MaxKeyNodes`
+(1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so its operator and every
+one above it have no key and teach nothing; one measurement (one attempt's facts tree and every
+report) spends at most `ResultKey.MaxMeasureWork` (`MaxKeyNodes` times `TaskReports.MaxOps`) of key
+work, past which it answers nothing, no in-stage figure and no operator counted either way; with no
+report it keys nothing. A measurement that fails, or overflows its thread's stack (`TooDeep`),
+teaches nothing and is logged without its message; the tasks that reported are counted all the
+same. An attempt holds its reports from its closes until it teaches and drops them then
+(`EngineRunner.HeldReports`); a close that answers later keeps nothing. Known and accepted: reports
+live in memory, on each node until the run's close or expiry (at most 1024 entries, 1 MiB a report
+and 15 MiB of reports per run on a node) and in the manager from the attempt's closes until it
+teaches (each node's close at most 16 MiB of text, each report at most `TaskReports.MaxOps`
+operators), so a run of many tasks holds every one of their reports until then. A policy holder's
+tasks measure nothing, so its runs teach no in-stage figure.
 
 **Key ranges** (`split.engine.KeyRanges`, `KeyRangeSql`, `Leaves.narrowed`). For each equality join
 that restricts a large fact get (above `QOD_SPLIT_SMALL_TABLE_BYTES`, its key a plain unmasked
@@ -1386,7 +1477,9 @@ exact row estimate, so a task orders its joins over exchange inputs by their siz
 function's one row); each task runs once in a run, so no node sends a
 partition the same rows twice; the final stage runs on the
 coordinator through the door's own node call, so its bytes reach the client as the node wrote them;
-every node is closed with `qod_exchange_close('<run>')` as the system principal on every end. Each
+every node is closed with `qod_exchange_close('<run>')` as the system principal on every end, an
+answered run's once its answer is closed, and each close answers the reports of the run's measured
+tasks there, which the attempt teaches once its closes ended ("In-stage figures" above). Each
 receiver's credential is minted under that node's key (`ExchangeTokens`, the format qod-node's
 `exchange_tokens.hpp` reads). A run that ends before the answer's first byte reruns the statement on
 one node (`engine_rerun`) under its reason (`task_failed`, `task_refused`, `exchange_incomplete`,
@@ -1419,8 +1512,9 @@ The first producer answer that takes a judged exchange past its limit ends the a
 exchange's readers start (the first such exchange by id). Every split the decider makes carries a
 `Replanner` over its facts, snapshot and nodes and the key ranges its decision handed the planner's
 second step (none when the read found none, was skipped or failed, or the catalog's permit was
-busy). After an overrun the replanner plans the statement once more, with what the attempt measured
-(`Measured`) merged over what the decision planned with: no facts call and no key range read, the
+busy). After an overrun the replanner plans the statement once more, after the attempt's closes,
+with what the attempt measured (`Measured`, its in-stage figures included) merged over what the
+decision planned with: no facts call and no key range read, the
 second step run again with those key ranges, so a ranged plan the planner refused once, the decision
 then running the plan with none, is tried with them again and, refused again, falls back the same way. With ranges
 it waits for the catalog's permit within its bound and answers one node past it. It is bounded by
@@ -1498,14 +1592,23 @@ selection. Meters, per tenant and pool:
 `qod_engine_tasks_total{outcome}`, `qod_engine_exchange_bytes`,
 `qod_engine_stream_bytes_per_sec` (each producer task's stream to one partition that carried at least
 one 4 MiB flow-control window: its bytes over the task's time, a lower bound of the stream's rate),
-`qod_engine_writer_refusals_total{code}` (`EngineInstruments`), beside `qod_split_decisions_total`,
+`qod_engine_writer_refusals_total{code}`, and, counted once per attempt after its closes,
+`qod_engine_task_reports_total{outcome=reported|unreported}` (each task the attempt ran, the final
+one included: `reported` when its node's close answered a report of it, whether or not measuring it
+was then abandoned, else `unreported`, a task whose node stored a reason or nothing, or whose close
+failed or answered reports that cannot be read) and `qod_engine_measured_operators_total{outcome=matched|unmatched}` (each target a report
+keys, exchange inputs aside: `matched` when one target of the plan has its key; an operator with no
+key counts neither way, and a measurement past its work bound counts none), all `EngineInstruments`,
+beside `qod_split_decisions_total`,
 `qod_split_fallback_total{reason}` (the decider's reasons, `timeout` for either decision bound among
 them, and the run's, `run_timeout` included), `qod_split_gain` and `qod_split_decide_duration_ms`
 (`SplitInstruments`). **For a principal
 holding column or row policies** (neither a superuser nor the system principal,
 
 `EngineRun.shapeShown`): no stage count and no tasks in history, no `qod_engine_stages`, no
-`qod_engine_tasks_total` and no `qod_engine_stream_bytes_per_sec`, because the planner measures
+`qod_engine_tasks_total`, no `qod_engine_stream_bytes_per_sec`, and no
+`qod_engine_task_reports_total` or `qod_engine_measured_operators_total` (its tasks measure
+nothing), because the planner measures
 tables before any row predicate applies, so the stages, the tasks and their streams follow rows the
 policies hide, and `/metrics` answers anyone; the run mode and the
 compute time stay, for metering, and the console's line names the mode alone.
@@ -1516,7 +1619,12 @@ the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `
 compares it with one node's answer, for a user under a row policy and a mask too, then cuts every
 stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
 run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
-nodes' `exchange_runs` and `exchange_partitions` return to 0. `EngineDifferentialSpec` (qod-node.yml's
+nodes' `exchange_runs` and `exchange_partitions` return to 0. Every task of the 22 queries reports
+its operators, the share of the operators their reports key that match the plan's stays at or above
+`EngineTpchE2ESpec.MatchFloor`, and the policy holder's runs move neither in-stage meter.
+`InStageLiveSpec` measures a run on two live qod-nodes: the join inside a producer stage teaches the
+rows one node counts for it, and the shape's next plan prices the join there (cancelled without a
+qod-node build that serves the exchange). `EngineDifferentialSpec` (qod-node.yml's
 Linux leg) is the differential test, a gate before `distributed` is released. It generates its queries over
 TPC-H and over `EventsData`, a data set unlike TPC's built by `stage_sql_diff_test --setup` (a key holding half
 the rows, NULL keys, UUID and case-sensitive VARCHAR join keys, a `NOT IN` list holding a NULL), planned over two

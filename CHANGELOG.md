@@ -4,28 +4,20 @@
 
 ### Upgrading
 
-- **Restart every node after upgrading: this release speaks node protocol 14** (session handle
-  version 12). A node an earlier release started refuses this manager's handles, the health probe's
+- **Restart every node after upgrading: this release speaks node protocol 15** (session handle
+  version 13). A node an earlier release started refuses this manager's handles, the health probe's
   included, so it is never routed to until it restarts; on Kubernetes pull this release's node
   image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol reads
-  the task a handle now carries, which is why an older one may not serve. A protocol 14 node of an
-  earlier snapshot build answers plan facts format 2 to 5 (started before grouping sets were
-  distributed, before key ranges, before shared scans, or before merged columns), so its
-  statements run on one node (`facts_unreadable`) until it restarts; this release's plan facts are
+  the task a handle now carries, and measures a distributed run's tasks when the handle asks (see
+  Added), which is why an older one may not serve. A protocol 14 node, an earlier snapshot build of
+  this release included, is never routed to either until it restarts. This release's plan facts are
   format 6 and its stage graphs format 3, which carry the key range each read keeps and the shares
-  a run takes. Until every node restarts, a node of an earlier build that writes a run's stages
-  may refuse a graph of this release (the manager logs `bad_stage_graph` at ERROR); the statement
-  then runs on one node, so the answer is never wrong.
+  a run takes.
 - **Restart the nodes with the manager: a producer task's answer gains a column.** Each producer
   task of a distributed run now also answers the chunk collections it opened, in an optional last
-  column, and `QOD_NODE_PROTOCOL` stays 14. While builds are mixed, a producer task that a node of
-  an earlier build runs from this release's writer, or whose answer a manager of an earlier build
-  reads, fails as `task_failed`: the statement reruns on one node, which cools its shape, and never
-  gives a wrong answer. When a node of an earlier build writes the run's stages, its tasks answer
-  without the count, and such answers teach no width. Builds are not meant to serve distributed
-  queries together: to keep those reruns and the cooling they cause out of the rollout, turn the
-  split off on each split pool first (`qod pool set-split --no-split`, or `QOD_SPLIT_ENABLED=false`
-  on every replica), and on again once every manager and node runs this release.
+  column. Node protocol 15 (above) keeps every node of an earlier build out of routing, and a
+  manager of an earlier build cannot use a node of this one, so builds never serve distributed
+  queries together.
 - **Liquibase 0062 names every stored row policy and is one way.** Each policy becomes `<role>_all`
   (the role name lowercased, cut to 50 characters; `_2`, `_3` on a clash within a table). Rolling
   back needs a restore, so back up the control-plane database first.
@@ -117,6 +109,28 @@
   an exchange that carried a whole chunk of rows for each chunk collection its producers opened,
   since DuckDB counts a chunk at its allocation. In memory per replica, with no setting: a restart
   forgets it, and a policy holder's run teaches nothing.
+- **The engine learns the rows of every operator its tasks run, not only what crosses an
+  exchange.** Each task of a distributed run runs under DuckDB's profiler (no output, operator types
+  and rows only); its node keeps the rows each operator produced and answers them when the manager
+  closes the run (`qod_exchange_close` gains a `reports` column). The manager matches each measured
+  operator to the plan's by what it computes, so a task whose joins DuckDB ordered differently still
+  matches, and teaches the shape's next plan the rows of the operators inside each stage, a join or
+  a filter that sends nothing across an exchange included. An attempt teaches once, after its nodes
+  are closed (an answered one once its answer is closed); an attempt that was killed, failed or
+  timed out still teaches what its fully reported stages measured, and an overrun's re-plan plans
+  with it. Figures that may be cut short or that a task's plan may compute otherwise than the
+  planner's are left out: under a limit that may stop early or a dynamic filter from elsewhere in
+  the plan, rows the client may stop reading, a key range DuckDB derived in the task from a join's
+  statistics, and every figure of a statement whose filters DuckDB's statistics pass may move.
+  Measuring never changes a task's answer and never fails it. A policy holder's tasks are never
+  measured. Reports stay in memory, on each node until the run's close (at most 1024 reports, 1 MiB
+  each and 15 MiB per run) and in the manager until the attempt has taught them, so a run of many
+  tasks holds all of their reports until then.
+- **Two counters for what a distributed run's tasks measure.** Per tenant and pool, once per
+  attempt: `qod_engine_task_reports_total{outcome=reported|unreported}` counts each task the
+  attempt ran by whether its node answered a report of it, and
+  `qod_engine_measured_operators_total{outcome=matched|unmatched}` each operator those reports name
+  by whether it matched one of the plan's. Neither counts a policy holder's runs.
 - **A run re-plans once when an exchange overruns.** When a broadcast passes its limit (see
   Changed) or a gather of an aggregate's partials passes its own, the attempt ends; the statement is
   then planned again with what the attempt measured and runs a second attempt on the same nodes,
@@ -235,7 +249,7 @@
   exchange partition's row count, which the task's directive already counts, where DuckDB read every
   input of a stage as one row and could order a task's joins as if each were tiny. A node of an
   earlier build runs the same statements without the estimate.
-- Restart every node after upgrading: node protocol 14.
+- Restart every node after upgrading: node protocol 15.
 - **The statement history applies its filters with Apply or Enter.** The user and SQL filters
   waited for the Refresh button at the top of the page. The Nodes page links to the statement
   history beside its recent statements, when statement history is on.
