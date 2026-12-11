@@ -6,7 +6,9 @@ import io.circe.parser
 
 /** One operator of a stage task's plan as qod-node reports it (node protocol 15,
   * `task_report.hpp`), in the profiler's pre-order: its normalized kind, DuckDB's operator type,
-  * its child count and the rows it produced, and what keys it (`ResultKey`).
+  * its child count and the rows it produced, what keys it (`ResultKey`), and, on a table scan, the
+  * column-against-constant conjuncts of its static table filters (`terms`, written as the facts
+  * write a get's pushed filters, dynamic filters left out: rule F1).
   */
 final case class ReportedOp(
     kind: String,
@@ -24,7 +26,8 @@ final case class ReportedOp(
     offset: Option[Long] = None,
     early: Boolean = false,
     filteredBy: Option[Int] = None,
-    streamed: Boolean = false
+    streamed: Boolean = false,
+    terms: List[GetFilter] = Nil
 )
 
 /** What one task of a run reported: its stage, its index in the stage and its operators. */
@@ -63,6 +66,19 @@ object TaskReports:
         else Left(DecodingFailure(s"$name out of range", c.downField(name).history))
       )
 
+  /** The operators a term is written with (`plan_facts.cpp` `ConjunctFacts`). */
+  private val TermOps = Set("=", "<", "<=", ">", ">=", "in")
+
+  /** A table scan's terms, read as the facts read a get's pushed filters: a term whose operator
+    * `ConjunctFacts` never writes, or an `in` with no value, is refused like any value qod-node
+    * never writes.
+    */
+  private def termsOf(c: HCursor): Decoder.Result[List[GetFilter]] =
+    import PlanFacts.given
+    checked[Option[List[GetFilter]]](c, "terms")(
+      _.forall(_.forall(t => TermOps(t.op) && t.values.nonEmpty))
+    ).map(_.getOrElse(Nil))
+
   private given Decoder[ReportedOp] = (c: HCursor) =>
     for
       kind       <- c.get[String]("kind")
@@ -81,6 +97,7 @@ object TaskReports:
       early      <- c.getOrElse[Boolean]("early")(false)
       filteredBy <- checked[Option[Int]](c, "filteredBy")(_.forall(_ >= -1))
       streamed   <- c.getOrElse[Boolean]("streamed")(false)
+      terms      <- termsOf(c)
     yield ReportedOp(
       kind,
       physical,
@@ -97,7 +114,8 @@ object TaskReports:
       offset,
       early,
       filteredBy.filter(_ >= 0),
-      streamed
+      streamed,
+      terms
     )
 
   private given Decoder[TaskEntry] = (c: HCursor) =>
@@ -115,12 +133,13 @@ object TaskReports:
 
   /** The entries of a close answer's `reports`, or why they cannot be read: `too_large` for text
     * past [[MaxTextBytes]], else `unreadable`, never quoting the text. Text that nests past
-    * [[PlanFacts.MaxNesting]] is not parsed, as the facts' is not (the reports nest six levels at
-    * most: entries, entry, report, operators, operator, columns); a report past [[MaxOps]] or whose
-    * child counts make no tree of at most [[MaxDepth]] levels makes the whole text unreadable, and
-    * so does an operator holding a value qod-node never writes: `children`, `rows`, `exchange`,
-    * `groups` or `sets` below 0, `limit`, `offset` or `filteredBy` below -1 (a `filteredBy` of -1
-    * reads as none).
+    * [[PlanFacts.MaxNesting]] is not parsed, as the facts' is not (the reports nest eight levels at
+    * most: entries, entry, report, operators, operator, terms, term, values); a report past
+    * [[MaxOps]] or whose child counts make no tree of at most [[MaxDepth]] levels makes the whole
+    * text unreadable, and so does an operator holding a value qod-node never writes: `children`,
+    * `rows`, `exchange`, `groups` or `sets` below 0, `limit`, `offset` or `filteredBy` below -1 (a
+    * `filteredBy` of -1 reads as none), a malformed term or one of an operator no conjunct is
+    * written with.
     */
   def parse(text: String): Either[String, List[TaskEntry]] =
     if PlanFacts.utf8Exceeds(text, MaxTextBytes) then Left(TooLarge)

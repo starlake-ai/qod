@@ -9,9 +9,10 @@ import io.circe.Json
   * share the graph runs replaced by its compensation), each stage input read as a qod_input scan,
   * each facts get as a table scan of its table reading its output columns, the columns its pushed
   * filters name and its read's cut and keep columns (a scan's columns read hold its filter-only
-  * ones), an n-ary union all as DuckDB's nested binary unions, the rows from `rows`. Answers the
-  * report and, per reported operator, the facts id it stands for (-1 for the producer's wrapper, an
-  * input scan or a union DuckDB adds).
+  * ones), its terms the get's pushed filters and the bounds the stage writer adds for task `task`
+  * (its read's keep bounds and its range of the cut), an n-ary union all as DuckDB's nested binary
+  * unions, the rows from `rows`. Answers the report and, per reported operator, the facts id it
+  * stands for (-1 for the producer's wrapper, an input scan or a union DuckDB adds).
   */
 object TaskReportFixture:
 
@@ -25,7 +26,8 @@ object TaskReportFixture:
       facts: PlanFacts,
       graph: StageGraph,
       stage: Stage,
-      rows: Int => Long
+      rows: Int => Long,
+      task: Int = 0
   ): (Vector[ReportedOp], Vector[Int]) =
     val replaced: Map[Int, Int] =
       graph.shared
@@ -47,7 +49,8 @@ object TaskReportFixture:
         rows(id),
         table = Some(s"${g.catalog}.${g.schema}.${g.table}"),
         columns = (output ++ filtered).distinct,
-        filtered = filtered
+        filtered = filtered,
+        terms = g.filters ++ read.toList.flatMap(writerTerms(_, task))
       )
     def visit(at: Int): Vector[(ReportedOp, Int)] =
       val id = replaced.getOrElse(at, at)
@@ -141,7 +144,45 @@ object TaskReportFixture:
       stage <- graph.stages
       t     <- (0 until stage.tasks).toList
     yield TaskEntry.Reported(
-      TaskReport(stage.id, t, reportOf(facts, graph, stage, rows(stage.id, t, _))._1)
+      TaskReport(stage.id, t, reportOf(facts, graph, stage, rows(stage.id, t, _), t)._1)
+    )
+
+  /** The terms the stage writer adds to `read` in task `task` (`stage_sql.cpp`): each keep's
+    * `column >= lo` and `column <= hi`, and the task's range of the cut, `column >= lo` and
+    * `column < hi`, an absent bound adding none and a range holding the NULLs none (its predicate
+    * is an OR, which no term is written for).
+    */
+  def writerTerms(read: StageRead, task: Int): List[GetFilter] =
+    val keeps = read.keep.flatMap(k =>
+      k.lo.zip(k.hi).toList.flatMap { (lo, hi) =>
+        List(
+          GetFilter(k.column, ">=", k.typeName, List(lo)),
+          GetFilter(k.column, "<=", k.typeName, List(hi))
+        )
+      }
+    )
+    val cut = read.cut.toList.flatMap(c =>
+      c.ranges
+        .lift(task)
+        .filterNot(_.nulls)
+        .toList
+        .flatMap(r =>
+          r.lo.map(lo => GetFilter(c.column, ">=", c.typeName, List(lo))).toList ++
+            r.hi.map(hi => GetFilter(c.column, "<", c.typeName, List(hi)))
+        )
+    )
+    keeps ++ cut
+
+  /** A term as qod-node writes it (`plan_facts.cpp` `Comparison`, or an `in` list). */
+  def termJson(t: GetFilter): Json =
+    val value =
+      if t.op == "in" then "values" -> Json.arr(t.values.map(Json.fromString)*)
+      else "value"                  -> Json.fromString(t.values.headOption.getOrElse(""))
+    Json.obj(
+      "column" -> Json.fromString(t.column),
+      "op"     -> Json.fromString(t.op),
+      "type"   -> Json.fromString(t.typeName),
+      value
     )
 
   /** A close answer's `reports` text holding `entries`, as qod-node writes it. */
@@ -166,7 +207,8 @@ object TaskReportFixture:
           o.offset.map(v => "offset" -> Json.fromLong(v)) ++
           Option.when(o.early)("early" -> Json.True) ++
           o.filteredBy.map(v => "filteredBy" -> Json.fromInt(v)) ++
-          Option.when(o.streamed)("streamed" -> Json.True)
+          Option.when(o.streamed)("streamed" -> Json.True) ++
+          Option.when(o.terms.nonEmpty)("terms" -> Json.arr(o.terms.map(termJson)*))
       )
     Json
       .arr(entries.map {

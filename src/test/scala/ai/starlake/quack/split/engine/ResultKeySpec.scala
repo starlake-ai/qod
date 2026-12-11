@@ -112,7 +112,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
         scanOf("y"),
         scanOf("x")
       )
-      (ofFacts(facts)(j.op).key, ofTask(facts, gr, stage, ops)(0).key)
+      (ofFacts(facts)(j.op).key, ofTask(facts, gr, stage, 0, ops)(0).key)
     val (left, right) = keys("left", "RIGHT")
     right shouldBe left
     left shouldBe Join("left", Region(Map(Get(0) -> 1)), Region(Map(Get(1) -> 1)))
@@ -151,7 +151,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     ops.count(_.kind == "union") shouldBe 2
     val all = UnionAll(List(x, y, z).map(g => Region(Map(Get(g.op) -> 1))))
     ofFacts(facts)(u.op).key shouldBe all
-    ofTask(facts, gr, stage, ops)(ids.indexOf(u.op)).key shouldBe all
+    ofTask(facts, gr, stage, 0, ops)(ids.indexOf(u.op)).key shouldBe all
     val distinct = b.setOperation("union", all = false, List(x, y), 200L)
     ofFacts(b.unchecked(distinct)).get(distinct.op) shouldBe None
   }
@@ -162,6 +162,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     var taught   = 0
     val refused  = scala.collection.mutable.ListBuffer.empty[String]
     val moving   = scala.collection.mutable.ListBuffer.empty[String]
+    val bounded  = scala.collection.mutable.ListBuffer.empty[String]
     val checked  = (1 to 22).map(i => f"q$i%02d").flatMap { q =>
       val facts = TpchStageGraphsSpec.facts(q)
       Try(TpchStageGraphsSpec.planned(q)._2).toOption.map { graph =>
@@ -174,7 +175,26 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
           // No limit cut a task short: what keeps a target from teaching is then its parent.
           val ops  = reported.map(_.copy(early = false))
           val mine = stage.ops.map(_.op).toSet
-          val task = ofTask(facts, graph, stage, ops)
+          val task = ofTask(facts, graph, stage, 0, ops)
+          // Each task's scans hold its own cut bounds, set aside alike (rule F3): every task
+          // teaches as task 0 does.
+          (1 until stage.tasks).foreach { t =>
+            val (other, _) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L, t)
+            withClue(s"$q stage ${stage.id} task $t: ") {
+              ofTask(facts, graph, stage, t, other.map(_.copy(early = false)))
+                .map((i, k) => i -> k.teaches) shouldBe task.map((i, k) => i -> k.teaches)
+            }
+          }
+          // A cut read whose column the facts bound too: in a task DuckDB's filter combiner can
+          // keep the tighter of the two bounds alone (rule F3 then reads a facts term missing).
+          stage.reads.foreach { r =>
+            r.cut.foreach { cut =>
+              facts.op(r.op).body match
+                case g: OpBody.Get if g.filters.exists(_.column.equalsIgnoreCase(cut.column)) =>
+                  bounded += s"$q:${stage.id}:${r.op}"
+                case _ => ()
+            }
+          }
           task.foreach { (i, k) =>
             if moves then k.teaches shouldBe false
             if ids(i) >= 0 then
@@ -205,7 +225,8 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     info(
       s"${checked.size} TPC-H queries planned, $compared keyed operators compared, " +
         s"$matched task targets matched, $taught taught, refused: ${refused.mkString(" ")}; " +
-        s"statistics may move a predicate in ${moving.mkString(" ")}"
+        s"statistics may move a predicate in ${moving.mkString(" ")}; cut reads whose column " +
+        s"the facts bound too: ${bounded.size} ${bounded.mkString(" ")}"
     )
     checked.size should be >= 15
     compared should be > 100
@@ -224,7 +245,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val facts       = b.build(j)
     val (stage, gr) = oneStage(j, List(t1, t2, j), List(t1, t2))
     val (ops, _)    = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
-    ofTask(facts, gr, stage, ops) shouldBe empty
+    ofTask(facts, gr, stage, 0, ops) shouldBe empty
   }
 
   it should "find its own leaf by the columns it reads, then by the columns its filters name" in {
@@ -241,7 +262,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
     ops(ids.indexOf(t1.op)).columns shouldBe List("id", "s")
     ops(ids.indexOf(t2.op)).columns shouldBe List("id")
-    val keyed = ofTask(facts, gr, stage, ops)
+    val keyed = ofTask(facts, gr, stage, 0, ops)
     List(t1, t2, u1, u2).foreach(g =>
       keyed(ids.indexOf(g.op)).key shouldBe Region(Map(Get(g.op) -> 1))
     )
@@ -260,7 +281,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       scanOf("t"),
       scanOf("t")
     )
-    ofTask(facts, gr, stage, ops) shouldBe empty
+    ofTask(facts, gr, stage, 0, ops) shouldBe empty
   }
 
   it should "not teach under an early limit, an outside dynamic filter, or streamed" in {
@@ -275,27 +296,27 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val (ops, ids)     = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L)
     def at(id: Int)    = ids.indexOf(id)
     // Under the limit, which may stop reading early: nothing below it teaches.
-    ofTask(facts, graph, stage, ops)(at(j.op)).teaches shouldBe false
-    ofTask(facts, graph, stage, ops)(at(l.op)).teaches shouldBe true
+    ofTask(facts, graph, stage, 0, ops)(at(j.op)).teaches shouldBe false
+    ofTask(facts, graph, stage, 0, ops)(at(l.op)).teaches shouldBe true
     val unlimited = ops.map(o => if o.kind == "limit" then o.copy(early = false) else o)
-    ofTask(facts, graph, stage, unlimited)(at(j.op)).teaches shouldBe true
+    ofTask(facts, graph, stage, 0, unlimited)(at(j.op)).teaches shouldBe true
     // The join filters the small scan dynamically: the filter above that scan does not teach, the
     // join, which holds both, does.
     val filtered =
       unlimited.updated(at(small.op), unlimited(at(small.op)).copy(filteredBy = Some(at(j.op))))
-    val keyed = ofTask(facts, graph, stage, filtered)
+    val keyed = ofTask(facts, graph, stage, 0, filtered)
     keyed(at(f.op)).teaches shouldBe false
     keyed(at(j.op)).teaches shouldBe true
     // Any operator may carry the mark (a cut-short CTE definition marks every one of it).
     val marked  = unlimited.updated(at(f.op), unlimited(at(f.op)).copy(filteredBy = Some(at(l.op))))
-    val byLimit = ofTask(facts, graph, stage, marked)
+    val byLimit = ofTask(facts, graph, stage, 0, marked)
     byLimit(at(f.op)).teaches shouldBe false
     byLimit(at(j.op)).teaches shouldBe false
     byLimit(at(small.op)).teaches shouldBe true
     byLimit(at(l.op)).teaches shouldBe true
     // Streamed in the final stage: the client may have stopped reading.
     val streamed = unlimited.updated(at(j.op), unlimited(at(j.op)).copy(streamed = true))
-    ofTask(facts, graph, stage, streamed)(at(j.op)).teaches shouldBe false
+    ofTask(facts, graph, stage, 0, streamed)(at(j.op)).teaches shouldBe false
   }
 
   it should "never be a target nor teach when it reads an exchange" in {
@@ -303,7 +324,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val graph      = ScheduleSpec.golden("q01")
     val stage      = graph.stage(1)
     val (ops, ids) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L)
-    val keyed      = ofTask(facts, graph, stage, ops)
+    val keyed      = ofTask(facts, graph, stage, 0, ops)
     val inputs     = ops.indices.filter(i => ops(i).exchange.isDefined)
     inputs should not be empty
     inputs.foreach { i =>
@@ -334,7 +355,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       )
       (facts, stage, gr, ops, (id: Int) => ids.indexOf(id), (big, pf, small, f, j))
     val (facts, stage, gr, ops, at, (big, pf, small, f, j)) = built("inner")
-    val keyed                                               = ofTask(facts, gr, stage, ops)
+    val keyed                                               = ofTask(facts, gr, stage, 0, ops)
     keyed(at(big.op)).teaches shouldBe false
     keyed(at(pf.op)).teaches shouldBe false
     keyed(at(j.op)).teaches shouldBe true
@@ -344,30 +365,30 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val fed = ops
       .updated(at(f.op), ops(at(f.op)).copy(rows = 1L))
       .updated(at(j.op), ops(at(j.op)).copy(rows = 1L))
-    ofTask(facts, gr, stage, fed)(at(pf.op)).teaches shouldBe true
+    ofTask(facts, gr, stage, 0, fed)(at(pf.op)).teaches shouldBe true
     // A build side with rows and a join with none: the build rows may all have NULL keys, which an
     // inner or a semi join drops before its hash table, the probe then skipped (amendment D2).
     val nullKeys = ops.updated(at(f.op), ops(at(f.op)).copy(rows = 5L))
-    val dropped  = ofTask(facts, gr, stage, nullKeys)
+    val dropped  = ofTask(facts, gr, stage, 0, nullKeys)
     dropped(at(pf.op)).teaches shouldBe false
     dropped(at(big.op)).teaches shouldBe false
     dropped(at(f.op)).teaches shouldBe true
     List("SEMI", "RIGHT_SEMI").foreach { t =>
       val retyped = nullKeys.updated(at(j.op), nullKeys(at(j.op)).copy(join = Some(t)))
-      withClue(t)(ofTask(facts, gr, stage, retyped)(at(pf.op)).teaches shouldBe false)
+      withClue(t)(ofTask(facts, gr, stage, 0, retyped)(at(pf.op)).teaches shouldBe false)
     }
     // Every type DuckDB empties on an empty build (PhysicalJoin::EmptyResultIfRHSIsEmpty), the
     // join's physical type aside, and a cross product, which finishes on an empty right side.
     List("RIGHT", "SEMI", "RIGHT_SEMI", "RIGHT_ANTI").foreach { t =>
       val retyped =
         ops.updated(at(j.op), ops(at(j.op)).copy(physical = "NESTED_LOOP_JOIN", join = Some(t)))
-      withClue(t)(ofTask(facts, gr, stage, retyped)(at(pf.op)).teaches shouldBe false)
+      withClue(t)(ofTask(facts, gr, stage, 0, retyped)(at(pf.op)).teaches shouldBe false)
     }
     val crossed = ops.updated(at(j.op), ReportedOp("cross", "CROSS_PRODUCT", 2, 0L))
-    ofTask(facts, gr, stage, crossed)(at(pf.op)).teaches shouldBe false
+    ofTask(facts, gr, stage, 0, crossed)(at(pf.op)).teaches shouldBe false
     // A left join keeps every probe row on an empty build: its probe side ran to its end.
     val (lFacts, lStage, lGraph, lOps, lAt, (_, lpf, _, _, lj)) = built("left")
-    val left = ofTask(lFacts, lGraph, lStage, lOps)
+    val left = ofTask(lFacts, lGraph, lStage, 0, lOps)
     left(lAt(lpf.op)).teaches shouldBe true
     left(lAt(lj.op)).teaches shouldBe true
   }
@@ -388,7 +409,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       ReportedOp("pass", "PROJECTION", 1, 10L),
       ReportedOp("other", "CTE_SCAN", 0, 10L)
     )
-    ofTask(facts, gr, stage, withCte).keySet shouldBe Set(1, 3)
+    ofTask(facts, gr, stage, 0, withCte).keySet shouldBe Set(1, 3)
     // A CTE scan, a column data scan and a dummy scan, each under a join.
     List("CTE_SCAN", "COLUMN_DATA_SCAN", "DUMMY_SCAN", "DELIM_SCAN").foreach { leaf =>
       val ops = Vector(
@@ -397,7 +418,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
         ReportedOp("other", leaf, 0, 10L),
         scanOf("y")
       )
-      withClue(leaf)(ofTask(facts, gr, stage, ops).keySet shouldBe Set(3))
+      withClue(leaf)(ofTask(facts, gr, stage, 0, ops).keySet shouldBe Set(3))
     }
     // A scan of no table and no exchange (a table function's) is no leaf either.
     val function = Vector(
@@ -405,7 +426,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       ReportedOp("get", "TABLE_SCAN", 0, 10L),
       scanOf("y")
     )
-    ofTask(facts, gr, stage, function).keySet shouldBe Set(2)
+    ofTask(facts, gr, stage, 0, function).keySet shouldBe Set(2)
   }
 
   "a delim join" should "key neither itself, nor its join, nor its distinct" in {
@@ -425,7 +446,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       scanOf("y"),
       ReportedOp("aggregate", "HASH_GROUP_BY", 0, 10L, groups = Some(1), sets = Some(1))
     )
-    ofTask(facts, gr, stage, ops).keySet shouldBe Set(1, 4)
+    ofTask(facts, gr, stage, 0, ops).keySet shouldBe Set(1, 4)
   }
 
   "a filter over a window" should "key apart from the window's input, in both trees" in {
@@ -446,7 +467,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     keyed(f.op) shouldBe Keyed(above, target = true)
     val (stage, gr) = oneStage(f, List(x, y, j, w, p, f), List(x, y))
     val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
-    val task        = ofTask(facts, gr, stage, ops)
+    val task        = ofTask(facts, gr, stage, 0, ops)
     // Neither teaches: a filter over the window's rows may hold a predicate over both tables (E4).
     task(ids.indexOf(f.op)) shouldBe TaskKeyed(above, true, false, false, false)
     task(ids.indexOf(j.op)) shouldBe TaskKeyed(joined, true, false, false, false)
@@ -472,13 +493,13 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       ReportedOp("other", "COLUMN_DATA_SCAN", 0, 8L),
       scanOf("partsupp", 4000L)
     )
-    val keyed = ofTask(facts, gr, stage, ops)
+    val keyed = ofTask(facts, gr, stage, 0, ops)
     keyed.keySet shouldBe Set(3, 5)
     keyed(3) shouldBe TaskKeyed(parts, true, false, false, false)
     keyed(5).teaches shouldBe false
     // As planned, the filter is the part's target and teaches.
     val (planned, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
-    ofTask(facts, gr, stage, planned)(ids.indexOf(in.op)).teaches shouldBe true
+    ofTask(facts, gr, stage, 0, planned)(ids.indexOf(in.op)).teaches shouldBe true
   }
 
   it should "not teach a join DuckDB moved under an aggregate in a window's place" in {
@@ -501,7 +522,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       scanOf("orders", 1000L),
       scanOf("customer", 100L)
     )
-    val keyed = ofTask(facts, gr, stage, ops)
+    val keyed = ofTask(facts, gr, stage, 0, ops)
     keyed(2) shouldBe TaskKeyed(joined, true, false, false, false)
     // The scans' parent is the facts targets', but a filter over the window's rows may hold a
     // predicate over both tables, so nothing teaches (E4).
@@ -516,11 +537,11 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val facts       = b.build(agg)
     val (stage, gr) = oneStage(agg, List(x, f, agg), List(x))
     val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
-    val planned     = ofTask(facts, gr, stage, ops)
+    val planned     = ofTask(facts, gr, stage, 0, ops)
     planned(ids.indexOf(agg.op)).teaches shouldBe true
     planned(ids.indexOf(f.op)).teaches shouldBe true
     // The aggregate gone, a rewrite the facts do not make: the filter, now on top, does not teach.
-    val dropped = ofTask(facts, gr, stage, ops.drop(1))
+    val dropped = ofTask(facts, gr, stage, 0, ops.drop(1))
     dropped(0).target shouldBe true
     dropped(0).teaches shouldBe false
   }
@@ -557,7 +578,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       scanOf("b", 1000L)
     )
     val (facts, stage, gr, a) = shaped(filtered = true)
-    val keyed                 = ofTask(facts, gr, stage, ops)
+    val keyed                 = ofTask(facts, gr, stage, 0, ops)
     keyed(1).key shouldBe Region(Map(Get(a.op) -> 1))
     keyed(1).target shouldBe true
     keyed.filter(_._2.teaches) shouldBe empty
@@ -565,7 +586,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     // Without the filter, the same task teaches: each target's parent is the facts target's.
     val (plain, plainStage, plainGraph, _) = shaped(filtered = false)
     statisticsMayMove(plain, plainGraph) shouldBe false
-    ofTask(plain, plainGraph, plainStage, ops).filterNot(_._2.teaches) shouldBe empty
+    ofTask(plain, plainGraph, plainStage, 0, ops).filterNot(_._2.teaches) shouldBe empty
   }
 
   it should "count a filter of terms alone over several tables' rows, the facts not telling it" in {
@@ -697,7 +718,7 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
       scanOf("x", 50L),
       scanOf("y", 100L)
     )
-    ofTask(facts, gr, stage, ops).filter(_._2.teaches) shouldBe empty
+    ofTask(facts, gr, stage, 0, ops).filter(_._2.teaches) shouldBe empty
     // A filter over each get and an equality join: nothing a task's statistics can move.
     val c           = new FactsBuilder
     val cx          = c.get("x", BigCols, 1000L)
@@ -707,8 +728,168 @@ class ResultKeySpec extends AnyFlatSpec with Matchers:
     val plain       = c.build(cj)
     val (ps, pg)    = oneStage(cj, List(cx, fx, cy, cj), List(cx, cy))
     val (pOps, ids) = TaskReportFixture.reportOf(plain, pg, ps, _ => 10L)
-    ofTask(plain, pg, ps, pOps).filterNot(_._2.teaches) shouldBe empty
-    ofTask(plain, pg, ps, pOps).size shouldBe ids.size
+    ofTask(plain, pg, ps, 0, pOps).filterNot(_._2.teaches) shouldBe empty
+    ofTask(plain, pg, ps, 0, pOps).size shouldBe ids.size
+  }
+
+  /** Rule F's shape: a count over `joinType` join of c (100,000 rows) and d on c.k = d.k, d's get
+    * holding `dFilters` and c's `cFilters`, in one stage of `tasks` tasks reading c by `cut`.
+    */
+  private def joinedOnKey(
+      joinType: String,
+      dFilters: List[GetFilter] = Nil,
+      tasks: Int = 1,
+      cut: Option[CutSpec] = None,
+      cFilters: List[GetFilter] = Nil
+  ) =
+    val b     = new FactsBuilder
+    val c     = b.get("c", BigCols, 100000L, filters = cFilters)
+    val d     = b.get("d", BigCols, 1000L, filters = dFilters)
+    val j     = b.join(joinType, c, d, List(c.cols(0) -> d.cols(0)), 1000L)
+    val agg   = b.aggregate(j, Nil, List(("count_star", None, false)), 1L)
+    val facts = b.build(agg)
+    val stage = Stage(
+      0,
+      agg.op,
+      tasks,
+      List(c, d, j, agg).map(n => StageOp(n.op, OpMode.Whole)),
+      List(StageRead(c.op, cut), StageRead(d.op, None)),
+      Nil,
+      Nil
+    )
+    (facts, stage, StageGraph(List(stage), Nil, 0, Nil), c, d, j, agg)
+
+  private def bigint(column: String, op: String, value: Long): GetFilter =
+    GetFilter(column, op, "BIGINT", List(value.toString))
+
+  /** The report the fixture writes for task `task`, scan `scan`'s terms changed by `terms`. */
+  private def withTerms(
+      facts: PlanFacts,
+      graph: StageGraph,
+      stage: Stage,
+      task: Int,
+      scan: Node
+  )(terms: List[GetFilter] => List[GetFilter]): (Vector[ReportedOp], Vector[Int]) =
+    val (ops, ids) = TaskReportFixture.reportOf(facts, graph, stage, _ => 10L, task)
+    val at         = ids.indexOf(scan.op)
+    (ops.updated(at, ops(at).copy(terms = terms(ops(at).terms))), ids)
+
+  private def teachingOf(keyed: Map[Int, TaskKeyed], ids: Vector[Int]): Set[Int] =
+    keyed.collect { case (i, k) if k.teaches => ids(i) }.toSet
+
+  "a scan whose filters differ from its get's" should "teach nothing below a join's range" in {
+    // c JOIN d ON c.k = d.k: the task's statistics pushed c's key range into d's scan (rule F).
+    val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner")
+    val (ops, ids) = withTerms(facts, gr, stage, 0, d)(_ :+ bigint("k", "<=", 999L))
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(c.op, j.op, agg.op)
+    // As the facts hold it, everything teaches.
+    val (plain, _) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    teachingOf(ofTask(facts, gr, stage, 0, plain), ids) shouldBe Set(c.op, d.op, j.op, agg.op)
+  }
+
+  it should "teach nothing up its chain for a range on a column no join pairs" in {
+    val (facts, stage, gr, c, d, _, _) = joinedOnKey("inner")
+    val (ops, ids) = withTerms(facts, gr, stage, 0, d)(_ :+ bigint("g", "<=", 999L))
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(c.op)
+    // Nor for any term but a range: an equality on the key.
+    val (eq, _) = withTerms(facts, gr, stage, 0, d)(_ :+ bigint("k", "=", 7L))
+    teachingOf(ofTask(facts, gr, stage, 0, eq), ids) shouldBe Set(c.op)
+  }
+
+  it should "teach nothing up its chain when a facts term is missing from the task" in {
+    val (facts, stage, gr, c, d, _, _) = joinedOnKey("inner", List(bigint("x", "=", 1L)))
+    val (ops, ids)                     = withTerms(facts, gr, stage, 0, d)(_ => Nil)
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(c.op)
+    // Even beside a key range the join explains.
+    val (ranged, _) = withTerms(facts, gr, stage, 0, d)(_ => List(bigint("k", "<=", 999L)))
+    teachingOf(ofTask(facts, gr, stage, 0, ranged), ids) shouldBe Set(c.op)
+  }
+
+  /** c cut on k into [0, 500) and 500 on with the NULLs. */
+  private val cutOnKey = CutSpec(
+    "k",
+    "BIGINT",
+    Vector(
+      RangeSpec(Some("0"), Some("500"), nulls = false),
+      RangeSpec(Some("500"), None, nulls = true)
+    )
+  )
+
+  it should "set aside its task's own cut bounds, and only those" in {
+    val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner", tasks = 2, cut = Some(cutOnKey))
+    val all                              = Set(c.op, d.op, j.op, agg.op)
+    (0 until 2).foreach { t =>
+      val (ops, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, t)
+      withClue(s"task $t: ")(teachingOf(ofTask(facts, gr, stage, t, ops), ids) shouldBe all)
+    }
+    // Task 0's bounds read as task 1's, whose range holds the NULLs and so adds no term: k < 500
+    // is no range a join derives, so nothing above c teaches.
+    val (first, ids) = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L, 0)
+    teachingOf(ofTask(facts, gr, stage, 1, first), ids) shouldBe Set(d.op)
+    // Bounds compared by value: integral text written otherwise is the same bound.
+    val (signed, _) = withTerms(facts, gr, stage, 0, c)(_ =>
+      List(
+        bigint("k", ">=", 0L).copy(values = List("+0")),
+        bigint("k", "<", 500L).copy(values = List("0500"))
+      )
+    )
+    teachingOf(ofTask(facts, gr, stage, 0, signed), ids) shouldBe all
+    // A facts term alike a bound of a range holding the NULLs is the get's own, never set aside.
+    val (own, ownStage, ownGraph, oc, od, oj, oagg) =
+      joinedOnKey(
+        "inner",
+        tasks = 2,
+        cut = Some(cutOnKey),
+        cFilters = List(bigint("k", ">=", 500L))
+      )
+    val (held, heldIds) = TaskReportFixture.reportOf(own, ownGraph, ownStage, _ => 10L, 1)
+    teachingOf(ofTask(own, ownGraph, ownStage, 1, held), heldIds) shouldBe Set(
+      oc.op,
+      od.op,
+      oj.op,
+      oagg.op
+    )
+  }
+
+  it should "read a cut bound merged tighter as a range the join explains" in {
+    val (facts, stage, gr, c, d, j, agg) = joinedOnKey("inner", tasks = 2, cut = Some(cutOnKey))
+    // Task 0's k < 500 merged with a key range k <= 400 into the tighter bound alone.
+    val (ops, ids) =
+      withTerms(facts, gr, stage, 0, c)(_ => List(bigint("k", ">=", 0L), bigint("k", "<=", 400L)))
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(d.op, j.op, agg.op)
+  }
+
+  it should "teach nothing up its chain for a range under a left join alone" in {
+    // A left join derives no range from its sides' statistics: nothing explains one.
+    val (facts, stage, gr, c, d, _, _) = joinedOnKey("left")
+    val (ops, ids) = withTerms(facts, gr, stage, 0, d)(_ :+ bigint("k", "<=", 999L))
+    teachingOf(ofTask(facts, gr, stage, 0, ops), ids) shouldBe Set(c.op)
+  }
+
+  it should "teach nothing below the topmost join whose statistics may have narrowed it" in {
+    // (a JOIN b ON a.k = b.k) JOIN e ON a.k = e.k: e's range on a.k reaches a's scan and, through
+    // the lower join's pair, b's: both lower the lower join's rows, which the planner never priced.
+    val b           = new FactsBuilder
+    val a           = b.get("a", BigCols, 100000L)
+    val bb          = b.get("b", BigCols, 100000L)
+    val low         = b.join("inner", a, bb, List(a.cols(0) -> bb.cols(0)), 100000L)
+    val e           = b.get("e", BigCols, 1000L)
+    val top         = b.join("inner", low, e, List(a.cols(0) -> e.cols(0)), 1000L)
+    val agg         = b.aggregate(top, Nil, List(("count_star", None, false)), 1L)
+    val facts       = b.build(agg)
+    val (stage, gr) = oneStage(agg, List(a, bb, low, e, top, agg), List(a, bb, e))
+    val (ops, ids)  = TaskReportFixture.reportOf(facts, gr, stage, _ => 10L)
+    val ranged      = Set(a.op, bb.op).foldLeft(ops) { (acc, g) =>
+      val at = ids.indexOf(g)
+      acc.updated(at, acc(at).copy(terms = List(bigint("k", "<=", 999L))))
+    }
+    teachingOf(ofTask(facts, gr, stage, 0, ranged), ids) shouldBe Set(e.op, top.op, agg.op)
+    // b's range alone: it came through the lower join's pair from the top join, or from the lower.
+    val bOnly = ops.updated(
+      ids.indexOf(bb.op),
+      ops(ids.indexOf(bb.op)).copy(terms = List(bigint("k", "<=", 999L)))
+    )
+    teachingOf(ofTask(facts, gr, stage, 0, bOnly), ids) shouldBe Set(a.op, e.op, top.op, agg.op)
   }
 
   "every recorded TPC-DS facts tree" should "key its gets and give no key two targets" in {

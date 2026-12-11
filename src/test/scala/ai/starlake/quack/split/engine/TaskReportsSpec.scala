@@ -102,6 +102,55 @@ class TaskReportsSpec extends AnyFlatSpec with Matchers:
     filteredBy(report(0)) shouldBe List(Some(0))
   }
 
+  it should "read a scan's terms as the facts write a get's filters, on any operator" in {
+    def report(members: String) =
+      s"""[{"stage":0,"task":0,"report":{"ops":[
+         |{"kind":"filter","physical":"FILTER","children":1,"rows":1$members},
+         |{"kind":"get","physical":"TABLE_SCAN","children":0,"rows":2,"table":"l.main.d",
+         | "terms":[{"column":"k","op":"<=","type":"BIGINT","value":"999"},
+         |  {"column":"s","op":"in","type":"VARCHAR","values":["a","b"]}]}]}}]""".stripMargin
+    val TaskEntry.Reported(r) = TaskReports.parse(report("")).toOption.get.head: @unchecked
+    r.ops(0).terms shouldBe Nil
+    r.ops(1).terms shouldBe List(
+      GetFilter("k", "<=", "BIGINT", List("999")),
+      GetFilter("s", "in", "VARCHAR", List("a", "b"))
+    )
+    val onFilter = TaskReports.parse(
+      report(""","terms":[{"column":"k","op":">=","type":"INTEGER","value":"-3"}]""")
+    )
+    val TaskEntry.Reported(f) = onFilter.toOption.get.head: @unchecked
+    f.ops(0).terms shouldBe List(GetFilter("k", ">=", "INTEGER", List("-3")))
+    // What the fixture writes reads back as it was.
+    val written = TaskReportFixture.json(List(TaskEntry.Reported(r)))
+    TaskReports.parse(written) shouldBe Right(List(TaskEntry.Reported(r)))
+  }
+
+  it should "refuse a malformed term, or an operator no conjunct is written with" in {
+    def report(term: String) =
+      s"""[{"stage":0,"task":0,"report":{"ops":[
+         |{"kind":"get","physical":"TABLE_SCAN","children":0,"rows":2,"terms":[$term]}]}},
+         |{"stage":0,"task":1,"unreported":"mismatch"}]""".stripMargin
+    val refused = List(
+      """{"column":"k","op":"<=","type":"BIGINT"}""",
+      """{"column":"k","op":"<=","value":"1"}""",
+      """{"op":"<=","type":"BIGINT","value":"1"}""",
+      """{"column":"k","op":"<=","type":"BIGINT","value":1}""",
+      """{"column":"k","op":"in","type":"BIGINT","value":"1"}""",
+      """{"column":"k","op":"in","type":"BIGINT","values":[]}""",
+      """{"column":"k","op":"<>","type":"BIGINT","value":"1"}""",
+      """{"column":"k","op":"like","type":"VARCHAR","value":"a%"}""",
+      """"k <= 1""""
+    )
+    refused.filterNot(term => TaskReports.parse(report(term)) == Left("unreadable")) shouldBe Nil
+    TaskReports
+      .parse(report("""{"column":"k","op":"=","type":"BIGINT","value":"1"}"""))
+      .map(_.size) shouldBe Right(2)
+    val notAList =
+      """[{"stage":0,"task":0,"report":{"ops":[
+        |{"kind":"get","physical":"TABLE_SCAN","children":0,"rows":2,"terms":{}}]}}]""".stripMargin
+    TaskReports.parse(notAList) shouldBe Left("unreadable")
+  }
+
   it should "refuse text nested past the facts' bound without parsing it" in {
     val deep = "[" * (PlanFacts.MaxNesting + 1) + "]" * (PlanFacts.MaxNesting + 1)
     TaskReports.parse(deep) shouldBe Left("unreadable")

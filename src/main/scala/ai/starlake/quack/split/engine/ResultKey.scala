@@ -65,8 +65,9 @@ final case class Keyed(key: ResultKey, target: Boolean)
   * exchange input, no dynamic filter from outside its subtree on any operator of it, no early limit
   * above it, not on the probe side of a join that ends on an empty build side when that side or the
   * join reported no rows, not streamed in the final stage, for a target, its parent's key the facts
-  * target's parent's, and no predicate of the statement a task's filter statistics may move); and
-  * whether it is an exchange input.
+  * target's parent's, no predicate of the statement a task's filter statistics may move, and no
+  * scan below whose static filters differ from its facts get's, unless only by a key range a join
+  * between them may have pushed into it, rule F3); and whether it is an exchange input.
   */
 final case class TaskKeyed(
     key: ResultKey,
@@ -309,11 +310,26 @@ object ResultKey:
     * changes that parent, or makes it keyless. Nothing of a statement teaches when a task's filter
     * statistics may move a predicate the facts do not show moved ([[statisticsMayMove]], amendment
     * E4).
+    *
+    * Rule F3: the full statistics pass a task runs and the facts call does not pushes into each
+    * side of an inner, semi or right semi join on two bare integral columns the other side's key
+    * range (`propagate_join.cpp` 210-232, 429-476), down to a scan holding no static filter. So a
+    * table scan's `terms` are compared with its facts get's pushed filters as multisets, once the
+    * stage writer's bounds for task `task` (its index in `stage`: its range of the cut, each keep)
+    * that the scan holds are set aside, compared by value. Alike, nothing changes. Extra `>=` or
+    * `<=` terms on one integral column alone, every facts term held, leave every operator from the
+    * scan up to, not including, the topmost ancestor join that may have derived them unable to
+    * teach: one the task reports inner, semi or right semi whose facts join of the same key
+    * compares two bare columns, one of which may stand for that column through copies and join
+    * pairs (a range a join derives reaches the scans of lower joins on the same key through their
+    * pairs, so the nearest such join may itself have lost rows). Any other difference leaves the
+    * scan and every operator above it unable to teach.
     */
   def ofTask(
       facts: PlanFacts,
       graph: StageGraph,
       stage: Stage,
+      task: Int,
       ops: Vector[ReportedOp]
   ): Map[Int, TaskKeyed] =
     TaskReports.tree(ops).fold(Map.empty[Int, TaskKeyed]) { kids =>
@@ -455,14 +471,217 @@ object ResultKey:
           .exists(t => inStage(t) && agree(taskAbove(i), factsAbove(t)))
       val finalStage = stage.id == graph.finalStage
       val moves      = statisticsMayMove(facts, graph)
+      // Rule F3: a scan whose static filters are not its facts get's, the stage writer's own bounds
+      // for this task set aside. A key range on one integral column that a join of the task may
+      // have derived from its other side's statistics (propagate_join.cpp,
+      // CreateFilterFromJoinStats) leaves that join and what lies above it as planned: nothing
+      // teaches from the scan up to the topmost such join. Anything else leaves the rows of every
+      // operator above the scan unknown.
+      val unlike  = new Array[Boolean](n)
+      val reaches = Reaches(facts, graph)
+      leaves.foreach { (i, g) =>
+        facts.op(g).body match
+          case get: OpBody.Get =>
+            val writer = stage.reads.find(_.op == g).toList.flatMap(writerTerms(_, task))
+            termsAgainst(get.filters, ops(i).terms, writer) match
+              case Terms.Same      => ()
+              case Terms.Other     => upFrom(i, -1, parent, unlike)
+              case Terms.Ranged(c) =>
+                val joins = ancestors(i, parent)
+                  .filter(p => narrowsBy(facts, tree, ops(p), keys(p), reaches, g, c))
+                upFrom(i, joins.lastOption.getOrElse(-1), parent, unlike)
+          case _ => ()
+      }
       (0 until n).flatMap { i =>
         keys(i).map { k =>
           val teaches =
-            !moves && !input(i) && !filtered(i) && !cutShort(i) &&
+            !moves && !unlike(i) && !input(i) && !filtered(i) && !cutShort(i) &&
               !(finalStage && ops(i).streamed) && (!target(i) || agrees(i))
           i -> TaskKeyed(k, target(i), split(i), teaches, input(i))
         }
       }.toMap
+    }
+
+  /** How a task scan's terms compare with its facts get's pushed filters (rule F3). */
+  private enum Terms:
+    case Same
+    case Ranged(column: String)
+    case Other
+
+  /** The integral types DuckDB names (`LogicalType::ToString`): bounds compared as integers. */
+  private val Integral =
+    Set("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT") ++
+      Set("UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT")
+
+  /** A constant of type `typeName` as compared: an integer for an integral type when it reads as
+    * one, else its text.
+    */
+  private def valueOf(typeName: String, text: String): Either[String, BigInt] =
+    if Integral(typeName.toUpperCase(Locale.ROOT)) then
+      scala.util.Try(BigInt(text.trim)).toOption.toRight(text)
+    else Left(text)
+
+  private def sameColumn(a: String, b: String): Boolean =
+    IdentifierFold.fold(a) == IdentifierFold.fold(b)
+
+  /** Two terms alike: one column, one operator, one type and the same constants by value. */
+  private def sameTerm(a: GetFilter, b: GetFilter): Boolean =
+    sameColumn(a.column, b.column) && a.op == b.op && a.typeName == b.typeName &&
+      a.values.size == b.values.size &&
+      a.values.zip(b.values).forall((x, y) => valueOf(a.typeName, x) == valueOf(b.typeName, y))
+
+  /** Whether task term `t` is the stage writer's bound `w`: its column, its operator and its
+    * constant by value (an integral one as an integer), whatever type each was written with.
+    */
+  private def isBound(t: GetFilter, w: GetFilter): Boolean =
+    sameColumn(t.column, w.column) && t.op == w.op && t.values.size == 1 && w.values.size == 1 &&
+      valueOf(t.typeName, t.values.head) == valueOf(t.typeName, w.values.head)
+
+  /** The terms the stage writer adds to `read` in task `task` (`stage_sql.cpp`): each keep's
+    * `column >= lo` and `column <= hi`, and the task's range of the cut, `column >= lo` and
+    * `column < hi`, an absent bound adding none and a range holding the NULLs none (its predicate
+    * is an OR, which no term is written for, so a facts term alike is not set aside for it).
+    */
+  private def writerTerms(read: StageRead, task: Int): List[GetFilter] =
+    val keeps = read.keep.flatMap(k =>
+      k.lo.zip(k.hi).toList.flatMap { (lo, hi) =>
+        List(
+          GetFilter(k.column, ">=", k.typeName, List(lo)),
+          GetFilter(k.column, "<=", k.typeName, List(hi))
+        )
+      }
+    )
+    val cut = read.cut.toList.flatMap(c =>
+      c.ranges
+        .lift(task)
+        .filterNot(_.nulls)
+        .toList
+        .flatMap(r =>
+          r.lo.map(lo => GetFilter(c.column, ">=", c.typeName, List(lo))).toList ++
+            r.hi.map(hi => GetFilter(c.column, "<", c.typeName, List(hi)))
+        )
+    )
+    keeps ++ cut
+
+  /** Removes the first of `ts` that `p` holds for, when one does. */
+  private def withoutFirst(ts: List[GetFilter], p: GetFilter => Boolean): List[GetFilter] =
+    ts.indexWhere(p) match
+      case -1 => ts
+      case at => ts.patch(at, Nil, 1)
+
+  /** A task scan's `terms` against its facts get's `filters` as multisets (rule F3), once the
+    * writer's bounds for the task that the scan holds are set aside (a bound DuckDB merged into a
+    * tighter one is not the writer's, so it stays): alike; a difference that is only extra `>=` or
+    * `<=` terms on one integral column, with every facts term held, which a join's statistics may
+    * have added (`Ranged`); anything else.
+    */
+  private def termsAgainst(
+      filters: List[GetFilter],
+      terms: List[GetFilter],
+      writer: List[GetFilter]
+  ): Terms =
+    val own              = writer.foldLeft(terms)((left, w) => withoutFirst(left, isBound(_, w)))
+    val (extra, missing) =
+      filters.foldLeft((own, List.empty[GetFilter])) { case ((left, gone), f) =>
+        if left.exists(sameTerm(_, f)) then (withoutFirst(left, sameTerm(_, f)), gone)
+        else (left, f :: gone)
+      }
+    def ranged(t: GetFilter): Boolean =
+      (t.op == ">=" || t.op == "<=") && t.values.size == 1 &&
+        valueOf(t.typeName, t.values.head).isRight
+    if extra.isEmpty && missing.isEmpty then Terms.Same
+    else if missing.isEmpty && extra.forall(ranged) &&
+      extra.map(t => IdentifierFold.fold(t.column)).distinct.size == 1
+    then Terms.Ranged(extra.head.column)
+    else Terms.Other
+
+  /** Report operator `i`'s ancestors, nearest first. */
+  private def ancestors(i: Int, parent: Array[Int]): List[Int] =
+    Iterator.iterate(parent(i))(p => if p < 0 then -1 else parent(p)).takeWhile(_ >= 0).toList
+
+  /** Marks `i` and its ancestors up to, not including, `stop` (-1: every one). */
+  private def upFrom(i: Int, stop: Int, parent: Array[Int], marks: Array[Boolean]): Unit =
+    var at = i
+    while at >= 0 && at != stop do
+      marks(at) = true
+      at = parent(at)
+
+  /** Which get columns a facts column may stand for, as a range DuckDB pushes down on it reaches
+    * them: back through `from` (a projection's copy), a compensation's copies of the shares the
+    * graph runs, and across every column pair of a join (DuckDB's filter combiner carries a
+    * constant bound across a join's equality to its other side, `filter_combiner.cpp`; any pair is
+    * taken, more than the combiner follows, so a join is read as a scan's at least as often as it
+    * may be one). A column comes from a get column when its `source` names it.
+    */
+  private final class Reaches(facts: PlanFacts, graph: StageGraph):
+    private val copies: Map[Int, List[Int]] =
+      graph.shared
+        .flatMap(facts.share(_).toList)
+        .flatMap(_.consumers.flatMap { c =>
+          facts.op(c.replacement).output.zip(c.from).collect { case (o, Some(from)) => o -> from }
+        })
+        .groupMap(_._1)(_._2)
+    private val partners: Map[Int, List[Int]] =
+      facts.operators.toList
+        .flatMap { o =>
+          val conditions = o.body match
+            case j: OpBody.Join      => j.conditions
+            case d: OpBody.DelimJoin => d.conditions
+            case _                   => Nil
+          conditions.flatMap(c =>
+            (c.left, c.right) match
+              case (Some(FactKey.Col(l, _)), Some(FactKey.Col(r, _))) => List(l -> r, r -> l)
+              case _                                                  => Nil
+          )
+        }
+        .groupMap(_._1)(_._2)
+
+    /** Whether facts column `col` may stand for column `column` of get `get`. */
+    def apply(col: Int, get: Int, column: String): Boolean =
+      val seen    = scala.collection.mutable.Set.empty[Int]
+      var pending = List(col)
+      var found   = false
+      while !found && pending.nonEmpty do
+        val c = pending.head
+        pending = pending.tail
+        if c >= 0 && c < facts.columns.size && seen.add(c) then
+          val fc = facts.columns(c)
+          found = fc.source.exists(s => s.op == get && sameColumn(s.column, column))
+          pending = fc.from.toList ++ copies.getOrElse(c, Nil) ++ partners.getOrElse(c, Nil) ++
+            pending
+      found
+
+  /** Whether task join `op`, keyed `key`, may have pushed a key range on column `column` into get
+    * `get`'s scan from its other side's statistics (`propagate_join.cpp` 210-232): an inner, semi
+    * or right semi join as the task reports it, whose facts join of the same key (exactly one) has
+    * a condition comparing two bare columns, neither `IS [NOT] DISTINCT FROM`, one of which may
+    * stand for that column ([[Reaches]]).
+    */
+  private def narrowsBy(
+      facts: PlanFacts,
+      tree: FactsTree,
+      op: ReportedOp,
+      key: Option[ResultKey],
+      reaches: Reaches,
+      get: Int,
+      column: String
+  ): Boolean =
+    val kinds = Set("INNER", "SEMI", "RIGHT_SEMI")
+    op.kind == "join" && op.join.exists(t => kinds(t.toUpperCase(Locale.ROOT))) &&
+    key.exists { k =>
+      val joins = tree.keys.indices.filter(j =>
+        tree.keys(j).contains(k) && facts.op(j).body.isInstanceOf[OpBody.Join]
+      )
+      joins.size == 1 && (facts.op(joins.head).body match
+        case j: OpBody.Join =>
+          j.conditions.exists(c =>
+            c.op != "distinct" && c.op != "not_distinct" && c.op != "expr" &&
+              ((c.left, c.right) match
+                case (Some(FactKey.Col(l, None)), Some(FactKey.Col(r, None))) =>
+                  reaches(l, get, column) || reaches(r, get, column)
+                case _ => false)
+          )
+        case _ => false)
     }
 
   /** Whether a task of `graph` may have DuckDB's filter statistics pass move a predicate the facts
