@@ -1359,22 +1359,25 @@ was planned with (`Measured.corrections`). A producing stage's root (its counted
 projection, an order or a window) measured by a stage whose every task reported counts as measured
 at its exchange, the figure the exchange would have carried (`InStage.Result.roots`), so an attempt
 killed, failed or timed out, which observed no exchange, still teaches it. An in-stage figure whose
-own operator is measured at an exchange, by an observation or so, always teaches. Any other teaches
-only when the operator its rows feed (its parent, seen through projections, orders, windows and a
+own operator is measured whole at an exchange, by an observation or as such a root, always teaches;
+one observed only as a partial does not, as its exchange carried partials. Any other teaches only
+when the operator its rows feed (its parent, seen through projections, orders, windows and a
 materialized CTE above its body) is measured at an exchange, in any mode, carries the statement's
 answer (the root, past operators that pass their rows on, none of them measured), or holds an
 in-stage figure that teaches, and when every operator of the facts with its `OperatorSignature`,
 which reads back what is learned of it, is fed the same way. A CTE's definition teaches only when
 every one of its reads is measured or fed. The figures are settled from the answer down, and again
-until none drops, so no unmeasured operator is moved by an in-stage figure below it while an
-operator measured above it is taught over the move. No figure under a share's compensation teaches:
-a conservative choice, as the part it replaces is not judged. Matching is bounded: a key past
-`ResultKey.MaxKeyNodes` (1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so
-its operator and every one above it have no key and teach nothing; one measurement (one attempt's
-facts tree and every report) spends at most `ResultKey.MaxMeasureWork` (`MaxKeyNodes` times
-`TaskReports.MaxOps`) of key work, past which it answers nothing, no in-stage figure and no
-operator counted either way; with no report it keys nothing. A measurement that fails, or
-overflows its thread's stack (`TooDeep`), teaches no in-stage figure and is logged without its
+until none drops, at most `Measured.MaxSettleRounds` (8) times, past which only those measured
+whole teach. So no unmeasured operator is moved by an in-stage figure that stands for no exchange
+while an operator measured above it is taught over the move; a root's count, or an overrun's,
+stands for its exchange's figure and teaches as that figure would. No figure under a share's
+compensation teaches: a conservative choice, as the part it replaces is not judged. Matching is
+bounded: a key past `ResultKey.MaxKeyNodes` (1024) operators or `ResultKey.MaxKeyDepth` (128)
+levels is not built, so its operator and every one above it have no key and teach nothing; one
+measurement (one attempt's facts tree and every report) spends at most `ResultKey.MaxMeasureWork`
+(`MaxKeyNodes` times `TaskReports.MaxOps`) of key work, past which it answers nothing, no in-stage
+figure and no operator counted either way; with no report it keys nothing. A measurement that fails,
+or overflows its thread's stack (`TooDeep`), teaches no in-stage figure and is logged without its
 message; the attempt's exchange observations still teach, and the tasks that reported are counted
 all the same. An attempt holds its reports from its closes until it teaches and drops them then
 (`EngineRunner.HeldReports`); a close that answers later keeps nothing. Known and accepted: reports
