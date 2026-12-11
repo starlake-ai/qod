@@ -1264,10 +1264,12 @@ used forgotten first), then `OperatorSignature` (an operator's kind, what it com
 types and its inputs' signatures; never a constant, an IN list's length, a LIMIT count, an estimate
 or a column id), each figure of a `Correction` the latest measurement of it. Each attempt teaches
 once, after its closes ended (an answered one once its answer is closed, never while it streams), at
-every end but one: a run whose fiber is cancelled with no answer open closes its nodes and neither
-teaches nor counts. It teaches what its tasks measured inside their stages ("In-stage figures"
-below) and, when it answered or ended on an overrun, every producing stage whose tasks all
-answered, the overrun's scaled to its tasks (`Measured`). An aggregate run as a partial bounds
+every end: a statement's cancel reaches the run as a kill, which teaches its fully reported stages,
+and a run whose fiber is cancelled with no answer open, which no caller does, teaches them too, once
+its closes end. A close of a node another end is closing waits for that close's answer, so no end
+teaches before the reports it reads. It teaches what its tasks measured inside their stages
+("In-stage figures" below) and, when it answered or ended on an overrun, every producing stage whose
+tasks all answered, the overrun's scaled to its tasks (`Measured`). An aggregate run as a partial bounds
 its own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a grouping-sets
 aggregate's within `s / t`, or one row when none of its sets is the finest grouping, and `s` times
 its sets), the aggregates bounded bottom-up; partials scaled from the tasks that answered an overrun
@@ -1337,8 +1339,9 @@ writer's own bounds for that task are set aside: a key range DuckDB derived from
 silences that key up to the topmost join that may have pushed it, and any other difference silences
 the key and every operator above. No in-stage figure of a statement teaches when its facts, the
 shares its run takes included, hold a filter over an operator that may answer more than one table
-binding (a join other than semi or anti, a cross product, a window, an aggregate holding more than
-one of groups, calls and `GROUPING()` calls, each also when it lies below what hands its child's
+binding (a join other than semi or anti, a delim join of any type, an any join, a cross product, a
+window, an empty result, a set operation with no child, an aggregate holding more than one of
+groups, calls and `GROUPING()` calls, each also when it lies below what hands its child's
 bindings on: a projection, a filter, an order, a top-n, a limit, a distinct, a set operation, a CTE,
 a semi or anti join's kept side, an aggregate with groups), so a HAVING over a GROUP BY with
 aggregate calls silences the whole statement; or a join or delim join with a condition that is no
@@ -1348,7 +1351,9 @@ which tasks run and the facts call does not, may then move a predicate below a t
 each, and only for operators of its own `ops` not run there as a partial: summed over its tasks when
 the operator's subtree reads a split input (a get read by a cut, the input of a hash or range
 exchange), else taken once when every task reports the same rows, and never a figure of no row. An
-operator measured both in its tasks and at its exchange keeps the exchange's figure; every in-stage
+operator measured both in its tasks and at its exchange keeps the exchange's figure, unless that
+figure is extrapolated from the tasks an overrun's stage had answered: its tasks' count, which
+covers every task, then teaches its rows and the exchange only its bytes per row; every in-stage
 figure is known beside the exchanges' and taught as its rows over its base in the sizes the attempt
 was planned with (`Measured.corrections`). Matching is bounded: a key past `ResultKey.MaxKeyNodes`
 (1024) operators or `ResultKey.MaxKeyDepth` (128) levels is not built, so its operator and every one
@@ -1630,9 +1635,11 @@ run's time and kills one mid-stage: each ends in `engine_rerun` with the right a
 nodes' `exchange_runs` and `exchange_partitions` return to 0. Every task of the 22 queries reports
 its operators, the share of the operators their reports key that match the plan's stays at or above
 `EngineTpchE2ESpec.MatchFloor`, and the policy holder's runs move neither in-stage meter.
-`InStageLiveSpec` measures a run on two live qod-nodes: the join inside a producer stage teaches the
-rows one node counts for it, and the shape's next plan prices the join there (cancelled without a
-qod-node build that serves the exchange). `EngineDifferentialSpec` (qod-node.yml's
+`InStageLiveSpec` (qod-node.yml's Linux leg, on the exchange build) measures a run on two live
+qod-nodes: the join inside a producer stage teaches the rows one node counts for it, the shape's next
+plan prices the join there, and a second close of the run answers no report (cancelled without a
+qod-node build that serves the exchange). `ExchangeStoreKeepSpec` pins qod-node's keep of a run it
+only claimed (`kMaxRunMs`) at or above the longest run timeout. `EngineDifferentialSpec` (qod-node.yml's
 Linux leg) is the differential test, a gate before `distributed` is released. It generates its queries over
 TPC-H and over `EventsData`, a data set unlike TPC's built by `stage_sql_diff_test --setup` (a key holding half
 the rows, NULL keys, UUID and case-sensitive VARCHAR join keys, a `NOT IN` list holding a NULL), planned over two

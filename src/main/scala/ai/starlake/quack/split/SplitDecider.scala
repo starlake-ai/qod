@@ -684,9 +684,11 @@ object SplitDecider:
       catch case NonFatal(_) => ()
 
     /** Logs that `step` answered `what` (a fixed code, never text of the statement's) and what such
-      * an answer means (`meaning`, a fixed text), at ERROR, at most once per `everyMs` for each
-      * step and code: an answer that should not occur, a bug of the manager's (the planner's
-      * `invalid_graph`) or a key range read the node refused. Never throws.
+      * an answer means (`meaning`, which may name the manager's own ids, such as a run id, and
+      * never holds text of the statement's), at ERROR, at most once per `everyMs` for each step and
+      * code, so another `meaning` within that time is not logged: an answer that should not occur,
+      * a bug of the manager's (the planner's `invalid_graph`) or a key range read the node refused.
+      * Never throws.
       */
     def note(step: String, what: String, meaning: String): Unit =
       note(step, what, meaning, consequence)
