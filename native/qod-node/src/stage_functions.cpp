@@ -9,6 +9,7 @@
 #include "duckdb/common/types/column/column_data_scan_states.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -114,13 +115,16 @@ bool ReachesAnother(const std::vector<std::vector<StageTarget>> &targets, const 
 }
 
 //! Set by SendToString when the bind data it renders is a send's: how IsExchangeSend tells a send by its bind data,
-//! which PhysicalTableInOutFunction keeps private and hands only to its function's to_string.
+//! which PhysicalTableInOutFunction keeps private and hands only to its function's to_string; and the run it names
+//! (StageRunOf).
 thread_local bool send_rendered = false;
+thread_local std::string send_rendered_run;
 
 //! qod_exchange_send as DuckDB shows it by default (its name alone), noting that the bind data is a send's.
 InsertionOrderPreservingMap<string> SendToString(TableFunctionToStringInput &input) {
-	if (dynamic_cast<const SendBindData *>(input.bind_data.get())) {
+	if (auto send = dynamic_cast<const SendBindData *>(input.bind_data.get())) {
 		send_rendered = true;
+		send_rendered_run = send->run;
 	}
 	InsertionOrderPreservingMap<string> result;
 	result["Name"] = kExchangeSendFunction;
@@ -719,6 +723,26 @@ bool IsExchangeSend(const PhysicalOperator &op) {
 	auto rendered = send_rendered;
 	send_rendered = false;
 	return rendered;
+}
+
+std::optional<std::string> StageRunOf(const PhysicalOperator &op) {
+	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+		auto input = dynamic_cast<const InputBindData *>(op.Cast<PhysicalTableScan>().bind_data.get());
+		return input ? std::optional<std::string>(input->run) : std::nullopt;
+	}
+	if (op.type != PhysicalOperatorType::INOUT_FUNCTION) {
+		return std::nullopt;
+	}
+	send_rendered = false;
+	send_rendered_run.clear();
+	op.ParamsToString();
+	std::optional<std::string> run;
+	if (send_rendered) {
+		run = send_rendered_run;
+	}
+	send_rendered = false;
+	send_rendered_run.clear();
+	return run;
 }
 
 namespace {

@@ -76,6 +76,10 @@ struct TaskEntry {
 constexpr size_t kMaxTaskEntriesPerRun = 1024;
 constexpr size_t kMaxReportBytes = 1024 * 1024;
 constexpr size_t kMaxReportBytesPerRun = 15 * 1024 * 1024;
+//! The longest a run may last: the manager refuses a run time limit past 86400 s (QOD_ENGINE_RUN_TIMEOUT_SEC). A run
+//! this node only claimed (no open registered it here) keeps its entries this long past its latest task's handle
+//! expiry, should its close never come; a registered run's go with it at its expiry.
+constexpr int64_t kMaxRunMs = 24LL * 60 * 60 * 1000;
 
 //! What a close dropped: the partitions the run held, and its tasks' entries in the order they came.
 struct Closed {
@@ -125,11 +129,12 @@ public:
 	Closed Close(const std::string &run, int64_t now);
 
 	//! Keeps `entry` under `run` until the run closes or expires, when `principal` holds the run (Claim): nothing for
-	//! a run another principal or nobody holds, a closed run, or past kMaxTaskEntriesPerRun entries. A report past
-	//! kMaxReportBytes, or past kMaxReportBytesPerRun with the run's other reports, is kept as unreported "too_large";
-	//! an entry with a reason keeps no report, and one whose reason is not one the close writes, or that holds neither
-	//! a report nor a reason, is kept as unreported "failed". Never throws.
-	void Report(const std::string &run, const Principal &principal, TaskEntry entry) noexcept;
+	//! a run another principal or nobody holds, a closed run, or past kMaxTaskEntriesPerRun entries. `expires` is the
+	//! task's handle expiry: Expire drops the run's entries kMaxRunMs past the latest one, whatever registration the
+	//! run has here. A report past kMaxReportBytes, or past kMaxReportBytesPerRun with the run's other reports, is
+	//! kept as unreported "too_large"; an entry with a reason keeps no report, and one whose reason is not one the
+	//! close writes, or that holds neither a report nor a reason, is kept as unreported "failed". Never throws.
+	void Report(const std::string &run, const Principal &principal, int64_t expires, TaskEntry entry) noexcept;
 
 	//! Registers `run` until `expires` (ms since the epoch): each exchange of `exchanges` with the partitions
 	//! this node owns and the nodes that send to it. Opening a run again adds its new exchanges and keeps the
@@ -149,8 +154,9 @@ public:
 	void AppendOpen(const std::string &run, int64_t exchange, int64_t partition, const std::string &sender,
 	                int64_t now, duckdb::ColumnDataCollection &rows);
 
-	//! Drops every registered run whose expiry is at or before `now`, with its rows, keeping it closed, and forgets
-	//! every closed run whose time passed; answers how many registered runs it dropped.
+	//! Drops every registered run whose expiry is at or before `now`, with its rows, keeping it closed, drops the task
+	//! entries kept past their time (Report), and forgets every closed run whose time passed; answers how many
+	//! registered runs it dropped.
 	size_t Expire(int64_t now);
 
 	//! Whether `run` is registered and not expired at `now`.
@@ -211,9 +217,14 @@ private:
 	std::map<std::string, int64_t> closed_;
 	//! Each run's principal.
 	std::map<std::string, Principal> owners_;
-	//! Each run's task entries (Report), and the bytes their reports take together.
-	std::map<std::string, std::vector<TaskEntry>> entries_;
-	std::map<std::string, size_t> report_bytes_;
+	//! A run's task entries (Report): the entries, the bytes their reports take together, and until when Expire keeps
+	//! them.
+	struct RunEntries {
+		std::vector<TaskEntry> entries;
+		size_t report_bytes = 0;
+		int64_t keep_until = 0;
+	};
+	std::map<std::string, RunEntries> entries_;
 };
 
 } // namespace qod

@@ -340,6 +340,9 @@ void MeasuredTask() {
 	duckdb::Connection system(node.db);
 	TableOn(system);
 	auto &config = user.context->config;
+	// Settings of the session's own, not DuckDB's defaults: the task's end puts back exactly these.
+	config.profiler_print_format = "json";
+	config.tracked_metrics = {"operator.timing", "query.latency"};
 	auto format = config.profiler_print_format;
 	auto tracked = config.tracked_metrics;
 	auto directive = qod_test::StageDirectiveJson(kMeasuredRun, {{4, 2}}, {}, qod_test::DefaultStageClock(), "lz4",
@@ -410,6 +413,152 @@ void FailedTask() {
 	           (closed.rows.empty() ? std::string("no row") : closed.rows[0][0]));
 }
 
+const std::string kUnmeasuredRun = "3123456789abcdef0123456789abcdef";
+const std::string kDisarmedRun = "4123456789abcdef0123456789abcdef";
+const std::string kNoProfileRun = "5123456789abcdef0123456789abcdef";
+const std::string kRebindRun = "6123456789abcdef0123456789abcdef";
+
+std::string Measure(int64_t stage, int64_t task) {
+	return "{\"stage\":" + std::to_string(stage) + ",\"task\":" + std::to_string(task) + "}";
+}
+
+std::string MeasuredHandle(const std::string &principal_id, bool superuser, const std::string &run, int64_t exchange,
+                           int64_t stage, int64_t task) {
+	return HandleFor(principal_id, superuser, false, "stage",
+	                 qod_test::StageDirectiveJson(run, {{exchange, 2}}, {}, qod_test::DefaultStageClock(), "lz4",
+	                                              Measure(stage, task)));
+}
+
+//! Only the task's own statement is measured: a SELECT that binds a stage relation of the measured run. Any other
+//! statement first after the measured handle's session call (a statement that is no SELECT, a SELECT that binds no
+//! stage relation) ends the measuring unmeasured, so a later statement under the same handle is not measured either:
+//! the run's close answers nothing for the task, never another statement's rows.
+void OnlyTheTaskSelect() {
+	Node node;
+	duckdb::Connection user(node.db);
+	TagAsQuackSession(user);
+	duckdb::Connection system(node.db);
+	TableOn(system);
+	auto &config = user.context->config;
+	// An unmeasured task first claims the run for u-1: the store keeps entries only for a run their principal holds,
+	// so what follows would be kept if it were measured.
+	Install(user, HandleFor("u-1", false, false, "stage", qod_test::StageDirectiveJson(kUnmeasuredRun, {{6, 2}}, {})),
+	        "an unmeasured producer");
+	ExpectOk(user, GroupedSend(kUnmeasuredRun, 6), "an unmeasured task claims the run");
+
+	Install(user, MeasuredHandle("u-1", false, kUnmeasuredRun, 4, 0, 0), "a measured producer");
+	ExpectOk(user, "CREATE TEMP TABLE first_statement AS SELECT 1 AS a", "a statement that is no SELECT, first");
+	Expect(!config.enable_profiler, "a statement that is no SELECT ends the measuring");
+	ExpectOk(user, GroupedSend(kUnmeasuredRun, 4), "the task after it");
+
+	Install(user, MeasuredHandle("u-1", false, kUnmeasuredRun, 5, 0, 1), "another measured producer");
+	ExpectOk(user, "SELECT count(*) FROM memory.main.t", "a SELECT that binds no stage relation, first");
+	Expect(!config.enable_profiler, "a SELECT that binds no stage relation ends the measuring");
+	ExpectOk(user, GroupedSend(kUnmeasuredRun, 5), "the task after it");
+
+	Install(user, MeasuredHandle("u-1", false, kUnmeasuredRun, 7, 0, 2), "a measured producer of two statements");
+	ExpectOk(user, "CREATE TEMP TABLE second_statement AS SELECT 1 AS a; " + GroupedSend(kUnmeasuredRun, 7),
+	         "a task text whose first statement is no SELECT");
+	Expect(!config.enable_profiler, "a task text of two statements ends the measuring");
+
+	auto closed = ExpectOk(system, CloseReports(kUnmeasuredRun), "close");
+	Expect(closed.rows.size() == 1 && closed.rows[0][0] == "NULL",
+	       "no statement but the task's own select is measured: " +
+	           (closed.rows.empty() ? std::string("no row") : closed.rows[0][0]));
+}
+
+//! A measured handle whose statement never ran (it did not parse) is ended by the next install: a measured one
+//! measures its own task, an unmeasured one puts the profiler settings back, and nothing is stored for the first.
+void DisarmedByInstall() {
+	Node node;
+	duckdb::Connection user(node.db);
+	TagAsQuackSession(user);
+	duckdb::Connection system(node.db);
+	TableOn(system);
+	auto &config = user.context->config;
+	auto format = config.profiler_print_format;
+	auto tracked = config.tracked_metrics;
+
+	Install(user, MeasuredHandle("u-1", false, kDisarmedRun, 4, 0, 3), "a measured producer");
+	Expect(!Run(user, "SELEC nothing").error.empty(), "a statement that does not parse");
+	Install(user, MeasuredHandle("u-1", false, kDisarmedRun, 4, 0, 4), "the next measured producer");
+	ExpectOk(user, GroupedSend(kDisarmedRun, 4), "the next task");
+
+	Install(user, MeasuredHandle("u-1", false, kDisarmedRun, 5, 0, 5), "a measured producer whose task never runs");
+	Install(user, HandleFor("u-1"), "an unmeasured handle");
+	Expect(!config.enable_profiler && config.profiler_print_format == format && config.tracked_metrics == tracked,
+	       "an install ends the measuring of a task that never ran: the profiler settings are back");
+
+	auto closed = ExpectOk(system, CloseReports(kDisarmedRun), "close");
+	auto entries = EntriesOf(closed);
+	Expect(entries.size() == 1,
+	       "only the task that ran reports: " + (closed.rows.empty() ? std::string("no row") : closed.rows[0][0]));
+	if (entries.size() == 1) {
+		auto task = entries[0].GetOptional("task", qod::JsonValue::Kind::INTEGER);
+		Expect(task && task->integer == 4 && entries[0].GetOptional("report", qod::JsonValue::Kind::OBJECT),
+		       "the report is the next task's");
+	}
+}
+
+//! A measured statement whose profile is gone when it ends reads no_profile. A superuser's task turns the profiler off
+//! while it runs (disable_profiling()): DuckDB then drops the query's tree at its end (QueryProfiler::EndQuery), and
+//! the end puts the profiler setting back as it was before the install.
+void NoProfile() {
+	Node node;
+	duckdb::Connection root(node.db);
+	TagAsQuackSession(root);
+	duckdb::Connection system(node.db);
+	TableOn(system);
+	Install(root, MeasuredHandle("root", true, kNoProfileRun, 4, 2, 0), "a superuser's measured producer");
+	ExpectOk(root,
+	         "SELECT * FROM system.main.qod_exchange_send((SELECT 1::BIGINT AS c0, 0::BIGINT AS p FROM "
+	         "disable_profiling()), " +
+	             Quoted(kNoProfileRun) + ", [4])",
+	         "a task that turns the profiler off");
+	Expect(!root.context->config.enable_profiler, "the profiler setting is back as it was");
+	auto closed = ExpectOk(system, CloseReports(kNoProfileRun), "close");
+	Expect(closed.rows.size() == 1 && closed.rows[0][0] == "[{\"stage\":2,\"task\":0,\"unreported\":\"no_profile\"}]",
+	       "a task whose profile is gone reads no_profile: " +
+	           (closed.rows.empty() ? std::string("no row") : closed.rows[0][0]));
+}
+
+//! Asks DuckDB once to plan the next prepared statement again (as another extension's state may).
+struct RebindOnce : public duckdb::ClientContextState {
+	int remaining = 0;
+	bool CanRequestRebind() override {
+		return true;
+	}
+	duckdb::RebindQueryInfo OnFinalizePrepare(duckdb::ClientContext &, duckdb::PreparedStatementData &,
+	                                          duckdb::PreparedStatementMode) override {
+		if (remaining > 0) {
+			remaining--;
+			return duckdb::RebindQueryInfo::ATTEMPT_TO_REBIND;
+		}
+		return duckdb::RebindQueryInfo::DO_NOT_REBIND;
+	}
+};
+
+//! A measured statement planned again after its plan was described (another state asked DuckDB for a rebind at
+//! OnFinalizePrepare, which DuckDB does not call for the new plan) runs a plan nobody described: mismatch, never the
+//! rows of the plan thrown away.
+void RebindMismatch() {
+	Node node;
+	duckdb::Connection user(node.db);
+	TagAsQuackSession(user);
+	duckdb::Connection system(node.db);
+	TableOn(system);
+	auto rebind = duckdb::make_shared_ptr<RebindOnce>();
+	user.context->registered_state->Insert("qod_test_rebind_once", rebind);
+	Install(user, MeasuredHandle("u-1", false, kRebindRun, 4, 1, 2), "a measured producer");
+	rebind->remaining = 1;
+	ExpectOk(user, GroupedSend(kRebindRun, 4), "a task planned twice");
+	Expect(rebind->remaining == 0, "DuckDB was asked for the rebind");
+	user.context->registered_state->Remove("qod_test_rebind_once");
+	auto closed = ExpectOk(system, CloseReports(kRebindRun), "close");
+	Expect(closed.rows.size() == 1 && closed.rows[0][0] == "[{\"stage\":1,\"task\":2,\"unreported\":\"mismatch\"}]",
+	       "a task planned again reads mismatch: " + (closed.rows.empty() ? std::string("no row") : closed.rows[0][0]));
+}
+
 //! A principal holding row or column policies is never measured, whatever its directive says: the install leaves the
 //! profiler off, the task runs as one node runs it, and the close answers no report.
 void PolicyHoldersUnmeasured() {
@@ -462,6 +611,10 @@ int main() {
 	MeasuredTask();
 	FailedTask();
 	PolicyHoldersUnmeasured();
+	OnlyTheTaskSelect();
+	DisarmedByInstall();
+	NoProfile();
+	RebindMismatch();
 
 	duckdb::DuckDB db(nullptr);
 	duckdb::Connection con(db);

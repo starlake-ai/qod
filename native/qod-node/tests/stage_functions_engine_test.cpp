@@ -229,17 +229,17 @@ void TaskEntries(duckdb::DuckDB &db) {
 	qod::Principal bob {"u-2", "bob", "acme", false, false};
 	const std::string ops = "{\"ops\":[]}";
 
-	store.Report(kUnheldRun, alice, Entry(0, 0, ops));
+	store.Report(kUnheldRun, alice, 1000, Entry(0, 0, ops));
 	Expect(store.Close(kUnheldRun, 0).entries.empty(), "a run nobody holds keeps no entry");
 
 	Expect(store.Claim(kReportRun, alice), "alice holds the run");
-	store.Report(kReportRun, bob, Entry(0, 1, ops));
-	store.Report(kReportRun, alice, Entry(0, 0, ops));
-	store.Report(kReportRun, alice, Entry(1, 0, "", "mismatch"));
-	store.Report(kReportRun, alice, Entry(1, 1, std::string(qod::kMaxReportBytes + 1, 'x')));
-	store.Report(kReportRun, alice, Entry(1, 2, ops, "no_profile"));
-	store.Report(kReportRun, alice, Entry(1, 3, ""));
-	store.Report(kReportRun, alice, Entry(1, 4, "", "\"},{\"x"));
+	store.Report(kReportRun, bob, 1000, Entry(0, 1, ops));
+	store.Report(kReportRun, alice, 1000, Entry(0, 0, ops));
+	store.Report(kReportRun, alice, 1000, Entry(1, 0, "", "mismatch"));
+	store.Report(kReportRun, alice, 1000, Entry(1, 1, std::string(qod::kMaxReportBytes + 1, 'x')));
+	store.Report(kReportRun, alice, 1000, Entry(1, 2, ops, "no_profile"));
+	store.Report(kReportRun, alice, 1000, Entry(1, 3, ""));
+	store.Report(kReportRun, alice, 1000, Entry(1, 4, "", "\"},{\"x"));
 	auto closed = store.Close(kReportRun, 0);
 	auto &got = closed.entries;
 	Expect(got.size() == 6,
@@ -259,12 +259,12 @@ void TaskEntries(duckdb::DuckDB &db) {
 		       "a reason the close could not write is kept as failed");
 	}
 	Expect(store.Close(kReportRun, 0).entries.empty(), "the entries went with the first close");
-	store.Report(kReportRun, alice, Entry(2, 0, ops));
+	store.Report(kReportRun, alice, 1000, Entry(2, 0, ops));
 	Expect(store.Close(kReportRun, 0).entries.empty(), "a closed run keeps no entry");
 
 	Expect(store.Claim(kManyRun, alice), "alice holds another run");
 	for (size_t i = 0; i < qod::kMaxTaskEntriesPerRun + 5; i++) {
-		store.Report(kManyRun, alice, Entry(0, static_cast<int64_t>(i), "", "mismatch"));
+		store.Report(kManyRun, alice, 1000, Entry(0, static_cast<int64_t>(i), "", "mismatch"));
 	}
 	auto many = store.Close(kManyRun, 0).entries;
 	Expect(many.size() == qod::kMaxTaskEntriesPerRun &&
@@ -277,7 +277,7 @@ void TaskEntries(duckdb::DuckDB &db) {
 	auto large = std::string(qod::kMaxReportBytes, 'x');
 	auto fits = qod::kMaxReportBytesPerRun / qod::kMaxReportBytes;
 	for (size_t i = 0; i < fits + 2; i++) {
-		store.Report(kLargeRun, alice, Entry(0, static_cast<int64_t>(i), large));
+		store.Report(kLargeRun, alice, 1000, Entry(0, static_cast<int64_t>(i), large));
 	}
 	auto kept = store.Close(kLargeRun, 0).entries;
 	size_t reported = 0, bytes = 0;
@@ -289,9 +289,31 @@ void TaskEntries(duckdb::DuckDB &db) {
 	           kept.back().unreported == "too_large",
 	       "the reports past what a run's reports may take together are kept as too_large");
 
+	// A run this node only claimed (no open registered it, so no registration's expiry drops it): its entries are
+	// kept until the longest a run may last past its task's handle expires, should its close never come.
+	const std::string claimed = "9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b";
+	const std::string later = "9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c";
+	Expect(store.Claim(claimed, alice) && store.Claim(later, alice), "alice holds two claimed runs");
+	store.Report(claimed, alice, 1000, Entry(0, 0, ops));
+	store.Report(later, alice, 5000, Entry(0, 0, ops));
+	store.Report(claimed, alice, 2000, Entry(0, 1, ops));
+	store.Expire(2000 + qod::kMaxRunMs - 1);
+	Expect(store.Close(claimed, 0).entries.size() == 2, "a claimed run's entries outlive its tasks' handles");
+	store.Report(claimed, alice, 1000, Entry(0, 2, ops));
+	Expect(store.Close(claimed, 0).entries.empty(), "a closed run keeps no entry");
+	store.Expire(5000 + qod::kMaxRunMs - 1);
+	Expect(store.Close(later, 0).entries.size() == 1, "kept until the longest a run may last after its latest task");
+	const std::string forgotten = "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d";
+	Expect(store.Claim(forgotten, alice), "alice holds a run whose close never comes");
+	store.Report(forgotten, alice, 1000, Entry(0, 0, ops));
+	store.Report(forgotten, alice, 3000, Entry(0, 1, ops));
+	store.Expire(3000 + qod::kMaxRunMs - 1);
+	Expect(store.Expire(3000 + qod::kMaxRunMs) == 0, "dropping a claimed run's entries expires no registration");
+	Expect(store.Close(forgotten, 0).entries.empty(), "a claimed run's entries go once that time passed");
+
 	Expect(store.Claim(kExpiredRun, alice), "alice holds a fourth run");
 	store.Open(kExpiredRun, 100, {}, 0);
-	store.Report(kExpiredRun, alice, Entry(0, 0, ops));
+	store.Report(kExpiredRun, alice, 1000, Entry(0, 0, ops));
 	Expect(store.Expire(100) == 1, "the run expires");
 	Expect(store.Close(kExpiredRun, 200).entries.empty(), "an expiry drops the run's entries");
 }
@@ -304,8 +326,8 @@ void CloseAnswers(Node &node, duckdb::Connection &system) {
 	qod::Principal alice {"u-1", "alice", "acme", false, false};
 	auto &store = node.exchange->Store();
 	Expect(store.Claim(run, alice) && store.Claim(empty, alice), "alice holds both runs");
-	store.Report(run, alice, Entry(2, 1, "{\"ops\":[]}"));
-	store.Report(run, alice, Entry(3, 0, "", "mismatch"));
+	store.Report(run, alice, 1000, Entry(2, 1, "{\"ops\":[]}"));
+	store.Report(run, alice, 1000, Entry(3, 0, "", "mismatch"));
 	auto closed = ExpectOk(system, "SELECT * FROM system.main.qod_exchange_close(" + Quoted(run) + ")", "a close");
 	Expect(
 	    closed.rows.size() == 1 && closed.rows[0].size() == 3 && closed.rows[0][0] == run && closed.rows[0][1] == "0" &&

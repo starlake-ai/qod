@@ -4,6 +4,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace qod {
@@ -162,7 +163,6 @@ size_t ExchangeStore::DropLocked(const std::string &run, int64_t closed_until) {
 	}
 	owners_.erase(run);
 	entries_.erase(run);
-	report_bytes_.erase(run);
 	auto &until = closed_[run];
 	until = std::max(until, closed_until);
 	return dropped;
@@ -173,13 +173,14 @@ Closed ExchangeStore::Close(const std::string &run, int64_t now) {
 	Closed closed;
 	auto held = entries_.find(run);
 	if (held != entries_.end()) {
-		closed.entries = std::move(held->second);
+		closed.entries = std::move(held->second.entries);
 	}
 	closed.partitions = DropLocked(run, now + kClosedRunMs);
 	return closed;
 }
 
-void ExchangeStore::Report(const std::string &run, const Principal &principal, TaskEntry entry) noexcept {
+void ExchangeStore::Report(const std::string &run, const Principal &principal, int64_t expires,
+                           TaskEntry entry) noexcept {
 	try {
 		if (!entry.unreported.empty()) {
 			entry.report.clear();
@@ -195,17 +196,20 @@ void ExchangeStore::Report(const std::string &run, const Principal &principal, T
 			return;
 		}
 		auto &held = entries_[run];
-		if (held.size() >= kMaxTaskEntriesPerRun) {
+		if (held.entries.size() >= kMaxTaskEntriesPerRun) {
 			return;
 		}
-		auto &bytes = report_bytes_[run];
+		auto &bytes = held.report_bytes;
 		if (entry.report.size() > kMaxReportBytes || entry.report.size() > kMaxReportBytesPerRun - bytes) {
 			entry.report.clear();
 			entry.unreported = "too_large";
 		}
 		auto size = entry.report.size();
-		held.push_back(std::move(entry));
+		held.entries.push_back(std::move(entry));
 		bytes += size;
+		auto until = expires > std::numeric_limits<int64_t>::max() - kMaxRunMs ? std::numeric_limits<int64_t>::max()
+		                                                                       : expires + kMaxRunMs;
+		held.keep_until = std::max(held.keep_until, until);
 	} catch (...) {
 		// An entry the store cannot keep is dropped: measuring never fails a task.
 	}
@@ -295,6 +299,9 @@ size_t ExchangeStore::Expire(int64_t now) {
 	}
 	for (auto &run : expired) {
 		DropLocked(run, now + kClosedRunMs);
+	}
+	for (auto it = entries_.begin(); it != entries_.end();) {
+		it = it->second.keep_until <= now ? entries_.erase(it) : std::next(it);
 	}
 	for (auto it = closed_.begin(); it != closed_.end();) {
 		it = it->second <= now ? closed_.erase(it) : std::next(it);

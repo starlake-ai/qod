@@ -381,6 +381,11 @@ public:
 
 	//! A measured stage task's statement ends: its report (or why it has none) goes to its run, and the profiler
 	//! settings go back to what they were before its handle's install. The prelude's end does neither.
+	//! An ended query is read as complete unless `error` says otherwise. DuckDB's AbortInternal
+	//! (client_context_execution.cpp:198, reached from QueryResult::Close on a streaming result still open) ends
+	//! the query with no error, so a streaming result closed before its root pipeline started would store counts cut
+	//! short below a sink, with no `streamed` mark on them. The quack path never reaches it: it materializes through
+	//! Query, and its aborts interrupt the query, which reads `failed`.
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = false;
@@ -501,6 +506,8 @@ private:
 		StageMeasure task;
 		//! The task's principal: the store keeps its report only for a run this principal holds.
 		Principal principal;
+		//! The handle's expiry: a run this node only claimed keeps the report kMaxRunMs past it (ExchangeStore).
+		int64_t expires = 0;
 		bool enable_profiler = false;
 		std::string print_format;
 		vector<string> tracked;
@@ -526,6 +533,7 @@ private:
 			measuring.run = handle.stage.run;
 			measuring.task = *handle.stage.measure;
 			measuring.principal = handle.principal;
+			measuring.expires = handle.exp;
 			measuring.enable_profiler = config.enable_profiler;
 			measuring.print_format = config.profiler_print_format;
 			measuring.tracked = config.tracked_metrics;
@@ -551,10 +559,39 @@ private:
 		measuring_.reset();
 	}
 
+	//! Whether the plan under `root` holds a qod_input scan or a qod_exchange_send call of `run`.
+	static bool BindsStageRelationOf(const PhysicalOperator &root, const std::string &run) {
+		std::vector<const PhysicalOperator *> pending {&root};
+		while (!pending.empty()) {
+			auto op = pending.back();
+			pending.pop_back();
+			auto named = StageRunOf(*op);
+			if (named && *named == run) {
+				return true;
+			}
+			for (auto &child : op->GetChildren()) {
+				pending.push_back(&child.get());
+			}
+		}
+		return false;
+	}
+
 	//! The measured task's plan, described once, when its statement is prepared: never the session call's (the
-	//! prelude), whose bind armed the measuring. Past the report's bounds it is too_large; any other failure, failed.
+	//! prelude), whose bind armed the measuring. Only the task's own statement is described: a SELECT that binds a
+	//! stage relation (qod_input, qod_exchange_send) of the measured run. Any other statement first after the call
+	//! (a USE, a statement of a multi-statement text before the task's) is not, and its end ends the measuring
+	//! unmeasured (QueryEnd): the task then reports nothing, never another statement's rows. Past the report's
+	//! bounds it is too_large; any other failure, failed.
 	void DescribeMeasured(PreparedStatementData &prepared) {
 		if (!measuring_ || prelude_ || measuring_->plan || !measuring_->failure.empty() || !prepared.physical_plan) {
+			return;
+		}
+		try {
+			if (prepared.statement_type != StatementType::SELECT_STATEMENT ||
+			    !BindsStageRelationOf(prepared.physical_plan->Root(), measuring_->run)) {
+				return;
+			}
+		} catch (...) {
 			return;
 		}
 		try {
@@ -609,7 +646,8 @@ private:
 	void EndMeasuring(ClientContext &context, optional_ptr<ErrorData> error) {
 		try {
 			if (measuring_->plan || !measuring_->failure.empty()) {
-				exchange_->Store().Report(measuring_->run, measuring_->principal, MeasuredEntry(context, error));
+				exchange_->Store().Report(measuring_->run, measuring_->principal, measuring_->expires,
+				                          MeasuredEntry(context, error));
 			}
 		} catch (...) {
 			// An entry that cannot be made is not kept: measuring never fails the task.

@@ -28,8 +28,9 @@
 //     exchanges this node receives for (exchange_tokens.hpp) and answers how many the run has open here;
 //     opening again adds new exchanges, an exchange opened again must name the same partitions and senders,
 //     the later expiry is kept; refusals start "QoD: exchange open refused".
-//   system.main.qod_exchange_close('<run>') -> (run VARCHAR, partitions BIGINT): drops the run with its rows and
-//     keeps it closed (ExchangeStore::Close): it opens, takes and claims nothing more.
+//   system.main.qod_exchange_close('<run>') -> (run VARCHAR, partitions BIGINT, reports VARCHAR): drops the run with
+//     its rows and keeps it closed (ExchangeStore::Close): it opens, takes and claims nothing more. `reports` holds
+//     the reports of the run's measured tasks on this node (node protocol 15), NULL when there are none.
 
 #include "authz.hpp"
 #include "exchange_node.hpp"
@@ -87,6 +88,9 @@ std::optional<int64_t> InputExchangeOf(const duckdb::FunctionData *bind_data);
 //! and bind data private and hands them only to the function's to_string, which the send's own notes for this call
 //! (ParamsToString). A function that only bears the send's name is no send.
 bool IsExchangeSend(const duckdb::PhysicalOperator &op);
+//! The run `op` names when it is a qod_input scan or a qod_exchange_send call, told by its bind data; none for any
+//! other operator.
+std::optional<std::string> StageRunOf(const duckdb::PhysicalOperator &op);
 
 //! Registers qod_exchange_send, qod_input, qod_exchange_open and qod_exchange_close over `exchange`, and the scalar
 //! qod_avg_finalize(sum, count, bits): the double DuckDB 2.0.1's avg finalizes from the exact sum of its argument
