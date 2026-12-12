@@ -462,6 +462,46 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     keyed(g, g.stage(at)) shouldBe List(ExchangeKind.Hash -> List(rolled.cols(0)))
     runs(g, ranked.op) shouldBe List((at, OpMode.Whole, tasks))
 
+  it should "hash grouping sets' partials on some groups only when every nonempty set holds one" in:
+    // q67's shape, a window partitioned on g above the aggregate. Hashed on g alone, the rows of a
+    // set leaving g out hold NULL in every hash key, so that whole set lands in one final task,
+    // which nothing prices. Every nonempty set of a rollup holds its first group; a cube's (v) and
+    // the sets (g), (v) do not. The empty set is one row per task. The hash on both groups stays.
+    def facts(sets: List[List[Int]]): (PlanFacts, Node) =
+      val b      = new FactsBuilder
+      val big    = b.get("big", BigCols, BigRows)
+      val rolled = b.aggregate(
+        big,
+        List(big.cols(1), big.cols(3)),
+        List(("sum", Some(big.cols(2)), false)),
+        BigRows / 4,
+        sets = Some(sets)
+      )
+      val shown  = b.projection(rolled, rolled.cols)
+      val ranked = b.window(shown, List(List(shown.cols(0))))
+      val kept   = b.filter(ranked, BigRows / 40)
+      (b.build(b.topN(kept, List(kept.cols(0)), 100)), rolled)
+    List(
+      ("a rollup", List(List(0, 1), List(0), Nil), true),
+      ("the sets (g, v) and (g)", List(List(0, 1), List(0)), true),
+      ("a cube", List(List(0, 1), List(0), List(1), Nil), false),
+      ("the sets (g) and (v)", List(List(0), List(1)), false)
+    ).foreach { (what, sets, onG) =>
+      val (f, rolled) = facts(sets)
+      withClue(s"$what: ") {
+        val counts = hashedKeyCounts(f, rolled.op)
+        counts.contains(1) shouldBe onG
+        counts should contain(2)
+        val g      = graph(f)
+        val finals = runs(g, rolled.op).filter(_._2 == OpMode.Final)
+        finals should not be empty
+        finals.foreach { (at, _, _) =>
+          val onGAlone = keyed(g, g.stage(at)).contains(ExchangeKind.Hash -> List(rolled.cols(0)))
+          if !onG then onGAlone shouldBe false
+        }
+      }
+    }
+
   it should "never hash the partials of a rollup listing a set twice" in:
     // One set id for both copies of (g): a hashed final would merge the rows DuckDB repeats.
     // 10,000,000 groups: few enough that the gathered split still beats one node, so the plan

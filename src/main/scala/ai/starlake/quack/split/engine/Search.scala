@@ -837,17 +837,25 @@ final class Search(
     * into one final task that makes the sets, priced as any GROUP BY at its finest grouping (the
     * final's work over every set is not priced, so a rollup over a nearly unique key tuple gathers
     * about every row into one task). When [[Search.hashesSets]] holds, every task's partial may
-    * also make every set itself, each row naming its set, hashed on the groups or on each subset of
-    * them another operator partitions on ([[subsets]]) into several final tasks that regroup by set
-    * and groups: priced over every set ([[CostModel.setPartialRows]]), each row the wider by its
-    * set id. Its input is never hashed for it: a coarser set needs every task's rows.
+    * also make every set itself, each row naming its set, hashed into several final tasks that
+    * regroup by set and groups, on the groups or on each subset of them another operator partitions
+    * on ([[subsets]]) when every nonempty set holds one of its groups: priced over every set
+    * ([[CostModel.setPartialRows]]), each row the wider by its set id. Its input is never hashed
+    * for it: a coarser set needs every task's rows.
     */
   private def rolledUp(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
     val c          = facts.op(op.children.head)
     val decomposes = agg.aggregates.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
     val hashes     = decomposes && Search.hashesSets(agg)
-    val fewer      =
-      if hashes then subsets(op.id, agg.groups, (g: GroupKey) => List(g.column)) else Nil
+    // A set holding none of a subset's groups has NULL in every key hashed on it: the whole set
+    // would land in one final task, which nothing prices. The empty set is one row per task.
+    def meetsEverySet(subset: List[GroupKey]): Boolean =
+      val held = subset.map(agg.groups.indexOf).toSet
+      agg.sets.forall(set => set.isEmpty || set.exists(held))
+    val fewer =
+      if hashes then
+        subsets(op.id, agg.groups, (g: GroupKey) => List(g.column)).filter(meetsEverySet)
+      else Nil
     val fromInput = table(c.id).flatMap { a =>
       a.dist match
         case Dist.Single | Dist.Replicated => List(whole(op, a, a.dist))
