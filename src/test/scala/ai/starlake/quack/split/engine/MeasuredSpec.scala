@@ -71,9 +71,11 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     Graph.stage(1).root shouldBe 7
     Graph.stage(1).ops.find(_.op == 7).map(_.mode) shouldBe Some(OpMode.Partial)
     Facts.op(7).body shouldBe a[OpBody.TopN]
+    Graph.exchange(Graph.stage(1).outputs.head).kind shouldBe ExchangeKind.Gather
     Q01.stage(0).root shouldBe 1
     Q01.stage(0).ops.find(_.op == 1).map(_.mode) shouldBe Some(OpMode.Partial)
     Q01Facts.op(1).body shouldBe a[OpBody.Aggregate]
+    Q01.exchange(Q01.stage(0).outputs.head).kind shouldBe ExchangeKind.Hash
     Q01.stage(1).root shouldBe 3
     Q01Facts.op(3).body shouldBe OpBody.Projection
     Q01Facts.op(3).children shouldBe List(2)
@@ -131,6 +133,12 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     Measured.observed(Q01, done, None).map(o => (o.op, o.partialsHashed)) shouldBe
       List((1, true))
     Measured.observed(Graph, producersDone, None).map(_.partialsHashed) shouldBe List(false)
+    // q03's stage 1 runs its top-n as a partial into the gather e1: a partial, not hashed.
+    val gathered = (0 until Graph.stage(1).tasks).foldLeft(producersDone)((st, t) =>
+      answered(st, 1, t, List(SentRows(1, 0, 10L, 100L)))
+    )
+    Measured.observed(Graph, gathered, None).map(o => (o.op, o.mode, o.partialsHashed)) shouldBe
+      List((2, OpMode.Whole, false), (7, OpMode.Partial, false))
   }
 
   "what a run teaches" should "be a root's rows over what the plan assumed from its inputs, and its bytes per row" in {
@@ -376,6 +384,26 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val o = Observed(agg.op, OpMode.Partial, 8, 30000L, 30000L * 32, partialsHashed = true)
     val c = Measured.corrections(facts, sizes, List(o))
     c(agg.op).rows.get * 1000000.0 shouldBe (30000.0 +- 1e-6)
+    // Its set (g, x) is the finest grouping, so its partials count the finest partials among
+    // every set's: the partial factor is taught.
+    c(agg.op).partial shouldBe defined
+  }
+
+  it should "teach no partial factor from hashed grouping sets that leave out the finest grouping" in {
+    // GROUPING SETS ((g), (x)) made in each of 8 tasks, big learned at a thousandth: 1,000 assumed
+    // rows, under the 10,000 that 80,000 hashed partial rows from 8 tasks prove (a task's partials
+    // are groups the aggregate outputs), so they are raised to 10,000. Those partials hold no
+    // group of (g, x), so they say nothing about the finest partials a gathered split sends: no
+    // partial factor. Gathered, the same partials are the finest ones and teach it.
+    val apart                  = Some(List(List(0), List(1)))
+    val (facts, _, agg, sizes) = grouping(1000000L, apart, bigFactor = 0.001)
+    sizes.rows(agg.op) shouldBe (1000.0 +- 1e-9)
+    val o = Observed(agg.op, OpMode.Partial, 8, 80000L, 80000L * 32, partialsHashed = true)
+    val c = Measured.corrections(facts, sizes, List(o))
+    c(agg.op).rows.get * sizes.base(agg.op) shouldBe (10000.0 +- 1e-6)
+    c(agg.op).partial shouldBe None
+    val gathered = Measured.corrections(facts, sizes, List(o.copy(partialsHashed = false)))
+    gathered(agg.op).partial shouldBe defined
   }
 
   it should "teach a root measured whole above a bounded aggregate over the aggregate so bounded" in {

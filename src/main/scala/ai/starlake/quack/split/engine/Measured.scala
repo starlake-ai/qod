@@ -86,9 +86,11 @@ object Measured:
     *     zero would replace one learned before);
     *   - for an aggregate run as a partial, its partials' rows over what the bounded sizes price
     *     them at before any learned factor ([[Sizes.pricedPartials]], counted once the aggregate's
-    *     rows are corrected; a hashed grouping-sets aggregate's partials hold every set, so its
-    *     factor counts them all, and the gathered split priced from it prices its finest partials
-    *     at no fewer rows than they hold).
+    *     rows are corrected). A grouping-sets aggregate whose partials were hashed teaches it only
+    *     when one of its sets is its finest grouping: its partials then hold every set's rows, so
+    *     the factor counts them all and the gathered split priced from it prices its finest
+    *     partials at no fewer rows than they hold. Without such a set its hashed partials say
+    *     nothing about the finest grouping's partials, so it teaches no factor.
     *
     * Every figure is taught over the sizes the next plan of the shape reads back, so that plan
     * assumes what the run measured ([[Sizes]]).
@@ -130,8 +132,10 @@ object Measured:
       (c -> Correction(rows = Some(o.rows / within.base(c)))) ::
         width.map(w => o.op -> Correction(rowBytes = Some(w))).toList
     }
-    val partials = aggregates.map { (o, _, child) =>
-      o.op -> Correction(partial = Some(o.rows / within.pricedPartials(o.op, child, o.tasks)))
+    val partials = aggregates.collect {
+      // Hashed partials of sets that leave out the finest grouping say nothing of its partials.
+      case (o, a, child) if !(a.rolled && o.partialsHashed && !holdsFinest(a)) =>
+        o.op -> Correction(partial = Some(o.rows / within.pricedPartials(o.op, child, o.tasks)))
     }
     (rows ++ bounds ++ partials).foldLeft(Map.empty[Int, Correction]) { case (acc, (id, c)) =>
       Correction.merge(acc, Map(id -> c))
@@ -147,8 +151,9 @@ object Measured:
     * grouping (a ROLLUP or a CUBE), else no fewer than one row, since sets that leave out different
     * groups can hold far fewer rows than the finest groups (100 values of g and 100 of x make up to
     * 10,000 groups of (g, x), and 200 rows for GROUPING SETS ((g), (x))). Hashed
-    * ([[Search.rolledUp]]), its partials make every set in each task, so they are its own rows per
-    * task: it is bounded as a plain aggregate is.
+    * ([[Search.rolledUp]]), its partials make every set in each task: a task's partials are the
+    * groups of every set present in that task's input, each a group the aggregate outputs, so it is
+    * bounded as a plain aggregate is.
     *
     * The partials of an aggregate holding a DISTINCT call deduplicate its column
     * ([[Search.dedupArgument]]): a task sends a row per group and value, so they bound its groups
@@ -165,10 +170,12 @@ object Measured:
     val least    = if a.aggregates.exists(_.distinct) then 1.0 else sent / math.max(o.tasks, 1)
     val (lo, hi) =
       if !a.rolled || o.partialsHashed then (least, sent)
-      else
-        val finest = a.sets.exists(_.toSet == a.groups.indices.toSet)
-        (if finest then least else 1.0, sent * a.sets.size)
+      else (if holdsFinest(a) then least else 1.0, sent * a.sets.size)
     (lo, if o.extrapolated then Double.PositiveInfinity else hi)
+
+  /** Whether one of `a`'s grouping sets is its finest grouping (as in a ROLLUP or a CUBE). */
+  private def holdsFinest(a: OpBody.Aggregate): Boolean =
+    a.sets.exists(_.toSet == a.groups.indices.toSet)
 
   /** The operator whose rows are `op`'s (design: Phase 5, D6; owner decision 8): `op`, or, below a
     * projection, an order or a window (each keeps its input's rows), the first operator that is
