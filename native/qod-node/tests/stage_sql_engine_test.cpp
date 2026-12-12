@@ -346,9 +346,10 @@ std::string SplitInTwo(const Planned &p, int64_t inner, int64_t tasks, const std
 	return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
 }
 
-//! `aggregate` partial in a stage of three tasks reading `read`, hashed on its first output column (typed `type`)
-//! into a final stage of two tasks, gathered into a last stage holding what sits above it.
-std::string SplitHashed(const Planned &p, int64_t aggregate, const std::string &read, const std::string &type) {
+//! `aggregate` partial in a stage of three tasks reading `read`, hashed on `keys` ({column, type}) into a final stage
+//! of two tasks, gathered into a last stage holding what sits above it.
+std::string SplitHashedOn(const Planned &p, int64_t aggregate, const std::string &read,
+                          const std::vector<std::pair<int64_t, std::string>> &keys) {
 	int64_t parent = -1;
 	for (auto &op : p.ops) {
 		for (auto child : op.children) {
@@ -362,8 +363,25 @@ std::string SplitHashed(const Planned &p, int64_t aggregate, const std::string &
 	StageSpec merge {aggregate, 2, p.Under(aggregate, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{0, aggregate, 0}},
 	                 {1}};
 	StageSpec last {p.root, 1, p.Under(p.root, {{parent, slot}}), {}, {}, {{1, parent, slot}}, {}};
-	return GraphJson({scan, merge, last},
-	                 {{"hash", 0, {{p.Op(aggregate).output[0], type}}, 2, {1}}, {"gather", 1, {}, 1, {2}}});
+	return GraphJson({scan, merge, last}, {{"hash", 0, keys, 2, {1}}, {"gather", 1, {}, 1, {2}}});
+}
+
+//! `aggregate` partial in a stage of three tasks reading `read`, hashed on its first output column (typed `type`)
+//! into a final stage of two tasks, gathered into a last stage holding what sits above it.
+std::string SplitHashed(const Planned &p, int64_t aggregate, const std::string &read, const std::string &type) {
+	return SplitHashedOn(p, aggregate, read, {{p.Op(aggregate).output[0], type}});
+}
+
+//! `aggregate` partial in a stage of three tasks reading `read`, hashed on `keys` into a stage of two tasks running
+//! its final and everything above it up to the order, gathered into the order.
+std::string SplitHashedUnderOrder(const Planned &p, int64_t aggregate, const std::string &read,
+                                  const std::vector<std::pair<int64_t, std::string>> &keys) {
+	auto order = p.Of("order")[0];
+	auto top = p.Op(order).children[0];
+	StageSpec scan {aggregate, 3, p.Under(aggregate, {}), {{aggregate, "partial"}}, {read}, {}, {0}};
+	StageSpec merge {top, 2, p.Under(top, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{0, aggregate, 0}}, {1}};
+	StageSpec last {p.root, 1, p.Under(p.root, {{order, 0}}), {}, {}, {{1, order, 0}}, {}};
+	return GraphJson({scan, merge, last}, {{"hash", 0, keys, 2, {1}}, {"gather", 1, {}, 1, {2}}});
 }
 
 //! The subtree of `op`'s child `slot` that reads `small` whole in one task, broadcast into a stage of three
@@ -659,12 +677,82 @@ int main() {
 	ComposesExactly(node, "a split rollup over no rows answers its grand total",
 	                "SELECT g, count(*) AS c, sum(n) AS s, GROUPING(g) AS gr FROM avn WHERE k < 0 GROUP BY ROLLUP (g)",
 	                split_avn, false);
+	// Hashed into several final tasks: each task's partial makes every set, each row carrying its set id (GROUPING()
+	// of every group), hashed on its groups' values or some of them; each final task regroups by set id and groups.
+	auto hashed_avn = [](const Planned &p) {
+		return SplitHashed(p, p.Of("aggregate")[0], Cut(p.Get("avn"), "k", {3, 6}), "VARCHAR");
+	};
+	ComposesExactly(node, "a hashed rollup holding a native average and GROUPING()",
+	                "SELECT g, k % 2 AS p, avg(n) AS a, count(*) AS c, GROUPING(g, k % 2) AS gr FROM avn "
+	                "GROUP BY ROLLUP (g, k % 2)",
+	                hashed_avn, false);
+	ComposesExactly(node, "a hashed cube of DECIMAL sums and extremes",
+	                "SELECT g, k % 2 AS p, sum(x) AS s, min(x) AS lo, max(x) AS hi FROM avn GROUP BY CUBE (g, k % 2)",
+	                hashed_avn, false);
+	ComposesExactly(node, "a hashed rollup over no rows answers its grand total once",
+	                "SELECT g, count(*) AS c, sum(n) AS s, GROUPING(g) AS gr FROM avn WHERE k < 0 GROUP BY ROLLUP (g)",
+	                hashed_avn, false);
+	ComposesExactly(node, "a HAVING above a hashed rollup",
+	                "SELECT g, sum(x) AS s FROM avn GROUP BY ROLLUP (g) HAVING sum(x) > 2", hashed_avn, false);
+	// gz's n is NULL: (gz, NULL) of the finest set and (gz, NULL) of the set (g) are two rows, told apart by their set
+	// id, whichever groups hash them.
+	auto real_nulls = "SELECT g, CAST(n % 2 AS BIGINT) AS p, count(*) AS c, sum(x) AS s FROM avn "
+	                  "GROUP BY ROLLUP (g, CAST(n % 2 AS BIGINT))";
+	ComposesExactly(node, "a hashed rollup keeps a NULL of the data apart from a subtotal, hashed on its second group",
+	                real_nulls,
+	                [](const Planned &p) {
+		                auto aggregate = p.Of("aggregate")[0];
+		                return SplitHashedOn(p, aggregate, Cut(p.Get("avn"), "k", {3, 6}),
+		                                     {{p.Op(aggregate).output[1], "BIGINT"}});
+	                },
+	                false);
+	ComposesExactly(node, "a hashed rollup keeps a NULL of the data apart from a subtotal, hashed on every group",
+	                real_nulls,
+	                [](const Planned &p) {
+		                auto aggregate = p.Op(p.Of("aggregate")[0]);
+		                return SplitHashedOn(p, aggregate.id, Cut(p.Get("avn"), "k", {3, 6}),
+		                                     {{aggregate.output[0], "VARCHAR"}, {aggregate.output[1], "BIGINT"}});
+	                },
+	                false);
+	// Hashed on its first group, the final's rows of one value of it are in one task: a window partitioned on it runs
+	// in the final's stage.
+	Composes(node, "a window partitioned on a hashed rollup's first group, in the final's stage",
+	         "SELECT g, p, s, rk FROM (SELECT g, p, s, rank() OVER (PARTITION BY g ORDER BY s DESC) AS rk FROM "
+	         "(SELECT g, CAST(n % 2 AS BIGINT) AS p, sum(x) AS s FROM avn GROUP BY ROLLUP (g, CAST(n % 2 AS BIGINT))) r) w "
+	         "WHERE rk <= 2 ORDER BY g, p, s",
+	         [](const Planned &p) {
+		         auto aggregate = p.Of("aggregate")[0];
+		         return SplitHashedUnderOrder(p, aggregate, Cut(p.Get("avn"), "k", {3, 6}),
+		                                      {{p.Op(aggregate).output[0], "VARCHAR"}});
+	         },
+	         false);
+	// A set listed twice: one set id for both copies, which a hashed final would merge. Gathered, the final repeats it
+	// as DuckDB does.
+	Refused(node, "a hashed grouping-sets aggregate listing a set twice",
+	        "SELECT g, count(*) AS c FROM avn GROUP BY GROUPING SETS ((g), (g), ())", hashed_avn,
+	        "a hashed grouping-sets aggregate listing a set twice");
+	Composes(node, "a split grouping-sets aggregate listing a set twice, gathered",
+	         "SELECT g, count(*) AS c FROM avn GROUP BY GROUPING SETS ((g), (g), ())", split_avn, false);
 	Refused(
-	    node, "a split grouping-sets aggregate hashed into its final", "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g)",
+	    node, "a hashed rollup hashed on its count", "SELECT g, count(*) AS c FROM avn GROUP BY ROLLUP (g)",
 	    [](const Planned &p) {
-		    return SplitHashed(p, p.Of("aggregate")[0], Cut(p.Get("avn"), "k", {3, 6}), "VARCHAR");
+		    auto aggregate = p.Of("aggregate")[0];
+		    return SplitHashedOn(p, aggregate, Cut(p.Get("avn"), "k", {3, 6}), {{p.Op(aggregate).output[1], "BIGINT"}});
 	    },
-	    "a split grouping-sets aggregate that does not gather");
+	    "a partial aggregate hashed on other than its groups");
+	{
+		// GROUPING() takes at most 63 groups: a rollup of 64 cannot carry a set id.
+		std::string groups;
+		for (int i = 1; i <= 64; i++) {
+			groups += (i > 1 ? ", " : "") + std::string("k + ") + std::to_string(i);
+		}
+		Refused(
+		    node, "a hashed rollup of 64 groups", "SELECT count(*) AS c FROM avn GROUP BY ROLLUP (" + groups + ")",
+		    [](const Planned &p) {
+			    return SplitHashed(p, p.Of("aggregate")[0], Cut(p.Get("avn"), "k", {3, 6}), "BIGINT");
+		    },
+		    "a hashed grouping-sets aggregate of no group or more than 63");
+	}
 	// Whole in a stage of several tasks, a grouping-sets aggregate needs every row under it in every task: over a
 	// table each task reads whole (the planner's replicated input) it composes, each task's sets joined to its own
 	// range of the cut side; over rows the tasks split it is refused, whichever renders it (the writer's own SQL for a
