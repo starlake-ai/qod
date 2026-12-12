@@ -86,16 +86,19 @@ object Measured:
     *     zero would replace one learned before);
     *   - for an aggregate run as a partial, its partials' rows over what the bounded sizes price
     *     them at before any learned factor ([[Sizes.pricedPartials]], counted once the aggregate's
-    *     rows are corrected). A grouping-sets aggregate whose partials were hashed teaches it only
-    *     when one of its sets is its finest grouping: its partials then hold every set's rows, so
-    *     the factor counts them all and the gathered split priced from it prices its finest
-    *     partials at no fewer rows than they hold. Without such a set its hashed partials say
-    *     nothing about the finest grouping's partials, so it teaches no factor.
+    *     rows are corrected). The hashed partials of a grouping-sets aggregate one of whose sets is
+    *     its finest grouping hold every set's rows, so its factor counts them all and the gathered
+    *     split priced from it prices its finest partials at no fewer rows than they hold (those of
+    *     any other teach nothing, below).
     *
     * Every figure is taught over the sizes the next plan of the shape reads back, so that plan
     * assumes what the run measured ([[Sizes]]).
     *
-    * An observation of no row, or of a partial that is not an aggregate's, teaches nothing.
+    * An observation of no row, or of a partial that is not an aggregate's, teaches nothing. Nor do
+    * the hashed partials of a grouping-sets aggregate none of whose sets is its finest grouping:
+    * they bound its sets' rows, which say nothing about its finest groups, and the planner reads
+    * the aggregate's rows as those groups when it prices a gathered split
+    * ([[Sizes.pricedPartials]]).
     */
   def corrections(facts: PlanFacts, sizes: Sizes, observed: List[Observed]): Map[Int, Correction] =
     val seen       = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
@@ -107,6 +110,9 @@ object Measured:
       .flatMap { o =>
         val op = facts.op(o.op)
         (op.body, op.children.headOption) match
+          // These partials bound the sets' rows, which the planner reads as the finest grouping's
+          // groups when it prices a gathered split.
+          case (a: OpBody.Aggregate, _) if a.rolled && o.partialsHashed && !holdsFinest(a) => None
           case (a: OpBody.Aggregate, Some(child)) => Some((o, a, child))
           case _                                  => None
       }
@@ -132,10 +138,8 @@ object Measured:
       (c -> Correction(rows = Some(o.rows / within.base(c)))) ::
         width.map(w => o.op -> Correction(rowBytes = Some(w))).toList
     }
-    val partials = aggregates.collect {
-      // Hashed partials of sets that leave out the finest grouping say nothing of its partials.
-      case (o, a, child) if !(a.rolled && o.partialsHashed && !holdsFinest(a)) =>
-        o.op -> Correction(partial = Some(o.rows / within.pricedPartials(o.op, child, o.tasks)))
+    val partials = aggregates.map { (o, _, child) =>
+      o.op -> Correction(partial = Some(o.rows / within.pricedPartials(o.op, child, o.tasks)))
     }
     (rows ++ bounds ++ partials).foldLeft(Map.empty[Int, Correction]) { case (acc, (id, c)) =>
       Correction.merge(acc, Map(id -> c))
@@ -153,7 +157,8 @@ object Measured:
     * 10,000 groups of (g, x), and 200 rows for GROUPING SETS ((g), (x))). Hashed
     * ([[Search.rolledUp]]), its partials make every set in each task: a task's partials are the
     * groups of every set present in that task's input, each a group the aggregate outputs, so it is
-    * bounded as a plain aggregate is.
+    * bounded as a plain aggregate is. Only an aggregate one of whose sets is its finest grouping is
+    * bounded so: [[corrections]] learns nothing from the hashed partials of any other.
     *
     * The partials of an aggregate holding a DISTINCT call deduplicate its column
     * ([[Search.dedupArgument]]): a task sends a row per group and value, so they bound its groups
