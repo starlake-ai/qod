@@ -325,6 +325,17 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     Sizes(facts).partialRows(agg.op, big.op, 8) shouldBe CostModel.partialRows(500000, 1000001, 8)
   }
 
+  it should "price a hashed grouping-sets aggregate's partials over every set" in {
+    // ROLLUP (g, x) from 8 tasks whose finest partials send 2,000,000 rows: those for (g, x); for
+    // (g), 100,000 per task plus 1% of the gap up to 2,000,000; for (), one row per task.
+    CostModel.setPartialRows(2000000, 8, List(List(0, 1), List(0), Nil), 2) shouldBe
+      (2000000.0 + 800000.0 + 0.01 * 1200000.0 + 8.0) +- 1e-6
+    // A coarser set never prices past the finest partials: 300,000 rows from 8 tasks, twice.
+    CostModel.setPartialRows(300000, 8, List(List(0, 1), List(1)), 2) shouldBe 600000.0 +- 1e-6
+    // No set listed is one set of every group.
+    CostModel.setPartialRows(5000, 4, Nil, 3) shouldBe 5000.0
+  }
+
   it should "keep a set operation exactly at its estimate with nothing learned, however large" in {
     // 93,810,945 times 96,869,145 passes 2^53: that product divided back rounds under 93,810,945.
     val b     = new FactsBuilder

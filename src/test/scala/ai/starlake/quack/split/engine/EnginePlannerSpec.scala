@@ -421,6 +421,77 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
     )
     g.exchanges.map(_.kind) shouldBe List(ExchangeKind.Gather)
 
+  it should "hash a large rollup's partials into several final tasks, each task's partial making every set" in:
+    // DuckDB counts 50,000,000 groups of 200,000,000 rows: gathered, every partial row would reach
+    // one task. Hashed on both groups (nothing above partitions on fewer), the final runs in many.
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val rolled = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 4,
+      sets = Some(List(List(0, 1), List(0), Nil))
+    )
+    val g = graph(b.build(b.projection(rolled, rolled.cols)))
+    runs(g, rolled.op).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
+    val (at, _, tasks) = runs(g, rolled.op).last
+    tasks should be > 1
+    keyed(g, g.stage(at)) shouldBe List(ExchangeKind.Hash -> List(rolled.cols(0), rolled.cols(1)))
+
+  it should "run a window partitioned on a rollup's first group where the rollup's final runs" in:
+    // TPC-DS q67's shape: a rollup over a large input, a window partitioned by its first group, a
+    // filter on the window's column and a top-n. Hashed on that group alone, the partials put every
+    // row of a window partition in one final task: the window needs no exchange of its own.
+    val b      = new FactsBuilder
+    val big    = b.get("big", BigCols, BigRows)
+    val rolled = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      BigRows / 4,
+      sets = Some(List(List(0, 1), List(0), Nil))
+    )
+    val shown             = b.projection(rolled, rolled.cols)
+    val ranked            = b.window(shown, List(List(shown.cols(0))))
+    val kept              = b.filter(ranked, BigRows / 40)
+    val g                 = graph(b.build(b.topN(kept, List(kept.cols(0)), 100)))
+    val (at, mode, tasks) = runs(g, rolled.op).last
+    mode shouldBe OpMode.Final
+    tasks should be > 1
+    keyed(g, g.stage(at)) shouldBe List(ExchangeKind.Hash -> List(rolled.cols(0)))
+    runs(g, ranked.op) shouldBe List((at, OpMode.Whole, tasks))
+
+  it should "never hash the partials of a rollup listing a set twice" in:
+    // One set id for both copies of (g): a hashed final would merge the rows DuckDB repeats.
+    // 10,000,000 groups: few enough that the gathered split still beats one node, so the plan
+    // splits and its final can be read; with each set listed once, the same facts hash.
+    def planned(sets: List[List[Int]]): (EnginePlan, Int) =
+      val b      = new FactsBuilder
+      val big    = b.get("big", BigCols, BigRows)
+      val rolled = b.aggregate(
+        big,
+        List(big.cols(1), big.cols(3)),
+        List(("sum", Some(big.cols(2)), false)),
+        BigRows / 20,
+        sets = Some(sets)
+      )
+      val outcome = plan(b.build(b.projection(rolled, rolled.cols))).outcome
+      withClue(s"not planned: ${outcome.left.getOrElse("")}") {
+        outcome.isRight shouldBe true
+      }
+      outcome.fold(r => fail(s"not planned: $r"), _ -> rolled.op)
+    val (twice, twiceOp) = planned(List(List(0, 1), List(0), List(0), Nil))
+    runs(twice.graph, twiceOp).filter(_._2 != OpMode.Partial).foreach { (at, _, _) =>
+      read(twice.graph, twice.graph.stage(at)).map(_.kind) should not contain ExchangeKind.Hash
+    }
+    val (once, onceOp) = planned(List(List(0, 1), List(0), Nil))
+    val finals         = runs(once.graph, onceOp).filter(_._2 == OpMode.Final)
+    finals should not be empty
+    finals.foreach { (at, _, _) =>
+      read(once.graph, once.graph.stage(at)).map(_.kind) should contain(ExchangeKind.Hash)
+    }
+
   it should "carry the bytes it priced each exchange at: a split rollup's gather at its expected rows" in:
     // q67's shape: DuckDB's estimate of the groups is the whole input (unknown), so each task's
     // partial is priced at its expected rows ([[CostModel.partialRows]]); the run holds the gather
@@ -2122,6 +2193,19 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
       List(call("count", true), call("sum", false, orderBy = true))
     ) shouldBe None
     Search.dedupArgument(g, List(call("count", true), call("median", false))) shouldBe None
+
+  "Search.hashesSets" should "admit a grouping-sets aggregate whose set id names each set once" in:
+    def agg(sets: List[List[Int]], keys: List[FactKey]): OpBody.Aggregate =
+      OpBody.Aggregate(keys.zipWithIndex.map((k, i) => GroupKey(100 + i, k)), Nil, sets, Nil)
+    def cols(n: Int): List[FactKey] = List.tabulate(n)(i => FactKey.Col(i, None))
+    Search.hashesSets(agg(List(List(0, 1), List(0), Nil), cols(2))) shouldBe true
+    Search.hashesSets(agg(List(List.range(0, 63), Nil), cols(63))) shouldBe true
+    Search.hashesSets(agg(List(List.range(0, 64), Nil), cols(64))) shouldBe false
+    Search.hashesSets(agg(List(Nil, Nil), Nil)) shouldBe false
+    Search.hashesSets(agg(List(List(0), List(0), Nil), cols(2))) shouldBe false
+    Search.hashesSets(
+      agg(List(List(0, 1), Nil), List(FactKey.Col(5, None), FactKey.Col(5, None)))
+    ) shouldBe false
 
   // ---- the planner trace (tests only) ----
 

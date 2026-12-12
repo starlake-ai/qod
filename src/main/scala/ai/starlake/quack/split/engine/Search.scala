@@ -116,6 +116,24 @@ object CostModel:
     val bound = math.min(inputRows, math.min(groups, AssumedGroups) * tasks)
     bound + UnknownGroupsWeight * (most - bound)
 
+  /** The rows the partials of a grouping-sets aggregate send when each task makes every one of its
+    * `sets` (positions among its `groups` groups; none listed is one set of every group), its
+    * partials then hashed into several final tasks (Search.rolledUp): `finest`, what its partials
+    * at its finest grouping send ([[partialRows]]), for a set of every group; one row per task for
+    * the empty set; and for any other set, whose groups in a task are at most the finest
+    * grouping's, the expected rows of groups nothing counts ([[expectedPartialRows]], the finest
+    * partials as both the most groups and the input). A rollup's coarser sets usually hold far
+    * fewer groups; a plan that hashes them pays for the chance that they do not.
+    */
+  def setPartialRows(finest: Double, tasks: Int, sets: List[List[Int]], groups: Int): Double =
+    val every  = Set.range(0, groups)
+    val listed = if sets.isEmpty then List(every.toList) else sets
+    listed.map { s =>
+      if s.toSet == every then finest
+      else if s.isEmpty then tasks.toDouble
+      else expectedPartialRows(finest, finest, tasks)
+    }.sum
+
 /** The planner's search ("Planner" in the design): bottom-up over the operators (ids are
   * post-order), each keeping its cheapest alternative per distribution; the root's cheapest
   * alternative in one task wins. The facts' shares in `shared` run (design, "Search"): each
@@ -530,8 +548,8 @@ final class Search(
 
   /** The key columns `o` partitions on as the search plans it: an equality join's pairs, none when
     * it only broadcasts or gathers (a null-aware join, or one of no known type); a plain
-    * aggregate's group columns, none for a grouping-sets aggregate (its partials always gather);
-    * the column keys a window hashes on ([[windowKeys]]); a distinct's columns.
+    * aggregate's group columns, none for a grouping-sets aggregate (its input is never hashed for
+    * it); the column keys a window hashes on ([[windowKeys]]); a distinct's columns.
     */
   private def partitionKeys(o: FactOp): Set[Int] =
     o.body match
@@ -815,21 +833,37 @@ final class Search(
   /** A grouping-sets aggregate. A set that leaves a group out sums the rows of every value of that
     * group, so no task holding part of the rows can make its rows: it runs whole, over rows one
     * task holds or every task holds (kept replicated only when [[stable]]), else gathered; or, when
-    * its calls decompose, split at its finest grouping, every task's partial results gathered into
-    * one final task that makes the sets (never hashed: a coarser set needs every task's rows). The
-    * split is priced as any GROUP BY at its finest grouping: DuckDB estimates a rolled aggregate at
-    * about its input rows, so at the expected rows of [[CostModel.expectedPartialRows]]. The
-    * final's work over every set is not priced, so a rollup over a nearly unique key tuple (TPC-DS
-    * q67) gathers about every row into one task and may be slower than one node.
+    * its calls decompose, split. Split, every task's partial groups by every group and is gathered
+    * into one final task that makes the sets, priced as any GROUP BY at its finest grouping (the
+    * final's work over every set is not priced, so a rollup over a nearly unique key tuple gathers
+    * about every row into one task). When [[Search.hashesSets]] holds, every task's partial may
+    * also make every set itself, each row naming its set, hashed on the groups or on each subset of
+    * them another operator partitions on ([[subsets]]) into several final tasks that regroup by set
+    * and groups: priced over every set ([[CostModel.setPartialRows]]), each row the wider by its
+    * set id. Its input is never hashed for it: a coarser set needs every task's rows.
     */
   private def rolledUp(op: FactOp, agg: OpBody.Aggregate): List[Alt] =
     val c          = facts.op(op.children.head)
     val decomposes = agg.aggregates.forall(a => decomposable(a) && !a.distinct && !a.orderBy)
-    val fromInput  = table(c.id).flatMap { a =>
+    val hashes     = decomposes && Search.hashesSets(agg)
+    val fewer      =
+      if hashes then subsets(op.id, agg.groups, (g: GroupKey) => List(g.column)) else Nil
+    val fromInput = table(c.id).flatMap { a =>
       a.dist match
         case Dist.Single | Dist.Replicated => List(whole(op, a, a.dist))
         case Dist.Spread(t, _)             =>
-          if decomposes then split(op, c, agg.groups, a, t, hashedToo = false, dedup = None)
+          if decomposes then
+            split(
+              op,
+              c,
+              agg.groups,
+              a,
+              t,
+              hashedToo = hashes,
+              dedup = None,
+              fewer = fewer,
+              sets = Some(agg.sets)
+            )
           else Nil
     }
     fromInput ++ single(c).map(whole(op, _, Dist.Single)).toList
@@ -868,10 +902,20 @@ final class Search(
           kept.toList ++
             (if kept.nonEmpty then Nil
              else if decomposes then
-               split(op, c, groups, a, t, hashedToo = true, dedup = None, fewer = fewer)
+               split(
+                 op,
+                 c,
+                 groups,
+                 a,
+                 t,
+                 hashedToo = true,
+                 dedup = None,
+                 sets = None,
+                 fewer = fewer
+               )
              else
                dedup.toList.flatMap(d =>
-                 split(op, c, groups, a, t, hashedToo = true, dedup = Some(d))
+                 split(op, c, groups, a, t, hashedToo = true, dedup = Some(d), sets = None)
                ))
     }
     def rehashedOn(gs: List[GroupKey], subset: Boolean): Option[Alt] =
@@ -906,7 +950,9 @@ final class Search(
     * column, keeping a row per group and value. It is priced at the larger of the aggregate's own
     * partial rows and the column's values read as a group DuckDB cannot estimate (no statistics
     * count them: their expected rows, [[CostModel.expectedPartialRows]]), each row the wider by the
-    * column; once a run measured its partials ([[Sizes.partialLearned]]), at what it measured. No
+    * column; once a run measured its partials ([[Sizes.partialLearned]]), at what it measured. With
+    * `sets`, a grouping-sets aggregate's (Search.rolledUp), its gathered partials group by every
+    * group and its hashed ones make every set, priced over them (CostModel.setPartialRows). No
     * statistic bounds its rows per group and value, so a grouped one's final is only hashed on its
     * groups, never gathered into one task, and none is offered when a group does not hash; a global
     * one is only gathered, and over a nearly unique column (an order number) sends about every row
@@ -920,6 +966,7 @@ final class Search(
       tasks: Int,
       hashedToo: Boolean,
       dedup: Option[String],
+      sets: Option[List[List[Int]]],
       fewer: List[List[GroupKey]] = Nil
   ): List[Alt] =
     val partialBytes = dedup match
@@ -933,6 +980,13 @@ final class Search(
               CostModel.expectedPartialRows(rows(c), rows(c), tasks)
             )
         partialRows * (width(op.output) + Widths.of(t))
+    // A grouping-sets aggregate's hashed partials make every set, each row naming its set (a
+    // BIGINT): priced over every set.
+    val hashedBytes = sets match
+      case None    => partialBytes
+      case Some(s) =>
+        CostModel.setPartialRows(sized.partialRows(op.id, c.id, tasks), tasks, s, groups.size) *
+          (width(op.output) + Widths.of("BIGINT"))
     val partial              = a.copy(plan = PNode.Op(op.id, OpMode.Partial, List(a.plan)))
     def finalOf(m: Alt): Alt = m.copy(plan = PNode.Op(op.id, OpMode.Final, List(m.plan)))
     val gathered             = Option.when(dedup.isEmpty || groups.isEmpty)(
@@ -947,8 +1001,8 @@ final class Search(
           .map((gs, subset) => outputKeys(gs) -> subset)
           .filter(_._1.forall(k => Placement.hashable(k.typeName)))
           .map { (keys, subset) =>
-            val p = partitions(partialBytes)
-            finalOf(move(partial, partialBytes, ExchangeKind.Hash, keys, p, subset = subset))
+            val p = partitions(hashedBytes)
+            finalOf(move(partial, hashedBytes, ExchangeKind.Hash, keys, p, subset = subset))
           }
     gathered.toList ++ hashedOut
 
@@ -1134,6 +1188,22 @@ object Search:
 
   /** The most subsets of its keys an operator also hashes on ([[Search.subsets]]). */
   val MaxSubsets = 8
+
+  /** The most groups a hashed grouping-sets aggregate's set id covers: DuckDB's `GROUPING()` takes
+    * at most 63 arguments (qod-node's `kMaxSetIdGroups`).
+    */
+  val MaxSetIdGroups = 63
+
+  /** Whether a split grouping-sets aggregate may hash its partials into several final tasks, each
+    * task's partial making every set and naming it by its set id, `GROUPING()` of every group
+    * (qod-node's `CheckHashedSets`): 1 to [[MaxSetIdGroups]] groups, no two of one key (the writer
+    * refuses `GROUPING()` over equal groups), and no set listed twice (both copies would carry one
+    * id, which the final's regrouping would merge).
+    */
+  def hashesSets(agg: OpBody.Aggregate): Boolean =
+    agg.groups.nonEmpty && agg.groups.size <= MaxSetIdGroups &&
+      agg.groups.map(_.key).distinct.size == agg.groups.size &&
+      agg.sets.map(_.toSet).distinct.size == agg.sets.size
 
   /** The join types whose matches need equal keys, so rows can be partitioned on them; any other
     * (`other`) joins only in one task or over inputs every task holds.
