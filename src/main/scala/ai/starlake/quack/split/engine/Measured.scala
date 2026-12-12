@@ -6,7 +6,8 @@ package ai.starlake.quack.split.engine
   * not say: an earlier qod-node). `extrapolated` when the stage had not finished: the figures are
   * what its answered tasks sent, scaled to its tasks, an estimate the unanswered tasks may not
   * follow (on skewed data the first tasks to answer can be the small ones), never a bound.
-  * `partialsHashed` when its root ran as a partial into a hash exchange.
+  * `partialsHashed` when its root ran as a partial into a hash exchange, with no default:
+  * [[Measured.corrections]] learns otherwise from hashed grouping-sets partials than from gathered.
   */
 final case class Observed(
     op: Int,
@@ -16,7 +17,7 @@ final case class Observed(
     bytes: Long,
     collections: Option[Long] = None,
     extrapolated: Boolean = false,
-    partialsHashed: Boolean = false
+    partialsHashed: Boolean
 )
 
 /** What a run measured of its plan, and what that teaches (design: Phase 5, D3, D6, D8). */
