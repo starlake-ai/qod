@@ -1135,10 +1135,16 @@ profile's exchange carries `wireBytes`, the bytes on the wire, beside `bytes`. `
 over every stream: a partition sent to several nodes counts once per node, so `wireBytes` can exceed
 `bytes`. A join may move its other side into the cut ranges of a range-cut side (`range` exchange),
 and the planner prices a broadcast against a small table's whole read in every task. A grouping-sets
-aggregate (ROLLUP, CUBE, GROUPING SETS: `Search.rolledUp`) runs whole over one task's rows or over rows
-every task holds, or, when its calls decompose, is split at its finest grouping, each task's partial
-gathered into one final task that makes the sets; it is never hashed, as a coarser set needs every
-task's rows, and the stage writer refuses a whole one over rows a stage's tasks split.
+aggregate (ROLLUP, CUBE, GROUPING SETS: `Search.rolledUp`) runs whole over one task's rows or over
+rows every task holds, or, when its calls decompose, is split: each task's partial grouped at its
+finest grouping and gathered into one final task that makes the sets, or, when `Search.hashesSets`
+holds (1 to 63 groups, no two of one key, no set listed twice), each task's partial making every
+set, each row carrying a hidden set id (`GROUPING()` of every group), hashed on the groups' values
+or on a subset another operator partitions on, never on the set id, into several final tasks that
+regroup by set id and groups, so the final's rows sit where a parent on those columns needs them.
+Its input is never hashed for it, as a coarser set needs every task's rows, and the stage writer
+refuses a whole one over rows a stage's tasks split. A writer of an earlier build refuses a hashed
+one (`bad_stage_graph`) and the statement runs on one node.
 An aggregate that is not a grouping-sets one, whose DISTINCT calls are count, sum or avg of one
 argument, the same column cast or not in each, and whose other calls decompose, none ordered
 (`Search.dedupArgument`, qod-node's `DedupArgument`), splits by deduplicating that column where its
@@ -1217,11 +1223,20 @@ the aggregate's own partial and the column's values read as unknown (their expec
 each row wider by the column, or, once a run measured its partials (`Sizes.partialLearned`), at what
 it measured; those partials bound the aggregate's groups from above only, never from below
 (`Measured.groupsWithin`), as a task sends a row per group and value; a global one over a nearly unique column (an order
-number) gathers about every row into its final, which the gather guard judges. A split grouping-sets
-aggregate is priced as a GROUP BY at its finest grouping and its final's work over the sets is not, so
-a rollup over a nearly unique key tuple (TPC-DS q67) gathers about every row into its one final task,
-which may take longer than one node would. A cut whose every file holds NULLs saves nothing, so such a
-statement stays on one node (`one_node_cheaper`).
+number) gathers about every row into its final, which the gather guard judges. A gathered
+grouping-sets split is priced as a GROUP BY at its finest grouping and its final's work over the
+sets is not, so a rollup over a nearly unique key tuple gathered into its one final task may take
+longer than one node would. A hashed one's partials are priced over every set
+(`CostModel.setPartialRows`: the finest grouping's for a set of every group, one row per task for
+the empty set, and each other set's as groups nothing counts, bounded by the finest grouping's),
+each row wider by its set id; hashed on a subset of few values, few final tasks receive rows, a skew
+the model does not price. Both splits start from the finest grouping's partials
+(`Sizes.pricedPartials`), priced from the aggregate's rows unless none of its sets is its finest
+grouping (`holdsFinest`; GROUPING SETS ((g), (x)), never a ROLLUP or a CUBE): its rows then count
+its sets' groups, never its finest grouping's, so neither DuckDB's estimate of them nor a figure a
+run measured or corrected is read as its finest groups, and its finest partials are priced as groups
+nothing counts, their expected rows with its input as the most groups. A cut whose every file holds
+NULLs saves nothing, so such a statement stays on one node (`one_node_cheaper`).
 
 **Learned sizes** (`split.engine.LearnedSizes`, `Measured`, `Sizes`, `OperatorSignature`). What runs
 measure of a statement's operators is learned always, with no switch (`QOD_SPLIT_LEARN` gates the
@@ -1233,41 +1248,47 @@ types and its inputs' signatures; never a constant, an IN list's length, a LIMIT
 or a column id), each figure of a `Correction` the latest measurement of it. At the end of each
 attempt that answered or ended on an overrun, every producing stage whose tasks all answered (and
 the overrun's, scaled to its tasks) teaches (`Measured`). An aggregate run as a partial bounds its
-own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a grouping-sets
-aggregate's within `s / t`, or one row when none of its sets is the finest grouping, and `s` times
-its sets), the aggregates bounded bottom-up; partials scaled from the tasks that answered an
-overrun (`Observed.extrapolated`) bound them from below only, since the tasks still running may
-hold groups the answered ones did not; and it teaches its partials' rows over what the plan
-priced them at before any learned factor (`Sizes.pricedPartials`). A root run whole or as a final
-teaches its rows (below a projection, an order or a window, which keep their input's rows, those of
-the first operator that is none of them) over what the plan assumed from its inputs, with every
-operator the run measured counted at its measured rows and the aggregates' bounds in place; and its
-bytes per row, only from an exchange that carried at least 2048 rows (`Measured.RowsPerChunk`) per
-chunk collection its producers opened, since DuckDB counts a whole chunk at its allocation. Each
-producer task's answer reports those collections in its last column (qod-node's `qod_exchange_send`,
-one per thread and partition it sends to and one more after each flush); when a node of an earlier
-build writes the run's stages, its tasks answer without the count, which teaches rows but no width
-(a node of an earlier build running this release's task fails at bind instead). Each figure is
-taught over the sizes the attempt was planned with (`EnginePlan.sizes`, its kept shares included),
-so the shape's next plan with the same shares assumes back what the run measured. An attempt killed,
-failed or timed out teaches nothing; a re-planned run's first attempt has taught from its overrun
-already. The decider reads what was learned once the planner's first step has measured the facts and
-sets it on that step's answer (`Prepared.corrections`); the second step prices every operator
-through `Sizes`: DuckDB's estimate scaled by what its inputs learned or a key range kept, then by
-its own correction, each cap the larger of its bound and the estimate, a limit or a top-n never
-under the smaller of its estimate and its input's rows past its offset, so a plan with nothing
-learned and no key range plans on the estimates. A key range's kept share ("Key ranges" below)
-scales only its get and the operators between it and its join (`Sizes.keptUntil`): that join and
-everything above it read the fact as if the get kept every file, since the range drops only rows
-that join drops anyway and DuckDB's estimate of the join already counts the dimension's filter. The
-search multiplies an aggregate's priced partials by its learned factor, never past its input's rows,
-and an aggregate whose rows a run measured or corrected has its partials priced as groups DuckDB
-knows (each task at most its rows and the groups), never at the expected rows of groups it does not
-("The cost model" above); it prices an operator's bytes at its learned bytes per row in place of its
-type widths. One node's seconds read none of it. A statement with no shape reads and teaches
-nothing; a policy holder's run teaches nothing, and a get its policies mask or filter signs apart,
-as does every operator above it. A read of the store that fails plans the statement without what was
-learned, logged at ERROR.
+own rows: partials of `s` rows from `t` tasks put them within `s / t` and `s` (a gathered
+grouping-sets aggregate's within `s / t`, or one row when none of its sets is the finest grouping,
+and `s` times its sets; a hashed one's, whose partials hold every set, within `s / t` and `s`), the
+aggregates bounded bottom-up; partials scaled from the tasks that answered an overrun
+(`Observed.extrapolated`) bound them from below only, since the tasks still running may hold groups
+the answered ones did not; and it teaches its partials' rows over what the plan priced them at
+before any learned factor (`Sizes.pricedPartials`), a hashed grouping-sets aggregate's factor
+counting every set's rows. Hashed partials teach nothing about a grouping-sets aggregate none of
+whose sets is the finest grouping, no bound and no factor: they bound only its sets' rows, which say
+nothing about its finest grouping, and the stage of its finals measures its rows when it counts
+them. A root run whole or as a final teaches its rows (below a projection, an order or a window,
+which keep their input's rows, those of the first operator that is none of them) over what the plan
+assumed from its inputs, with every operator the run measured counted at its measured rows and the
+aggregates' bounds in place; and its bytes per row, only from an exchange that carried at least 2048
+rows (`Measured.RowsPerChunk`) per chunk collection its producers opened, since DuckDB counts a
+whole chunk at its allocation. Each producer task's answer reports those collections in its last
+column (qod-node's `qod_exchange_send`, one per thread and partition it sends to and one more after
+each flush); when a node of an earlier build writes the run's stages, its tasks answer without the
+count, which teaches rows but no width (a node of an earlier build running this release's task fails
+at bind instead). Each figure is taught over the sizes the attempt was planned with
+(`EnginePlan.sizes`, its kept shares included), so the shape's next plan with the same shares
+assumes back what the run measured. An attempt killed, failed or timed out teaches nothing; a
+re-planned run's first attempt has taught from its overrun already. The decider reads what was
+learned once the planner's first step has measured the facts and sets it on that step's answer
+(`Prepared.corrections`); the second step prices every operator through `Sizes`: DuckDB's estimate
+scaled by what its inputs learned or a key range kept, then by its own correction, each cap the
+larger of its bound and the estimate, a limit or a top-n never under the smaller of its estimate and
+its input's rows past its offset, so a plan with nothing learned and no key range plans on the
+estimates. A key range's kept share ("Key ranges" below) scales only its get and the operators
+between it and its join (`Sizes.keptUntil`): that join and everything above it read the fact as if
+the get kept every file, since the range drops only rows that join drops anyway and DuckDB's
+estimate of the join already counts the dimension's filter. The search multiplies an aggregate's
+priced partials by its learned factor, never past its input's rows, and an aggregate whose rows a
+run measured or corrected has its partials priced as groups DuckDB knows (each task at most its rows
+and the groups), never at the expected rows of groups it does not ("The cost model" above), save a
+grouping-sets aggregate none of whose sets is its finest grouping, whose rows never price its finest
+partials; it prices an operator's bytes at its learned bytes per row in place of its type widths.
+One node's seconds read none of it. A statement with no shape reads and teaches nothing; a policy
+holder's run teaches nothing, and a get its policies mask or filter signs apart, as does every
+operator above it. A read of the store that fails plans the statement without what was learned,
+logged at ERROR.
 
 **Key ranges** (`split.engine.KeyRanges`, `KeyRangeSql`, `Leaves.narrowed`). For each equality join
 that restricts a large fact get (above `QOD_SPLIT_SMALL_TABLE_BYTES`, its key a plain unmasked
@@ -1355,12 +1376,13 @@ only where it costs less. An aggregate offers its input hashed on such a subset 
 its partials hashed on it into the final: the writer (`CheckPartialAggregate`) accepts a partial
 aggregate hashed on a nonempty subsequence of its groups, in their order, each as its group's type,
 as each group's partials still meet in one task, where the final regroups them by every group.
-Grouping-sets aggregates still gather their partials. A window whose calls partition differently
-hashes on the column keys every call shares, and gathers when they share none. With the groups
-unknown, an aggregate's partials are priced at their expected rows ("The cost model" above: the
-assumed bound plus 1% (`CostModel.UnknownGroupsWeight`) of the gap up to the most the input allows),
-so a plan that gathers them into one task pays for the chance that they do not shrink. The stage
-graph stays format 3: a writer of an earlier build refuses a partial hashed on some of its groups
+A grouping-sets aggregate's partials are hashed the same way, on all its groups or such a subset,
+when `Search.hashesSets` holds, else gathered. A window whose calls partition differently hashes on
+the column keys every call shares, and gathers when they share none. With the groups unknown, an
+aggregate's partials are priced at their expected rows ("The cost model" above: the assumed bound
+plus 1% (`CostModel.UnknownGroupsWeight`) of the gap up to the most the input allows), so a plan
+that gathers them into one task pays for the chance that they do not shrink. The stage graph stays
+format 3: a writer of an earlier build refuses a partial hashed on some of its groups
 (`bad stage graph`), an error and never a wrong answer. The planner trace is a test tool:
 `QOD_PLAN_TRACE=q51,q97 sbt "testOnly *TpcdsPlanTraceSpec"` writes `target/plan-trace/<query>.txt`
 for each TPC-DS query it names (the alternatives each search priced, then the planner's answer),
