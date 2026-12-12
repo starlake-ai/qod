@@ -2,7 +2,8 @@
 #
 # Announce a release on the Discord #news channel: a digest of the version's
 # CHANGELOG.md section (one line per entry, its bold lead) between the repo link
-# and a link to the full section at the release tag.
+# and a link to the full section at the release tag, followed by every entry of
+# the section's "### Contributors" subsection, which the digest never cuts.
 #
 # A digest, not the section: 0.10.0's section was 70 KB, about 38 messages, and
 # Discord rate-limited the webhook partway through, leaving a cut-off post in
@@ -75,6 +76,26 @@ if not titles:
     print(f"WARNING: no entries under '## {version}' in CHANGELOG.md; announcing links only.",
           file=sys.stderr)
 
+# The external contributors, credited in every announcement whatever the digest cuts: the entries
+# of the section's "### Contributors" subsection, which carry no bold lead, each link shown as its
+# text so Discord neither masks nor unfurls it.
+credited, in_credits, current = [], False, None
+for line in section:
+    if line.startswith("### "):
+        in_credits, current = line.strip() == "### Contributors", None
+    elif in_credits and line.startswith("- "):
+        current = [line[2:].strip()]
+        credited.append(current)
+    elif in_credits and current is not None and line.startswith("  ") and line.strip():
+        current.append(line.strip())
+    else:
+        current = None
+credits = [
+    "- " + re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", " ".join(entry)) for entry in credited
+]
+if credits:
+    credits = ["", "Thanks to our external contributors:"] + credits
+
 # GitHub's heading anchor: lowercase, punctuation dropped, spaces to hyphens.
 anchor = re.sub(r"[^a-z0-9 -]", "", version.lower()).replace(" ", "-")
 header = f"**quack-on-demand v{version} released**\n{REPO}"
@@ -97,10 +118,10 @@ def pack(lines):
     return msgs
 
 shown = titles
-messages = pack(shown)
+messages = pack(shown + credits)
 while len(messages) > MAX_MESSAGES and shown:
     shown = shown[:-1]
-    messages = pack(shown + [f"...and {len(titles) - len(shown)} more"])
+    messages = pack(shown + [f"...and {len(titles) - len(shown)} more"] + credits)
 
 def send(content):
     body = json.dumps({"content": content}).encode()
