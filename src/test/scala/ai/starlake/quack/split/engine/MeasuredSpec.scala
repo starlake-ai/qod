@@ -123,6 +123,16 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     Measured.observed(Graph, odd, Some(1)).last.collections shouldBe Some(14L)
   }
 
+  it should "say when a partial's rows went into a hash exchange" in {
+    // q01: stage 0's partial aggregate feeds the hash exchange e0; stage 0 of Graph runs a get.
+    val done = (0 until Q01.stage(0).tasks).foldLeft(RunState.start(Schedule(Q01, 3)))((st, t) =>
+      answered(st, 0, t, List(SentRows(0, 0, 10L, 100L)))
+    )
+    Measured.observed(Q01, done, None).map(o => (o.op, o.partialsHashed)) shouldBe
+      List((1, true))
+    Measured.observed(Graph, producersDone, None).map(_.partialsHashed) shouldBe List(false)
+  }
+
   "what a run teaches" should "be a root's rows over what the plan assumed from its inputs, and its bytes per row" in {
     val sizes = Sizes(Facts)
     val c     =
@@ -356,6 +366,16 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val (wide, _, wideAgg, sizes4) = grouping(1000000L, listed)
     val (lowered, _)               = partialsSent(wide, wideAgg, sizes4, 80000L)
     lowered.rows.get * 1000000.0 shouldBe (160000.0 +- 1e-6)
+  }
+
+  it should "bound a grouping-sets aggregate whose partials were hashed as a plain one" in {
+    // ROLLUP (g, x) made in each of 8 tasks: 30,000 partial rows are its own rows per task, so its
+    // rows lie within 3,750 and 30,000 (gathered, the partials would prove at most 90,000).
+    val rollup                 = Some(List(List(0, 1), List(0), Nil))
+    val (facts, _, agg, sizes) = grouping(1000000L, rollup)
+    val o = Observed(agg.op, OpMode.Partial, 8, 30000L, 30000L * 32, partialsHashed = true)
+    val c = Measured.corrections(facts, sizes, List(o))
+    c(agg.op).rows.get * 1000000.0 shouldBe (30000.0 +- 1e-6)
   }
 
   it should "teach a root measured whole above a bounded aggregate over the aggregate so bounded" in {
