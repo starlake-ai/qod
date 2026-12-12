@@ -257,14 +257,20 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
         // Each scalar subquery answering several rows raises DuckDB's guard composed as alone.
         val guards = DifferentialQueries.Raising.map(_.name)
         guards.filterNot(g => lines.exists(_.startsWith(s"$g: same error, "))) shouldBe empty
-        // A grouping-sets aggregate splits at its finest grouping, its sets made in one final task,
-        // or runs whole above distributed inputs: every rollup splits and answers what it answers
-        // alone.
+        // A grouping-sets aggregate splits, its partials gathered into one final task or hashed
+        // into several, or runs whole above distributed inputs: every rollup splits and answers
+        // what it answers alone.
         val rollups = DifferentialQueries.Rollups.map(_.name)
         planned
           .collect { case (q, planning) if rollups.contains(q.name) => (q.name, planning.outcome) }
           .foreach((name, outcome) =>
-            info(s"$profile: $name " + outcome.fold(r => s"not split, $r", _ => "split"))
+            info(
+              s"$profile: $name " + outcome.fold(
+                r => s"not split, $r",
+                (_, g) =>
+                  if hashedRollup(describedFacts(dir, name), g) then "split, hashed" else "split"
+              )
+            )
           )
         // Under a profile of Skews, only the rollups that split are checked, each answering what it
         // answers alone: wrong sizes are meant to move decisions, so a skewed profile proves
@@ -305,6 +311,13 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           val lone = split.collectFirst { case (s, g) if s.name == "dedup10" => g }
           withClue(s"dedup10's graph ${lone.map(StageGraph.json)}: ") {
             lone.exists(countDistinctSplit) shouldBe true
+          }
+        // A rollup whose window partitions on its first group (rollup7, TPC-DS q67's shape) hashes
+        // its partials, so the window runs in the finals' stage.
+        if profile == "eager" || profile == "default" then
+          val graph = split.collectFirst { case (s, g) if s.name == "rollup7" => g }
+          withClue(s"$profile: rollup7's graph ${graph.map(StageGraph.json)}: ") {
+            graph.exists(hashedRollup(describedFacts(dir, "rollup7"), _)) shouldBe true
           }
         // Each of them that split answers what it answers alone.
         split
@@ -836,6 +849,20 @@ object EngineDifferentialSpec:
         case OpBody.Aggregate(groups, calls, _, _) =>
           Search.dedupArgument(groups, calls).isDefined &&
           modes.get(o.id).exists(m => m.contains(OpMode.Partial) && m.contains(OpMode.Final))
+        case _ => false
+    )
+
+  /** Whether `graph` hashes the partials of a grouping-sets aggregate of `facts` into its final
+    * ([[Search.hashesSets]]): a stage running it as a partial feeds a hash exchange.
+    */
+  def hashedRollup(facts: PlanFacts, graph: StageGraph): Boolean =
+    facts.operators.exists(o =>
+      o.body match
+        case a: OpBody.Aggregate if a.rolled =>
+          graph.stages.exists(s =>
+            s.ops.contains(StageOp(o.id, OpMode.Partial)) &&
+              s.outputs.exists(e => graph.exchange(e).kind == ExchangeKind.Hash)
+          )
         case _ => false
     )
 

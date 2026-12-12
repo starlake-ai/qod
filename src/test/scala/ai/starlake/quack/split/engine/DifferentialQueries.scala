@@ -445,11 +445,13 @@ object DifferentialQueries:
     )
   )
 
-  /** Grouping sets above distributed inputs, each run whole or split at its finest grouping into
-    * one gathered final task: a rollup, a cube with GROUPING() and native averages of an integer
-    * and of a DECIMAL (the stage writer's own SQL), sets over a left join whose NULL keys
-    * GROUPING() tells from rolled-up rows, a rollup over a join of four tables, and a rollup over a
-    * union of small aggregates (TPC-DS q05's shape).
+  /** Grouping sets above distributed inputs, each run whole or split at its finest grouping, its
+    * partials gathered into one final task or hashed into several: a rollup, a cube with GROUPING()
+    * and native averages of an integer and of a DECIMAL (the stage writer's own SQL), sets over a
+    * left join whose NULL keys GROUPING() tells from rolled-up rows, a rollup over a join of four
+    * tables, a rollup over a union of small aggregates (TPC-DS q05's shape), a rollup whose finest
+    * grouping is nearly unique, a rank over a rollup (TPC-DS q67's shape), a set listed twice, a
+    * HAVING, a NULL of the data beside the subtotals' NULLs, and no row at all.
     */
   val Rollups: List[DiffQuery] = List(
     DiffQuery(
@@ -488,6 +490,58 @@ object DifferentialQueries:
         "SELECT 'o' AS ch, o_custkey % 50 AS id, sum(o_totalprice) AS s FROM orders GROUP BY 2 " +
         "UNION ALL SELECT 'l' AS ch, l_suppkey % 50 AS id, sum(l_extendedprice) AS s FROM lineitem GROUP BY 2" +
         ") x GROUP BY ROLLUP (ch, id)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      // A finest grouping nearly unique, whose answer gathers every final row anyway, so its
+      // partials gather: a correctness case for wide partials.
+      "rollup6",
+      "SELECT l_orderkey AS k1, l_linenumber AS k2, sum(l_extendedprice) AS a1, count(*) AS a2 " +
+        "FROM lineitem GROUP BY ROLLUP (l_orderkey, l_linenumber)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      // TPC-DS q67's shape: rank() partitioned by the rollup's first group, then the top ranks.
+      "rollup7",
+      "SELECT k1, k2, k3, a1, rk FROM (SELECT k1, k2, k3, a1, " +
+        "rank() OVER (PARTITION BY k1 ORDER BY a1 DESC) AS rk FROM (" +
+        "SELECT l_returnflag AS k1, l_shipmode AS k2, l_suppkey AS k3, sum(l_extendedprice) AS a1 " +
+        "FROM lineitem GROUP BY ROLLUP (l_returnflag, l_shipmode, l_suppkey)) r) w " +
+        "WHERE rk <= 5 ORDER BY k1, k2, k3, a1, rk LIMIT 100",
+      true,
+      "rollup"
+    ),
+    DiffQuery(
+      // A set listed twice: its rows twice, as DuckDB answers.
+      "rollup8",
+      "SELECT o_orderstatus AS k1, count(*) AS a1 FROM orders " +
+        "GROUP BY GROUPING SETS ((o_orderstatus), (o_orderstatus), ())",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      "rollup9",
+      "SELECT l_returnflag AS k1, l_linestatus AS k2, sum(l_quantity) AS a1 FROM lineitem " +
+        "GROUP BY ROLLUP (l_returnflag, l_linestatus) HAVING sum(l_quantity) > 100000",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      // A NULL of the data beside the subtotals' NULLs.
+      "rollup10",
+      "SELECT CASE WHEN o_orderkey % 3 = 0 THEN NULL ELSE o_orderpriority END AS k1, " +
+        "o_orderstatus AS k2, count(*) AS a1, GROUPING(o_orderstatus) AS a2 FROM orders GROUP BY ROLLUP " +
+        "(CASE WHEN o_orderkey % 3 = 0 THEN NULL ELSE o_orderpriority END, o_orderstatus)",
+      false,
+      "rollup"
+    ),
+    DiffQuery(
+      // No row passes: only the grand total answers, once.
+      "rollup11",
+      "SELECT o_orderstatus AS k1, count(*) AS a1, sum(o_totalprice) AS a2 FROM orders " +
+        "WHERE o_comment = 'no order says this' GROUP BY ROLLUP (o_orderstatus)",
       false,
       "rollup"
     )
