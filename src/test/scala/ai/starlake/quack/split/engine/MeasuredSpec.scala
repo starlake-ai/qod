@@ -60,8 +60,8 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       keptUntil = Map(big.op -> join.op)
     )
     val observed = List(
-      Observed(filter.op, OpMode.Whole, 8, 150000L, 2400000L, Some(8L)),
-      Observed(join.op, OpMode.Whole, 8, 30000L, 960000L, Some(8L))
+      Observed(filter.op, OpMode.Whole, 8, 150000L, 2400000L, Some(8L), partialsHashed = false),
+      Observed(join.op, OpMode.Whole, 8, 30000L, 960000L, Some(8L), partialsHashed = false)
     )
     NarrowedRead(facts, filter, join, above, sizes, observed)
 
@@ -71,9 +71,11 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     Graph.stage(1).root shouldBe 7
     Graph.stage(1).ops.find(_.op == 7).map(_.mode) shouldBe Some(OpMode.Partial)
     Facts.op(7).body shouldBe a[OpBody.TopN]
+    Graph.exchange(Graph.stage(1).outputs.head).kind shouldBe ExchangeKind.Gather
     Q01.stage(0).root shouldBe 1
     Q01.stage(0).ops.find(_.op == 1).map(_.mode) shouldBe Some(OpMode.Partial)
     Q01Facts.op(1).body shouldBe a[OpBody.Aggregate]
+    Q01.exchange(Q01.stage(0).outputs.head).kind shouldBe ExchangeKind.Hash
     Q01.stage(1).root shouldBe 3
     Q01Facts.op(3).body shouldBe OpBody.Projection
     Q01Facts.op(3).children shouldBe List(2)
@@ -84,7 +86,7 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
 
   "a run's observations" should "hold each stage whose every task answered, read from its first output" in {
     Measured.observed(Graph, producersDone, None) shouldBe
-      List(Observed(2, OpMode.Whole, 5, 50L, 500L))
+      List(Observed(2, OpMode.Whole, 5, 50L, 500L, partialsHashed = false))
   }
 
   it should "carry the chunk collections the stage's tasks opened, summed, and none when one did not say" in {
@@ -92,13 +94,13 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       answered(st, 0, t, List(SentRows(0, 0, 10L, 100L, 0L, Some(t + 1L))))
     )
     Measured.observed(Graph, counted, None) shouldBe
-      List(Observed(2, OpMode.Whole, 5, 50L, 500L, Some(15L)))
+      List(Observed(2, OpMode.Whole, 5, 50L, 500L, Some(15L), partialsHashed = false))
     // Four tasks of a node that counts, one of an earlier node.
     val mixed = (0 until 5).foldLeft(RunState.start(Schedule(Graph, 3)))((st, t) =>
       answered(st, 0, t, List(SentRows(0, 0, 10L, 100L, 0L, Option.when(t != 3)(2L))))
     )
     Measured.observed(Graph, mixed, None) shouldBe
-      List(Observed(2, OpMode.Whole, 5, 50L, 500L, None))
+      List(Observed(2, OpMode.Whole, 5, 50L, 500L, None, partialsHashed = false))
   }
 
   it should "scale the exchange that overran to its stage's tasks, marked extrapolated" in {
@@ -106,21 +108,48 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L)))
     )
     Measured.observed(Graph, two, Some(1)) shouldBe List(
-      Observed(2, OpMode.Whole, 5, 50L, 500L),
-      Observed(7, OpMode.Partial, 8, 8000L, 80000L, extrapolated = true)
+      Observed(2, OpMode.Whole, 5, 50L, 500L, partialsHashed = false),
+      Observed(7, OpMode.Partial, 8, 8000L, 80000L, extrapolated = true, partialsHashed = false)
     )
-    Measured.observed(Graph, two, None) shouldBe List(Observed(2, OpMode.Whole, 5, 50L, 500L))
+    Measured.observed(Graph, two, None) shouldBe List(
+      Observed(2, OpMode.Whole, 5, 50L, 500L, partialsHashed = false)
+    )
     // The collections scale as the rows do, rounded up: 3 from 2 of 8 tasks count as 12, 5 from 3
     // as 14.
     val counted = (0 until 2).foldLeft(producersDone)((st, t) =>
       answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L, 0L, Some(1L + t))))
     )
     Measured.observed(Graph, counted, Some(1)).last shouldBe
-      Observed(7, OpMode.Partial, 8, 8000L, 80000L, Some(12L), extrapolated = true)
+      Observed(
+        7,
+        OpMode.Partial,
+        8,
+        8000L,
+        80000L,
+        Some(12L),
+        extrapolated = true,
+        partialsHashed = false
+      )
     val odd = (0 until 3).foldLeft(producersDone)((st, t) =>
       answered(st, 1, t, List(SentRows(1, 0, 1000L, 10000L, 0L, Some(if t == 0 then 3L else 1L))))
     )
     Measured.observed(Graph, odd, Some(1)).last.collections shouldBe Some(14L)
+  }
+
+  it should "say when a partial's rows went into a hash exchange" in {
+    // q01: stage 0's partial aggregate feeds the hash exchange e0; stage 0 of Graph runs a get.
+    val done = (0 until Q01.stage(0).tasks).foldLeft(RunState.start(Schedule(Q01, 3)))((st, t) =>
+      answered(st, 0, t, List(SentRows(0, 0, 10L, 100L)))
+    )
+    Measured.observed(Q01, done, None).map(o => (o.op, o.partialsHashed)) shouldBe
+      List((1, true))
+    Measured.observed(Graph, producersDone, None).map(_.partialsHashed) shouldBe List(false)
+    // q03's stage 1 runs its top-n as a partial into the gather e1: a partial, not hashed.
+    val gathered = (0 until Graph.stage(1).tasks).foldLeft(producersDone)((st, t) =>
+      answered(st, 1, t, List(SentRows(1, 0, 10L, 100L)))
+    )
+    Measured.observed(Graph, gathered, None).map(o => (o.op, o.mode, o.partialsHashed)) shouldBe
+      List((2, OpMode.Whole, false), (7, OpMode.Partial, false))
   }
 
   "what a run teaches" should "be a root's rows over what the plan assumed from its inputs, and its bytes per row" in {
@@ -129,7 +158,7 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       Measured.corrections(
         Facts,
         sizes,
-        List(Observed(2, OpMode.Whole, 5, 10240L, 102400L, Some(5L)))
+        List(Observed(2, OpMode.Whole, 5, 10240L, 102400L, Some(5L), partialsHashed = false))
       )
     c(2).rows.get * sizes.base(2) shouldBe (10240.0 +- 1e-9)
     c(2).rowBytes shouldBe Some(10.0)
@@ -144,7 +173,7 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       Measured.corrections(
         Facts,
         Sizes(Facts),
-        List(Observed(2, OpMode.Whole, 5, rows, rows * 40, collections))
+        List(Observed(2, OpMode.Whole, 5, rows, rows * 40, collections, partialsHashed = false))
       )(2)
     taught(14336L, Some(7L)).rowBytes shouldBe Some(40.0)
     taught(14335L, Some(7L)).rowBytes shouldBe None
@@ -162,7 +191,7 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val c = Measured.corrections(
       Facts,
       Sizes(Facts),
-      List(Observed(2, OpMode.Whole, 5, 10240L, 0L, Some(5L)))
+      List(Observed(2, OpMode.Whole, 5, 10240L, 0L, Some(5L), partialsHashed = false))
     )
     c(2).rows shouldBe defined
     c(2).rowBytes shouldBe None
@@ -178,7 +207,7 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     val c     = Measured.corrections(
       Q01Facts,
       sizes,
-      List(Observed(3, OpMode.Whole, 8, 16384L, 1638400L, Some(8L)))
+      List(Observed(3, OpMode.Whole, 8, 16384L, 1638400L, Some(8L), partialsHashed = false))
     )
     c.keySet shouldBe Set(1, 3)
     c(1).rows.get * sizes.base(1) shouldBe (16384.0 +- 1e-9)
@@ -192,8 +221,8 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
 
   it should "be a partial aggregate's rows over the partial rows the cost model prices, its groups as observed" in {
     val observed = List(
-      Observed(1, OpMode.Partial, 8, 800L, 80000L),
-      Observed(3, OpMode.Whole, 8, 4L, 400L)
+      Observed(1, OpMode.Partial, 8, 800L, 80000L, partialsHashed = false),
+      Observed(3, OpMode.Whole, 8, 4L, 400L, partialsHashed = false)
     )
     val c     = Measured.corrections(Q01Facts, Sizes(Q01Facts), observed)
     val known = Sizes(Q01Facts).withKnown(Map(1 -> 4.0))
@@ -231,7 +260,15 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       sent: Long,
       extrapolated: Boolean = false
   ): (Correction, Sizes) =
-    val o = Observed(agg.op, OpMode.Partial, 8, sent, sent * 32, extrapolated = extrapolated)
+    val o = Observed(
+      agg.op,
+      OpMode.Partial,
+      8,
+      sent,
+      sent * 32,
+      extrapolated = extrapolated,
+      partialsHashed = false
+    )
     val c = Measured.corrections(facts, sizes, List(o))
     (c(agg.op), sizes.copy(corrections = Correction.merge(sizes.corrections, c)))
 
@@ -358,6 +395,34 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
     lowered.rows.get * 1000000.0 shouldBe (160000.0 +- 1e-6)
   }
 
+  it should "bound a grouping-sets aggregate whose partials were hashed as a plain one" in {
+    // ROLLUP (g, x) made in each of 8 tasks: 30,000 partial rows are its own rows per task, so its
+    // rows lie within 3,750 and 30,000 (gathered, the partials would prove at most 90,000).
+    val rollup                 = Some(List(List(0, 1), List(0), Nil))
+    val (facts, _, agg, sizes) = grouping(1000000L, rollup)
+    val o = Observed(agg.op, OpMode.Partial, 8, 30000L, 30000L * 32, partialsHashed = true)
+    val c = Measured.corrections(facts, sizes, List(o))
+    c(agg.op).rows.get * 1000000.0 shouldBe (30000.0 +- 1e-6)
+    // Its set (g, x) is the finest grouping, so its partials count the finest partials among
+    // every set's: the partial factor is taught.
+    c(agg.op).partial shouldBe defined
+  }
+
+  it should "learn nothing about grouping sets without the finest grouping from hashed partials" in {
+    // GROUPING SETS ((g), (x)) made in each of 8 tasks, big learned at a thousandth: 1,000 assumed
+    // rows. 80,000 hashed partial rows from 8 tasks bound the sets' rows within 10,000 and 80,000,
+    // but the planner reads a grouping-sets aggregate's rows as its finest groups when it prices a
+    // gathered split, and these partials hold no group of (g, x): neither a rows correction nor a
+    // partial factor. Gathered, the same partials are the finest ones and teach both.
+    val apart                  = Some(List(List(0), List(1)))
+    val (facts, _, agg, sizes) = grouping(1000000L, apart, bigFactor = 0.001)
+    sizes.rows(agg.op) shouldBe (1000.0 +- 1e-9)
+    val o = Observed(agg.op, OpMode.Partial, 8, 80000L, 80000L * 32, partialsHashed = true)
+    Measured.corrections(facts, sizes, List(o)) shouldBe Map.empty
+    val gathered = Measured.corrections(facts, sizes, List(o.copy(partialsHashed = false)))
+    gathered(agg.op).partial shouldBe defined
+  }
+
   it should "teach a root measured whole above a bounded aggregate over the aggregate so bounded" in {
     // big (1,000,000 rows) grouped on g, DuckDB guessing 600,000 groups, joined to small (1,000)
     // into 300,000. The aggregate's partials sent 40,000 rows from 8 tasks, so it is bounded at
@@ -373,8 +438,8 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       facts,
       Sizes(facts),
       List(
-        Observed(agg.op, OpMode.Partial, 8, 40000L, 1280000L),
-        Observed(join.op, OpMode.Whole, 8, 30000L, 960000L)
+        Observed(agg.op, OpMode.Partial, 8, 40000L, 1280000L, partialsHashed = false),
+        Observed(join.op, OpMode.Whole, 8, 30000L, 960000L, partialsHashed = false)
       )
     )
     // The join's base reads the aggregate bounded, 300,000 x 40,000 / 600,000 = 20,000 rows,
@@ -408,8 +473,8 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
       facts,
       Sizes(facts),
       List(
-        Observed(outer.op, OpMode.Partial, 8, 16000L, 512000L),
-        Observed(inner.op, OpMode.Partial, 8, 80000L, 2560000L)
+        Observed(outer.op, OpMode.Partial, 8, 16000L, 512000L, partialsHashed = false),
+        Observed(inner.op, OpMode.Partial, 8, 80000L, 2560000L, partialsHashed = false)
       )
     )
     val next = Sizes(facts, corrections = c)
@@ -420,13 +485,17 @@ class MeasuredSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "be nothing for a stage that sent no row, nor for a partial that is not an aggregate's" in {
-    Measured.corrections(Facts, Sizes(Facts), List(Observed(2, OpMode.Whole, 5, 0L, 0L))) shouldBe
+    Measured.corrections(
+      Facts,
+      Sizes(Facts),
+      List(Observed(2, OpMode.Whole, 5, 0L, 0L, partialsHashed = false))
+    ) shouldBe
       Map.empty
     // q03's op 7 is a top-n run as a partial.
     Measured.corrections(
       Facts,
       Sizes(Facts),
-      List(Observed(7, OpMode.Partial, 8, 80L, 800L))
+      List(Observed(7, OpMode.Partial, 8, 80L, 800L, partialsHashed = false))
     ) shouldBe
       Map.empty
   }

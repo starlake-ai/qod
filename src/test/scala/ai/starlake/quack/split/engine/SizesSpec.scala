@@ -325,6 +325,70 @@ class SizesSpec extends AnyFlatSpec with Matchers:
     Sizes(facts).partialRows(agg.op, big.op, 8) shouldBe CostModel.partialRows(500000, 1000001, 8)
   }
 
+  /** big (`input` rows) grouped by `sets` of (g, x) (positions in (g, x)), DuckDB estimating
+    * `groups` rows, and a projection: the facts, the get and the aggregate.
+    */
+  private def groupingSets(
+      input: Long,
+      groups: Long,
+      sets: List[List[Int]]
+  ): (PlanFacts, Node, Node) =
+    val b   = new FactsBuilder
+    val big = b.get("big", BigCols, input)
+    val agg = b.aggregate(
+      big,
+      List(big.cols(1), big.cols(3)),
+      List(("sum", Some(big.cols(2)), false)),
+      groups,
+      sets = Some(sets)
+    )
+    (b.build(b.projection(agg, agg.cols)), big, agg)
+
+  it should "price the partials of grouping sets without the finest grouping as groups nothing counts" in {
+    // GROUPING SETS ((g), (x)) over 10,000,000 rows: its rows count the groups of (g) and of (x),
+    // never those of (g, x), the only grouping its gathered partials send. So whatever counts its
+    // rows (DuckDB's estimate of 200, a run's correction, rows known), its partials are priced at
+    // the expected rows of groups nothing counts, the input as the most: 100,000 per task plus 1%
+    // of the gap up to 10,000,000, never min(10,000,000, 200 x 8).
+    val apart    = List(List(0), List(1))
+    val expected = CostModel.expectedPartialRows(10000000, 10000000, 8)
+    expected shouldBe (892000.0 +- 1e-6)
+    val (counted, cBig, cAgg) = groupingSets(10000000L, 200L, apart)
+    Sizes(counted).rows(cAgg.op) shouldBe 200.0
+    Sizes(counted).pricedPartials(cAgg.op, cBig.op, 8) shouldBe (expected +- 1e-6)
+    Sizes(counted).partialRows(cAgg.op, cBig.op, 8) shouldBe (expected +- 1e-6)
+    // DuckDB's guess of 5,000,000, corrected by a run to 500 rows, or 500 rows known.
+    val (facts, big, agg) = groupingSets(10000000L, 5000000L, apart)
+    val corrected = Sizes(facts, corrections = Map(agg.op -> Correction(rows = Some(0.0001))))
+    corrected.rows(agg.op) shouldBe (500.0 +- 1e-9)
+    corrected.pricedPartials(agg.op, big.op, 8) shouldBe (expected +- 1e-6)
+    Sizes(facts).withKnown(Map(agg.op -> 500.0)).pricedPartials(agg.op, big.op, 8) shouldBe
+      (expected +- 1e-6)
+  }
+
+  it should "price the partials of a rollup whose rows a run measured as counted" in {
+    // ROLLUP (g, x) holds its finest grouping, so its rows count at least the finest groups: the
+    // same correction or known rows price its partials at min(10,000,000, 500 x 8), as before.
+    val rollup            = List(List(0, 1), List(0), Nil)
+    val (facts, big, agg) = groupingSets(10000000L, 5000000L, rollup)
+    val corrected = Sizes(facts, corrections = Map(agg.op -> Correction(rows = Some(0.0001))))
+    corrected.rows(agg.op) shouldBe (500.0 +- 1e-9)
+    corrected.pricedPartials(agg.op, big.op, 8) shouldBe (4000.0 +- 1e-6)
+    Sizes(facts).withKnown(Map(agg.op -> 500.0)).pricedPartials(agg.op, big.op, 8) shouldBe
+      (4000.0 +- 1e-6)
+  }
+
+  it should "price a hashed grouping-sets aggregate's partials over every set" in {
+    // ROLLUP (g, x) from 8 tasks whose finest partials send 2,000,000 rows: those for (g, x); for
+    // (g), 100,000 per task plus 1% of the gap up to 2,000,000; for (), one row per task.
+    CostModel.setPartialRows(2000000, 8, List(List(0, 1), List(0), Nil), 2) shouldBe
+      (2000000.0 + 800000.0 + 0.01 * 1200000.0 + 8.0) +- 1e-6
+    // A coarser set never prices past the finest partials: 300,000 rows from 8 tasks, twice.
+    CostModel.setPartialRows(300000, 8, List(List(0, 1), List(1)), 2) shouldBe 600000.0 +- 1e-6
+    // No set listed is one set of every group.
+    CostModel.setPartialRows(5000, 4, Nil, 3) shouldBe 5000.0
+  }
+
   it should "keep a set operation exactly at its estimate with nothing learned, however large" in {
     // 93,810,945 times 96,869,145 passes 2^53: that product divided back rounds under 93,810,945.
     val b     = new FactsBuilder

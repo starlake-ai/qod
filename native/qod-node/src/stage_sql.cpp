@@ -976,6 +976,35 @@ private:
 		return aggregate.grouping_sets.size() > 1 || !aggregate.grouping_functions.empty();
 	}
 
+	//! The most groups a hashed grouping-sets aggregate's set id covers: DuckDB's GROUPING() takes at most 63
+	//! arguments (Search.MaxSetIdGroups).
+	static constexpr idx_t kMaxSetIdGroups = 63;
+
+	//! Whether a split grouping-sets aggregate's partials feed `kind`'s exchange hashed (Search.rolledUp): each task's
+	//! partial then makes every set, each row naming its set (SetColumn), and each final task regroups by it.
+	static bool HashedSets(const LogicalAggregate &aggregate, ExchangeKind kind) {
+		return Rolled(aggregate) && kind == ExchangeKind::HASH;
+	}
+
+	//! A hashed grouping-sets aggregate's set id is GROUPING() of every group, which takes 1 to 63 of them and gives
+	//! the two copies of a set listed twice one id: the final's regrouping would merge the rows DuckDB repeats for it
+	//! (Search.hashesSets).
+	static void CheckHashedSets(const LogicalAggregate &aggregate) {
+		if (aggregate.groups.empty() || aggregate.groups.size() > kMaxSetIdGroups) {
+			BadGraph("a hashed grouping-sets aggregate of no group or more than 63");
+		}
+		std::set<std::vector<idx_t>> seen;
+		for (auto &set : aggregate.grouping_sets) {
+			std::vector<idx_t> positions;
+			for (auto &position : set) {
+				positions.push_back(position.GetIndex());
+			}
+			if (!seen.insert(positions).second) {
+				BadGraph("a hashed grouping-sets aggregate listing a set twice");
+			}
+		}
+	}
+
 	//! A function whose DISTINCT call a deduplicating split applies, in its final half, to the values its partials kept
 	//! (Search.DedupFunctions).
 	static bool DedupFunction(const std::string &name) {
@@ -1052,8 +1081,8 @@ private:
 
 	//! A split aggregate's calls each have a partial and a final half (Decomposable, none ordered); its DISTINCT calls
 	//! are a lone count of distinct values (split over its input hashed on the value) or deduplicated (DedupArgument).
-	//! A split grouping-sets aggregate groups its partial half by every group and makes its sets in one final task
-	//! (Search.rolledUp): its partials must gather (CheckPartialAggregate, FinalAggregate).
+	//! A split grouping-sets aggregate's partials gather into one final task that makes its sets, or are hashed, each
+	//! task's partial making every set (CheckPartialAggregate, FinalAggregate).
 	static void CheckSplittable(const LogicalAggregate &aggregate) {
 		auto distinct = false;
 		for (auto &expression : aggregate.expressions) {
@@ -1085,14 +1114,24 @@ private:
 		throw StageRefusal("unrenderable", "a deduplicating split with no DISTINCT call");
 	}
 
+	//! The column a hashed grouping-sets aggregate's partial names each row's set in (GROUPING() of every group, a
+	//! BIGINT): its first group's column name and `_set`.
+	std::string SetColumn(const LogicalAggregate &aggregate) const {
+		return Col(ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(0)))) + "_set";
+	}
+
 	//! Where an aggregate's partial results go, as the planner sends them (Search.aggregate): a count of distinct
 	//! values over rows hashed on exactly its value (as keysOf casts it) into one stage, its counts gathered; a
-	//! grouping-sets aggregate's gathered only (Search.rolledUp: a coarser set needs every task's rows); any other
-	//! partial gathered, or hashed on its groups or some of them, in their order, typed as outputKeys types them.
+	//! grouping-sets aggregate's gathered, or hashed (CheckHashedSets) on its groups or some of them (Search.rolledUp:
+	//! each task's partial then makes every set); any other partial gathered, or hashed on its groups or some of them,
+	//! in their order, typed as outputKeys types them.
 	void CheckPartialAggregate(LogicalAggregate &aggregate) {
 		auto &exchange = PartialExchange();
-		if (Rolled(aggregate) && exchange.kind != ExchangeKind::GATHER) {
-			BadGraph("a split grouping-sets aggregate that does not gather");
+		if (Rolled(aggregate) && exchange.kind != ExchangeKind::GATHER && exchange.kind != ExchangeKind::HASH) {
+			BadGraph("a split grouping-sets aggregate that neither gathers nor hashes");
+		}
+		if (HashedSets(aggregate, exchange.kind)) {
+			CheckHashedSets(aggregate);
 		}
 		if (LoneCountDistinct(aggregate)) {
 			if (exchange.kind != ExchangeKind::GATHER) {
@@ -1175,11 +1214,11 @@ private:
 	//! `aggregate` as SQL of its own over its child, read as q: the child's rows from the stage's input when it has
 	//! one, else the child exported; then each group, then each call's items as `call_items` renders them. With
 	//! `sets`, a grouping-sets aggregate (Rolled) adds each GROUPING() call and is grouped by position over its
-	//! grouping sets; without, it is grouped by every group alone, as any other aggregate is (a split one's partial
-	//! half, whose final half makes the sets). With `dedup`, the argument a deduplicating split's partial groups by
-	//! after the groups (DedupArgument).
+	//! grouping sets, and with `set_id` adds its set id (SetColumn) after them; without `sets`, it is grouped by every
+	//! group alone, as any other aggregate is (a gathered split's partial half, whose final half makes the sets). With
+	//! `dedup`, the argument a deduplicating split's partial groups by after the groups (DedupArgument).
 	std::string AggregateSql(LogicalAggregate &aggregate, const CallItems &call_items, bool sets,
-	                         const Expression *dedup) {
+	                         const Expression *dedup, bool set_id) {
 		auto &child = *aggregate.children[0];
 		auto input = InputAt(IdOf(aggregate), 0);
 		auto child_sql = input ? InputSql(*input, child) : Export(child, NamesOf(child));
@@ -1214,7 +1253,7 @@ private:
 			auto name = Col(ColumnId(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i))));
 			call_items(i, call, *exported, name, items);
 		}
-		// The partial half of a split grouping-sets aggregate groups by every group: its final half makes the sets.
+		// A gathered split's partial groups by every group (its final makes the sets); a hashed one's makes the sets.
 		auto rolled = sets && Rolled(aggregate);
 		if (rolled && std::set<std::string>(group_sql.begin(), group_sql.end()).size() != group_sql.size()) {
 			// GROUPING() names a group by its expression: two equal ones would leave it ambiguous.
@@ -1228,6 +1267,15 @@ private:
 				}
 				auto name = Col(ColumnId(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i))));
 				items.push_back("GROUPING(" + arguments + ") AS " + Ident(name));
+			}
+			if (set_id) {
+				// Which set the row belongs to, for the final to regroup each set apart: a subtotal's NULL from a NULL
+				// of the data, one set's groups from another's.
+				std::string arguments;
+				for (auto &sql : group_sql) {
+					arguments += (arguments.empty() ? "" : ", ") + sql;
+				}
+				items.push_back("GROUPING(" + arguments + ") AS " + Ident(SetColumn(aggregate)));
 			}
 		}
 		std::string group_by;
@@ -1254,15 +1302,18 @@ private:
 		return copy->ToString();
 	}
 
-	//! An aggregate's partial half: per group (every group of a grouping-sets aggregate, its finest grouping), each
-	//! aggregate's partial result (an avg as a sum and a count). A deduplicating split's partial also groups by its
-	//! DISTINCT calls' argument and keeps, for each of them under a FILTER, the count of the group's rows that pass it.
+	//! An aggregate's partial half: per group (a gathered grouping-sets aggregate's finest grouping; a hashed one's
+	//! every set, with its set id), each aggregate's partial result (an avg as a sum and a count). A deduplicating
+	//! split's partial also groups by its DISTINCT calls' argument and keeps, for each of them under a FILTER, the
+	//! count of the group's rows that pass it.
 	std::string PartialAggregate(LogicalAggregate &aggregate) {
 		CheckSplittable(aggregate);
 		if (task_ == 0) {
 			CheckPartialAggregate(aggregate);
 		}
 		auto dedup = DedupArgument(aggregate);
+		// Hashed, a grouping-sets aggregate's partial makes every set and names each row's set.
+		auto hashed = HashedSets(aggregate, PartialExchange().kind);
 		return AggregateSql(aggregate, [dedup](idx_t, BoundAggregateExpression &call, ParsedExpression &exported,
 		                                       const std::string &name, std::vector<std::string> &items) {
 			if (dedup && call.IsDistinct()) {
@@ -1275,7 +1326,7 @@ private:
 			} else {
 				items.push_back(exported.ToString() + " AS " + Ident(name));
 			}
-		}, false, dedup);
+		}, hashed, dedup, hashed);
 	}
 
 	//! The physical width of an average's argument when it is an integer or a DECIMAL, which avg.cpp sums exactly (16,
@@ -1349,7 +1400,7 @@ private:
 			} else {
 				items.push_back(exported.ToString() + " AS " + Ident(name));
 			}
-		}, true, nullptr);
+		}, true, nullptr, false);
 		// Relation trusts the columns to be the aggregate's own types: a group or a call DuckDB binds otherwise from
 		// this SQL is refused, never passed on mistyped.
 		if (BindSql(context_, sql).types != aggregate.types) {
@@ -1361,7 +1412,9 @@ private:
 	//! An aggregate's final half: its partial results regrouped, cast to the aggregate's own types. A grouping-sets
 	//! aggregate's are regrouped over its sets, with its GROUPING() calls over the partial's group columns, in the one
 	//! task its partials gather into: the merge is associative, so grouping the merged partials by any set gives that
-	//! set's rows. A deduplicating split's DISTINCT calls run over the values its partials kept, each under its
+	//! set's rows. A hashed one's partials already hold every set, each row naming its set: each final task regroups
+	//! them by set id and groups, which keeps a subtotal apart from a NULL of the data, and carries their GROUPING()
+	//! values. A deduplicating split's DISTINCT calls run over the values its partials kept, each under its
 	//! FILTER's count (DedupFinal); merging the other calls' partials over every partial row of a group gives what
 	//! merging them per task does.
 	LogicalPlanSQLExportRelation FinalAggregate(LogicalAggregate &aggregate, int64_t id) {
@@ -1374,8 +1427,13 @@ private:
 		reached_inputs_.insert({input->op, input->slot});
 		auto &schema = SchemaOf(*input);
 		auto rolled = Rolled(aggregate);
-		if (rolled && ExchangeOf(*input).kind != ExchangeKind::GATHER) {
-			BadGraph("a split grouping-sets aggregate that does not gather");
+		auto kind = ExchangeOf(*input).kind;
+		auto hashed = HashedSets(aggregate, kind);
+		if (rolled && kind != ExchangeKind::GATHER && !hashed) {
+			BadGraph("a split grouping-sets aggregate that neither gathers nor hashes");
+		}
+		if (hashed) {
+			CheckHashedSets(aggregate);
 		}
 		std::vector<std::string> items;
 		std::string group_by;
@@ -1421,7 +1479,20 @@ private:
 			}
 			items.push_back(item);
 		}
-		if (rolled) {
+		if (hashed) {
+			// Each set's rows apart (its set id), regrouped by every group and by its GROUPING() values, carried from
+			// the partials: a group's partials meet in this task, the exchange having hashed them on values every
+			// partial row of the group holds.
+			group_by = " GROUP BY q." + Ident(SetColumn(aggregate));
+			for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+				group_by += ", q." + Ident(Col(ColumnId(ColumnBinding(aggregate.group_index, ProjectionIndex(i)))));
+			}
+			for (idx_t i = 0; i < aggregate.grouping_functions.size(); i++) {
+				auto name = Col(ColumnId(ColumnBinding(aggregate.groupings_index, ProjectionIndex(i))));
+				items.push_back("q." + Ident(name));
+				group_by += ", q." + Ident(name);
+			}
+		} else if (rolled) {
 			for (idx_t i = 0; i < aggregate.grouping_functions.size(); i++) {
 				std::string arguments;
 				for (auto &position : aggregate.grouping_functions[i]) {

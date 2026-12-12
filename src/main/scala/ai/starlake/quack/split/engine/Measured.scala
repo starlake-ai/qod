@@ -6,6 +6,8 @@ package ai.starlake.quack.split.engine
   * not say: an earlier qod-node). `extrapolated` when the stage had not finished: the figures are
   * what its answered tasks sent, scaled to its tasks, an estimate the unanswered tasks may not
   * follow (on skewed data the first tasks to answer can be the small ones), never a bound.
+  * `partialsHashed` when its root ran as a partial into a hash exchange, with no default:
+  * [[Measured.corrections]] learns otherwise from hashed grouping-sets partials than from gathered.
   */
 final case class Observed(
     op: Int,
@@ -14,7 +16,8 @@ final case class Observed(
     rows: Long,
     bytes: Long,
     collections: Option[Long] = None,
-    extrapolated: Boolean = false
+    extrapolated: Boolean = false,
+    partialsHashed: Boolean
 )
 
 /** What a run measured of its plan, and what that teaches (design: Phase 5, D3, D6, D8). */
@@ -35,7 +38,9 @@ object Measured:
         val rows        = rowsOf.getOrElse(e, 0L)
         val bytes       = state.exchangeBytes.getOrElse(e, 0L)
         val collections = state.exchangeCollections.getOrElse(e, None)
-        if state.complete(s.id) then Some(Observed(s.root, mode, s.tasks, rows, bytes, collections))
+        val hashed      = mode == OpMode.Partial && graph.exchange(e).kind == ExchangeKind.Hash
+        if state.complete(s.id) then
+          Some(Observed(s.root, mode, s.tasks, rows, bytes, collections, partialsHashed = hashed))
         else if overrun.contains(e) then
           val answered = (0 until s.tasks).count(t => state.done((s.id, t)))
           Option.when(answered > 0) {
@@ -47,7 +52,8 @@ object Measured:
               math.max(rows, (rows * scale).toLong),
               math.max(bytes, (bytes * scale).toLong),
               collections.map(c => math.max(c, math.ceil(c * scale).toLong)),
-              extrapolated = true
+              extrapolated = true,
+              partialsHashed = hashed
             )
           }
         else None
@@ -81,12 +87,19 @@ object Measured:
     *     zero would replace one learned before);
     *   - for an aggregate run as a partial, its partials' rows over what the bounded sizes price
     *     them at before any learned factor ([[Sizes.pricedPartials]], counted once the aggregate's
-    *     rows are corrected).
+    *     rows are corrected). The hashed partials of a grouping-sets aggregate one of whose sets is
+    *     its finest grouping hold every set's rows, so its factor counts them all and the gathered
+    *     split priced from it prices its finest partials at no fewer rows than they hold (those of
+    *     any other teach nothing, below).
     *
     * Every figure is taught over the sizes the next plan of the shape reads back, so that plan
     * assumes what the run measured ([[Sizes]]).
     *
-    * An observation of no row, or of a partial that is not an aggregate's, teaches nothing.
+    * An observation of no row, or of a partial that is not an aggregate's, teaches nothing. Nor do
+    * the hashed partials of a grouping-sets aggregate none of whose sets is its finest grouping:
+    * they say nothing about its finest groups, and they only bound its rows, which the stage
+    * running its finals is observed with too and measures exactly when it counts them
+    * ([[counted]]).
     */
   def corrections(facts: PlanFacts, sizes: Sizes, observed: List[Observed]): Map[Int, Correction] =
     val seen       = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
@@ -98,6 +111,9 @@ object Measured:
       .flatMap { o =>
         val op = facts.op(o.op)
         (op.body, op.children.headOption) match
+          // These partials only bound its rows, which the stage of its finals measures when it
+          // counts them.
+          case (a: OpBody.Aggregate, _) if a.rolled && o.partialsHashed && !a.holdsFinest => None
           case (a: OpBody.Aggregate, Some(child)) => Some((o, a, child))
           case _                                  => None
       }
@@ -139,7 +155,11 @@ object Measured:
     * `o.rows` times its sets; and at least the finest groups when one of its sets is the finest
     * grouping (a ROLLUP or a CUBE), else no fewer than one row, since sets that leave out different
     * groups can hold far fewer rows than the finest groups (100 values of g and 100 of x make up to
-    * 10,000 groups of (g, x), and 200 rows for GROUPING SETS ((g), (x))).
+    * 10,000 groups of (g, x), and 200 rows for GROUPING SETS ((g), (x))). Hashed
+    * ([[Search.rolledUp]]), its partials make every set in each task: a task's partials are the
+    * groups of every set present in that task's input, each a group the aggregate outputs, so it is
+    * bounded as a plain aggregate is. Only an aggregate one of whose sets is its finest grouping is
+    * bounded so: [[corrections]] learns nothing from the hashed partials of any other.
     *
     * The partials of an aggregate holding a DISTINCT call deduplicate its column
     * ([[Search.dedupArgument]]): a task sends a row per group and value, so they bound its groups
@@ -155,10 +175,8 @@ object Measured:
     val sent     = o.rows.toDouble
     val least    = if a.aggregates.exists(_.distinct) then 1.0 else sent / math.max(o.tasks, 1)
     val (lo, hi) =
-      if !a.rolled then (least, sent)
-      else
-        val finest = a.sets.exists(_.toSet == a.groups.indices.toSet)
-        (if finest then least else 1.0, sent * a.sets.size)
+      if !a.rolled || o.partialsHashed then (least, sent)
+      else (if a.holdsFinest then least else 1.0, sent * a.sets.size)
     (lo, if o.extrapolated then Double.PositiveInfinity else hi)
 
   /** The operator whose rows are `op`'s (design: Phase 5, D6; owner decision 8): `op`, or, below a

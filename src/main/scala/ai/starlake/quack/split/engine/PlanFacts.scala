@@ -138,6 +138,12 @@ extension (a: OpBody.Aggregate)
     */
   def rolled: Boolean = a.sets.size > 1 || a.groupingCalls.nonEmpty
 
+  /** One of its grouping sets is its finest grouping, every group (a plain GROUP BY's one set, a
+    * ROLLUP's or a CUBE's first): then its rows count at least its finest groups, the grouping its
+    * gathered partials send.
+    */
+  def holdsFinest: Boolean = a.sets.exists(_.toSet == a.groups.indices.toSet)
+
 /** One operator: its post-order id, its children (a join's `children(1)` is its build side),
   * DuckDB's cardinality estimate and its output columns.
   */

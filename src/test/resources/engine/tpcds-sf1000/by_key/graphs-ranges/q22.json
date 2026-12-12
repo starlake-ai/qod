@@ -5,15 +5,43 @@
       "from" : 0,
       "id" : 0,
       "keys" : [
+        {
+          "col" : 9,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 10,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 11,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 12,
+          "type" : "VARCHAR"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        1
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 1,
+      "id" : 1,
+      "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        1
+        2
       ]
     }
   ],
-  "final" : 1,
+  "final" : 2,
   "shared" : [
   ],
   "stages" : [
@@ -56,49 +84,55 @@
             "column" : "inv_date_sk",
             "ranges" : [
               {
-                "hi" : "2451039",
+                "hi" : "2451585",
                 "lo" : null,
                 "nulls" : true
               },
               {
-                "hi" : "2451270",
-                "lo" : "2451039",
+                "hi" : "2451641",
+                "lo" : "2451585",
                 "nulls" : false
               },
               {
-                "hi" : "2451494",
-                "lo" : "2451270",
+                "hi" : "2451697",
+                "lo" : "2451641",
                 "nulls" : false
               },
               {
                 "hi" : "2451725",
-                "lo" : "2451494",
+                "lo" : "2451697",
                 "nulls" : false
               },
               {
-                "hi" : "2451956",
+                "hi" : "2451781",
                 "lo" : "2451725",
                 "nulls" : false
               },
               {
-                "hi" : "2452208",
-                "lo" : "2451956",
+                "hi" : "2451837",
+                "lo" : "2451781",
                 "nulls" : false
               },
               {
-                "hi" : "2452439",
-                "lo" : "2452208",
+                "hi" : "2451893",
+                "lo" : "2451837",
                 "nulls" : false
               },
               {
                 "hi" : null,
-                "lo" : "2452439",
+                "lo" : "2451893",
                 "nulls" : false
               }
             ],
             "type" : "BIGINT"
           },
           "keep" : [
+            {
+              "column" : "inv_date_sk",
+              "hi" : "2451910",
+              "lo" : "2451545",
+              "type" : "BIGINT"
+            }
           ],
           "op" : 0
         },
@@ -137,7 +171,30 @@
           "op" : 6
         },
         {
-          "mode" : "whole",
+          "mode" : "partial",
+          "op" : 7
+        }
+      ],
+      "outputs" : [
+        1
+      ],
+      "reads" : [
+      ],
+      "root" : 7,
+      "tasks" : 8
+    },
+    {
+      "id" : 2,
+      "inputs" : [
+        {
+          "exchange" : 1,
+          "op" : 7,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "final",
           "op" : 7
         }
       ],

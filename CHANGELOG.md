@@ -209,11 +209,14 @@
   either read whole in every task of a join stage or broadcast, whichever costs less, since a stage of
   more tasks than nodes reads a whole table several times per node.
 - **ROLLUP, CUBE and GROUPING SETS queries distribute.** A grouping-sets aggregate runs whole in one
-  task above a distributed input, or is split at its finest grouping, each task's partial gathered
-  into one final task that makes the sets. Since nothing tells the planner how many groups a key
-  holds, a split rollup whose partials do not shrink sends nearly all its rows to that one task:
-  an attempt ends at the first producer answer that takes a gather closing a partial aggregate past
-  the most of 1 GiB, eight times the bytes it was planned at and a quarter of the bytes the
+  task above a distributed input, or is split: each task's partial at its finest grouping gathered
+  into one final task that makes the sets, or, with at most 63 groups and no set listed twice, each
+  task's partial making every set, hashed on the groups (or on those an operator above partitions
+  on, when every nonempty set holds one of them) into several final tasks, so a window partitioned
+  on one of its groups can run where the final ran. Since nothing tells the planner how many groups
+  a key holds, a gathered split whose partials do not shrink sends nearly all its rows to that one
+  task: an attempt ends at the first producer answer that takes a gather closing a partial aggregate
+  past the most of 1 GiB, eight times the bytes it was planned at and a quarter of the bytes the
   distributed plan reads, logged at WARN, and the statement re-plans once (see Added) or runs on one
   node (`gather_overrun`). A gather of a result its producer runs whole is never judged.
 - **A broadcast far past its price ends its attempt** (`broadcast_overrun`): past the largest of

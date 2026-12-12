@@ -40,10 +40,19 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
         line.split('\t').toList match
           case List(q, op, mode, tasks, estimate, rows, bytes) =>
             val m = OpMode.of(mode).getOrElse(bad("not a mode"))
+            // The fixture names no exchange kind; none of its queries holds a grouping-sets
+            // aggregate, the only one whose hashed partials teach otherwise than gathered ones.
             try
               Measurement(
                 q,
-                Observed(op.toInt, m, tasks.toInt, rows.toLong, bytes.toLong),
+                Observed(
+                  op.toInt,
+                  m,
+                  tasks.toInt,
+                  rows.toLong,
+                  bytes.toLong,
+                  partialsHashed = false
+                ),
                 estimate.toLong
               )
             catch case e: NumberFormatException => bad(s"not a number (${e.getMessage})")
