@@ -281,6 +281,15 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
             split.map(_._1.name) should contain allElementsOf rollups
             rollups
         checked.filterNot(r => lines.exists(_.startsWith(s"$r: same, "))) shouldBe empty
+        // A rollup whose window partitions on its first group (rollup7, TPC-DS q67's shape) hashes
+        // its partials, so the window runs in the finals' stage.
+        if profile == "eager" || profile == "default" then
+          val described = describedFacts(dir, "rollup7")
+          val graph     = split.collectFirst { case (s, g) if s.name == "rollup7" => g }
+          withClue(s"$profile: rollup7's graph ${graph.map(StageGraph.json)}: ") {
+            graph.exists(hashedRollup(described, _)) shouldBe true
+            graph.exists(windowWithFinals(described, _)) shouldBe true
+          }
         // An aggregate whose DISTINCT calls read one column splits by deduplicating it: under
         // `eager`, each query of DifferentialQueries.Distincts marked so splits deduplicated, each
         // marked otherwise does not (each answers what it answers alone, checked above).
@@ -311,13 +320,6 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           val lone = split.collectFirst { case (s, g) if s.name == "dedup10" => g }
           withClue(s"dedup10's graph ${lone.map(StageGraph.json)}: ") {
             lone.exists(countDistinctSplit) shouldBe true
-          }
-        // A rollup whose window partitions on its first group (rollup7, TPC-DS q67's shape) hashes
-        // its partials, so the window runs in the finals' stage.
-        if profile == "eager" || profile == "default" then
-          val graph = split.collectFirst { case (s, g) if s.name == "rollup7" => g }
-          withClue(s"$profile: rollup7's graph ${graph.map(StageGraph.json)}: ") {
-            graph.exists(hashedRollup(describedFacts(dir, "rollup7"), _)) shouldBe true
           }
         // Each of them that split answers what it answers alone.
         split
@@ -865,6 +867,19 @@ object EngineDifferentialSpec:
           )
         case _ => false
     )
+
+  /** Whether `graph` runs every window of `facts` in each stage running the final of a
+    * grouping-sets aggregate of `facts`, and runs such a final somewhere.
+    */
+  def windowWithFinals(facts: PlanFacts, graph: StageGraph): Boolean =
+    def isRolled(o: FactOp): Boolean = o.body match
+      case a: OpBody.Aggregate => a.rolled
+      case _                   => false
+    val rolled  = facts.operators.filter(isRolled).map(_.id).toSet
+    val windows = facts.operators.filter(_.body.isInstanceOf[OpBody.Window]).map(_.id)
+    val finals  = graph.stages.filter(_.ops.exists(op => rolled(op.op) && op.mode == OpMode.Final))
+    windows.nonEmpty && finals.nonEmpty &&
+    finals.forall(s => windows.forall(w => s.ops.exists(_.op == w)))
 
   /** `stage_sql_diff_test`'s data set options for [[EventsData]]: its setup file, in `dir`. */
   def eventsData(dir: Path): Seq[String] = Seq("--setup", dir.resolve("setup.sql").toString)
