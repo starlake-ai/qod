@@ -33,15 +33,35 @@
       "from" : 2,
       "id" : 2,
       "keys" : [
+        {
+          "col" : 18,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 19,
+          "type" : "VARCHAR"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        3
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 3,
+      "id" : 3,
+      "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        3
+        4
       ]
     }
   ],
-  "final" : 3,
+  "final" : 4,
   "shared" : [
   ],
   "stages" : [
@@ -308,7 +328,26 @@
         {
           "mode" : "final",
           "op" : 16
-        },
+        }
+      ],
+      "outputs" : [
+        3
+      ],
+      "reads" : [
+      ],
+      "root" : 16,
+      "tasks" : 8
+    },
+    {
+      "id" : 4,
+      "inputs" : [
+        {
+          "exchange" : 3,
+          "op" : 17,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
         {
           "mode" : "whole",
           "op" : 17
