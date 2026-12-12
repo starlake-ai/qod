@@ -590,11 +590,14 @@
 
 ### Contributors
 
-Thanks to the external contributors whose work ships in this release:
+Thanks to the external contributors whose work ships in this release, in qod and in its dbt
+adapter:
 
 - [@mattgiles](https://github.com/mattgiles) (#362)
 - [@danielzurawski](https://github.com/danielzurawski) (#403, #430, #458)
 - [@chriz-hoepfner](https://github.com/chriz-hoepfner) (#448, #449)
+- [@tacchinia](https://github.com/tacchinia) (dbt-qod-adapter
+  [#2](https://github.com/starlake-ai/dbt-qod-adapter/pull/2): OAuth 2.0 / OIDC sign-in)
 
 ## 0.16.1
 
