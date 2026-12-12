@@ -1140,11 +1140,12 @@ rows every task holds, or, when its calls decompose, is split: each task's parti
 finest grouping and gathered into one final task that makes the sets, or, when `Search.hashesSets`
 holds (1 to 63 groups, no two of one key, no set listed twice), each task's partial making every
 set, each row carrying a hidden set id (`GROUPING()` of every group), hashed on the groups' values
-or on a subset another operator partitions on, never on the set id, into several final tasks that
-regroup by set id and groups, so the final's rows sit where a parent on those columns needs them.
-Its input is never hashed for it, as a coarser set needs every task's rows, and the stage writer
-refuses a whole one over rows a stage's tasks split. A writer of an earlier build refuses a hashed
-one (`bad_stage_graph`) and the statement runs on one node.
+or on a subset another operator partitions on that every nonempty set holds a group of, never on
+the set id, into several final tasks that regroup by set id and groups, so the final's rows sit
+where a parent on those columns needs them. Its input is never hashed for it, as a coarser set
+needs every task's rows, and the stage writer refuses a whole one over rows a stage's tasks split.
+A writer of an earlier build refuses a hashed one (`bad_stage_graph`) and the statement runs on one
+node.
 An aggregate that is not a grouping-sets one, whose DISTINCT calls are count, sum or avg of one
 argument, the same column cast or not in each, and whose other calls decompose, none ordered
 (`Search.dedupArgument`, qod-node's `DedupArgument`), splits by deduplicating that column where its
@@ -1376,14 +1377,15 @@ only where it costs less. An aggregate offers its input hashed on such a subset 
 its partials hashed on it into the final: the writer (`CheckPartialAggregate`) accepts a partial
 aggregate hashed on a nonempty subsequence of its groups, in their order, each as its group's type,
 as each group's partials still meet in one task, where the final regroups them by every group.
-A grouping-sets aggregate's partials are hashed the same way, on all its groups or such a subset,
-when `Search.hashesSets` holds, else gathered. A window whose calls partition differently hashes on
-the column keys every call shares, and gathers when they share none. With the groups unknown, an
-aggregate's partials are priced at their expected rows ("The cost model" above: the assumed bound
-plus 1% (`CostModel.UnknownGroupsWeight`) of the gap up to the most the input allows), so a plan
-that gathers them into one task pays for the chance that they do not shrink. The stage graph stays
-format 3: a writer of an earlier build refuses a partial hashed on some of its groups
-(`bad stage graph`), an error and never a wrong answer. The planner trace is a test tool:
+When `Search.hashesSets` holds, a grouping-sets aggregate's partials may also be hashed the same
+way, on all its groups or on such a subset that every nonempty set holds a group of (a set holding
+none would land whole in one task); otherwise they are only gathered. A window whose calls partition
+differently hashes on the column keys every call shares, and gathers when they share none. With the
+groups unknown, an aggregate's partials are priced at their expected rows ("The cost model" above:
+the assumed bound plus 1% (`CostModel.UnknownGroupsWeight`) of the gap up to the most the input
+allows), so a plan that gathers them into one task pays for the chance that they do not shrink. The
+stage graph stays format 3: a writer of an earlier build refuses a partial hashed on some of its
+groups (`bad stage graph`), an error and never a wrong answer. The planner trace is a test tool:
 `QOD_PLAN_TRACE=q51,q97 sbt "testOnly *TpcdsPlanTraceSpec"` writes `target/plan-trace/<query>.txt`
 for each TPC-DS query it names (the alternatives each search priced, then the planner's answer),
 planned from the recorded SF1000 facts as `TpcdsKeyRangesSpec` plans them; with no `QOD_PLAN_TRACE`
