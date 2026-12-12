@@ -477,11 +477,9 @@ class EnginePlannerSpec extends AnyFlatSpec with Matchers:
         sets = Some(sets)
       )
       val outcome = plan(b.build(b.projection(rolled, rolled.cols))).outcome
-      withClue(s"not planned: ${outcome.left.getOrElse("")}") {
-        outcome.isRight shouldBe true
-      }
       outcome.fold(r => fail(s"not planned: $r"), _ -> rolled.op)
     val (twice, twiceOp) = planned(List(List(0, 1), List(0), List(0), Nil))
+    runs(twice.graph, twiceOp).map(_._2) shouldBe List(OpMode.Partial, OpMode.Final)
     runs(twice.graph, twiceOp).filter(_._2 != OpMode.Partial).foreach { (at, _, _) =>
       read(twice.graph, twice.graph.stage(at)).map(_.kind) should not contain ExchangeKind.Hash
     }
