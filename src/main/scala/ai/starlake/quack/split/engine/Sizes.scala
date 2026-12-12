@@ -232,12 +232,23 @@ final case class Sizes(
     * are DuckDB's guess and the partials are priced at their expected rows
     * ([[CostModel.expectedPartialRows]]) of the assumed groups and input, without deciding again on
     * those scaled sizes.
+    *
+    * A grouping-sets aggregate none of whose sets is its finest grouping (`holdsFinest`) is never
+    * counted so: its rows count its sets' groups, never its finest grouping's, the only grouping
+    * its gathered partials send (100 values of g and 100 of x make 200 rows for GROUPING SETS ((g),
+    * (x)), and up to 10,000 finest groups per task). Its partials are priced as groups nothing
+    * counts, the input as the most; hashed partials are priced from these
+    * ([[CostModel.setPartialRows]]).
     */
   def pricedPartials(op: Int, child: Int, tasks: Int): Double =
+    val finestUncounted = facts.op(op).body match
+      case a: OpBody.Aggregate => a.rolled && !a.holdsFinest
+      case _                   => false
     val counted = !CostModel.groupsUnknown(est(op), est(child)) || known.contains(op) ||
       corrections.get(op).exists(_.rows.isDefined)
     bounded(
-      if counted then math.min(rows(child), rows(op) * tasks)
+      if finestUncounted then CostModel.expectedPartialRows(rows(child), rows(child), tasks)
+      else if counted then math.min(rows(child), rows(op) * tasks)
       else CostModel.expectedPartialRows(rows(op), rows(child), tasks)
     )
 

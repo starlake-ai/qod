@@ -96,9 +96,9 @@ object Measured:
     *
     * An observation of no row, or of a partial that is not an aggregate's, teaches nothing. Nor do
     * the hashed partials of a grouping-sets aggregate none of whose sets is its finest grouping:
-    * they bound its sets' rows, which say nothing about its finest groups, and the planner reads
-    * the aggregate's rows as those groups when it prices a gathered split
-    * ([[Sizes.pricedPartials]]).
+    * they say nothing about its finest groups, and they only bound its rows, which the stage
+    * running its finals is observed with too and measures exactly when it counts them
+    * ([[counted]]).
     */
   def corrections(facts: PlanFacts, sizes: Sizes, observed: List[Observed]): Map[Int, Correction] =
     val seen       = observed.filter(o => o.rows > 0 && o.op >= 0 && o.op < facts.operators.size)
@@ -110,9 +110,9 @@ object Measured:
       .flatMap { o =>
         val op = facts.op(o.op)
         (op.body, op.children.headOption) match
-          // These partials bound the sets' rows, which the planner reads as the finest grouping's
-          // groups when it prices a gathered split.
-          case (a: OpBody.Aggregate, _) if a.rolled && o.partialsHashed && !holdsFinest(a) => None
+          // These partials only bound its rows, which the stage of its finals measures when it
+          // counts them.
+          case (a: OpBody.Aggregate, _) if a.rolled && o.partialsHashed && !a.holdsFinest => None
           case (a: OpBody.Aggregate, Some(child)) => Some((o, a, child))
           case _                                  => None
       }
@@ -175,12 +175,8 @@ object Measured:
     val least    = if a.aggregates.exists(_.distinct) then 1.0 else sent / math.max(o.tasks, 1)
     val (lo, hi) =
       if !a.rolled || o.partialsHashed then (least, sent)
-      else (if holdsFinest(a) then least else 1.0, sent * a.sets.size)
+      else (if a.holdsFinest then least else 1.0, sent * a.sets.size)
     (lo, if o.extrapolated then Double.PositiveInfinity else hi)
-
-  /** Whether one of `a`'s grouping sets is its finest grouping (as in a ROLLUP or a CUBE). */
-  private def holdsFinest(a: OpBody.Aggregate): Boolean =
-    a.sets.exists(_.toSet == a.groups.indices.toSet)
 
   /** The operator whose rows are `op`'s (design: Phase 5, D6; owner decision 8): `op`, or, below a
     * projection, an order or a window (each keeps its input's rows), the first operator that is
