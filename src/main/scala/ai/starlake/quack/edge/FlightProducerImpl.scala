@@ -1884,9 +1884,11 @@ final class FlightProducerImpl(
       case Left(err) =>
         listener.error(err)
 
-  /** Stream batches from `reader` to the Flight `listener`. Gated on !isCancelled(): clients
-    * legitimately abandon streams mid-flight, and pumping batches into a cancelled gRPC stream
-    * wastes node reads and spams netty warnings.
+  /** Stream batches from `reader` to the Flight `listener`. Each batch waits until the stream can
+    * take it ([[FlightProducerImpl.awaitReady]]), so a client that reads slower than the node
+    * answers holds the rest of the answer on the node, and the stream stops once the client went
+    * away: clients legitimately abandon streams mid-flight, and pumping batches into a cancelled
+    * gRPC stream wastes node reads and spams netty warnings.
     *
     * `advertisedWasCount` is true when the caller advertised [[countSchema]] for this statement:
     * see [[streamAfterExhaustion]].
@@ -1915,7 +1917,7 @@ final class FlightProducerImpl(
           // schema even if there's no data.
           sent.setRowCount(0)
           listener.putNext()
-        while hasMore && !listener.isCancelled() do
+        while hasMore && FlightProducerImpl.awaitReady(listener, reader) do
           plain.foreach(DictionaryDecoding.decodeInto(root, _, reader))
           // A root of the same vectors keeps its own row count, which the reader does not set.
           if sent ne shown then sent.setRowCount(shown.getRowCount)
@@ -1975,8 +1977,9 @@ final class FlightProducerImpl(
             out.setRowCount(0)
             listener.putNext()
           val loader = new VectorLoader(out)
-          for batch <- batches if !listener.isCancelled() do
-            loader.load(batch)
+          val unsent = batches.iterator
+          while unsent.hasNext && FlightProducerImpl.awaitReady(listener, reader) do
+            loader.load(unsent.next())
             listener.putNext()
           listener.completed()
         finally out.close()
@@ -1985,6 +1988,45 @@ final class FlightProducerImpl(
       plain.foreach(_.close())
 
 object FlightProducerImpl:
+
+  /** [[awaitReady]]'s first pause between two looks at its stream, doubled after each look. */
+  private val FirstReadyPauseNanos: Long = 20_000L
+
+  /** [[awaitReady]]'s longest pause between two looks at its stream. */
+  private val MaxReadyPauseNanos: Long = 10_000_000L
+
+  /** Waits until gRPC can take `listener`'s next message without queueing it (`isReady`). gRPC
+    * queues every message a handler sends, whatever its client reads, and Arrow's server listener
+    * sends at once, so without this wait a client reading slower than its node answered had the
+    * whole answer queued in the manager's direct memory until Netty refused a buffer. gRPC runs a
+    * stream's `onReady` callback only after the handler streaming it returns, so this looks at
+    * `isReady` itself, pausing [[FirstReadyPauseNanos]] at first and doubling up to
+    * [[MaxReadyPauseNanos]].
+    *
+    * True once the stream takes a message. False once its client went away (`isCancelled`, which
+    * gRPC sets as soon as it cancels the call's context, the handler still running). A stop of
+    * `reader` meanwhile (a kill, the statement's time limit, [[StoppableReader]]) raises
+    * [[StatementStopped]], so the stream ends with the stop's status before the stop's grace closes
+    * the answer under it. An interrupt of the thread raises `CANCELLED`, so an answer cut short is
+    * never sent as complete.
+    */
+  private[edge] def awaitReady(
+      listener: FlightProducer.ServerStreamListener,
+      reader: org.apache.arrow.vector.ipc.ArrowReader
+  ): Boolean =
+    var pause = FirstReadyPauseNanos
+    while !listener.isReady() && !listener.isCancelled() do
+      reader match
+        case stoppable: StoppableReader =>
+          stoppable.stoppedWith.foreach(failure => throw StatementStopped(failure))
+        case _ => ()
+      java.util.concurrent.locks.LockSupport.parkNanos(pause)
+      if Thread.currentThread().isInterrupted then
+        throw CallStatus.CANCELLED
+          .withDescription("the stream was interrupted")
+          .toRuntimeException()
+      pause = math.min(pause * 2, MaxReadyPauseNanos)
+    !listener.isCancelled()
 
   /** The schema a client is shown for `reader`'s result: dictionary-encoded columns (DuckDB's
     * ENUMs) as their values, as the stream sends them (#420).

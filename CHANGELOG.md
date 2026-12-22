@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.18.1
+
+### Fixed
+
+- **A large FlightSQL result no longer fills the manager's memory when its client reads slowly.**
+  The manager read a node's answer as fast as the node gave it and queued every batch for the
+  client, whatever the client had read, so a large result could use up the manager's direct memory
+  and fail, along with other clients' streams. It now sends a batch only once the connection can
+  take it, and the rest of the answer waits on the node. A client that stays connected and stops
+  reading therefore keeps its statement running, with its slot on the node and one of the
+  `PROXY_FLIGHT_THREADS` threads, until it reads on, leaves, or the statement is killed or reaches
+  its time limit (`QOD_STATEMENT_TIMEOUT_SEC`, an hour by default).
+
 ## 0.18.0
 
 ### Fixed
