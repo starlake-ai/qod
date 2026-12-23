@@ -40,8 +40,13 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
   /** About 1e14 rows: hours on one core, so only an interrupt ends it in this spec. */
   private val CountSql =
     "SELECT count(*) FROM range(10000000) a CROSS JOIN range(10000000) b"
+
+  /** The same join answering every row, each costly enough that the node, not the client's reading,
+    * sets the pace: a node waiting for its client to read is idle, however well the stream runs.
+    */
   private val RowsSql =
-    "SELECT a.range + b.range AS s FROM range(10000000) a CROSS JOIN range(10000000) b"
+    "SELECT length(sha256(sha256((a.range + b.range)::VARCHAR))) AS s " +
+      "FROM range(10000000) a CROSS JOIN range(10000000) b"
 
   private var dir: Path                                  = null
   private var live: LiveQodNode                          = null
@@ -216,9 +221,10 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       ok = cond
     ok
 
-  private def busyThenIdle(label: String, busy: Double = 0.5)(goAway: => Unit): Unit =
+  private def busyThenIdle(label: String)(goAway: => Unit): Unit =
     var before = 0.0
-    eventually(20.seconds) { before = cores(); before > busy } shouldBe true
+    eventually(20.seconds) { before = cores(); before > 0.5 }
+    withClue(s"$label: the cores the node kept busy before: ")(before should be > 0.5)
     router.registry.list().map(_.sql).size shouldBe 1
     goAway
     var after = before
@@ -289,7 +295,7 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     reader.start()
     try
       eventually(10.seconds)(rows.get > 0) shouldBe true
-      busyThenIdle("client cancels while reading", busy = 0.2)(stream.cancel("abort", null))
+      busyThenIdle("client cancels while reading")(stream.cancel("abort", null))
       info(s"the client had read ${rows.get} rows")
       stillServes()
     finally
