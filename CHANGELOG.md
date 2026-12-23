@@ -280,6 +280,14 @@
   token's last use two to four times or more, once per database in a database list, and the requests
   of one token waited for each other. It is now written at most once a minute, so "last used" is
   true to the minute. A revoked or expired token is refused on the next request, as before.
+- **On the native Quack front door, a kill or a time limit ends the client's transaction at once.**
+  A kill from another replica, the statement time limit, or a node slow to answer the interrupt
+  left a gap in which the client's next statements still ran in the transaction and could be
+  committed. The session is now fenced before the statement is recorded `killed` or `timeout`, and
+  a stamped write waiting for its commit no longer commits. A client's `COMMIT` on its way to
+  the node is left to finish: it is not recorded, and a kill answers `already-completed`. A batch
+  led by a `ROLLBACK` (`ROLLBACK; INSERT ...`) that is stopped, or loses its connection, no longer
+  runs a second time: send a `ROLLBACK` on its own.
 
 ### Upgrading
 

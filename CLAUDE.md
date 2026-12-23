@@ -124,7 +124,11 @@ the node keeps running a statement while a FETCH of its result waits. Every stat
 is registered in `ActiveStatementRegistry` (probes and internal calls unlisted, `listed = false`)
 with a cancel handle and a deadline. Before the handle runs, `kill` and `takeOverdue` run the entry's
 fence, which never blocks: it marks the answer stopped and disarms a stamped write's COMMIT. A
-COMMIT already taken leaves the statement registered, neither killed nor timed out. A kill
+COMMIT already taken leaves the statement registered, neither killed nor timed out. The native front
+door gives each statement a guard that stays with its entry (`QuackStop`, handed to `executeWith` as
+`callerStop`): it also ends the client transaction in the session at once (`txLink`, `txAborted`,
+the router's pin), and takes a client's own COMMIT once sent. Its cancel holds its own reference to
+the link, so a statement finished meanwhile does not use it up. A kill
 (`POST /api/statement/kill`, a revoked token's kill) or
 the deadline sweep (`ActiveStatementHandlers.expireOverdue`, every second from `Main`: it takes and
 records every overdue entry first, `ActiveStatementRegistry.takeOverdue`, then runs each stop on a
@@ -132,8 +136,8 @@ fiber of its own, `ActiveStatementHandlers.stopApart`, so a node that does not a
 other) fires the handle, which has the node interrupt the statement: while the call runs, `QuackHttpClient.query`'s
 `interrupt` sends a CANCEL_REQUEST on its own connection (`NodeInterrupt.around`, again every 200
 ms until the call ends), and once the answer is handed out, closing it unread sends one before the
-DISCONNECT (`ChainedQuackArrowReader.close`); the native front door's kill handle interrupts a live
-statement, in a client transaction too, before it disconnects, and so do a client DISCONNECT, an
+DISCONNECT (`ChainedQuackArrowReader.close`); the native front door's cancel (`QuackStop.release`)
+sends one before the DISCONNECT, in a client transaction too, and so do a client DISCONNECT, an
 expired session, `closeAll` and a statement that supersedes one outside a transaction
 (`QuackFrontDoor.StopRunning`); a statement read to its end leaves the registry at once
 (`Routed.retire`), so a kill of its connection no longer counts it as running, and a gateway
