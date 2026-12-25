@@ -8,6 +8,16 @@ import ai.starlake.quack.edge.policy.ProtectedWriteGuard
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jose.crypto.MACSigner
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
+import com.google.protobuf.{Any => ProtoAny}
+import org.apache.arrow.flight.sql.impl.FlightSql
+import org.apache.arrow.flight.{
+  FlightCallHeaders,
+  FlightClient,
+  FlightDescriptor,
+  HeaderCallOption,
+  Location
+}
+import org.apache.arrow.memory.RootAllocator
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -95,6 +105,39 @@ class FlightBearerSessionSpec extends AnyFlatSpec with Matchers:
     finally good.close()
   }
 
+  "the schema-probe header" should "leave the schema of a read out of its FlightInfo" in withEdge {
+    (host, port) =>
+      val allocator = new RootAllocator()
+      val client    = FlightClient
+        .builder(allocator, Location.forGrpcInsecure(host, port))
+        .build()
+      val tok = token(SecurityFixtures.AliceUsername)
+      // One token throughout: the header must not change a session bound without it.
+      def hasSchema(probe: (String, String)*): Boolean =
+        val hdrs = new FlightCallHeaders()
+        hdrs.insert("authorization", s"Bearer $tok")
+        hdrs.insert("tenant", SecurityFixtures.TenantId)
+        hdrs.insert("pool", SecurityFixtures.PoolName)
+        probe.foreach((k, v) => hdrs.insert(k, v))
+        val cmd = FlightSql.CommandStatementQuery.newBuilder().setQuery("SELECT 1").build()
+        client
+          .getInfo(
+            FlightDescriptor.command(ProtoAny.pack(cmd).toByteArray),
+            new HeaderCallOption(hdrs)
+          )
+          .getSchemaOptional
+          .isPresent
+      try
+        hasSchema() shouldBe true
+        hasSchema("schema-probe" -> "false") shouldBe false
+        hasSchema("x-qod-schema-probe" -> "false") shouldBe false
+        hasSchema("schema-probe" -> "true") shouldBe true
+        hasSchema() shouldBe true
+      finally
+        client.close()
+        allocator.close()
+  }
+
   "bearerSessionKey" should "differ per token and per target, and never hold the token" in {
     val t = token(SecurityFixtures.AliceUsername)
     val k = FlightEdgeServer.bearerSessionKey(t, Some("acme"), Some("sales"), false, None)
@@ -105,6 +148,7 @@ class FlightBearerSessionSpec extends AnyFlatSpec with Matchers:
       FlightEdgeServer.bearerSessionKey(t, Some("globex"), Some("sales"), false, None),
       FlightEdgeServer.bearerSessionKey(t, Some("acme"), Some("bi"), false, None),
       FlightEdgeServer.bearerSessionKey(t, Some("acme"), Some("sales"), true, None),
-      FlightEdgeServer.bearerSessionKey(t, Some("acme"), Some("sales"), false, Some("b1"))
+      FlightEdgeServer.bearerSessionKey(t, Some("acme"), Some("sales"), false, Some("b1")),
+      FlightEdgeServer.bearerSessionKey(t, Some("acme"), Some("sales"), false, None, true)
     ).foreach(_ should not be k)
   }

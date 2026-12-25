@@ -2900,6 +2900,13 @@ FlightSQL prepare-time probe needs a real table - schema-qualify
 
 Two-part names are only unambiguous when the head is a schema in the pool's default catalog, as in `tpch1.customer` above. When the head instead names an attached catalog (the tenant-db itself, e.g. `acme_tpch`, or a federation alias), the node judges it as DuckDB binds it (catalog-first); for a user holding column or row policies it is rejected as ambiguous, since the policy rewriters cannot tell which catalog you meant. Write the full three-part form to be safe: `acme_tpch.tpch1.customer`.
 
+Before a read, the manager runs it once with `LIMIT 0` so that `GetFlightInfo` can carry the
+schema. An ADBC client that sends many small queries can skip that with the call header
+`schema-probe=false` (Python: `"adbc.flight.sql.rpc.call_header.schema-probe": "false"` in
+`db_kwargs`). It then reads the schema from the result stream, and a refused query is refused when
+it is fetched. Do not set it for ODBC or JDBC: they need the schema first, and JDBC would show no
+rows.
+
 `VARIANT` columns reach FlightSQL clients as the Arrow `arrow.parquet.variant` extension type. A
 client that does not know that extension sees a struct of two binary fields (`metadata`,
 `value`); cast to JSON in the query for such clients (`SELECT v::JSON AS v ...`).
