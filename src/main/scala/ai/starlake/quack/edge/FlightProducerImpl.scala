@@ -651,12 +651,16 @@ final class FlightProducerImpl(
 
   /** Records in history that the client left before the end of `result`, when it did (`left`).
     * Before its close, which ends the registration. For a lone read only: a write or a batch may
-    * have committed.
+    * have committed. A row that cannot be recorded is logged, as the read has ended all the same.
     */
   private def recordLeft(result: QueryResult, left: Boolean): Unit =
     result.rows match
-      case answer: StoppableReader if left && answer.cutShort => result.left()
-      case _                                                  => ()
+      case answer: StoppableReader if left && answer.cutShort =>
+        try result.left()
+        catch
+          case scala.util.control.NonFatal(t) =>
+            logger.warn("could not record in history that a client left its read", t)
+      case _ => ()
 
   /** What a streaming call does with the outcome of `execution` for `sql`, run under a watch of
     * this call: a lone read is cancelled while the router works on it, and stopped in place while
@@ -706,8 +710,8 @@ final class FlightProducerImpl(
                   case _                          => None)
         case scala.util.Success(Left(f)) =>
           watch.close()
-          ended(Some(f))
-          refused(f)
+          try refused(f)
+          finally ended(Some(f))
         case scala.util.Failure(t) =>
           watch.close()
           ended(None)

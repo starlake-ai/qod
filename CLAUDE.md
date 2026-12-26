@@ -160,7 +160,8 @@ Arrow's `CancelQuery` forwards to) takes the same path through `ClientGoneWatch.
 DoGet ends with `RouterFailure.Cancelled` (Flight `CANCELLED`). `RunningStatements` finds the DoGet
 calls by session and ticket: a ticket names a statement, not one run, so two runs of one statement
 in a session both stop, and another session's answers `NOT_FOUND` as one that is not running does. A
-write or a batch is `NOT_CANCELLABLE`. The action waits `DefaultCancelWait` (5 s) for the end
+write, a batch or a metadata call is `NOT_CANCELLABLE`, and a read sent over DoPut is `NOT_FOUND`.
+The action waits `DefaultCancelWait` (5 s) for the end
 (`CANCELLED`), then answers `CANCELLING`. It is per replica, like the sessions. A `GetTables` with `include_schema` probes no further table once
 its client went away. The wake of a suspended pool runs on a fiber of its own
 (`resumePool(...).start` then `joinWithNever`), so a statement cancelled while it waits stops

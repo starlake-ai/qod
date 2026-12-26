@@ -11,6 +11,7 @@ import ai.starlake.quack.model.{
 }
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.runtime.QuackBackend
+import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import cats.effect.IO
 import cats.effect.kernel.DeferredSource
@@ -753,18 +754,39 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       rowsOf(edge, sql, 2).map(_.status) shouldBe List("ok", "cancelled")
     finally edge.close()
 
-  it should "still release a read whose row could not be recorded" in:
-    val edge = new Edge
-    try
-      val stream = edge.client.getStream(edge.statementTicket(Endless))
-      stream.next() shouldBe true
-      edge.historyFails.set(true)
-      stream.cancel("enough", null)
-      stream.close()
+  /** Runs `body`, which leaves a read whose row cannot be recorded, and checks that the read is
+    * released and the failure logged once.
+    */
+  private def releasedAndLogged(edge: Edge)(body: => Unit): Unit =
+    val (_, events) = LogCapture.logged(classOf[FlightProducerImpl].getName) {
+      body
       edge.historyFailed.await(10, TimeUnit.SECONDS) shouldBe true
       edge.endlessClosed.await(3, TimeUnit.SECONDS) shouldBe true
       noneRunning(edge)
-    finally edge.close()
+    }
+    events
+      .filter(_.getLevel == ch.qos.logback.classic.Level.WARN)
+      .map(_.getFormattedMessage) shouldBe
+      List("could not record in history that a client left its read")
+
+  it should "still release a read whose row could not be recorded" in:
+    val tickets = List[(String, Edge => Ticket)](
+      "literal"  -> (_.statementTicket(Endless)),
+      "prepared" -> (_.preparedTicket(Endless))
+    )
+    for (kind, ticketOf) <- tickets do
+      withClue(kind) {
+        val edge = new Edge
+        try
+          val stream = edge.client.getStream(ticketOf(edge))
+          stream.next() shouldBe true
+          releasedAndLogged(edge) {
+            edge.historyFails.set(true)
+            stream.cancel("enough", null)
+            stream.close()
+          }
+        finally edge.close()
+      }
 
   it should "still release a read sent over DoPut whose row could not be recorded" in:
     val edge = new Edge
@@ -772,10 +794,10 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       edge.startUpdate(s"EXPLAIN ANALYZE $Endless")
       edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
       rowsOf(edge, s"EXPLAIN ANALYZE $Endless", 1) should have size 1
-      edge.historyFails.set(true)
-      edge.relay.drop(reset = false)
-      edge.historyFailed.await(10, TimeUnit.SECONDS) shouldBe true
-      edge.endlessClosed.await(3, TimeUnit.SECONDS) shouldBe true
+      releasedAndLogged(edge) {
+        edge.historyFails.set(true)
+        edge.relay.drop(reset = false)
+      }
     finally edge.close()
 
   it should "leave the row to the kill when an admin killed the read before its client left" in:
@@ -799,6 +821,47 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       edge.router.history.snapshot(10).map(r => (r.sql, r.status)) shouldBe List(
         (Read, "cancelled")
       )
+    finally edge.close()
+
+  it should "answer only once the stopped read's stream has its error" in:
+    val edge = new Edge
+    try
+      val runningAtError = scala.concurrent.Promise[Int]()
+      val listener       = new FlightProducer.ServerStreamListener:
+        def isCancelled(): Boolean                      = false
+        def setOnCancelHandler(handler: Runnable): Unit = ()
+        def isReady(): Boolean                          = true
+        def start(
+            root: org.apache.arrow.vector.VectorSchemaRoot,
+            dictionaries: org.apache.arrow.vector.dictionary.DictionaryProvider,
+            option: org.apache.arrow.vector.ipc.message.IpcOption
+        ): Unit = ()
+        def putNext(): Unit                                               = ()
+        def putNext(metadata: org.apache.arrow.memory.ArrowBuf): Unit     = ()
+        def putMetadata(metadata: org.apache.arrow.memory.ArrowBuf): Unit = ()
+        def completed(): Unit                                             = ()
+        def error(t: Throwable): Unit = runningAtError.success(edge.producer.runningCount)
+      val context = new FlightProducer.CallContext:
+        def peerIdentity(): String = edge.otherPeer
+        def isCancelled(): Boolean = false
+        def getMiddleware[T <: FlightServerMiddleware](key: FlightServerMiddleware.Key[T]): T =
+          null.asInstanceOf[T]
+        def getMiddleware(): java.util.Map[FlightServerMiddleware.Key[?], FlightServerMiddleware] =
+          java.util.Map.of()
+      val ticket  = edge.statementTicket(Read)
+      val command = FlightSql.TicketStatementQuery
+        .newBuilder()
+        .setStatementHandle(ByteString.copyFromUtf8(Read))
+        .build()
+      val reader = new Thread(() => edge.producer.getStreamStatement(command, context, listener))
+      reader.setDaemon(true)
+      reader.start()
+      edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+      edge.cancel(ticket, as = Some(edge.otherPeer)) shouldBe CancelStatus.CANCELLED
+      // Still registered when its stream got the error, so the action had not answered yet.
+      scala.concurrent.Await
+        .result(runningAtError.future, scala.concurrent.duration.Duration(5, "s")) shouldBe 1
+      noneRunning(edge)
     finally edge.close()
 
   it should "stop a read through the older CancelQuery action" in:

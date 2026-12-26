@@ -22,9 +22,11 @@
 - **A FlightSQL client can cancel a running read.** The `CancelFlightInfo` action, and the older
   `CancelQuery`, answered `UNIMPLEMENTED`. They now stop the read on its node, or while it waits for
   a suspended pool, and its stream ends with `CANCELLED`. A session can cancel only its own
-  statements, and two runs of the same SQL at once in one session both stop. A write or a request of
-  several statements is not stopped and answers `NOT_CANCELLABLE`. A statement the session is not
-  running answers `NOT_FOUND`. `GetSqlInfo` now says that the server supports cancelling.
+  statements, and two runs of the same SQL at once in one session both stop. Connections that send
+  the same token on every call share one session. A write or a request of several statements is not
+  stopped and answers `NOT_CANCELLABLE`, as does a metadata call. A statement the session is not
+  running answers `NOT_FOUND`, as does a read sent over DoPut. `GetSqlInfo` now says that the server
+  supports cancelling.
 - **Statement history can record why each statement was allowed or refused.** Switch it on per
   tenant with `qod tenant set-access-decisions <tenant> --mode on|off|default`
   (`POST /api/tenant/setAccessDecisions`, manifest `tenants[].accessDecisions`). `default` follows
