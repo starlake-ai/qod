@@ -35,19 +35,22 @@ class NodeCatalogSpec extends AnyFlatSpec with Matchers:
   /** An attached `.db` file under an alias that needs quoting, the way a node attaches a
     * `duckdb-file` database, plus a table in DuckDB's own `memory` catalog.
     */
-  private def withNode(test: (String => List[List[Json]]) => Unit): Unit =
+  private def withNode(test: (String => List[List[Json]]) => Unit): Unit = withNodeAnd(Nil)(test)
+
+  /** [[withNode]], with `extra` statements run after the fixture's. */
+  private def withNodeAnd(extra: List[String])(test: (String => List[List[Json]]) => Unit): Unit =
     val dir  = Files.createTempDirectory("qod-node-catalog")
     val conn = DriverManager.getConnection(InProcessDuckDb.url(), InProcessDuckDb.properties)
     try
       val st = conn.createStatement()
-      List(
+      (List(
         s"ATTACH '${dir.resolve("f.db")}' AS \"it's db\"",
         "CREATE SCHEMA \"it's db\".sales",
         "CREATE TABLE \"it's db\".sales.orders(id INTEGER PRIMARY KEY, amt DOUBLE NOT NULL, note VARCHAR)",
         "INSERT INTO \"it's db\".sales.orders VALUES (1, 2.5, 'a'), (2, 3, 'b')",
         "CREATE TABLE \"it's db\".main.pairs(a INT, b INT, c INT, PRIMARY KEY (a, b))",
         "CREATE TABLE memory.main.scratch(x INT)"
-      ).foreach(st.execute)
+      ) ++ extra).foreach(st.execute)
       test(sql => rows(conn.createStatement().executeQuery(sql)))
     finally conn.close()
 
@@ -123,4 +126,28 @@ class NodeCatalogSpec extends AnyFlatSpec with Matchers:
     val nc    = routed { (_, _) => calls += 1; IO.pure(Right(Nil)) }
     nc.getTable("acme", "acme_files", "main", "ghost") shouldBe Right(None)
     calls shouldBe 1
+  }
+
+  "comments" should "come with each table and column, none where there is none" in withNodeAnd(
+    List(
+      "COMMENT ON TABLE \"it's db\".sales.orders IS 'the orders'",
+      "COMMENT ON COLUMN \"it's db\".sales.orders.note IS 'free text'"
+    )
+  ) { run =>
+    NodeCatalog.tableRows(run(NodeCatalog.tablesSql("it's db", "sales"))) shouldBe
+      List(CatalogTableEntry("sales", "orders", 2L, 0, None, comment = Some("the orders")))
+    NodeCatalog
+      .columnRows(run(NodeCatalog.columnsSql("it's db", "sales", "orders")))
+      .map(c => c.name -> c.comment) shouldBe
+      List("id" -> None, "amt" -> None, "note" -> Some("free text"))
+  }
+
+  it should "be cut at 4096 characters" in withNodeAnd(
+    List(s"COMMENT ON COLUMN \"it's db\".sales.orders.note IS '${"y" * 5000}'")
+  ) { run =>
+    val note = NodeCatalog
+      .columnRows(run(NodeCatalog.columnsSql("it's db", "sales", "orders")))
+      .find(_.name == "note")
+      .get
+    (note.comment, note.commentTruncated) shouldBe (Some("y" * 4096), true)
   }

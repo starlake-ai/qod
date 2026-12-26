@@ -26,6 +26,10 @@ enum NodeCatalogFailure:
   * node of the database's pool through DuckDB's own `duckdb_schemas()` / `duckdb_tables()` /
   * `duckdb_columns()` functions.
   *
+  * Each table and column carries DuckDB's `comment`, cut by `CatalogComments`: the statements run
+  * as the system principal, whose listings the metadata filter leaves whole, and `McpCatalogReach`
+  * withholds what a member may not read.
+  *
   * Synchronous on purpose: the catalog handlers are already evaluated inside `IO.blocking` by
   * `ManagerServer` and the MCP tools, the same bridge `PoolSupervisor` uses for its own sync calls.
   */
@@ -70,7 +74,7 @@ object NodeCatalog:
 
   def tablesSql(alias: String, schema: String, table: Option[String] = None): String =
     val tablePred = table.fold("")(t => s" AND table_name = ${lit(t)}")
-    s"""SELECT schema_name, table_name, estimated_size
+    s"""SELECT schema_name, table_name, estimated_size, comment
        |FROM duckdb_tables()
        |WHERE database_name = ${lit(alias)} AND schema_name = ${lit(schema)}$tablePred
        |ORDER BY table_name""".stripMargin
@@ -81,7 +85,7 @@ object NodeCatalog:
        |    FROM duckdb_constraints() k
        |    WHERE k.database_name = c.database_name AND k.schema_name = c.schema_name
        |      AND k.table_name = c.table_name AND k.constraint_type = 'PRIMARY KEY'), []),
-       |    c.column_name) AS is_pk
+       |    c.column_name) AS is_pk, c.comment
        |FROM duckdb_columns() c
        |WHERE c.database_name = ${lit(alias)} AND c.schema_name = ${lit(schema)}
        |  AND c.table_name = ${lit(table)}
@@ -94,15 +98,35 @@ object NodeCatalog:
   def schemaRows(rows: List[List[Json]]): List[CatalogSchemaEntry] =
     rows.collect { case name :: count :: _ => CatalogSchemaEntry(str(name), long(count).toInt) }
 
+  private def optStr(j: Json): Option[String] = if j.isNull then None else Some(str(j))
+
   /** `rowCount` is DuckDB's `estimated_size`; a node-held catalog has no data files to list. */
   def tableRows(rows: List[List[Json]]): List[CatalogTableEntry] =
-    rows.collect { case schema :: name :: size :: _ =>
-      CatalogTableEntry(str(schema), str(name), long(size), dataFileCount = 0, folder = None)
+    rows.collect { case schema :: name :: size :: rest =>
+      val (comment, cut) = CatalogComments.cut(rest.headOption.flatMap(optStr))
+      CatalogTableEntry(
+        str(schema),
+        str(name),
+        long(size),
+        dataFileCount = 0,
+        folder = None,
+        comment = comment,
+        commentTruncated = cut
+      )
     }
 
   def columnRows(rows: List[List[Json]]): List[CatalogColumnEntry] =
-    rows.collect { case ordinal :: name :: tpe :: nullable :: pk :: _ =>
-      CatalogColumnEntry(long(ordinal).toInt, str(name), str(tpe), bool(nullable), bool(pk))
+    rows.collect { case ordinal :: name :: tpe :: nullable :: pk :: rest =>
+      val (comment, cut) = CatalogComments.cut(rest.headOption.flatMap(optStr))
+      CatalogColumnEntry(
+        long(ordinal).toInt,
+        str(name),
+        str(tpe),
+        bool(nullable),
+        bool(pk),
+        comment = comment,
+        commentTruncated = cut
+      )
     }
 
 /** [[NodeCatalog]] over the routed executor. `query` runs one statement on `poolKey` as the
