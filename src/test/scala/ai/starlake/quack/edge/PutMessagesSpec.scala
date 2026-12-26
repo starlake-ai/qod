@@ -100,6 +100,77 @@ class PutMessagesSpec extends AnyFlatSpec with Matchers:
     refused(Array(0xff, 0xff).map(_.toByte)) shouldBe Status.Code.INVALID_ARGUMENT
   }
 
+  // ---- a DoPut, whose command says what its messages keep ----
+
+  private val bind   = BindMessages.bindDescriptor(ByteString.copyFromUtf8("handle"))
+  private val header = Array.tabulate[Byte](5)(_.toByte)
+  private val body   = Array.tabulate[Byte](9)(i => (i + 50).toByte)
+
+  private def values(header: Array[Byte], body: Array[Byte]) = Flight.FlightData
+    .newBuilder()
+    .setDataHeader(ByteString.copyFrom(header))
+    .setDataBody(ByteString.copyFrom(body))
+    .build()
+    .toByteArray
+
+  private def commanded(by: Flight.FlightDescriptor) =
+    Flight.FlightData.newBuilder().setFlightDescriptor(by).build().toByteArray
+
+  /** What Arrow is handed as the metadata of each message of one call. */
+  private def metadata(messages: Array[Byte]*): Seq[Array[Byte]] =
+    val put = new PutMessages.Put
+    messages.map { message =>
+      val got = Flight.FlightData.parseFrom(put.read(new ByteArrayInputStream(message)))
+      got.getDataHeader.size + got.getDataBody.size shouldBe 0
+      sizeOf(got) shouldBe message.length
+      got.getAppMetadata.toByteArray.drop(8)
+    }
+
+  private def refusedPut(messages: Array[Byte]*): Status.Code =
+    intercept[StatusRuntimeException](metadata(messages*)).getStatus.getCode
+
+  private val headerKept = Array[Byte](5, 0, 0, 0, 0, 0, 0, 0) ++ header ++ new Array[Byte](3)
+
+  "A bind" should "keep the values of each message, up to a limit" in {
+    metadata(commanded(bind) ++ values(header, body), values(header, body)).foreach(
+      _ shouldBe headerKept ++ body
+    )
+    val over = values(header, new Array[Byte](PutMessages.MaxValueBytes))
+    metadata(commanded(bind) ++ over, over).foreach(_.length shouldBe 1)
+  }
+
+  it should "be refused when a field comes twice, or claims more than the message holds" in {
+    val whole = commanded(bind) ++ values(header, body)
+    val named = Flight.FlightData
+      .newBuilder()
+      .setAppMetadata(ByteString.copyFromUtf8("m"))
+      .build()
+      .toByteArray
+    for again <- List(commanded(bind), values(header, Array()), values(Array(), body)) do
+      refusedPut(whole ++ again) shouldBe Status.Code.INVALID_ARGUMENT
+      refusedPut(commanded(bind), whole ++ again) shouldBe Status.Code.INVALID_ARGUMENT
+    refusedPut(commanded(bind) ++ named ++ named) shouldBe Status.Code.INVALID_ARGUMENT
+    refusedPut(commanded(command) ++ commanded(bind)) shouldBe Status.Code.INVALID_ARGUMENT
+    for tag <- List(Seq(0x12), Seq(0xc2, 0x3e)); length <- List(0x07, 0x0f) do
+      val lie = (tag ++ Seq(0xff, 0xff, 0xff, 0xff, length)).map(_.toByte).toArray
+      refusedPut(commanded(bind) ++ lie) shouldBe Status.Code.INVALID_ARGUMENT
+      refusedPut(commanded(bind), lie) shouldBe Status.Code.INVALID_ARGUMENT
+  }
+
+  "Any other DoPut" should "keep the header alone, which tells that it brings values" in {
+    val update = commanded(command)
+    metadata(update ++ values(header, body), values(header, body)).foreach(_ shouldBe headerKept)
+    metadata(update, values(Array(), body)).foreach(_ shouldBe Array.emptyByteArray)
+    // Its first command says what the call is, to Arrow too.
+    metadata(update, commanded(bind) ++ values(header, body)).last shouldBe headerKept
+    metadata(commanded(bind) ++ update ++ values(header, body)).foreach(_ shouldBe headerKept)
+    // A field that comes twice is read as protobuf reads it, the last one.
+    metadata(update ++ values(Array[Byte](9), body) ++ values(header, body)).foreach(
+      _ shouldBe headerKept
+    )
+    metadata(values(header, body), commanded(bind)).head shouldBe headerKept
+  }
+
   "withoutValues" should "cover every method a client uploads messages on, and no other" in {
     val allocator = new org.apache.arrow.memory.RootAllocator()
     val executor  = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -118,7 +189,8 @@ class PutMessagesSpec extends AnyFlatSpec with Matchers:
       val changed = before.collect {
         case (name, method) if guarded.getMethod(name) ne method =>
           val now = guarded.getMethod(name)
-          now.getServerCallHandler shouldBe method.getServerCallHandler
+          now.getMethodDescriptor.getFullMethodName shouldBe name
+          now.getMethodDescriptor.getType shouldBe method.getMethodDescriptor.getType
           name.split('/').last
       }
       changed.toSet shouldBe Set("DoPut", "DoExchange")

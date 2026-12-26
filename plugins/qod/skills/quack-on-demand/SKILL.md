@@ -1476,6 +1476,34 @@ what the later Execute actually delivers.
   username 404s. A resolved user holding no grants lists as an empty result,
   not an error.
 
+### Bound parameters (FlightSQL)
+
+A query can take values in place of `?`:
+
+```python
+cur.execute("SELECT * FROM sales WHERE region = ? AND id IN ?", ("eu", [1, 2, 3]))  # ADBC
+```
+
+- One `SELECT`, one row of values. A `?` in an update, DDL, several statements or an admin statement
+  is refused, and so are values sent with an update.
+- Text, whole numbers, floats, decimals (up to 38 digits), booleans, dates, times, timestamps with
+  or without a time zone, UUIDs and NULL, plus a list of these for `IN ?` or `IN (?)` (ADBC). Bytes
+  are refused. JDBC binds text only, so cast in SQL: `WHERE id = CAST(? AS BIGINT)`.
+- A whole number is an `INTEGER` when it fits, as when you write it in the query.
+- A `?` stands for a value, not a table or column name, and cannot choose what a statement reads.
+  It is refused inside a table function (`read_csv(?)`, `query(?)`) or a function QoD does not know.
+  `range`, `generate_series`, `repeat`, `repeat_row`, `unnest`, `json_each` and `json_tree` read
+  nothing and take one. A statement with a `?` may not call `getenv`, `getvariable`,
+  `current_setting`, `nextval`, `currval` or the `json_*_sql` functions.
+- The values are written into the statement before any check, so grants and policies apply to the
+  query that runs. The node, and OPA where a tenant delegates to it, see that finished statement.
+- History and audit keep the `?` and mark that values were bound. A refusal by QoD is stored with a
+  `?` for any value it quotes, and the reason of a kill or a time limit as it is. DuckDB's own errors
+  repeat values, so only their kind is stored, as for a refusal that names a file. The client still
+  gets the full error, and no log line holds a value.
+- Limits: 1000 parameters, 10000 list values and 1 MiB of text per bind, 4 MiB finished statement.
+- The REST, MCP and native Quack doors take no values.
+
 ### Workload identities (cloud identities sign in to Flight SQL with no password)
 
 A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center), an Azure

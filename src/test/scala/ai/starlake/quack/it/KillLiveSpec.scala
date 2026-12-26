@@ -141,7 +141,7 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
   private var connections                          = 0
   private def run(r: FlightSqlRouter, sql: String) =
     connections += 1
-    r.execute(s"c-$connections", "root", poolKey, sql, Some(root))
+    r.execute(s"c-$connections", "root", poolKey, sql, Some(root), recordAs = None)
 
   /** The node process's CPU time, in nanoseconds, -1 when it cannot be read. The JDK reports it on
     * Linux; on macOS it answers none for another process, so `ps` gives it there

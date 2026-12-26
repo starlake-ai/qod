@@ -286,11 +286,10 @@ open class QuackHttpClient(
     * so a Transient is `notSent` only when it is false.
     */
   private def errorOf(t: Throwable, sent: Boolean): QuackError =
-    // Without DuckDB's statement excerpt: a failed statement can carry credentials (a node's
-    // own CREATE SECRET), and the excerpt would put them in the log.
-    logger.debug(
-      s"native query failed: ${ai.starlake.quack.edge.authz.NodeHandles.refusalText(String.valueOf(t.getMessage))}"
-    )
+    // Only the kind: DuckDB's message, which the answer has, repeats what the statement holds, a
+    // credential (a node's own CREATE SECRET) or a value its client bound.
+    val kind = ai.starlake.quack.edge.BoundStatement.errorKind(String.valueOf(t.getMessage))
+    logger.debug(s"native query failed: ${kind.getOrElse(t.getClass.getSimpleName)}")
     QuackError.of(t, notSent = !sent)
 
   /** `statements` in order as separate PREPAREs on ONE wire connection (= one server-side DuckDB

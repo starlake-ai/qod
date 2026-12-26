@@ -355,7 +355,8 @@ final class QuackFrontDoor(
           // A computed file location inside a client transaction is computed on the
           // transaction's link and fails hard (CONTRACT Addendum 4 items 25-25b).
           failInTransaction = Some(answer => fenceTx(s, answer)),
-          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+          recordAs = None
         )
       ).flatMap {
         case Left(fail) =>
@@ -856,7 +857,14 @@ final class QuackFrontDoor(
         case Left(fail) => grantsRefused(s, prep.sql, fail).map(Left(_))
         case Right(eff) =>
           router
-            .execute(s.connectionId, s.bound.user, s.bound.poolKey, prep.sql, Some(eff))
+            .execute(
+              s.connectionId,
+              s.bound.user,
+              s.bound.poolKey,
+              prep.sql,
+              Some(eff),
+              recordAs = None
+            )
             .map(_.left.map(fail => encodeError(fail.reason)))
       }
       .flatMap {

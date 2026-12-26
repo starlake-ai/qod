@@ -106,7 +106,9 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     (router, () => sent.synchronized(sent.toList))
 
   private def run(router: FlightSqlRouter, sql: String, eff: EffectiveSet) =
-    router.execute("c-1", eff.user.username, poolKey, sql, Some(eff)).unsafeRunSync() match
+    router
+      .execute("c-1", eff.user.username, poolKey, sql, Some(eff), recordAs = None)
+      .unsafeRunSync() match
       case Right(r) => r.close(); Right(r)
       case Left(f)  => Left(f)
 
@@ -209,7 +211,8 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
         Some(tenantUser),
         (node, wrappedSql, _, _, principal, _) =>
           router.adapter.send(node, wrappedSql, principal, None).map(NodeOutcome.fromQuackResponse),
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     out.foreach(_.close())
@@ -300,7 +303,8 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
               relay,
               evaluate = Some(evaluate),
               failInTransaction = Some(answer => IO(fenced += answer).void),
-              purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+              purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+              recordAs = None
             )
             .unsafeRunSync()
         statement("BEGIN").foreach(_.close())
@@ -375,7 +379,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     openTransaction(router, "c-ftx")
     router.sessions.get("c-ftx").exists(_.txOpen) shouldBe true
     router
-      .execute("c-ftx", "alice", poolKey, Computed, Some(tenantUser))
+      .execute("c-ftx", "alice", poolKey, Computed, Some(tenantUser), recordAs = None)
       .unsafeRunSync()
       .foreach(_.close())
     sent().exists(_.endsWith(Evaluated)) shouldBe true
@@ -404,7 +408,15 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     }
     router = r
     router
-      .execute("c-kill", "alice", poolKey, Computed, Some(tenantUser), patId = Some("pat-1"))
+      .execute(
+        "c-kill",
+        "alice",
+        poolKey,
+        Computed,
+        Some(tenantUser),
+        patId = Some("pat-1"),
+        recordAs = None
+      )
       .unsafeRunSync() match
       case Left(f)  => f.reason should include(FlightSqlRouter.KilledReason)
       case Right(r) => r.close(); fail("a killed evaluation's statement ran")
@@ -428,7 +440,15 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     val (r, sent) = setup(node, nodes = 2)
     router = r
     router
-      .execute("c-kill2", "alice", poolKey, Computed, Some(tenantUser), patId = Some("pat-1"))
+      .execute(
+        "c-kill2",
+        "alice",
+        poolKey,
+        Computed,
+        Some(tenantUser),
+        patId = Some("pat-1"),
+        recordAs = None
+      )
       .unsafeRunSync() match
       case Left(f)  => f.reason should include(FlightSqlRouter.KilledReason)
       case Right(r) => r.close(); fail("a killed evaluation's statement ran")
@@ -466,7 +486,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     val pinned = router.sessions.get("c-pin").flatMap(_.pinnedNodeId)
     pinned should not be None
     router
-      .execute("c-pin", "alice", poolKey, Computed, Some(tenantUser))
+      .execute("c-pin", "alice", poolKey, Computed, Some(tenantUser), recordAs = None)
       .unsafeRunSync()
       .foreach(_.close())
     router.sessions.get("c-pin").flatMap(_.pinnedNodeId) shouldBe pinned

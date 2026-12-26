@@ -206,7 +206,8 @@ class PreviewEndToEndSpec
         poolKey = poolKey,
         sql = sql,
         effectiveSet = Some(system),
-        recordExecution = false
+        recordExecution = false,
+        recordAs = None
       )
       .unsafeRunSync() match
       case Left(failure) => fail(s"preview query failed: $failure")

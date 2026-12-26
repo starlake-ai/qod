@@ -60,7 +60,8 @@ object RoutedExecutor:
         // The node interrupts the statement past the caller's bound (GHSA-5px6-7m8w-p99q), from
         // its arrival; the bounded wait answers the caller at the same moment.
         timeout = caller.statementBound,
-        arrivedAt = caller.arrivedAt
+        arrivedAt = caller.arrivedAt,
+        recordAs = None
       )
 
   // Adapts FlightSqlRouter.execute to PreviewExecutor, mirroring the FlightSQL

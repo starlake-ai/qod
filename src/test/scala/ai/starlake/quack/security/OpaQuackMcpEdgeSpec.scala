@@ -184,7 +184,8 @@ class OpaQuackMcpEdgeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
           recordExecution = rec,
           patId = caller.patId,
           adminDispatch = false,
-          edge = "mcp"
+          edge = "mcp",
+          recordAs = None
         )
     )(recordExecution = true)
 

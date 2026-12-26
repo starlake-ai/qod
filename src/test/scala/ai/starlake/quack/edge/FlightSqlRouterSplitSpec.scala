@@ -154,7 +154,10 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         )
       )
       val (router, journal, store, sup) = setup(decisions)
-      router.execute("split-1", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+      router
+        .execute("split-1", "alice", poolKey, Sql, recordAs = None)
+        .unsafeRunSync()
+        .isRight shouldBe true
       val e = onlyRow(journal, store)
       e.status shouldBe "ok"
       e.splitReason shouldBe Some("not_worth_it")
@@ -212,7 +215,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
       withClue(what) {
         val (router, journal, store, _) = setup(decisions)
         router
-          .execute(s"split-$what", "alice", poolKey, Sql, effectiveSet = Some(set))
+          .execute(s"split-$what", "alice", poolKey, Sql, effectiveSet = Some(set), recordAs = None)
           .unsafeRunSync()
           .isRight shouldBe true
         val e = onlyRow(journal, store)
@@ -226,14 +229,20 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
     val decision          = SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(4096L))
     val decisions         = new StubDecisions(IO.pure(Some(decision)))
     val (router, _, _, _) = setup(decisions)
-    router.execute("split-2", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    router
+      .execute("split-2", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     decisions.learned.asScala.toList shouldBe List((ShapeFingerprint.of(Sql), "ok", decision))
   }
 
   it should "ask nothing of a pool whose split is off, and still record the statement's shape" in {
     val decisions                   = new StubDecisions(IO.pure(None), on = false)
     val (router, journal, store, _) = setup(decisions)
-    router.execute("split-3", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    router
+      .execute("split-3", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     decisions.requests.isEmpty shouldBe true
     decisions.learned.isEmpty shouldBe true
     val e = onlyRow(journal, store)
@@ -247,7 +256,10 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
   it should "run the statement when the decision fails" in {
     val decisions = new StubDecisions(IO.raiseError(new IllegalStateException("boom")))
     val (router, journal, store, _) = setup(decisions)
-    router.execute("split-4", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    router
+      .execute("split-4", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     val e = onlyRow(journal, store)
     e.status shouldBe "ok"
     e.splitReason shouldBe None
@@ -272,7 +284,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
     val nodes                         = sup.snapshot(poolKey).get.nodes
     nodes should have size 2
     tracker.onStart(nodes.head.nodeId) // load on the first node: the router picks the other
-    val routed = router.execute("split-5", "alice", poolKey, Sql).unsafeRunSync()
+    val routed = router.execute("split-5", "alice", poolKey, Sql, recordAs = None).unsafeRunSync()
     routed.isRight shouldBe true
     val e = onlyRow(journal, store)
     e.status shouldBe "ok"
@@ -286,7 +298,10 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
   it should "run the statement when wants throws, with no decision recorded" in {
     val decisions                   = new StubDecisions(IO.pure(None), wantsThrows = true)
     val (router, journal, store, _) = setup(decisions)
-    router.execute("split-7", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    router
+      .execute("split-7", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     val e = onlyRow(journal, store)
     e.status shouldBe "ok"
     e.splitReason shouldBe None
@@ -296,7 +311,10 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
     val decision  = SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(4096L))
     val decisions = new StubDecisions(IO.pure(Some(decision)), learnThrows = true)
     val (router, journal, store, _) = setup(decisions)
-    router.execute("split-8", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    router
+      .execute("split-8", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     val e = onlyRow(journal, store)
     e.status shouldBe "ok"
     e.splitReason shouldBe Some("not_worth_it")
@@ -306,7 +324,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
     val decisions         = new StubDecisions(IO.pure(None))
     val (router, _, _, _) = setup(decisions)
     router
-      .execute("split-6", "alice", poolKey, Sql, recordExecution = false)
+      .execute("split-6", "alice", poolKey, Sql, recordExecution = false, recordAs = None)
       .unsafeRunSync()
       .isRight shouldBe true
     decisions.requests.isEmpty shouldBe true

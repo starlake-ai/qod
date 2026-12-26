@@ -257,11 +257,7 @@ final class IcebergAttachVerifier(
     * non-test caller, so the registry entry -- and therefore `NodeInfo.catalogAttachFailures` --
     * and the WARN below both carry scrubbed text.
     *
-    * The narrower half of that claim, stated because the broad version was wrong: this is NOT the
-    * only place the raw error can reach the MANAGER LOG. `QuackHttpClient` logs the same string
-    * verbatim at DEBUG before `note` ever sees it (`native query failed: ...`). That is generic
-    * adapter code outside this feature and off at the default level, but a manager running at DEBUG
-    * can still have a credential in its log.
+    * `QuackHttpClient` logs the same failure at DEBUG before `note` sees it, by its kind alone.
     *
     * See [[AttachErrorRedactor]] for the proven vector and for exactly what `scrub` guarantees.
     */

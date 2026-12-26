@@ -109,7 +109,7 @@ class AdminSqlEndToEndSpec extends AnyFlatSpec with Matchers:
     sup.effectiveSetForUser(daveId).map(_.permissions) shouldBe Some(Nil)
 
     def admin(sql: String) =
-      router.execute("c-adm", "boss", poolKey, sql, adminEff(sup)).unsafeRunSync()
+      router.execute("c-adm", "boss", poolKey, sql, adminEff(sup), recordAs = None).unsafeRunSync()
 
     admin("CREATE ROLE analyst").isRight shouldBe true
     admin("GRANT SELECT ON tpch.main.orders TO ROLE analyst").isRight shouldBe true

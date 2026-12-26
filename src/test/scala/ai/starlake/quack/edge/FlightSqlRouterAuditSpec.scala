@@ -115,7 +115,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
     "emit data-write/sql.write/ok for an INSERT with actor, tenant, origin, sql, durationMs" in {
       val (router, journal, store) = setupWithJournal()
       router
-        .execute("aud-1", "alice", poolKey, "INSERT INTO acme.public.t VALUES (1)")
+        .execute("aud-1", "alice", poolKey, "INSERT INTO acme.public.t VALUES (1)", recordAs = None)
         .unsafeRunSync()
       journal.drainNow()
       store.events should have size 1
@@ -138,7 +138,8 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "INSERT INTO acme.public.t VALUES (1)",
-        patId = Some("pat-7")
+        patId = Some("pat-7"),
+        recordAs = None
       )
       .unsafeRunSync()
     journal.drainNow()
@@ -149,7 +150,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
   it should "leave patId at None on a data-write event when execute() carries none" in {
     val (router, journal, store) = setupWithJournal()
     router
-      .execute("aud-1c", "alice", poolKey, "INSERT INTO acme.public.t VALUES (1)")
+      .execute("aud-1c", "alice", poolKey, "INSERT INTO acme.public.t VALUES (1)", recordAs = None)
       .unsafeRunSync()
     journal.drainNow()
     store.events should have size 1
@@ -166,7 +167,14 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
       )
     val (router, journal, store) = setupWithJournal(stub = refusal)
     router
-      .execute("aud-src", "alice", poolKey, "SELECT * FROM cat.sch.tbl", source = "rest-data")
+      .execute(
+        "aud-src",
+        "alice",
+        poolKey,
+        "SELECT * FROM cat.sch.tbl",
+        source = "rest-data",
+        recordAs = None
+      )
       .unsafeRunSync()
     journal.drainNow()
     store.events should have size 1
@@ -177,7 +185,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
   it should "emit data-write/sql.ddl/ok for a CREATE TABLE" in {
     val (router, journal, store) = setupWithJournal()
     router
-      .execute("aud-2", "alice", poolKey, "CREATE TABLE acme.public.foo (id INT)")
+      .execute("aud-2", "alice", poolKey, "CREATE TABLE acme.public.foo (id INT)", recordAs = None)
       .unsafeRunSync()
     journal.drainNow()
     store.events should have size 1
@@ -189,7 +197,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
 
   it should "emit NO journal event for a SELECT" in {
     val (router, journal, store) = setupWithJournal()
-    router.execute("aud-3", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    router.execute("aud-3", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     journal.drainNow()
     store.events shouldBe empty
   }
@@ -209,7 +217,8 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "INSERT INTO cat.sch.tbl VALUES (1)",
-        patId = Some("pat-9")
+        patId = Some("pat-9"),
+        recordAs = None
       )
       .unsafeRunSync()
     journal.drainNow()
@@ -252,7 +261,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     val result = router
-      .execute("aud-5", "alice", poolKey, "INSERT INTO acme.public.t VALUES (1)")
+      .execute("aud-5", "alice", poolKey, "INSERT INTO acme.public.t VALUES (1)", recordAs = None)
       .unsafeRunSync()
     result shouldBe a[Right[?, ?]]
   }
@@ -333,7 +342,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
       )
       val (router, journal, store, running) = setupClosedAndOpen(nodes)
       val answer                            = router
-        .execute("aud-closed", "alice", poolKey, sql, effectiveSet = Some(alice))
+        .execute("aud-closed", "alice", poolKey, sql, effectiveSet = Some(alice), recordAs = None)
         .unsafeRunSync()
       answer shouldBe a[Right[?, ?]]
       answer.foreach(_.close())
@@ -361,7 +370,8 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "INSERT INTO acme.public.t VALUES (1)",
-        effectiveSet = Some(alice)
+        effectiveSet = Some(alice),
+        recordAs = None
       )
       .unsafeRunSync() match
       case Left(RouterFailure.Internal(reason)) =>

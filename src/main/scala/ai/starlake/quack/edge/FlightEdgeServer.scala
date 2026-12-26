@@ -116,6 +116,9 @@ final class FlightEdgeServer(
     */
   private[quack] def queuedTasks: Int = executor.getQueue.size + grpcExecutor.getQueue.size
 
+  /** The memory Arrow holds for this server, which a spec reads. */
+  private[quack] def arrow: org.apache.arrow.memory.BufferAllocator = allocator
+
   private var anonymousGuard: AnonymousCallGuard = null
 
   /** The calls with no credentials holding a place in [[AnonymousCallGuard]] now. */

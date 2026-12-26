@@ -173,7 +173,8 @@ class RestDiscoveryScopeSpec extends AnyFlatSpec with Matchers:
             preferredNode = caller.preferredNode,
             recordExecution = record,
             patId = caller.patId,
-            source = caller.source
+            source = caller.source,
+            recordAs = None
           )
       body(
         new RestEdgeHandlers(

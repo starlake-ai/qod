@@ -201,6 +201,14 @@ final class AccessLog(superuser: Boolean):
 
 object AccessLog:
 
+  /** A record of a statement that ran with values its client bound, marked as one. */
+  def markBound(record: String): String =
+    io.circe.parser
+      .parse(record)
+      .toOption
+      .flatMap(_.asObject)
+      .fold(record)(o => Json.fromJsonObject(o.add("boundValues", Json.True)).noSpaces)
+
   val MaxTables: Int = 100
   val MaxFiles: Int  = 100
   val MaxBytes: Int  = 32 * 1024

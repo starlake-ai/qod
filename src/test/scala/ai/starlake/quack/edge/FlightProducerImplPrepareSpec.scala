@@ -45,7 +45,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       wireAdmin: Boolean = false,
       maxPutDrains: Int = 128,
       maxPutDrainBytes: Long = 16777216L,
-      putDrainTimeoutMs: Long = 30000L
+      putDrainTimeoutMs: Long = 30000L,
+      answer: String => QuackResponse = _ => TestArrow.okResponse()
   ) =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -96,7 +97,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
           interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         sent += (endpoint -> sql)
-        IO.pure(TestArrow.okResponse())
+        IO.pure(answer(sql))
 
     val adapter =
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
@@ -1188,5 +1189,45 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     sent.size shouldBe before + 1
     sent.last._2 should include("system.information_schema.tables")
     producer.getSchemaPreparedStatement(command, fakeCallContext(peer), null) should not be null
+    sent.size shouldBe before + 1
+    ConnectionContext.unbind(peer)
+
+  it should "be left to the stream when a statement with ? fails with every ? NULL" in:
+    // Prepare answers such a statement without a schema. New grants must not turn that into an error.
+    val (producer, sent, _, peer) = setupProducer(answer =
+      sql =>
+        if sql.contains("(NULL)") then
+          QuackResponse.Failed(QuackError.Permanent("Binder Error: no NULL here"), 1L)
+        else TestArrow.okResponse()
+    )
+    val command = prepareQueryHandle(producer, peer, "SELECT a FROM t WHERE f(a) = ?")
+    ConnectionContext.bind(
+      peer,
+      poolKey,
+      ConnectionContext.connectionIdFor(peer).get,
+      "alice",
+      Some(
+        SessionGrants.fixed(
+          EffectiveSet(RbacUser("u1", None, "alice", "admin"), Nil, Nil, Nil, Nil)
+        )
+      ),
+      pat = None,
+      workloadMappingId = None
+    )
+    val before = sent.size
+    producer
+      .getFlightInfoPreparedStatement(
+        command,
+        fakeCallContext(peer),
+        FlightDescriptor.command(command.toByteArray)
+      )
+      .getSchemaOptional
+      .isPresent shouldBe false
+    sent.size shouldBe before + 1
+    producer
+      .getSchemaPreparedStatement(command, fakeCallContext(peer), null)
+      .getSchema
+      .getFields
+      .size() shouldBe 0
     sent.size shouldBe before + 1
     ConnectionContext.unbind(peer)

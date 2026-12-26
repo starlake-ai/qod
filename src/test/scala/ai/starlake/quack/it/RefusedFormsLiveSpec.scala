@@ -382,7 +382,7 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
     connections += 1
     router
-      .execute(s"c-$connections", who, poolKey, sql, Some(users(who)))
+      .execute(s"c-$connections", who, poolKey, sql, Some(users(who)), recordAs = None)
       .unsafeRunSync() match
       case Left(f)  => Left(f.reason)
       case Right(r) =>
@@ -833,7 +833,8 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
         "alice",
         poolKey,
         s"""SELECT id AS "$Emoji" FROM t""",
-        Some(alice)
+        Some(alice),
+        recordAs = None
       )
       .unsafeRunSync()
       .fold(f => fail(f.reason), identity)

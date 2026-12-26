@@ -249,7 +249,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       val decisions = new StubDecisions(Some(Decision))
       val runner    = new StubRunner(_ => IO.never, combines = true)
       val s         = setup(decisions, runner)
-      val routed    = s.router.execute("run-1", "alice", poolKey, Sql).unsafeRunSync()
+      val routed = s.router.execute("run-1", "alice", poolKey, Sql, recordAs = None).unsafeRunSync()
       routed.isRight shouldBe true
       s.sent.asScala.toList shouldBe List(Combine)
       s.router.registry.list() should have size 1
@@ -270,14 +270,20 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
   it should "hand the run's interrupt to the node call of its final stage, and to no other" in {
     val runner = new StubRunner(_ => IO.never, combines = true)
     val s      = setup(new StubDecisions(Some(Decision)), runner)
-    s.router.execute("run-i", "alice", poolKey, Sql).unsafeRunSync().foreach(_.close())
+    s.router
+      .execute("run-i", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .foreach(_.close())
     s.sent.asScala.toList shouldBe List(Combine)
     s.interrupts.asScala.toList.map(_ eq runner.interrupt) shouldBe List(true)
     // A statement that does not split goes out with the router's own interrupt (a kill or its
     // deadline completes it, GHSA-5px6-7m8w-p99q), never the run's.
     val other = new StubRunner(_ => IO.never)
     val one   = setup(new StubDecisions(None), other)
-    one.router.execute("run-j", "alice", poolKey, Sql).unsafeRunSync().foreach(_.close())
+    one.router
+      .execute("run-j", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .foreach(_.close())
     one.sent.asScala.toList should have size 1
     one.interrupts.asScala.toList.map(_ eq other.interrupt) shouldBe List(false)
   }
@@ -287,7 +293,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val runner    =
       new StubRunner(_ => IO.pure(SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)))
     val s = setup(decisions, runner)
-    s.router.execute("run-2", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    s.router
+      .execute("run-2", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     s.sent.asScala.toList should have size 1
     s.sent.asScala.head should include(Sql)
     s.sent.asScala.head should not include Combine
@@ -306,7 +315,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val decisions = new StubDecisions(Some(Decision))
     val runner    = new StubRunner(_ => IO.pure(SplitRunResult.NotStarted(SplitDecider.NodesBusy)))
     val s         = setup(decisions, runner)
-    s.router.execute("run-3", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    s.router
+      .execute("run-3", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     val e = onlyRow(s)
     e.runMode shouldBe "one_node"
     e.splitReason shouldBe Some(SplitDecider.NodesBusy)
@@ -316,7 +328,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
 
   it should "run on one node under the decision's own reason when no runner is wired" in {
     val s = setup(new StubDecisions(Some(Decision)), EngineRunning.Off)
-    s.router.execute("run-4", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    s.router
+      .execute("run-4", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     val e = onlyRow(s)
     e.runMode shouldBe "one_node"
     e.splitReason shouldBe Some(SplitDecision.WouldSplit)
@@ -326,7 +341,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val runner    = new StubRunner(_ => IO.pure(SplitRunResult.NotStarted(SplitDecider.NodesBusy)))
     val decisions = new StubDecisions(Some(Decision))
     val s         = setup(decisions, runner)
-    s.router.execute("run-5", "alice", poolKey, Sql).unsafeRunSync().isRight shouldBe true
+    s.router
+      .execute("run-5", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .isRight shouldBe true
     val r = runner.requests.asScala.toList match
       case List(one) => one
       case other     => fail(s"asked ${other.size} times")
@@ -348,9 +366,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "stop the run when the statement is killed, and answer it killed" in {
-    val runner   = new StubRunner(r => r.killed.as(SplitRunResult.Killed(Record)))
-    val s        = setup(new StubDecisions(Some(Decision)), runner)
-    val fiber    = s.router.execute("run-6", "alice", poolKey, Sql).start.unsafeRunSync()
+    val runner = new StubRunner(r => r.killed.as(SplitRunResult.Killed(Record)))
+    val s      = setup(new StubDecisions(Some(Decision)), runner)
+    val fiber  =
+      s.router.execute("run-6", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
     // The statement's one entry, held from its decision to the run's end.
     while runner.requests.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
@@ -368,9 +387,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "stop the run as a kill when the statement is cancelled, its client gone, and record it cancelled with the run's tasks" in {
-    val runner   = new StubRunner(r => r.killed.as(SplitRunResult.Killed(Record)))
-    val s        = setup(new StubDecisions(Some(Decision)), runner)
-    val fiber    = s.router.execute("run-gone", "alice", poolKey, Sql).start.unsafeRunSync()
+    val runner = new StubRunner(r => r.killed.as(SplitRunResult.Killed(Record)))
+    val s      = setup(new StubDecisions(Some(Decision)), runner)
+    val fiber  =
+      s.router.execute("run-gone", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
     while runner.requests.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
     runner.requests.isEmpty shouldBe false
@@ -388,8 +408,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "record a statement cancelled while its node runs it once, cancelled on that node, and send its event" in {
-    val s        = setup(new StubDecisions(None), EngineRunning.Off, hangs = _.contains("FROM t"))
-    val fiber    = s.router.execute("gone-1", "alice", poolKey, Sql).start.unsafeRunSync()
+    val s     = setup(new StubDecisions(None), EngineRunning.Off, hangs = _.contains("FROM t"))
+    val fiber =
+      s.router.execute("gone-1", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
     while !s.sent.asScala.exists(_.contains("FROM t")) && System.nanoTime() < deadline do
       Thread.sleep(10)
@@ -418,15 +439,20 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
           else IO.pure(Option.empty[SplitDecision])
         }
     }
-    val s        = setup(decisions, EngineRunning.Off, nodes = 2)
-    val first    = s.router.execute("slot-1", "alice", poolKey, Sql).start.unsafeRunSync()
+    val s     = setup(decisions, EngineRunning.Off, nodes = 2)
+    val first =
+      s.router.execute("slot-1", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
     while decisions.asked.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
     val picked = decisions.asked.peek().node.nodeId
     // The decision reads the pick's snapshot, taken before the slot: its node counts idle there.
     decisions.asked.peek().snapshot.loadOf(picked).idle shouldBe true
     s.tracker.snapshot(picked).inFlight shouldBe 1
-    val second = s.router.execute("slot-2", "alice", poolKey, Sql).unsafeRunSync().toOption.get
+    val second = s.router
+      .execute("slot-2", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .toOption
+      .get
     second.nodeId should not be picked
     second.close()
     gate.complete(()).unsafeRunSync()
@@ -444,9 +470,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       override def decide(request: SplitRequest): IO[Option[SplitDecision]] =
         IO(asked.add(request)) *> gate.get.as(Some(Decision))
     }
-    val runner   = new StubRunner(_ => IO.never, combines = true)
-    val s        = setup(decisions, runner)
-    val fiber    = s.router.execute("decide-1", "alice", poolKey, Sql).start.unsafeRunSync()
+    val runner = new StubRunner(_ => IO.never, combines = true)
+    val s      = setup(decisions, runner)
+    val fiber  =
+      s.router.execute("decide-1", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     val deadline = System.nanoTime() + 5_000_000_000L
     while decisions.asked.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
     // Decided for 200 ms at least before the kill, which the row's duration counts (M14b.2).
@@ -481,7 +508,12 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       },
       EngineRunning.Off
     )
-    failing.router.execute("slot-3", "alice", poolKey, Sql).unsafeRunSync().toOption.get.close()
+    failing.router
+      .execute("slot-3", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .close()
     load(failing) shouldBe ((0, 1L))
     val hanging = setup(
       new StubDecisions(None) {
@@ -490,14 +522,19 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       EngineRunning.Off
     )
     hanging.router
-      .execute("slot-4", "alice", poolKey, Sql)
+      .execute("slot-4", "alice", poolKey, Sql, recordAs = None)
       .timeoutTo(200.millis, IO.pure(Left(RouterFailure.Internal("cancelled"))))
       .unsafeRunSync()
     load(hanging) shouldBe ((0, 0L))
     hanging.sent.isEmpty shouldBe true
     val combined =
       setup(new StubDecisions(Some(Decision)), new StubRunner(_ => IO.never, combines = true))
-    combined.router.execute("slot-5", "alice", poolKey, Sql).unsafeRunSync().toOption.get.close()
+    combined.router
+      .execute("slot-5", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .close()
     load(combined) shouldBe ((0, 1L))
   }
 
@@ -519,7 +556,11 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       answer = () =>
         QuackResponse.Ok(failingReader("Invalid Input Error: overflow at stage 2"), 1L, () => ())
     )
-    val routed = s.router.execute("late-1", "alice", poolKey, Sql).unsafeRunSync().toOption.get
+    val routed = s.router
+      .execute("late-1", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .toOption
+      .get
     intercept[QuackWireError.Permanent](routed.rows.loadNextBatch())
     routed.close()
     s.journal.drainNow()
@@ -542,7 +583,11 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     )
     // alice holds no policy: a statement of her own keeps its excerpt; the final stage's text,
     // sent as her under its stage directive, is the writer's.
-    val routed = s.router.execute("excerpt-1", "alice", poolKey, Sql).unsafeRunSync().toOption.get
+    val routed = s.router
+      .execute("excerpt-1", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .toOption
+      .get
     val thrown = intercept[QuackWireError.Permanent](routed.rows.loadNextBatch())
     thrown.getMessage shouldBe "Invalid Input Error: overflow"
     routed.close()
@@ -589,7 +634,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     it should s"never run a killed statement on one node after $what" in {
       val runner = new StubRunner(answer)
       val s      = setup(new StubDecisions(Some(Decision)), runner)
-      val fiber  = s.router.execute("kill-rerun", "alice", poolKey, Sql).start.unsafeRunSync()
+      val fiber  =
+        s.router.execute("kill-rerun", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
       killTheRun(s, () => !runner.requests.isEmpty)
       fiber.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe Killed
       s.sent.isEmpty shouldBe true
@@ -608,7 +654,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
   it should "record a statement killed at the writer as run on one node, with no task" in {
     val runner = new StubRunner(r => r.killed.as(SplitRunResult.Killed(SplitRecord(0, Nil))))
     val s      = setup(new StubDecisions(Some(Decision)), runner)
-    val fiber  = s.router.execute("kill-writer", "alice", poolKey, Sql).start.unsafeRunSync()
+    val fiber  =
+      s.router.execute("kill-writer", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     killTheRun(s, () => !runner.requests.isEmpty)
     fiber.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe Killed
     s.sent.isEmpty shouldBe true
@@ -653,8 +700,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
             }
         }
     }
-    val s      = setup(new StubDecisions(Some(Decision)), runner)
-    val fiber  = s.router.execute("cancel-1", "alice", poolKey, Sql).start.unsafeRunSync()
+    val s     = setup(new StubDecisions(Some(Decision)), runner)
+    val fiber =
+      s.router.execute("cancel-1", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     val r      = started.get.timeout(5.seconds).unsafeRunSync()
     val cancel = fiber.cancel.start.unsafeRunSync()
     // The cancel reaches the run as its kill signal; a run that answers anyway hands its answer
@@ -682,7 +730,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val runner = new StubRunner(_ => IO.never, combines = true)
     val s      = setup(decisions, runner)
     router.set(s.router)
-    s.router.execute("decide-kill", "alice", poolKey, Sql).unsafeRunSync() shouldBe Killed
+    s.router
+      .execute("decide-kill", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync() shouldBe Killed
     runner.requests.isEmpty shouldBe true
     s.sent.isEmpty shouldBe true
     s.router.registry.list() shouldBe empty
@@ -711,7 +761,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     }
     val s = setup(new StubDecisions(Some(Decision)), runner)
     router.set(s.router)
-    s.router.execute("combine-kill", "alice", poolKey, Sql).unsafeRunSync() shouldBe Killed
+    s.router
+      .execute("combine-kill", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync() shouldBe Killed
     closes.get shouldBe 1
     s.sent.asScala.toList shouldBe List(Combine)
     s.router.registry.list() shouldBe empty
@@ -741,7 +793,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val nodeId = s.sup.snapshot(poolKey).get.nodes.head.nodeId
     s.router.sessions.open("tx-1", "alice", poolKey)
     s.router.sessions.onStatement("tx-1", ai.starlake.quack.model.StatementKind.Begin, nodeId)
-    val routed = s.router.execute("tx-1", "alice", poolKey, Sql).unsafeRunSync().toOption.get
+    val routed =
+      s.router.execute("tx-1", "alice", poolKey, Sql, recordAs = None).unsafeRunSync().toOption.get
     routed.close()
     decisions.asked.asScala.toList.map(_.txOpen) shouldBe List(true)
     loads.asScala.toList shouldBe List(0)
@@ -772,7 +825,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       List(mask)
     )
     s.router
-      .execute("guard-1", "alice", poolKey, Sql, effectiveSet = Some(eff))
+      .execute("guard-1", "alice", poolKey, Sql, effectiveSet = Some(eff), recordAs = None)
       .unsafeRunSync()
       .isRight shouldBe true
     val r = runner.requests.asScala.toList match
@@ -814,7 +867,14 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       withClue(what) {
         val s      = setup(new StubDecisions(Some(Decision)), runner, guard = guard)
         val routed = s.router
-          .execute(s"policy-$what", "alice", poolKey, Sql, effectiveSet = Some(holder))
+          .execute(
+            s"policy-$what",
+            "alice",
+            poolKey,
+            Sql,
+            effectiveSet = Some(holder),
+            recordAs = None
+          )
           .unsafeRunSync()
         routed.toOption.get.close()
         runner.requests.asScala.toList.map(_.shapeShown) shouldBe List(false)
@@ -829,7 +889,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val runner = new StubRunner(_ => IO.never, combines = true)
     val s      = setup(new StubDecisions(Some(Decision)), runner, guard = guard)
     s.router
-      .execute("policy-none", "alice", poolKey, Sql, effectiveSet = Some(plain))
+      .execute("policy-none", "alice", poolKey, Sql, effectiveSet = Some(plain), recordAs = None)
       .unsafeRunSync()
       .toOption
       .get
@@ -870,7 +930,11 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
         answer = () => { listed("send"); TestArrow.okResponse() }
       )
       router.set(s.router)
-      val routed = s.router.execute("one-entry", "alice", poolKey, Sql).unsafeRunSync().toOption.get
+      val routed = s.router
+        .execute("one-entry", "alice", poolKey, Sql, recordAs = None)
+        .unsafeRunSync()
+        .toOption
+        .get
       listed("answered")
       routed.close()
       val stages = seen.asScala.toList
@@ -935,7 +999,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     val entered = new CountDownLatch(1)
     val gate    = new CountDownLatch(1)
     val s       = setup(new StubDecisions(Some(Decision)), runner, history = holding(entered, gate))
-    val fiber   = s.router.execute("handed-1", "alice", poolKey, Sql).start.unsafeRunSync()
+    val fiber   =
+      s.router.execute("handed-1", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     entered.await(3, TimeUnit.SECONDS) shouldBe true
     // The run answered and the router records it: the answer is no caller's yet.
     closes.get shouldBe 0
@@ -959,7 +1024,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
         QuackResponse.Ok(TestArrow.oneRowReader(), 5L, () => { closes.incrementAndGet(); () }),
       history = holding(entered, gate)
     )
-    val fiber = s.router.execute("handed-2", "alice", poolKey, Sql).start.unsafeRunSync()
+    val fiber =
+      s.router.execute("handed-2", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     entered.await(3, TimeUnit.SECONDS) shouldBe true
     s.router.registry.list() should have size 1
     val rest = cancelNow(fiber)
@@ -1011,7 +1077,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
         Sql,
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .start
       .unsafeRunSync()
@@ -1050,7 +1117,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       answer = () => stampedAnswer(commits),
       history = holding(entered, gate)
     )
-    val fiber = s.router.execute("handed-3", "alice", poolKey, Sql).start.unsafeRunSync()
+    val fiber =
+      s.router.execute("handed-3", "alice", poolKey, Sql, recordAs = None).start.unsafeRunSync()
     entered.await(3, TimeUnit.SECONDS) shouldBe true
     val rest = cancelNow(fiber)
     gate.countDown()
@@ -1061,7 +1129,12 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     // The same answer, taken by its caller, COMMITs at its close.
     val taken =
       setup(new StubDecisions(None), EngineRunning.Off, answer = () => stampedAnswer(commits))
-    taken.router.execute("handed-4", "alice", poolKey, Sql).unsafeRunSync().toOption.get.close()
+    taken.router
+      .execute("handed-4", "alice", poolKey, Sql, recordAs = None)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .close()
     commits.get shouldBe 1
   }
 }

@@ -97,7 +97,7 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
     // A memory row resolves to DuckDB's `memory` catalog (effectiveMetastoreFor's dbName), and
     // its defaultSchema still names the session schema.
     router.defaultsOf(memKey) shouldBe ((Some("memory"), Some("public")))
-    run(router.execute("c-mem", "probeu", memKey, "SELECT 1 FROM t"))
+    run(router.execute("c-mem", "probeu", memKey, "SELECT 1 FROM t", recordAs = None))
     UseTarget.findFirstMatchIn(sent()).map(_.group(1)) shouldBe Some("memory.public")
   }
 
@@ -203,13 +203,33 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
     */
   private val paths: List[(String, (FlightSqlRouter, String, EffectiveSet) => Unit)] = List(
     "flightsql" -> ((r, sql, eff) =>
-      run(r.execute("c-f", "probeu", probeKey, sql, effectiveSet = Some(eff)))
+      run(r.execute("c-f", "probeu", probeKey, sql, effectiveSet = Some(eff), recordAs = None))
     ),
     "rest" -> ((r, sql, eff) =>
-      run(r.execute("c-r", "probeu", probeKey, sql, effectiveSet = Some(eff), source = "rest"))
+      run(
+        r.execute(
+          "c-r",
+          "probeu",
+          probeKey,
+          sql,
+          effectiveSet = Some(eff),
+          source = "rest",
+          recordAs = None
+        )
+      )
     ),
     "mcp" -> ((r, sql, eff) =>
-      run(r.execute("c-m", "probeu", probeKey, sql, effectiveSet = Some(eff), source = "mcp"))
+      run(
+        r.execute(
+          "c-m",
+          "probeu",
+          probeKey,
+          sql,
+          effectiveSet = Some(eff),
+          source = "mcp",
+          recordAs = None
+        )
+      )
     ),
     "native front door" -> ((r, sql, eff) => frontDoor(r, sql, eff))
   )
@@ -234,7 +254,8 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
         Some(eff),
         send,
         source = "quack",
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync() match
       case Right(r) => r.close()

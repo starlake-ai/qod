@@ -55,7 +55,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         None,
         send,
         preferredNode = preferredNode,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs)))
       .unsafeRunSync()
@@ -231,7 +232,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     // no effectiveSet: claimed, parsed, then denied by the executor - never forwarded
-    val out = withAdmin.execute("c-adm", "alice", poolKey, "CREATE ROLE r1").unsafeRunSync()
+    val out = withAdmin
+      .execute("c-adm", "alice", poolKey, "CREATE ROLE r1", recordAs = None)
+      .unsafeRunSync()
     out match
       case Left(RouterFailure.AccessDenied(reason, _)) => reason should include("admin_required")
       case other                                       => fail(s"expected AccessDenied, got $other")
@@ -250,7 +253,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     withAdmin
-      .execute("c-adm2", "alice", poolKey, "GRANT FROBNICATE ON t TO ROLE r")
+      .execute("c-adm2", "alice", poolKey, "GRANT FROBNICATE ON t TO ROLE r", recordAs = None)
       .unsafeRunSync() match
       case Left(RouterFailure.BadRequest(reason)) => reason should include("admin statement")
       case other                                  => fail(s"expected BadRequest, got $other")
@@ -258,7 +261,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   it should "leave unclaimed statements and the executor-less router on the routed path" in:
     val (router, _, _) = setup()
     // executor-less router: GRANT flows to the routed path exactly as before this feature
-    router.execute("c-1", "alice", poolKey, "GRANT SELECT ON t TO ROLE r").unsafeRunSync() shouldBe
+    router
+      .execute("c-1", "alice", poolKey, "GRANT SELECT ON t TO ROLE r", recordAs = None)
+      .unsafeRunSync() shouldBe
       a[Right[?, ?]]
     val withAdmin = new FlightSqlRouter(
       router.supervisor,
@@ -272,7 +277,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     // SHOW TABLES is not an admin form: routed to the node stub, returns Right
-    withAdmin.execute("c-2", "alice", poolKey, "SHOW TABLES").unsafeRunSync() shouldBe
+    withAdmin
+      .execute("c-2", "alice", poolKey, "SHOW TABLES", recordAs = None)
+      .unsafeRunSync() shouldBe
       a[Right[?, ?]]
 
   it should "take the routed path for a claimed statement when adminDispatch is false" in:
@@ -298,7 +305,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "GRANT SELECT ON t TO ROLE r",
-        adminDispatch = false
+        adminDispatch = false,
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
 
@@ -331,7 +339,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "root",
         poolKey,
         "GRANT SELECT ON t TO ROLE analyst",
-        effectiveSet = Some(superuserEff)
+        effectiveSet = Some(superuserEff),
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
@@ -363,7 +372,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "root",
         poolKey,
         "CREATE ROLE r1",
-        effectiveSet = Some(superuserEff)
+        effectiveSet = Some(superuserEff),
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     val latest = withAdmin.history.snapshot(1).head
@@ -387,7 +397,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     // No effectiveSet: claimed, parsed, then denied by the executor (admin_required).
     withAdmin
-      .execute("c-adm-hist-denied", "alice", poolKey, "CREATE ROLE r1")
+      .execute("c-adm-hist-denied", "alice", poolKey, "CREATE ROLE r1", recordAs = None)
       .unsafeRunSync() shouldBe a[Left[?, ?]]
     val latest = withAdmin.history.snapshot(1).head
     latest.sql shouldBe ai.starlake.quack.edge.admin.AdminSqlParser.RedactedPlaceholder
@@ -409,7 +419,13 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     withAdmin
-      .execute("c-adm-hist-malformed", "alice", poolKey, "GRANT FROBNICATE ON t TO ROLE r")
+      .execute(
+        "c-adm-hist-malformed",
+        "alice",
+        poolKey,
+        "GRANT FROBNICATE ON t TO ROLE r",
+        recordAs = None
+      )
       .unsafeRunSync() shouldBe a[Left[?, ?]]
     val latest = withAdmin.history.snapshot(1).head
     latest.sql shouldBe ai.starlake.quack.edge.admin.AdminSqlParser.RedactedPlaceholder
@@ -433,7 +449,13 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       )
     val (router, _, _) = setup(stub = refusal)
     router
-      .execute("c-routed-redact", "alice", poolKey, "CREATE USER bob PASSWORD 'topsecret'")
+      .execute(
+        "c-routed-redact",
+        "alice",
+        poolKey,
+        "CREATE USER bob PASSWORD 'topsecret'",
+        recordAs = None
+      )
       .unsafeRunSync() shouldBe a[Left[?, ?]]
     val latest = router.history.snapshot(1).head
     latest.sql shouldBe ai.starlake.quack.edge.admin.AdminSqlParser.RedactedPlaceholder
@@ -464,7 +486,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "module:seed",
         poolKey,
         "CREATE SECRET s3k (TYPE s3, KEY_ID 'AKIAEXAMPLE', SECRET 'topsecret')",
-        effectiveSet = Some(systemEff)
+        effectiveSet = Some(systemEff),
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Left[?, ?]]
     val latest = router.history.snapshot(1).head
@@ -475,7 +498,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     latest.error.getOrElse("") should not include "topsecret"
     // A user's statement keeps its text, as before.
     val (plain, _, _) = setup()
-    plain.execute("c-user-text", "alice", poolKey, "SELECT 'hello'").unsafeRunSync()
+    plain
+      .execute("c-user-text", "alice", poolKey, "SELECT 'hello'", recordAs = None)
+      .unsafeRunSync()
     plain.history.snapshot(1).head.sql shouldBe "SELECT 'hello'"
 
   it should "redact both sql and a node's quoted-statement error for an admitted statement" in:
@@ -493,7 +518,13 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       )
     val (router, _, _) = setup(stub = nodeErr)
     router
-      .execute("c-admit-node-err", "alice", poolKey, "CREATE USER bob PASSWORD 'topsecret'")
+      .execute(
+        "c-admit-node-err",
+        "alice",
+        poolKey,
+        "CREATE USER bob PASSWORD 'topsecret'",
+        recordAs = None
+      )
       .unsafeRunSync() shouldBe a[Left[?, ?]]
     val latest = router.history.snapshot(1).head
     latest.sql shouldBe ai.starlake.quack.edge.admin.AdminSqlParser.RedactedPlaceholder
@@ -518,7 +549,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     def answered(eff: ai.starlake.quack.ondemand.rbac.EffectiveSet, conn: String) =
       val (router, _, _) = setup(stub = excerptErr)
       val out            =
-        router.execute(conn, "alice", poolKey, sql, effectiveSet = Some(eff)).unsafeRunSync()
+        router
+          .execute(conn, "alice", poolKey, sql, effectiveSet = Some(eff), recordAs = None)
+          .unsafeRunSync()
       val reason = out match
         case Left(f)  => f.reason
         case Right(_) => fail("expected the node's error")
@@ -549,7 +582,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val beforeCount =
       mmReg.counter("statements_total", "tenant", "acme", "pool", "sales", "status", "ok").count()
     val (router, _, node) = setup()
-    val out               = router.execute("c-1", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    val out = router.execute("c-1", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     out shouldBe a[Right[_, _]]
     mmReg
       .counter("statements_total", "tenant", "acme", "pool", "sales", "status", "ok")
@@ -572,12 +605,18 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     // Same SELECT twice on the single-node pool: the table is new on the first pass and a
     // repeat (staying on the same node) on the second.
-    router.execute("loc-1", "alice", poolKey, "SELECT * FROM customer").unsafeRunSync().foreach {
-      qr => qr.close()
-    }
-    router.execute("loc-1", "alice", poolKey, "SELECT * FROM customer").unsafeRunSync().foreach {
-      qr => qr.close()
-    }
+    router
+      .execute("loc-1", "alice", poolKey, "SELECT * FROM customer", recordAs = None)
+      .unsafeRunSync()
+      .foreach { qr =>
+        qr.close()
+      }
+    router
+      .execute("loc-1", "alice", poolKey, "SELECT * FROM customer", recordAs = None)
+      .unsafeRunSync()
+      .foreach { qr =>
+        qr.close()
+      }
     reg
       .counter(
         "routing_tables_total",
@@ -603,7 +642,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   it should "expose the chosen nodeId on the QueryResult so callers can soft-pin follow-ups" in:
     val (router, _, node) = setup()
-    val out               = router.execute("c-1b", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    val out = router.execute("c-1b", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     out match
       case Right(qr) =>
         qr.nodeId shouldBe node.nodeId
@@ -631,7 +670,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val calls                 = new java.util.concurrent.atomic.AtomicInteger(0)
     val (router, sessions, _) = setup(stub = () => { calls.incrementAndGet(); defaultStub() })
     for sql <- List("BEGIN", "START TRANSACTION", "BEGIN TRANSACTION; INSERT INTO t VALUES (1)") do
-      val out = router.execute("tx-1", "alice", poolKey, sql).unsafeRunSync()
+      val out = router.execute("tx-1", "alice", poolKey, sql, recordAs = None).unsafeRunSync()
       out.left.toOption.get shouldBe a[RouterFailure.BadRequest]
       out.left.toOption.get.reason should include("opens a transaction it does not end")
       out.left.toOption.get.reason should include("native Quack front door")
@@ -642,14 +681,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val calls          = new java.util.concurrent.atomic.AtomicInteger(0)
     val (router, _, _) = setup(stub = () => { calls.incrementAndGet(); defaultStub() })
     for sql <- List("COMMIT", "ROLLBACK", "END", "ABORT", "INSERT INTO t VALUES (1); COMMIT") do
-      val out = router.execute("tx-2", "alice", poolKey, sql).unsafeRunSync()
+      val out = router.execute("tx-2", "alice", poolKey, sql, recordAs = None).unsafeRunSync()
       out.left.toOption.get.reason should include("ends a transaction it did not open")
     calls.get() shouldBe 0
 
   it should "run a whole transaction sent as one request and leave none open" in:
     val (router, sessions, _) = setup()
     val out                   = router
-      .execute("tx-3", "alice", poolKey, "BEGIN; INSERT INTO t VALUES (1); COMMIT")
+      .execute("tx-3", "alice", poolKey, "BEGIN; INSERT INTO t VALUES (1); COMMIT", recordAs = None)
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
     out.foreach(_.close())
@@ -679,7 +718,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val calls          = new java.util.concurrent.atomic.AtomicInteger(0)
     val (router, _, _) = setup(stub = () => { calls.incrementAndGet(); defaultStub() })
     for sql <- Unsendable do
-      refusedAsInvalidUnicode(router.execute("u-1", "alice", poolKey, sql).unsafeRunSync())
+      refusedAsInvalidUnicode(
+        router.execute("u-1", "alice", poolKey, sql, recordAs = None).unsafeRunSync()
+      )
       refusedAsInvalidUnicode(viaLink(router, "u-2", poolKey, sql))
     calls.get() shouldBe 0
     router.history.snapshot(10).size shouldBe 0
@@ -698,13 +739,17 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     refusedAsInvalidUnicode(
-      withAdmin.execute("u-adm", "alice", poolKey, "CREATE ROLE r\uDC00").unsafeRunSync()
+      withAdmin
+        .execute("u-adm", "alice", poolKey, "CREATE ROLE r\uDC00", recordAs = None)
+        .unsafeRunSync()
     )
     withAdmin.history.snapshot(10).size shouldBe 0
 
   it should "leave a whole pair alone" in:
     val (router, _, _) = setup()
-    val out = router.execute("u-3", "alice", poolKey, "SELECT '\uD83D\uDE00'").unsafeRunSync()
+    val out            = router
+      .execute("u-3", "alice", poolKey, "SELECT '\uD83D\uDE00'", recordAs = None)
+      .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
     out.foreach(_.close())
 
@@ -726,7 +771,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (router, _, _) = setup()
     val nodeId         = router.supervisor.list().head.nodes.head.nodeId
     router.tracker.setHealthy(nodeId, false)
-    val out = router.execute("c-2", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    val out = router.execute("c-2", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     out shouldBe a[Left[_, _]]
 
   // R12: distinct Flight SQL status codes. Each failure shape carries its
@@ -737,27 +782,41 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (router, _, _) = setup()
     val nodeId         = router.supervisor.list().head.nodes.head.nodeId
     router.tracker.setHealthy(nodeId, false)
-    val out = router.execute("c-2-kind", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    val out =
+      router.execute("c-2-kind", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     out.swap.toOption.get shouldBe a[RouterFailure.Unavailable]
 
   it should "return Left when pool does not exist" in:
     val (router, _, _) = setup()
     val out            = router
-      .execute("c-3", "alice", PoolKey("ghost", "ghost_default", "missing"), "SELECT 1")
+      .execute(
+        "c-3",
+        "alice",
+        PoolKey("ghost", "ghost_default", "missing"),
+        "SELECT 1",
+        recordAs = None
+      )
       .unsafeRunSync()
     out shouldBe a[Left[_, _]]
 
   it should "tag an unknown pool as RouterFailure.NotFound" in:
     val (router, _, _) = setup()
     val out            = router
-      .execute("c-3-kind", "alice", PoolKey("ghost", "ghost_default", "missing"), "SELECT 1")
+      .execute(
+        "c-3-kind",
+        "alice",
+        PoolKey("ghost", "ghost_default", "missing"),
+        "SELECT 1",
+        recordAs = None
+      )
       .unsafeRunSync()
     out.swap.toOption.get shouldBe a[RouterFailure.NotFound]
 
   it should "tag a permanent backend error as RouterFailure.BadRequest" in:
     val perm = () => QuackResponse.Failed(QuackError.Permanent("Parser Error: syntax"), 1L)
     val (router, _, _) = setup(stub = perm)
-    val out            = router.execute("c-bad", "alice", poolKey, "SELECTT 1").unsafeRunSync()
+    val out            =
+      router.execute("c-bad", "alice", poolKey, "SELECTT 1", recordAs = None).unsafeRunSync()
     out.swap.toOption.get shouldBe a[RouterFailure.BadRequest]
 
   it should "tag the node's refusal for an unavailable decision as RouterFailure.Unavailable" in:
@@ -767,7 +826,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (router, _, node) =
       setup(keys = keys, answer = Some((id, n) => markedUnavailable(keys, id, n, text)))
     router
-      .execute("c-unavail", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+      .execute(
+        "c-unavail",
+        "alice",
+        poolKey,
+        "SELECT 1",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync() match
       case Left(RouterFailure.Unavailable(reason)) =>
         // The marker is the node's word to the router: neither the client nor the history reads it.
@@ -784,7 +850,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (screen, _, _) =
       setup(keys = keys, answer = Some((id, n) => markedUnavailable(keys, id, n, wrapped)))
     screen
-      .execute("c-unavail-screen", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+      .execute(
+        "c-unavail-screen",
+        "alice",
+        poolKey,
+        "SELECT 1",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync()
       .swap
       .toOption
@@ -793,7 +866,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val refusal        = QuackError.Permanent("Permission Error: QoD: user:alice lacks")
     val (denied, _, _) = setup(stub = () => QuackResponse.Failed(refusal, 1L))
     denied
-      .execute("c-refused", "alice", poolKey, "SELECT 1")
+      .execute("c-refused", "alice", poolKey, "SELECT 1", recordAs = None)
       .unsafeRunSync()
       .swap
       .toOption
@@ -809,7 +882,13 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       QuackError.Permanent("Invalid Input Error: QoD: authorization unavailable, retry")
     val (mine, _, _) = setup(stub = () => QuackResponse.Failed(user, 1L))
     mine
-      .execute("c-user", "alice", poolKey, "SELECT error('QoD: authorization unavailable, retry')")
+      .execute(
+        "c-user",
+        "alice",
+        poolKey,
+        "SELECT error('QoD: authorization unavailable, retry')",
+        recordAs = None
+      )
       .unsafeRunSync()
       .swap
       .toOption
@@ -826,7 +905,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     def expectDenied(router: FlightSqlRouter, id: String, what: String): Unit =
       withClue(what) {
         router
-          .execute(id, "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+          .execute(
+            id,
+            "alice",
+            poolKey,
+            "SELECT 1",
+            effectiveSet = Some(tenantEff),
+            recordAs = None
+          )
           .unsafeRunSync() match
           case Left(RouterFailure.AccessDenied(reason, _)) =>
             reason should startWith("access denied: ")
@@ -850,7 +936,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       }
     )
     replay
-      .execute("c-first", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+      .execute(
+        "c-first",
+        "alice",
+        poolKey,
+        "SELECT 1",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync()
       .swap
       .toOption
@@ -909,7 +1002,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       }
     )
     router
-      .execute("c-expired", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+      .execute(
+        "c-expired",
+        "alice",
+        poolKey,
+        "SELECT 1",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync()
       .swap
       .toOption
@@ -922,7 +1022,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       answer = Some((id, n) => markedUnavailable(bareKeys, id, n, text))
     )
     bare
-      .execute("c-no-registry", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+      .execute(
+        "c-no-registry",
+        "alice",
+        poolKey,
+        "SELECT 1",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync()
       .swap
       .toOption
@@ -936,7 +1043,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (router, _, _) =
       setup(keys = keys, answer = Some((id, n) => markedUnavailable(keys, id, n, text)))
     router
-      .execute("c-batch", "alice", poolKey, "SELECT 1; SELECT 2", effectiveSet = Some(tenantEff))
+      .execute(
+        "c-batch",
+        "alice",
+        poolKey,
+        "SELECT 1; SELECT 2",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync() match
       case Left(RouterFailure.BadRequest(reason)) =>
         reason should startWith("permanent failure: Permission Error: QoD: authorization")
@@ -945,7 +1059,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       case other => fail(s"expected BadRequest, got $other")
     // The nearest admitted case: one statement, a trailing separator and a comment included.
     router
-      .execute("c-one", "alice", poolKey, "SELECT 1; -- done", effectiveSet = Some(tenantEff))
+      .execute(
+        "c-one",
+        "alice",
+        poolKey,
+        "SELECT 1; -- done",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync()
       .swap
       .toOption
@@ -970,7 +1091,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             "alice",
             poolKey,
             "SELECT * FROM t",
-            effectiveSet = Some(tenantEff)
+            effectiveSet = Some(tenantEff),
+            recordAs = None
           )
           .unsafeRunSync() match
           // Neither the client nor the history reads the screen's marker.
@@ -993,7 +1115,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         val (router, _, _) =
           setup(stub = () => QuackResponse.Failed(QuackError.Permanent(m), 1L))
         router
-          .execute("c-node-error", "alice", poolKey, "SELECT 1")
+          .execute("c-node-error", "alice", poolKey, "SELECT 1", recordAs = None)
           .unsafeRunSync()
           .swap
           .toOption
@@ -1018,7 +1140,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           answer = Some((id, n) => QuackResponse.Failed(QuackError.Permanent(answer(id, n)), 1L))
         )
         router
-          .execute("c-forged", "alice", poolKey, "SELECT * FROM v", effectiveSet = Some(tenantEff))
+          .execute(
+            "c-forged",
+            "alice",
+            poolKey,
+            "SELECT * FROM v",
+            effectiveSet = Some(tenantEff),
+            recordAs = None
+          )
           .unsafeRunSync()
           .swap
           .toOption
@@ -1049,7 +1178,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         answer = Some((id, n) => QuackResponse.Failed(QuackError.Permanent(answer(id, n)), 1L))
       )
       val failure = router
-        .execute("c-json", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+        .execute(
+          "c-json",
+          "alice",
+          poolKey,
+          "SELECT 1",
+          effectiveSet = Some(tenantEff),
+          recordAs = None
+        )
         .unsafeRunSync()
         .swap
         .toOption
@@ -1152,7 +1288,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           None,
           relay,
           failInTransaction = Some(answer => IO(fenced += answer).void),
-          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+          recordAs = None
         )
         .unsafeRunSync()
     statement("BEGIN").foreach(_.close())
@@ -1325,7 +1462,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     nodes.size shouldBe 3
     val target = nodes(1).nodeId
     val out    = router
-      .execute("p-1", "alice", key, "SELECT 1", preferredNode = Some(target))
+      .execute("p-1", "alice", key, "SELECT 1", preferredNode = Some(target), recordAs = None)
       .unsafeRunSync()
     out match
       case Right(qr) =>
@@ -1336,7 +1473,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   it should "fall back to load-based pick when preferredNode is not in the snapshot" in:
     val (router, _, nodes, key) = setupMultiNode(2)
     val out                     = router
-      .execute("p-2", "alice", key, "SELECT 1", preferredNode = Some("nonexistent-node-id"))
+      .execute(
+        "p-2",
+        "alice",
+        key,
+        "SELECT 1",
+        preferredNode = Some("nonexistent-node-id"),
+        recordAs = None
+      )
       .unsafeRunSync()
     out match
       case Right(qr) =>
@@ -1347,7 +1491,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   // The Prepare -> Execute soft pin: Execute re-sends the SQL text with preferredNode = the node
   // that served the Prepare probe, so this is exactly the Execute call.
   private def executeOn(router: FlightSqlRouter, key: PoolKey, conn: String, pref: String) =
-    router.execute(conn, "alice", key, "SELECT 1", preferredNode = Some(pref)).unsafeRunSync() match
+    router
+      .execute(conn, "alice", key, "SELECT 1", preferredNode = Some(pref), recordAs = None)
+      .unsafeRunSync() match
       case Right(qr) => qr.close(); qr.nodeId
       case Left(f)   => fail(s"expected Right, got Left($f)")
 
@@ -1381,14 +1527,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (router, _, _, key) = setupMultiNode(1)
     val historyBefore       = router.history.size
     router
-      .execute("rec-1", "alice", key, "SELECT 1", recordExecution = false)
+      .execute("rec-1", "alice", key, "SELECT 1", recordExecution = false, recordAs = None)
       .unsafeRunSync()
     router.history.size shouldBe historyBefore
 
   it should "attach prepareDurationMs to the recorded StatementRecord when supplied" in:
     val (router, _, _, key) = setupMultiNode(1)
     router
-      .execute("rec-2", "alice", key, "SELECT 1", prepareDurationMs = Some(42L))
+      .execute("rec-2", "alice", key, "SELECT 1", prepareDurationMs = Some(42L), recordAs = None)
       .unsafeRunSync()
     val latest = router.history.snapshot(1).head
     latest.prepareDurationMs shouldBe Some(42L)
@@ -1530,7 +1676,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = mountedFilter,
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    router.execute("skew-1", "alice", key, "SELECT 1 FROM t").unsafeRunSync()
+    router.execute("skew-1", "alice", key, "SELECT 1 FROM t", recordAs = None).unsafeRunSync()
 
     // The parser default is tpch1 (tenant-db override wins). The engine actually runs under
     // whatever schema wrapWithDefaultSchema put in the USE statement; the two MUST be the same
@@ -1563,7 +1709,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     val key2 = PoolKey("epsilon", "epsilon_plain", "p5")
     sup2.createPool(key2, RoleDistribution(0, 0, 1)).unsafeRunSync()
-    router.execute("skew-2", "alice", key2, "SELECT 1 FROM t").unsafeRunSync()
+    router.execute("skew-2", "alice", key2, "SELECT 1 FROM t", recordAs = None).unsafeRunSync()
 
     router.defaultsOf(key2)._2 shouldBe Some("curated")
     val useSchema2 = """USE\s+\S+?\.(\S+?);""".r
@@ -1713,7 +1859,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "CREATE TABLE main.scratch AS SELECT c_email FROM main.customer",
-        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail)))
+        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail))),
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Left[?, ?]]
@@ -1730,7 +1877,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "INSERT INTO main.scratch SELECT c_id FROM main.customer",
-        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail)))
+        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail))),
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Left[?, ?]]
@@ -1745,7 +1893,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "CREATE TABLE main.scratch AS SELECT c_id FROM main.customer",
-        effectiveSet = Some(effWithRowPolicies(List(rowPolicyCustomer)))
+        effectiveSet = Some(effWithRowPolicies(List(rowPolicyCustomer))),
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Left[?, ?]]
@@ -1765,7 +1914,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       val (router, capturedSql, _) =
         setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
       val out = router
-        .execute("pw-d27", "alice", poolKey, sql, Some(effWithRowPolicies(List(rowPolicyCustomer))))
+        .execute(
+          "pw-d27",
+          "alice",
+          poolKey,
+          sql,
+          Some(effWithRowPolicies(List(rowPolicyCustomer))),
+          recordAs = None
+        )
         .unsafeRunSync()
       withClue(sql) {
         out.left.toOption.get.reason should include(
@@ -1785,7 +1941,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         sql,
-        Some(effWithRowPolicies(List(rowPolicyCustomer)))
+        Some(effWithRowPolicies(List(rowPolicyCustomer))),
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     capturedSql() should include(sql)
@@ -1799,7 +1956,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       val (router, capturedSql, _) =
         setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
       val out = router
-        .execute("pw-d27-c", "alice", poolKey, sql, Some(effWithPolicies(List(maskCustomerEmail))))
+        .execute(
+          "pw-d27-c",
+          "alice",
+          poolKey,
+          sql,
+          Some(effWithPolicies(List(maskCustomerEmail))),
+          recordAs = None
+        )
         .unsafeRunSync()
       withClue(sql) {
         out.left.toOption.get.reason should include("cannot read a masked or denied column")
@@ -1817,7 +1981,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       val (router, capturedSql, _) =
         setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
       val out = router
-        .execute("pw-r2-c", "alice", poolKey, sql, Some(effWithPolicies(List(maskCustomerEmail))))
+        .execute(
+          "pw-r2-c",
+          "alice",
+          poolKey,
+          sql,
+          Some(effWithPolicies(List(maskCustomerEmail))),
+          recordAs = None
+        )
         .unsafeRunSync()
       withClue(sql) {
         out.left.toOption.get.reason should include("cannot read a masked or denied column")
@@ -1839,7 +2010,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     do
       val (router, capturedSql, _) =
         setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
-      val out = router.execute("pw-r3-p", "alice", poolKey, sql, Some(eff)).unsafeRunSync()
+      val out =
+        router.execute("pw-r3-p", "alice", poolKey, sql, Some(eff), recordAs = None).unsafeRunSync()
       withClue(sql) {
         out shouldBe a[Left[?, ?]]
         capturedSql() shouldBe ""
@@ -1855,7 +2027,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     do
       val (router, capturedSql, _) =
         setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
-      val out = router.execute("pw-r3-s", "alice", poolKey, sql, Some(eff)).unsafeRunSync()
+      val out =
+        router.execute("pw-r3-s", "alice", poolKey, sql, Some(eff), recordAs = None).unsafeRunSync()
       withClue(sql) {
         out.left.toOption.get.reason should include("schema main holds a table protected")
         capturedSql() shouldBe ""
@@ -1876,7 +2049,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     do
       val (router, capturedSql, _) =
         setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
-      val out = router.execute("pw-d29", "alice", poolKey, sql, Some(eff)).unsafeRunSync()
+      val out =
+        router.execute("pw-d29", "alice", poolKey, sql, Some(eff), recordAs = None).unsafeRunSync()
       withClue(sql) {
         out.left.toOption.get.reason should include(
           "customer is protected by a column/row policy, and altering, dropping or replacing it"
@@ -1889,7 +2063,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
     val sql = "UPDATE main.customer SET c_email = 'x' WHERE c_id = 1"
     router
-      .execute("pw-d27-c-ok", "alice", poolKey, sql, Some(effWithPolicies(List(maskCustomerEmail))))
+      .execute(
+        "pw-d27-c-ok",
+        "alice",
+        poolKey,
+        sql,
+        Some(effWithPolicies(List(maskCustomerEmail))),
+        recordAs = None
+      )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     capturedSql() should include(sql)
 
@@ -1907,7 +2088,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       ).foreach { eff =>
         val (router, capturedSql, _) =
           setupWithPolicies(protectedWriteGuard = guardKnowingCustomer)
-        val out = router.execute("pw-f18", "alice", poolKey, sql, Some(eff)).unsafeRunSync()
+        val out = router
+          .execute("pw-f18", "alice", poolKey, sql, Some(eff), recordAs = None)
+          .unsafeRunSync()
         withClue(s"$sql ${eff.columnPolicies.size}/${eff.rowPolicies.size}") {
           out.left.toOption.get shouldBe a[RouterFailure.AccessDenied]
           capturedSql() shouldBe ""
@@ -1924,7 +2107,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "SELECT 1; INSERT INTO main.scratch SELECT c_id FROM main.customer",
-        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail)))
+        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail))),
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Left[?, ?]]
@@ -1945,7 +2129,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "WITH leak AS (SELECT c_email FROM main.customer) INSERT INTO leak SELECT * FROM leak",
-        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail)))
+        effectiveSet = Some(effWithPolicies(List(maskCustomerEmail))),
+        recordAs = None
       )
       .unsafeRunSync()
     out.left.toOption.get shouldBe a[RouterFailure.AccessDenied]
@@ -1965,7 +2150,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         protectedWriteGuard = guardKnowingCustomer,
         attachedCatalogsOf = _ => Set("memory")
       )
-      val out = router.execute("pw-f20", "alice", poolKey, sql, Some(eff)).unsafeRunSync()
+      val out =
+        router.execute("pw-f20", "alice", poolKey, sql, Some(eff), recordAs = None).unsafeRunSync()
       withClue(sql) {
         out.left.toOption.get match
           case RouterFailure.AccessDenied(reason, _) =>
@@ -1986,7 +2172,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "SELECT * FROM main.customer",
-        effectiveSet = Some(effWithRowPolicies(List(rowPolicyCustomer)))
+        effectiveSet = Some(effWithRowPolicies(List(rowPolicyCustomer))),
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
@@ -2009,7 +2196,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           "alice",
           poolKey,
           sql,
-          Some(effWithRowPolicies(List(rowPolicyCustomer)))
+          Some(effWithRowPolicies(List(rowPolicyCustomer))),
+          recordAs = None
         )
         .unsafeRunSync()
       withClue(sql) {
@@ -2041,7 +2229,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "SUMMARIZE customer",
-        Some(effWithRowPolicies(List(rowPolicyCustomer)))
+        Some(effWithRowPolicies(List(rowPolicyCustomer))),
+        recordAs = None
       )
       .unsafeRunSync()
     out.foreach(_.close())
@@ -2064,7 +2253,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           "alice",
           poolKey,
           sql,
-          effectiveSet = Some(effWithRowPolicies(List(rowPolicyCustomer)))
+          effectiveSet = Some(effWithRowPolicies(List(rowPolicyCustomer))),
+          recordAs = None
         )
         .unsafeRunSync()
       withClue(sql) {
@@ -2136,7 +2326,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (base, _, _) = setup()
     val client       = new LongRunningClient
     val router       = stopRouter(base, client, registry)
-    val running      = router.execute("stop-1", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    val running      =
+      router.execute("stop-1", "alice", poolKey, "SELECT 1", recordAs = None).start.unsafeRunSync()
     client.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
     val List(entry) = registry.list()
     registry.kill(entry.id) shouldBe defined
@@ -2151,7 +2342,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (base, _, _) = setup()
     val client       = new LongRunningClient
     val router       = stopRouter(base, client, registry, timeout = Some(30.seconds))
-    val running      = router.execute("stop-2", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    val running      =
+      router.execute("stop-2", "alice", poolKey, "SELECT 1", recordAs = None).start.unsafeRunSync()
     client.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
     registry.expire(Instant.now().plusSeconds(20)) shouldBe Nil
     registry.expire(Instant.now().plusSeconds(31)) should have size 1
@@ -2170,7 +2362,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     val client  = new LongRunningClient
     val router  = stopRouter(base, client, registry, timeout = Some(1.hour))
-    val running = router.execute("stop-3", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    val running =
+      router.execute("stop-3", "alice", poolKey, "SELECT 1", recordAs = None).start.unsafeRunSync()
     client.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
     registry.expire(Instant.now().plusSeconds(6)) should have size 1
     running.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe
@@ -2181,7 +2374,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     val unbound = new LongRunningClient
     val again   = stopRouter(base, unbound, registry, timeout = Some(1.hour))
-    val longer  = again.execute("stop-4", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    val longer  =
+      again.execute("stop-4", "alice", poolKey, "SELECT 1", recordAs = None).start.unsafeRunSync()
     unbound.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
     registry.expire(Instant.now().plus(java.time.Duration.ofDays(30))) shouldBe Nil
     val List(entry) = registry.list()
@@ -2205,7 +2399,11 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (base, _, _) = setup()
     val router       = stopRouter(base, new AnsweringClient, registry)
     val answer       =
-      router.execute("stop-read-1", "alice", poolKey, "SELECT 1").unsafeRunSync().toOption.get
+      router
+        .execute("stop-read-1", "alice", poolKey, "SELECT 1", recordAs = None)
+        .unsafeRunSync()
+        .toOption
+        .get
     val List(entry) = registry.list()
     registry.kill(entry.id) shouldBe defined
     intercept[StatementStopped](answer.rows.loadNextBatch()).failure shouldBe
@@ -2218,7 +2416,11 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (base, _, _) = setup()
     val router       = stopRouter(base, new AnsweringClient, registry, timeout = Some(30.seconds))
     val answer       =
-      router.execute("stop-read-2", "alice", poolKey, "SELECT 1").unsafeRunSync().toOption.get
+      router
+        .execute("stop-read-2", "alice", poolKey, "SELECT 1", recordAs = None)
+        .unsafeRunSync()
+        .toOption
+        .get
     registry.expire(Instant.now().plusSeconds(31)) should have size 1
     intercept[StatementStopped](answer.rows.loadNextBatch()).failure shouldBe
       RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(30.seconds)))
@@ -2271,8 +2473,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = mountedFilter,
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    val result = router.execute("reg-1", "alice", poolKey, "SELECT 1").unsafeRunSync()
-    val qr     = result.toOption.get
+    val result =
+      router.execute("reg-1", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
+    val qr = result.toOption.get
     registry.list().map(_.user) shouldBe List("alice") // still open: entry present
     qr.close()
     registry.list() shouldBe Nil // closed: entry gone
@@ -2306,7 +2509,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "module:seed",
         poolKey,
         "SELECT 'topsecret' AS k",
-        effectiveSet = Some(systemEff)
+        effectiveSet = Some(systemEff),
+        recordAs = None
       )
       .unsafeRunSync()
     val qr = result.toOption.get
@@ -2328,7 +2532,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     val result = router
-      .execute("reg-pat", "alice", poolKey, "SELECT 1", patId = Some("pat-abc"))
+      .execute("reg-pat", "alice", poolKey, "SELECT 1", patId = Some("pat-abc"), recordAs = None)
       .unsafeRunSync()
     val qr = result.toOption.get
     registry.list().map(_.patId) shouldBe List(Some("pat-abc"))
@@ -2348,7 +2552,10 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = mountedFilter,
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    router.execute("reg-2", "alice", poolKey, "SELECT boom").unsafeRunSync().isLeft shouldBe true
+    router
+      .execute("reg-2", "alice", poolKey, "SELECT boom", recordAs = None)
+      .unsafeRunSync()
+      .isLeft shouldBe true
     registry.list() shouldBe Nil
 
   it should "register the retried statement in the registry and deregister on close" in:
@@ -2427,7 +2634,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
     val result =
       router2
-        .execute("retry-reg-1", "alice", pk2, "SELECT 1", patId = Some("pat-retry"))
+        .execute(
+          "retry-reg-1",
+          "alice",
+          pk2,
+          "SELECT 1",
+          patId = Some("pat-retry"),
+          recordAs = None
+        )
         .unsafeRunSync()
     result shouldBe a[Right[?, ?]]
     // Statement must be visible while the stream is open.
@@ -2464,7 +2678,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val commits        = new java.util.concurrent.atomic.AtomicInteger(0)
     val (router, _, _) = setup(stub = () => stampedAnswer(commits))
     val killed         = router
-      .execute("kill-stamped", "alice", poolKey, "INSERT INTO t VALUES (1)")
+      .execute("kill-stamped", "alice", poolKey, "INSERT INTO t VALUES (1)", recordAs = None)
       .unsafeRunSync()
       .toOption
       .get
@@ -2473,7 +2687,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     commits.get() shouldBe 0
     // The same answer, closed by its caller, COMMITs: the reader above was armed.
     router
-      .execute("kept-stamped", "alice", poolKey, "INSERT INTO t VALUES (2)")
+      .execute("kept-stamped", "alice", poolKey, "INSERT INTO t VALUES (2)", recordAs = None)
       .unsafeRunSync()
       .toOption
       .get
@@ -2491,7 +2705,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         else stampedAnswer(commits)
     )
     val killed = router
-      .execute("kill-stamped-retry", "alice", key, "INSERT INTO t VALUES (1)")
+      .execute("kill-stamped-retry", "alice", key, "INSERT INTO t VALUES (1)", recordAs = None)
       .unsafeRunSync()
       .toOption
       .get
@@ -2530,7 +2744,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (base, _, _) = setup()
     val router       = stopRouter(base, client, new ActiveStatementRegistry(), timeout)
     val answer       = router
-      .execute(id, "alice", poolKey, "INSERT INTO t VALUES (1)", patId = Some("pat-a"))
+      .execute(
+        id,
+        "alice",
+        poolKey,
+        "INSERT INTO t VALUES (1)",
+        patId = Some("pat-a"),
+        recordAs = None
+      )
       .unsafeRunSync()
       .toOption
       .get
@@ -2710,7 +2931,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     router2
-      .execute("retry-authz", "alice", pk2, "SELECT 1", effectiveSet = Some(tenantEff))
+      .execute(
+        "retry-authz",
+        "alice",
+        pk2,
+        "SELECT 1",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync() match
       case Left(f: RouterFailure.Unavailable) =>
         f.reason should include("retry failed")
@@ -2721,7 +2949,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     markWith.set(_ => firstNode.get())
     nodes2.foreach(n => tkr.setHealthy(n.nodeId, true))
     router2
-      .execute("retry-authz-2", "alice", pk2, "SELECT 1", effectiveSet = Some(tenantEff))
+      .execute(
+        "retry-authz-2",
+        "alice",
+        pk2,
+        "SELECT 1",
+        effectiveSet = Some(tenantEff),
+        recordAs = None
+      )
       .unsafeRunSync()
       .swap
       .toOption
@@ -2872,7 +3107,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   it should "stamp a DML statement on a ducklake pool with author tenant:<t>/user:<u>" in:
     val (router, _, sup, calls) = stampedSetup()
-    router.execute("c-s1", "alice", poolKey, "INSERT INTO t VALUES (1)").unsafeRunSync()
+    router
+      .execute("c-s1", "alice", poolKey, "INSERT INTO t VALUES (1)", recordAs = None)
+      .unsafeRunSync()
     val (prelude, sql) = calls.head
     prelude should not be empty
     val db = sup.get(poolKey).get.metastore("dbName")
@@ -2907,7 +3144,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   it should "stamp DDL with the verb in the commit message" in:
     val (router, _, _, calls) = stampedSetup()
-    router.execute("c-s2", "alice", poolKey, "CREATE TABLE t2 (i INT)").unsafeRunSync()
+    router
+      .execute("c-s2", "alice", poolKey, "CREATE TABLE t2 (i INT)", recordAs = None)
+      .unsafeRunSync()
     calls.head._1.get should include("'flightsql create'")
 
   it should "stamp a write with the caller's own commit message in place of the verb's" in:
@@ -2918,7 +3157,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "CREATE TABLE t3 AS SELECT 1 AS i",
-        commitMessage = Some("undrop main.t3 as main.t3 from snapshot 7 [u-1]")
+        commitMessage = Some("undrop main.t3 as main.t3 from snapshot 7 [u-1]"),
+        recordAs = None
       )
       .unsafeRunSync()
     val db = f.sup.get(poolKey).get.metastore("dbName")
@@ -2930,13 +3170,22 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   it should "escape a single quote in a caller's commit message" in:
     val f = stampedFixture()
     f.router
-      .execute("c-s11", "alice", poolKey, "INSERT INTO t VALUES (1)", commitMessage = Some("it's"))
+      .execute(
+        "c-s11",
+        "alice",
+        poolKey,
+        "INSERT INTO t VALUES (1)",
+        commitMessage = Some("it's"),
+        recordAs = None
+      )
       .unsafeRunSync()
     f.required.head._1 should include("'it''s')")
 
   it should "leave a caller's commit message unused on a statement it does not stamp" in:
     val (router, _, _, calls) = stampedSetup()
-    router.execute("c-s12", "alice", poolKey, "SELECT 1", commitMessage = Some("x")).unsafeRunSync()
+    router
+      .execute("c-s12", "alice", poolKey, "SELECT 1", commitMessage = Some("x"), recordAs = None)
+      .unsafeRunSync()
     calls.head._1 shouldBe None
 
   // A write that names its commit message (a restore's: its commit fence matches it; an undrop's:
@@ -2949,7 +3198,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "CREATE OR REPLACE TABLE t4 AS SELECT * FROM t4 AT (VERSION => 3)",
-        commitMessage = Some("restore main.t4 to snapshot 3 [r-1]")
+        commitMessage = Some("restore main.t4 to snapshot 3 [r-1]"),
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     val db = f.sup.get(poolKey).get.metastore("dbName")
@@ -2967,7 +3217,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "CREATE TABLE t5 AS SELECT 1 AS i",
-        commitMessage = Some("m")
+        commitMessage = Some("m"),
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     f.required.size shouldBe 1
@@ -2977,7 +3228,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   it should "keep the client's own writes best-effort" in:
     val f = stampedFixture()
-    f.router.execute("c-s15", "alice", poolKey, "INSERT INTO t VALUES (1)").unsafeRunSync()
+    f.router
+      .execute("c-s15", "alice", poolKey, "INSERT INTO t VALUES (1)", recordAs = None)
+      .unsafeRunSync()
     f.calls.map(_._1.isDefined).toList shouldBe List(true)
     f.required shouldBe empty
 
@@ -2993,7 +3246,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           "alice",
           poolKey,
           "CREATE TABLE t6 AS SELECT 1 AS i",
-          commitMessage = Some("m")
+          commitMessage = Some("m"),
+          recordAs = None
         )
         .unsafeRunSync()
       withClue(s"$failure: ") {
@@ -3019,7 +3273,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "CREATE TABLE t9 AS SELECT 1 AS i",
-        commitMessage = Some("m")
+        commitMessage = Some("m"),
+        recordAs = None
       )
       .unsafeRunSync() match
       case Left(failure: RouterFailure.Unavailable) =>
@@ -3042,7 +3297,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "CREATE TABLE t7 AS SELECT 1 AS i",
-        commitMessage = Some("m")
+        commitMessage = Some("m"),
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     f.required.size shouldBe 2
@@ -3059,7 +3315,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         poolKey,
         "CREATE TABLE t8 AS SELECT 1 AS i",
         recordExecution = false,
-        commitMessage = Some("m")
+        commitMessage = Some("m"),
+        recordAs = None
       )
       .unsafeRunSync()
     out match
@@ -3070,12 +3327,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   it should "escape a single quote in the user name (injection guard)" in:
     val (router, _, _, calls) = stampedSetup()
-    router.execute("c-s3", "o'brien", poolKey, "INSERT INTO t VALUES (1)").unsafeRunSync()
+    router
+      .execute("c-s3", "o'brien", poolKey, "INSERT INTO t VALUES (1)", recordAs = None)
+      .unsafeRunSync()
     calls.head._1.get should include("'tenant:acme/user:o''brien'")
 
   it should "not stamp a SELECT" in:
     val (router, _, _, calls) = stampedSetup()
-    router.execute("c-s4", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    router.execute("c-s4", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     calls.head._1 shouldBe None
 
   it should "not stamp inside a client-opened transaction" in:
@@ -3088,25 +3347,36 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (router, _, _) = setup() // the existing InMemory setup routes through query only
     // covered implicitly: setup()'s client has no queryStamped override, so a stamped call
     // would hit the real native path and fail loudly. Execute a DML and expect Ok.
-    val out = router.execute("c-s6", "alice", poolKey, "INSERT INTO t VALUES (1)").unsafeRunSync()
+    val out = router
+      .execute("c-s6", "alice", poolKey, "INSERT INTO t VALUES (1)", recordAs = None)
+      .unsafeRunSync()
     out shouldBe a[Right[_, _]]
 
   it should "not stamp when stampWrites is off" in:
     val (router, _, _, calls) = stampedSetup(stampWrites = false)
-    router.execute("c-s7", "alice", poolKey, "INSERT INTO t VALUES (1)").unsafeRunSync()
+    router
+      .execute("c-s7", "alice", poolKey, "INSERT INTO t VALUES (1)", recordAs = None)
+      .unsafeRunSync()
     calls.head._1 shouldBe None
 
   it should "not stamp when recordExecution is false (internal probe)" in:
     val (router, _, _, calls) = stampedSetup()
     router
-      .execute("c-s8", "alice", poolKey, "INSERT INTO t VALUES (1)", recordExecution = false)
+      .execute(
+        "c-s8",
+        "alice",
+        poolKey,
+        "INSERT INTO t VALUES (1)",
+        recordExecution = false,
+        recordAs = None
+      )
       .unsafeRunSync()
     calls.head._1 shouldBe None
 
   it should "derive the commit-message verb from comment-stripped SQL" in:
     val (router, _, _, calls) = stampedSetup()
     router
-      .execute("c-s9", "alice", poolKey, "/* hint */ INSERT INTO t VALUES (1)")
+      .execute("c-s9", "alice", poolKey, "/* hint */ INSERT INTO t VALUES (1)", recordAs = None)
       .unsafeRunSync()
     calls.head._1.get should include("'flightsql insert'")
 
@@ -3125,14 +3395,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   it should "not let an interior NBSP leak into the commit-message verb" in:
     val (router, _, _, calls) = stampedSetup()
     router
-      .execute("c-s10", "alice", poolKey, "INSERT\u00A0INTO t VALUES (1)")
+      .execute("c-s10", "alice", poolKey, "INSERT\u00A0INTO t VALUES (1)", recordAs = None)
       .unsafeRunSync()
     calls.head._1.get should include("'flightsql insert'")
 
   it should "not let a leading NBSP leak into the commit-message verb" in:
     val (router, _, _, calls) = stampedSetup()
     router
-      .execute("c-s11", "alice", poolKey, "\u00A0INSERT INTO t VALUES (1)")
+      .execute("c-s11", "alice", poolKey, "\u00A0INSERT INTO t VALUES (1)", recordAs = None)
       .unsafeRunSync()
     calls.head._1.get should include("'flightsql insert'")
 
@@ -3235,7 +3505,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
 
     val result =
-      router.execute("c-s10", "alice", poolKey, "INSERT INTO t VALUES (1)").unsafeRunSync()
+      router
+        .execute("c-s10", "alice", poolKey, "INSERT INTO t VALUES (1)", recordAs = None)
+        .unsafeRunSync()
     result shouldBe a[Right[?, ?]]
     calls.size shouldBe 2
     calls.map(_._1).forall(_.isDefined) shouldBe true
@@ -3291,7 +3563,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val received               = new java.util.concurrent.CopyOnWriteArrayList[ManagerEvent]()
     val sink: ManagerEventSink = e => { received.add(e); () }
     val (router, _, _)         = setup(events = sink)
-    val out = router.execute("evt-1", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    val out = router.execute("evt-1", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     out shouldBe a[Right[_, _]]
 
     val seen             = received.toArray.toList.map(_.asInstanceOf[ManagerEvent])
@@ -3321,7 +3593,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val received               = new java.util.concurrent.CopyOnWriteArrayList[ManagerEvent]()
     val sink: ManagerEventSink = e => { received.add(e); () }
     val (router, _, _)         = setup(events = sink)
-    router.execute("evt-src", "alice", poolKey, "SELECT 1", source = "rest-data").unsafeRunSync()
+    router
+      .execute("evt-src", "alice", poolKey, "SELECT 1", source = "rest-data", recordAs = None)
+      .unsafeRunSync()
     received.toArray.toList.collect { case ManagerEvent.SessionOpened(_, u, via) =>
       (u, via)
     } shouldBe List(("alice", "rest-data"))
@@ -3333,7 +3607,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       stub = () => QuackResponse.Failed(QuackError.Permanent("Parser Error: syntax"), 1L),
       events = sink
     )
-    val out = router.execute("evt-2", "alice", poolKey, "SELECTT 1").unsafeRunSync()
+    val out =
+      router.execute("evt-2", "alice", poolKey, "SELECTT 1", recordAs = None).unsafeRunSync()
     out shouldBe a[Left[_, _]]
 
     val executed = received.toArray.toList.collect { case e: ManagerEvent.StatementExecuted => e }
@@ -3345,7 +3620,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val sink: ManagerEventSink = e => { received.add(e); () }
     val (router, _, _)         = setup(events = sink)
     val out                    = router
-      .execute("evt-3", "alice", poolKey, "SELECT 1", recordExecution = false)
+      .execute("evt-3", "alice", poolKey, "SELECT 1", recordExecution = false, recordAs = None)
       .unsafeRunSync()
     out shouldBe a[Right[_, _]]
     received.toArray.toList shouldBe Nil
@@ -3508,7 +3783,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     probedLater(router.tracker, node, 200.millis, failure = None)
     val t0 = System.nanoTime()
     val r  = router
-      .execute("first-1", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("first-1", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     r.isRight shouldBe true
     (System.nanoTime() - t0) should be >= 150_000_000L
@@ -3528,7 +3803,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     val t0 = System.nanoTime()
     val r  = router
-      .execute("first-2", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("first-2", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     (System.nanoTime() - t0) should be < 10_000_000_000L
     r match
@@ -3544,7 +3819,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     val t0 = System.nanoTime()
     val r  = router
-      .execute("first-3", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("first-3", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     (System.nanoTime() - t0) should be >= 300_000_000L
     r match
@@ -3563,7 +3838,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     router.tracker.snapshot(b).awaitsCheck shouldBe true
     val t0 = System.nanoTime()
     router
-      .execute("first-4", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("first-4", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
       .isRight shouldBe true
     (System.nanoTime() - t0) should be < 5_000_000_000L
@@ -3661,7 +3936,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     sup.get(poolKey).get.suspended shouldBe true
     val r = router
-      .execute("wake-1", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-1", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     r.isRight shouldBe true
     sup.get(poolKey).get.suspended shouldBe false
@@ -3675,11 +3950,13 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       resumePollInterval = 20.millis
     )
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
-    val waking = router.execute("wake-a", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    val waking =
+      router.execute("wake-a", "alice", poolKey, "SELECT 1", recordAs = None).unsafeToFuture()
     started.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
     // The wake saved the pool as running and has no node to show yet.
     sup.get(poolKey).map(st => (st.suspended, st.nodes)) shouldBe Some((false, Nil))
-    val meanwhile = router.execute("wake-b", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    val meanwhile =
+      router.execute("wake-b", "alice", poolKey, "SELECT 1", recordAs = None).unsafeToFuture()
     Thread.sleep(200)
     gate.release.unsafeRunSync()
     val answers = List(waking, meanwhile)
@@ -3699,7 +3976,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     probedLater(router.tracker, node, 300.millis, failure = None)
     val until = System.nanoTime() + 5_000_000_000L
     while router.tracker.snapshot(node).awaitsCheck && System.nanoTime() < until do Thread.sleep(5)
-    val r = router.execute("wake-c", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    val r = router.execute("wake-c", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
     r.map(_ => "answered") shouldBe Right("answered")
 
   it should "answer a statement that waited out its hold on another one's wake as resuming" in:
@@ -3711,13 +3988,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       resumePollInterval = 20.millis
     )
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
-    val waking = router.execute("wake-d", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    val waking =
+      router.execute("wake-d", "alice", poolKey, "SELECT 1", recordAs = None).unsafeToFuture()
     started.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
-    router.execute("wake-e", "alice", poolKey, "SELECT 1").unsafeRunSync() shouldBe
+    router.execute("wake-e", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync() shouldBe
       Left(RouterFailure.Unavailable("pool is resuming, retry shortly"))
     // Its own time limit first: timed out, as on the statement that woke the pool.
     router
-      .execute("wake-f", "alice", poolKey, "SELECT 1", timeout = Some(100.millis))
+      .execute("wake-f", "alice", poolKey, "SELECT 1", timeout = Some(100.millis), recordAs = None)
       .unsafeRunSync() shouldBe
       Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(100.millis))))
     gate.release.unsafeRunSync()
@@ -3742,7 +4020,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     Thread.sleep(450)
     val t0 = System.nanoTime()
-    router.execute("wake-g", "alice", poolKey, "SELECT 1").unsafeRunSync() match
+    router.execute("wake-g", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync() match
       case Left(RouterFailure.Unavailable(msg)) => msg should include("no node with role")
       case other => fail(s"expected the router's own answer, got $other")
     (System.nanoTime() - t0).nanos should be < 350.millis
@@ -3752,7 +4030,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       setupWithSupervisor(resumePollInterval = 20.millis, refusedQueries = 3)
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     val r = router
-      .execute("wake-5", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-5", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     r.isRight shouldBe true
     // Three refused readiness checks, the one that answered, then the statement itself.
@@ -3766,7 +4044,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     val r = router
-      .execute("wake-6", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-6", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     r match
       case Left(RouterFailure.Unavailable(msg)) => msg should include("resuming")
@@ -3782,7 +4060,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     val t0 = System.nanoTime()
     val r  = router
-      .execute("wake-limit", "alice", poolKey, "SELECT 1", timeout = Some(400.millis))
+      .execute(
+        "wake-limit",
+        "alice",
+        poolKey,
+        "SELECT 1",
+        timeout = Some(400.millis),
+        recordAs = None
+      )
       .unsafeRunSync()
     (System.nanoTime() - t0) should be < 10_000_000_000L
     r shouldBe Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(400.millis))))
@@ -3797,7 +4082,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         poolKey,
         "SELECT 1",
         timeout = Some(1.second),
-        arrivedAt = Some(Instant.now().minusSeconds(5))
+        arrivedAt = Some(Instant.now().minusSeconds(5)),
+        recordAs = None
       )
       .unsafeRunSync()
     r shouldBe Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(1.second))))
@@ -3812,7 +4098,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     val r = router
-      .execute("wake-2", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-2", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     r match
       case Left(RouterFailure.Unavailable(msg)) => msg should include("resuming")
@@ -3828,7 +4114,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val before = queries.get()
     val t0     = System.nanoTime()
     val r      = router
-      .execute("wake-7", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-7", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     // Well inside the hold it would otherwise wait out, and no retry would end.
     (System.nanoTime() - t0) should be < 10_000_000_000L
@@ -3856,7 +4142,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     router
-      .execute("wake-8", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-8", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
       .isRight shouldBe true
     sent.toList match
@@ -3873,7 +4159,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     val start = System.nanoTime()
     router
-      .execute("wake-9", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-9", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync() shouldBe a[Left[?, ?]]
     // Two nodes checked at once, each check 200 ms: about 300 ms plus one check, never one per
     // node per poll on top of the interval.
@@ -3895,7 +4181,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     val start = System.nanoTime()
     router
-      .execute("wake-10", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-10", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
       .isRight shouldBe true
     (System.nanoTime() - start).nanos should be < 5.seconds
@@ -3915,7 +4201,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     router
-      .execute("wake-11", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-11", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
       .isRight shouldBe true
     // Two refused checks, then the one that answers: each handed the round's bound.
@@ -3926,7 +4212,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
     sup.setPoolDisabled(poolKey, disabled = true).unsafeRunSync()
     val r = router
-      .execute("wake-3", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-3", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     r.isLeft shouldBe true
     // Untouched: a disabled pool is never auto-woken by traffic.
@@ -3937,7 +4223,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup.stopPool(poolKey, force = true).unsafeRunSync()
     val t0 = System.nanoTime()
     val r  = router
-      .execute("wake-4", "alice", poolKey, "SELECT 1", recordExecution = true)
+      .execute("wake-4", "alice", poolKey, "SELECT 1", recordExecution = true, recordAs = None)
       .unsafeRunSync()
     r.isLeft shouldBe true
     // The existing "pool is empty" error must surface immediately - no 60s hold.
@@ -4050,10 +4336,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   "cache-aware placement" should "route repeat reads of the same table to the same node (sticky)" in:
     val (router, reg, _, _) = setupPlacement()
-    val first = router.execute("stk-1", "alice", poolKey, "SELECT * FROM customer").unsafeRunSync()
+    val first               = router
+      .execute("stk-1", "alice", poolKey, "SELECT * FROM customer", recordAs = None)
+      .unsafeRunSync()
     val firstNode = first.toOption.get.nodeId
     first.toOption.get.close()
-    val second = router.execute("stk-1", "alice", poolKey, "SELECT * FROM customer").unsafeRunSync()
+    val second = router
+      .execute("stk-1", "alice", poolKey, "SELECT * FROM customer", recordAs = None)
+      .unsafeRunSync()
     val secondNode = second.toOption.get.nodeId
     second.toOption.get.close()
     firstNode shouldBe secondNode
@@ -4065,14 +4355,18 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val live                    = nodes.map(_.nodeId).toSet
     val table                   = "db.main.customer"
     val out1                    =
-      router.execute("wr-1", "alice", poolKey, "INSERT INTO customer VALUES (1)").unsafeRunSync()
+      router
+        .execute("wr-1", "alice", poolKey, "INSERT INTO customer VALUES (1)", recordAs = None)
+        .unsafeRunSync()
     val writer = out1.toOption.get.nodeId
     out1.toOption.get.close()
     val a1 = dir.viewFor(poolKey, Set(table), live)(table)
     a1.homes shouldBe List(ai.starlake.quack.route.HomeEntry(writer, 0L))
     a1.currentEpoch shouldBe 0L
     val out2 =
-      router.execute("wr-1", "alice", poolKey, "INSERT INTO customer VALUES (1)").unsafeRunSync()
+      router
+        .execute("wr-1", "alice", poolKey, "INSERT INTO customer VALUES (1)", recordAs = None)
+        .unsafeRunSync()
     out2.toOption.get.close()
     val a2 = dir.viewFor(poolKey, Set(table), live)(table)
     a2.currentEpoch shouldBe 1L
@@ -4080,22 +4374,30 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   it should "fall back to least-loaded and label flag-off when cacheAwareRouting is false" in:
     val (router, reg, _, _) = setupPlacement(cacheAware = false)
-    router.execute("off-1", "alice", poolKey, "SELECT * FROM customer").unsafeRunSync().foreach {
-      qr => qr.close()
-    }
+    router
+      .execute("off-1", "alice", poolKey, "SELECT * FROM customer", recordAs = None)
+      .unsafeRunSync()
+      .foreach { qr =>
+        qr.close()
+      }
     decisionCount(reg, "flag-off") shouldBe 1.0
 
   it should "label not-eligible on a local-dataPath pool" in:
     val (router, reg, _, _) = setupPlacement(dataPath = "/tmp/data")
-    router.execute("loc-1", "alice", poolKey, "SELECT * FROM customer").unsafeRunSync().foreach {
-      qr => qr.close()
-    }
+    router
+      .execute("loc-1", "alice", poolKey, "SELECT * FROM customer", recordAs = None)
+      .unsafeRunSync()
+      .foreach { qr =>
+        qr.close()
+      }
     decisionCount(reg, "not-eligible") shouldBe 1.0
 
   it should "let a transaction pin override the placement scorer and record pinned-move" in:
     val (router, reg, _, nodes) = setupPlacement()
     // Warm `customer` on whichever node serves the first read: that becomes its placement home.
-    val warm = router.execute("pin-mv", "alice", poolKey, "SELECT * FROM customer").unsafeRunSync()
+    val warm = router
+      .execute("pin-mv", "alice", poolKey, "SELECT * FROM customer", recordAs = None)
+      .unsafeRunSync()
     val homeNode = warm.toOption.get.nodeId
     warm.toOption.get.close()
     // Open a transaction pinned to the OTHER node, via the preferredNode seam on BEGIN, so the tx
@@ -4144,7 +4446,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "SELECT table_name FROM information_schema.tables",
-        effectiveSet = customerOnly
+        effectiveSet = customerOnly,
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
@@ -4159,7 +4462,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "root",
         poolKey,
         "SELECT table_name FROM information_schema.tables",
-        effectiveSet = Some(ai.starlake.quack.ondemand.rbac.EffectiveSet(root, Nil, Nil, Nil, Nil))
+        effectiveSet = Some(ai.starlake.quack.ondemand.rbac.EffectiveSet(root, Nil, Nil, Nil, Nil)),
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
@@ -4169,7 +4473,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   it should "narrow a plain SHOW TABLES, rewritten to a catalog function listing (Task 19)" in:
     val (router, capturedSql, _) = setupWithPolicies(metadataFilter = metaFilterOn)
     val out                      = router
-      .execute("meta-4", "alice", poolKey, "SHOW TABLES", effectiveSet = customerOnly)
+      .execute(
+        "meta-4",
+        "alice",
+        poolKey,
+        "SHOW TABLES",
+        effectiveSet = customerOnly,
+        recordAs = None
+      )
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
     capturedSql() should include("table_name AS name")
@@ -4179,7 +4490,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   it should "deny a SHOW TABLES variant without ever reaching a node" in:
     val (router, capturedSql, _) = setupWithPolicies(metadataFilter = metaFilterOn)
     val out                      = router
-      .execute("meta-5", "alice", poolKey, "SHOW TABLES FROM tpch1", effectiveSet = customerOnly)
+      .execute(
+        "meta-5",
+        "alice",
+        poolKey,
+        "SHOW TABLES FROM tpch1",
+        effectiveSet = customerOnly,
+        recordAs = None
+      )
       .unsafeRunSync()
     out.left.toOption.get shouldBe a[RouterFailure.AccessDenied]
     capturedSql() shouldBe ""
@@ -4199,7 +4517,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "SELECT table_name FROM information_schema.tables",
-        effectiveSet = customerOnly
+        effectiveSet = customerOnly,
+        recordAs = None
       )
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
@@ -4228,7 +4547,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     ).zipWithIndex.foreach { (sql, i) =>
       withClue(sql) {
         val out = router
-          .execute(s"copy-meta-$i", "alice", poolKey, sql, effectiveSet = tableGrants)
+          .execute(
+            s"copy-meta-$i",
+            "alice",
+            poolKey,
+            sql,
+            effectiveSet = tableGrants,
+            recordAs = None
+          )
           .unsafeRunSync()
         out.left.toOption.get shouldBe a[RouterFailure.AccessDenied]
         capturedSql() shouldBe ""
@@ -4241,7 +4567,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     val sql = "COPY (SELECT * FROM main.t) TO 's3://acme-etl/out/t.csv'"
     val out = router
-      .execute("copy-ok", "alice", poolKey, sql, effectiveSet = tableGrants)
+      .execute("copy-ok", "alice", poolKey, sql, effectiveSet = tableGrants, recordAs = None)
       .unsafeRunSync()
     out match
       case Right(r) => r.close()
@@ -4259,7 +4585,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     unread.zipWithIndex.foreach { (sql, i) =>
       withClue(sql) {
         narrowing
-          .execute(s"copy-unread-$i", "alice", poolKey, sql, effectiveSet = tableGrants)
+          .execute(
+            s"copy-unread-$i",
+            "alice",
+            poolKey,
+            sql,
+            effectiveSet = tableGrants,
+            recordAs = None
+          )
           .unsafeRunSync() match
           case Left(RouterFailure.AccessDenied(m, _)) => m should include("COPY")
           case other                                  => fail(s"expected AccessDenied, got $other")
@@ -4272,10 +4605,17 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     unread.foreach { sql =>
       withClue(sql) {
         narrowing
-          .execute("copy-unread-su", "alice", poolKey, sql, Some(superuserSet))
+          .execute("copy-unread-su", "alice", poolKey, sql, Some(superuserSet), recordAs = None)
           .unsafeRunSync() shouldBe a[Right[?, ?]]
         narrowing
-          .execute("copy-unread-all", "alice", poolKey, sql, effectiveSet = everyTable)
+          .execute(
+            "copy-unread-all",
+            "alice",
+            poolKey,
+            sql,
+            effectiveSet = everyTable,
+            recordAs = None
+          )
           .unsafeRunSync() shouldBe a[Right[?, ?]]
       }
     }
@@ -4294,7 +4634,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "SELECT 1; SELECT * FROM information_schema.tables",
-        effectiveSet = Some(effWithGrants(Nil))
+        effectiveSet = Some(effWithGrants(Nil)),
+        recordAs = None
       )
       .unsafeRunSync()
     out match
@@ -4316,7 +4657,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "INSERT INTO main.mine SELECT 1; SELECT * FROM information_schema.tables",
-        effectiveSet = Some(effWithGrants(List(grant("memory", "main", "mine", "RW"))))
+        effectiveSet = Some(effWithGrants(List(grant("memory", "main", "mine", "RW")))),
+        recordAs = None
       )
       .unsafeRunSync()
     out match
@@ -4384,7 +4726,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val (router, _, _) =
       setupWithPolicies()
     router
-      .execute("cds-1", "alice", poolKey, ClientFedInsert, effectiveSet = Some(ordersWriter))
+      .execute(
+        "cds-1",
+        "alice",
+        poolKey,
+        ClientFedInsert,
+        effectiveSet = Some(ordersWriter),
+        recordAs = None
+      )
       .unsafeRunSync() match
       case Left(RouterFailure.AccessDenied(m, _)) => m should include("scan_data_from_quack_client")
       case other                                  => fail(s"expected AccessDenied, got $other")
@@ -4398,7 +4747,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         Some(ordersWriter),
         okSend,
         source = "quack",
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Left[?, ?]]
 
@@ -4415,7 +4765,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         okSend,
         source = "quack",
         clientDataScans = true,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
       .map(_.value) shouldBe Right("count")
@@ -4425,7 +4776,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     List(Some(ordersWriter), Some(superuserSet), None).foreach { eff =>
       withClue(eff.map(_.user.username)) {
         router
-          .execute("cds-x1", "alice", poolKey, ClientFedInsert, effectiveSet = eff)
+          .execute("cds-x1", "alice", poolKey, ClientFedInsert, effectiveSet = eff, recordAs = None)
           .unsafeRunSync() match
           case Left(RouterFailure.AccessDenied(m, _)) =>
             m should include("scan_data_from_quack_client")
@@ -4439,7 +4790,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             eff,
             okSend,
             source = "quack",
-            purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+            purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+            recordAs = None
           )
           .unsafeRunSync() shouldBe a[Left[?, ?]]
       }
@@ -4456,7 +4808,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         okSend,
         source = "quack",
         clientDataScans = true,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
       .map(_.value) shouldBe Right("count")
@@ -4482,7 +4835,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         ClientFedInsert,
         Some(withRowPolicy),
         okSend,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Left[?, ?]]
     router
@@ -4495,7 +4849,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         okSend,
         source = "quack",
         clientDataScans = true,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
       .map(_.value) shouldBe Right("count")
@@ -4510,7 +4865,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     )
     val (router, captured, _) = setupWithPolicies()
     router
-      .execute("file-5", "alice", poolKey, "SELECT c_id FROM customer", Some(withRows))
+      .execute(
+        "file-5",
+        "alice",
+        poolKey,
+        "SELECT c_id FROM customer",
+        Some(withRows),
+        recordAs = None
+      )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     captured() should not include "IS DISTINCT FROM 'X'"
     router
@@ -4519,7 +4881,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         "alice",
         poolKey,
         "SELECT c_id FROM customer WHERE c_name IS NOT DISTINCT FROM 'a'",
-        Some(withRows)
+        Some(withRows),
+        recordAs = None
       )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
 
@@ -4533,14 +4896,23 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       "SELECT * FROM histogram_values('main.customer', c_region)"
     ).foreach { sql =>
       withClue(sql) {
-        router.execute("hist-m4", "alice", poolKey, sql, rls).unsafeRunSync() shouldBe
+        router
+          .execute("hist-m4", "alice", poolKey, sql, rls, recordAs = None)
+          .unsafeRunSync() shouldBe
           a[Right[?, ?]]
         captured() should include(sql)
       }
     }
     // The aggregate of that name remains a regular native read.
     router
-      .execute("hist-m5", "alice", poolKey, "SELECT histogram(c_region) FROM customer", rls)
+      .execute(
+        "hist-m5",
+        "alice",
+        poolKey,
+        "SELECT histogram(c_region) FROM customer",
+        rls,
+        recordAs = None
+      )
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     captured() should include("histogram(c_region)")
 
@@ -4566,7 +4938,14 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     ).foreach { sql =>
       withClue(sql) {
         val out = router
-          .execute("bt-2", "alice", poolKey, sql, Some(effWithPolicies(List(maskCustomerEmail))))
+          .execute(
+            "bt-2",
+            "alice",
+            poolKey,
+            sql,
+            Some(effWithPolicies(List(maskCustomerEmail))),
+            recordAs = None
+          )
           .unsafeRunSync()
         out.swap.toOption.get shouldBe a[RouterFailure.AccessDenied]
         captured() shouldBe ""
@@ -4578,7 +4957,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   "CHECKPOINT" should "run for a superuser, routed and classified as DDL" in:
     val (router, captured, _) = setupWithPolicies()
     router
-      .execute("ckpt-2", "alice", poolKey, "CHECKPOINT", Some(superuserSet))
+      .execute("ckpt-2", "alice", poolKey, "CHECKPOINT", Some(superuserSet), recordAs = None)
       .unsafeRunSync()
       .isRight shouldBe true
     captured() should include("CHECKPOINT")
@@ -4606,7 +4985,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     maintenanceCalls.foreach { sql =>
       withClue(sql) {
         open
-          .execute("dlm-mt2", "alice", poolKey, sql, Some(superuserSet))
+          .execute("dlm-mt2", "alice", poolKey, sql, Some(superuserSet), recordAs = None)
           .unsafeRunSync() shouldBe a[Right[?, ?]]
         openCaptured() should not be ""
       }
@@ -4630,7 +5009,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   "a too-deep statement" should "be forwarded, not crash the router" in:
     val (router, _, _) = setup()
-    onWorkerStack(router.execute("deep-1", "alice", poolKey, tooDeep).unsafeRunSync()) match
+    onWorkerStack(
+      router.execute("deep-1", "alice", poolKey, tooDeep, recordAs = None).unsafeRunSync()
+    ) match
       case Right(out) => out shouldBe a[Right[?, ?]]
       case Left(e)    => fail(s"escaped ${e.getClass.getName}", e)
 
@@ -4646,7 +5027,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = mountedFilter,
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    onWorkerStack(router.execute("deep-2", "alice", poolKey, "SELECT 1").unsafeRunSync()) match
+    onWorkerStack(
+      router.execute("deep-2", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync()
+    ) match
       case Right(out) =>
         out.swap.toOption.get shouldBe a[RouterFailure.AccessDenied]
         router.history.snapshot(1).head.status shouldBe "denied"
@@ -4721,7 +5104,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     // The survivor carries load, so the least-loaded pick is the node about to drain.
     tracker.onStart(survivor.nodeId)
     drainNow.set(List(first.nodeId))
-    router.execute("drain-1", "alice", poolKey, "SELECT 1").unsafeRunSync() match
+    router.execute("drain-1", "alice", poolKey, "SELECT 1", recordAs = None).unsafeRunSync() match
       case Right(qr) =>
         qr.nodeId shouldBe survivor.nodeId
         qr.close()

@@ -85,6 +85,8 @@ object FlightEdgeHarness:
     *   [[FlightEdgeServer.callsInProgress]].
     * @param anonymousCalls
     *   [[FlightEdgeServer.anonymousCalls]]: the calls with no credentials holding a place now.
+    * @param arrow
+    *   [[FlightEdgeServer.arrow]]: the server's own Arrow memory, never the clients'.
     */
   final case class Harness(
       host: String,
@@ -96,7 +98,8 @@ object FlightEdgeHarness:
       queuedTasks: () => Int,
       refuseNewCalls: () => Unit,
       callsInProgress: () => Int,
-      anonymousCalls: () => Int
+      anonymousCalls: () => Int,
+      arrow: org.apache.arrow.memory.BufferAllocator
   ):
     /** Build a fresh [[FlightClient]] pointed at this harness.
       *
@@ -122,6 +125,8 @@ object FlightEdgeHarness:
       nodeQuery: String => QuackResponse = _ => TestArrow.okResponse(),
       onAuthorize: String => Unit = _ => (),
       journal: EventJournal = EventJournal.noop,
+      /** Which tenants keep each statement's access record. */
+      recordAccess: String => Boolean = _ => false,
       spawnNodes: Boolean = false,
       /** Required, like the router's: a default would let a spec forget it and narrow nothing. */
       metadataFilterRewriter: ai.starlake.quack.edge.meta.MetadataFilterRewriter,
@@ -222,6 +227,7 @@ object FlightEdgeHarness:
       history = history,
       stmtInstruments = si,
       journal = wiring.journal,
+      recordAccess = wiring.recordAccess,
       protectedWriteGuard = wiring.protectedWriteGuard,
       metadataFilterRewriter = wiring.metadataFilterRewriter,
       adminExecutor = wiring.adminExecutor.map(_(sup))
@@ -283,5 +289,6 @@ object FlightEdgeHarness:
       queuedTasks = () => srv.queuedTasks,
       refuseNewCalls = () => srv.refuseNewCalls(),
       callsInProgress = () => srv.callsInProgress,
-      anonymousCalls = () => srv.anonymousCalls
+      anonymousCalls = () => srv.anonymousCalls,
+      arrow = srv.arrow
     )

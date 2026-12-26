@@ -244,7 +244,9 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     remaining shouldBe 0
 
   private def stillServes(): Unit =
-    val out = router.execute("c-after", "root", poolKey, "SELECT 42", Some(root)).unsafeRunSync()
+    val out = router
+      .execute("c-after", "root", poolKey, "SELECT 42", Some(root), recordAs = None)
+      .unsafeRunSync()
     out.isRight shouldBe true
     out.foreach(_.close())
 

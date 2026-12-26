@@ -116,7 +116,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT 1",
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     out.map(r => (r.value, r.nodeId, r.durationMs)) shouldBe Right(
@@ -146,7 +147,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT 1",
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     during shouldBe 1
@@ -171,7 +173,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT 1",
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     out.map(_.value) shouldBe Right("second")
@@ -189,7 +192,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT 1",
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     out match
@@ -222,7 +226,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
           sql,
           None,
           send,
-          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+          recordAs = None
         )
         .unsafeRunSync()
       calls shouldBe 1
@@ -249,7 +254,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "INSERT INTO t VALUES (1)",
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     out.map(_.value) shouldBe Right("second")
@@ -272,7 +278,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "INSERT INTO t VALUES (1)",
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     calls shouldBe 2
@@ -296,7 +303,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT 1",
         None,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     calls shouldBe 1
@@ -321,7 +329,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         None,
         send,
         source = "quack",
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     calls shouldBe 1
@@ -346,7 +355,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         None,
         send,
         source = "quack",
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     fx.journal.drainNow()
@@ -373,7 +383,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT 1",
         Some(eff),
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
     // The retry on the second node runs for the same principal.
@@ -416,7 +427,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT 1",
         Some(aliceEff),
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
       .left
@@ -431,7 +443,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         Some(aliceEff),
         send,
         recordExecution = false,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.DryRun
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.DryRun,
+        recordAs = None
       )
       .unsafeRunSync()
       .left
@@ -461,7 +474,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         Some(aliceEff),
         send,
         recordExecution = false,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.DryRun
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.DryRun,
+        recordAs = None
       )
       .unsafeRunSync()
       .left
@@ -490,7 +504,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
           eff,
           send,
           recordExecution = false,
-          purpose = ai.starlake.quack.edge.authz.DecidePurpose.DryRun
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.DryRun,
+          recordAs = None
         )
         .unsafeRunSync()
     val unknown = PoolKey("acme", "acme_default", "nope")
@@ -562,7 +577,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
         "SELECT * FROM t",
         effectiveSet,
         send,
-        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
       )
       .unsafeRunSync()
 
@@ -601,7 +617,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
           sql,
           None,
           send,
-          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+          purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+          recordAs = None
         )
         .unsafeRunSync()
         .left

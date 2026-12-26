@@ -81,7 +81,8 @@ object PolicyPipelineFixture:
           "alice",
           poolKey,
           sql,
-          effectiveSet = Some(eff)
+          effectiveSet = Some(eff),
+          recordAs = None
         )
         .unsafeRunSync()
         .map { qr =>

@@ -193,7 +193,8 @@ class CatalogRestoreLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
         recordExecution = true,
         patId = caller.patId,
         adminDispatch = false,
-        commitMessage = caller.commitMessage
+        commitMessage = caller.commitMessage,
+        recordAs = None
       )
 
   /** What a restore answered, the commit message its fence was armed with and the seconds it took.
