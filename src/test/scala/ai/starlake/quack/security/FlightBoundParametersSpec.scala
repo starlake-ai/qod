@@ -203,6 +203,15 @@ class FlightBoundParametersSpec extends AnyFlatSpec with Matchers with BeforeAnd
     finally ps.close(session)
   }
 
+  it should "be refused at Prepare when it does not parse, whatever the values" in {
+    reject = Some("Parser Error: syntax error at or near \"FORM\"")
+    try
+      refusalOf(sql.prepare("SELECT a FORM t WHERE a = ?", session)) should include(
+        "Parser Error: syntax error at or near \"FORM\""
+      )
+    finally reject = None
+  }
+
   "Bound values" should "be written into the statement the node runs" in {
     val got = bound(
       "SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e",

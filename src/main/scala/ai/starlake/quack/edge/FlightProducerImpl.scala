@@ -176,6 +176,16 @@ final class FlightProducerImpl(
         case PrepareStrategy.ProbeWrap(probe) => Right(probe)
         case _                                => Left("values can only be bound to one SELECT"))
 
+  /** Whether a statement refused with `f` while every `?` was NULL can still run with real values:
+    * its schema then comes from the stream. No value cures a syntax error, a missing table, a
+    * refusal or an unreachable node.
+    */
+  private def mayRunWithValues(f: RouterFailure): Boolean = f match
+    case RouterFailure.BadRequest(why) =>
+      !BoundStatement.errorKind(why).contains("Parser Error")
+    case RouterFailure.Internal(_) => true
+    case _                         => false
+
   /** `sql` with `values` written in, when it is one SELECT. */
   private def bindSelect(
       sql: String,
@@ -782,11 +792,7 @@ final class FlightProducerImpl(
                 try FlightProducerImpl.shownSchema(result.rows)
                 finally result.close()
               prepared(Some(schema), Some(result.nodeId), Some(result.durationMs))
-            // A statement can fail with every value NULL and run with real ones: its schema then
-            // comes from the stream. A refusal or an unreachable node stays one.
-            case scala.util.Success(
-                  Left(RouterFailure.BadRequest(_) | RouterFailure.Internal(_))
-                ) if parameters > 0 =>
+            case scala.util.Success(Left(f)) if parameters > 0 && mayRunWithValues(f) =>
               prepared(None, None, None, answered = Some(unknownSchemaBytes))
             case scala.util.Success(Left(f)) =>
               // No Execute follows a refused Prepare: its refusal is recorded here (issue #202).
@@ -891,10 +897,7 @@ final class FlightProducerImpl(
                 call.exec.copy(datasetSchema = Some(schema), probedUnder = call.effectiveSet)
               )
               Right(Some(schema))
-            // As at Prepare: a statement can fail with every value NULL and run with real ones.
-            case scala.util.Success(
-                  Left(RouterFailure.BadRequest(_) | RouterFailure.Internal(_))
-                ) if call.exec.parameters > 0 =>
+            case scala.util.Success(Left(f)) if call.exec.parameters > 0 && mayRunWithValues(f) =>
               preparedStatements.replace(
                 handle,
                 call.exec,

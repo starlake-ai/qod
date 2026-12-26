@@ -221,6 +221,18 @@ class BoundParametersLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       Right(List("1", "3"))
   }
 
+  it should "be refused at Prepare when no value could make it run" in {
+    def atPrepare(sql: String): String =
+      val why = jdbc(sql, "alice").left.getOrElse(fail("ran"))
+      why should include("while preparing SQL")
+      why
+    atPrepare("SELECT id FORM docs WHERE owner = ?") should include("syntax error")
+    atPrepare("SELECT id FROM docs WHERE owner = ? GROUP") should include("syntax error")
+    atPrepare("SELECT id FROM nosuch WHERE owner = ?") should include("nosuch")
+    atPrepare("SELECT nosuch FROM docs WHERE owner = ?") should include("nosuch")
+    atPrepare("SELECT secret FROM docs WHERE owner = ? AND read_text('/etc/hosts') = 'x'")
+  }
+
   it should "take a value in a joined subquery, a time zone and ifnull" in {
     jdbc(
       "SELECT d.id FROM docs d JOIN (SELECT id FROM docs WHERE owner = ?) b ON d.id = b.id " +
