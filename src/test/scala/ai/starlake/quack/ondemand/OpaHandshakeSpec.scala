@@ -173,3 +173,16 @@ class OpaHandshakeSpec extends AnyFlatSpec with Matchers:
         m shouldBe "user 'alice' is not registered in tenant 'acme'"
       case other => fail(other.toString)
     stub.seen shouldBe Nil
+
+  "isOpaTenant" should "read a tenant as the handshake does, and an unknown one as OPA" in:
+    val unwired = freshSup()
+    unwired.isOpaTenant("acme") shouldBe true
+    unwired.isOpaTenant("weird") shouldBe true
+    unwired.isOpaTenant("globex") shouldBe false
+    unwired.isOpaTenant("ghost") shouldBe true
+    val wired = freshSup()
+    wired.wireOpa(StubAccess(Right(())))
+    wired.isOpaTenant("ACME") shouldBe true
+    // Wired, the answer is the OPA access's own (this stub reads exactly "opa").
+    wired.isOpaTenant("weird") shouldBe false
+    wired.isOpaTenant("globex") shouldBe false
