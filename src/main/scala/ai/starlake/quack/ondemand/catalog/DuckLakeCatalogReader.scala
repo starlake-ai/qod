@@ -109,6 +109,10 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
       CatalogSchemaEntry(rs.getString("schema_name"), rs.getInt("table_count"))
     }
 
+  /** The live tables of `schema`. `comment` is the table's `COMMENT ON` text, DuckLake's
+    * `ducklake_tag` row of key `comment`, cut by `CatalogComments`; `listColumns` reads
+    * `ducklake_column_tag` the same way, both at the snapshot read.
+    */
   def listTables(schema: String): List[CatalogTableEntry] =
     // Row counts live in `ducklake_table_stats.record_count` - DuckLake's
     // `ducklake_table` table doesn't carry stats columns. We `LEFT JOIN` it
@@ -136,7 +140,11 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
         |                       WHERE key = 'data_path' LIMIT 1), ''
         |                   ) || s.path || t.path
         |         END
-        |       , '') AS folder
+        |       , '') AS folder,
+        |       (SELECT tg.value FROM ducklake_tag tg
+        |         WHERE tg.object_id = t.table_id AND tg.key = 'comment'
+        |           AND tg.end_snapshot IS NULL
+        |         ORDER BY tg.begin_snapshot DESC LIMIT 1) AS comment
         |  FROM ducklake_schema s
         |  JOIN ducklake_table   t  ON t.schema_id = s.schema_id
         |  LEFT JOIN ducklake_table_stats ts ON ts.table_id = t.table_id
@@ -144,17 +152,20 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
         | WHERE s.schema_name = ?
         |   AND s.end_snapshot IS NULL
         |   AND t.end_snapshot IS NULL
-        | GROUP BY s.schema_name, t.table_name, ts.record_count,
+        | GROUP BY s.schema_name, t.table_name, t.table_id, ts.record_count,
         |          t.path_is_relative, t.path,
         |          s.path_is_relative, s.path
         | ORDER BY t.table_name""".stripMargin
     query(sql, schema) { rs =>
+      val (comment, cut) = CatalogComments.cut(Option(rs.getString("comment")))
       CatalogTableEntry(
         schema = rs.getString("schema_name"),
         name = rs.getString("table_name"),
         rowCount = rs.getLong("row_count"),
         dataFileCount = rs.getInt("data_file_count"),
-        folder = Option(rs.getString("folder"))
+        folder = Option(rs.getString("folder")),
+        comment = comment,
+        commentTruncated = cut
       )
     }
 
@@ -458,6 +469,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     val (sPred, sArgs) = visible("s", Some(n))
     val (tPred, tArgs) = visible("t", Some(n))
     val (dPred, dArgs) = visible("d", Some(n))
+    val (gPred, gArgs) = visible("tg", Some(n))
     val sql            =
       s"""SELECT s.schema_name,
          |       t.table_name,
@@ -471,13 +483,16 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
          |                       WHERE key = 'data_path' LIMIT 1), ''
          |                   ) || s.path || t.path
          |         END
-         |       , '') AS folder
+         |       , '') AS folder,
+         |       (SELECT tg.value FROM ducklake_tag tg
+         |         WHERE tg.object_id = t.table_id AND tg.key = 'comment' AND $gPred
+         |         ORDER BY tg.begin_snapshot DESC LIMIT 1) AS comment
          |  FROM ducklake_schema s
          |  JOIN ducklake_table t ON t.schema_id = s.schema_id
          |  LEFT JOIN ducklake_data_file d ON d.table_id = t.table_id AND $dPred
          | WHERE s.schema_name = ? AND t.table_name = ?
          |   AND $sPred AND $tPred
-         | GROUP BY s.schema_name, t.table_name,
+         | GROUP BY s.schema_name, t.table_name, t.table_id,
          |          t.path_is_relative, t.path, s.path_is_relative, s.path""".stripMargin
     val (delFilePred, delFileArgs) = visible("del", Some(n))
     val deletedSql                 =
@@ -491,13 +506,16 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
       deletedSql,
       (List(schema, table) ++ sArgs ++ tArgs ++ delFileArgs)*
     )(_.getLong("deleted")).headOption.getOrElse(0L)
-    query(sql, (dArgs ++ List(schema, table) ++ sArgs ++ tArgs)*) { rs =>
+    query(sql, (gArgs ++ dArgs ++ List(schema, table) ++ sArgs ++ tArgs)*) { rs =>
+      val (comment, cut) = CatalogComments.cut(Option(rs.getString("comment")))
       CatalogTableEntry(
         schema = rs.getString("schema_name"),
         name = rs.getString("table_name"),
         rowCount = rs.getLong("rows_in_files") - deleted,
         dataFileCount = rs.getInt("data_file_count"),
-        folder = Option(rs.getString("folder"))
+        folder = Option(rs.getString("folder")),
+        comment = comment,
+        commentTruncated = cut
       )
     }.headOption
 
@@ -527,11 +545,16 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     val (sPred, sArgs) = visible("s", asOf)
     val (tPred, tArgs) = visible("t", asOf)
     val (cPred, cArgs) = visible("c", asOf)
+    val (gPred, gArgs) = visible("ct", asOf)
     val sql            =
       s"""SELECT c.column_order,
          |       c.column_name,
          |       c.column_type,
-         |       c.nulls_allowed
+         |       c.nulls_allowed,
+         |       (SELECT ct.value FROM ducklake_column_tag ct
+         |         WHERE ct.table_id = t.table_id AND ct.column_id = c.column_id
+         |           AND ct.key = 'comment' AND $gPred
+         |         ORDER BY ct.begin_snapshot DESC LIMIT 1) AS comment
          |  FROM ducklake_schema s
          |  JOIN ducklake_table   t  ON t.schema_id = s.schema_id
          |  JOIN ducklake_column  c  ON c.table_id  = t.table_id
@@ -539,13 +562,16 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
          |   AND t.table_name  = ?
          |   AND $sPred AND $tPred AND $cPred
          | ORDER BY c.column_order""".stripMargin
-    query(sql, (List(schema, table) ++ sArgs ++ tArgs ++ cArgs)*) { rs =>
+    query(sql, (gArgs ++ List(schema, table) ++ sArgs ++ tArgs ++ cArgs)*) { rs =>
+      val (comment, cut) = CatalogComments.cut(Option(rs.getString("comment")))
       CatalogColumnEntry(
         ordinal = rs.getInt("column_order"),
         name = rs.getString("column_name"),
         typeName = rs.getString("column_type"),
         nullable = rs.getBoolean("nulls_allowed"),
-        isPrimaryKey = false
+        isPrimaryKey = false,
+        comment = comment,
+        commentTruncated = cut
       )
     }
 
