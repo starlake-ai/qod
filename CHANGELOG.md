@@ -72,6 +72,12 @@
   an older node, and no fleet server of an earlier release gets a node. A database whose data path
   another catalog of its Postgres database records (one an older release made in `public`) is
   blocked, with the fix in the boot banner and the pool listing, and no maintenance runs on it.
+- **A Flight SQL client can skip the schema probe.** QoD runs a read once with `LIMIT 0` to tell
+  the client its schema, then runs it again for the rows. A session opened with the header
+  `schema-probe=false` (or `x-qod-schema-probe`) skips the first run, for one-shot and prepared
+  reads. The client then takes the schema from the result stream, and a refused query is refused
+  when it is fetched. ADBC's Python driver works with it. Leave it out for ODBC and JDBC, which
+  need the schema first. Off unless the client asks (#543).
 
 ### Changed
 

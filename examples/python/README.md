@@ -74,6 +74,15 @@ By default `QOD_TLS_VERIFY=false`: the driver skips the certificate check so the
 edge's auto-generated self-signed certificate is accepted. Set
 `QOD_TLS_VERIFY=true` once a CA-signed certificate is installed on the edge.
 
+## Many small queries
+
+The edge runs a read once with `LIMIT 0` to tell the client its schema, then again
+for the rows. ADBC doesn't need the first run. Skip it with one more call header:
+
+```python
+db_kwargs[f"{DatabaseOptions.RPC_CALL_HEADER_PREFIX.value}schema-probe"] = "false"
+```
+
 ## Connecting as a non-superuser
 
 Drop the superuser flag and authenticate as a tenant user (the per-statement ACL

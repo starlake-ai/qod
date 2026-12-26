@@ -46,7 +46,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       maxPutDrains: Int = 128,
       maxPutDrainBytes: Long = 16777216L,
       putDrainTimeoutMs: Long = 30000L,
-      answer: String => QuackResponse = _ => TestArrow.okResponse()
+      answer: String => QuackResponse = _ => TestArrow.okResponse(),
+      skipSchemaProbe: Boolean = false
   ) =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -143,7 +144,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       "alice",
       grants = superuserEff.map(SessionGrants.fixed),
       pat = None,
-      workloadMappingId = None
+      workloadMappingId = None,
+      skipSchemaProbe = skipSchemaProbe
     )
     (producer, sent, router, peer)
 
@@ -451,7 +453,98 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     info.getSchema should not be null
     info.getSchema.getFields.size() should be >= 1
 
-  it should "populate FlightInfo.schema with the Count column on getFlightInfoStatement for an INSERT" in:
+  private def statementInfo(producer: FlightProducerImpl, peer: String, sql: String) =
+    producer.getFlightInfoStatement(
+      FlightSql.CommandStatementQuery.newBuilder().setQuery(sql).build(),
+      fakeCallContext(peer),
+      FlightDescriptor.command(Array.emptyByteArray)
+    )
+
+  "A schema-probe=false session" should "send no probe for a one-shot read" in:
+    val (producer, sent, _, peer) = setupProducer(skipSchemaProbe = true)
+    for sql <- List("SELECT a FROM t", "SHOW TABLES") do
+      withClue(sql)(statementInfo(producer, peer, sql).getSchemaOptional.isPresent shouldBe false)
+    sent shouldBe empty
+
+  it should "send no probe for a prepared read" in:
+    val (producer, sent, _, peer) = setupProducer(skipSchemaProbe = true)
+    val listener                  = runPrepare(producer, peer, "SELECT a FROM t")
+    listener.onErrorRef.get() shouldBe null
+    val result = decodePrepareResult(listener.onNextValue.get())
+    result.getDatasetSchema.size() shouldBe 0
+    val cmd = FlightSql.CommandPreparedStatementQuery
+      .newBuilder()
+      .setPreparedStatementHandle(result.getPreparedStatementHandle)
+      .build()
+    val descriptor = FlightDescriptor.command(Array.emptyByteArray)
+    producer
+      .getFlightInfoPreparedStatement(cmd, fakeCallContext(peer), descriptor)
+      .getSchemaOptional
+      .isPresent shouldBe false
+    sent shouldBe empty
+    // GetSchema asks for it outright, and still leaves the next GetFlightInfo unprobed.
+    producer
+      .getSchemaPreparedStatement(cmd, fakeCallContext(peer), descriptor)
+      .getSchema
+      .getFields
+      .size() should be >= 1
+    sent.size shouldBe 1
+    producer
+      .getFlightInfoPreparedStatement(cmd, fakeCallContext(peer), descriptor)
+      .getSchemaOptional
+      .isPresent shouldBe false
+    sent.size shouldBe 1
+
+  it should "send no probe for a prepared read with ?, and still refuse where a ? cannot be" in:
+    val (producer, sent, _, peer) = setupProducer(skipSchemaProbe = true)
+    val listener                  = runPrepare(producer, peer, "SELECT a FROM t WHERE a = ?")
+    listener.onErrorRef.get() shouldBe null
+    val result = decodePrepareResult(listener.onNextValue.get())
+    result.getDatasetSchema.size() shouldBe 0
+    val asked = runPrepare(producer, peer, "SELECT * FROM read_csv(?)").onErrorRef.get()
+    asked.getMessage should include("cannot be an argument of read_csv")
+    sent shouldBe empty
+    // GetSchema asks for it outright: it is read with every ? NULL.
+    val cmd = FlightSql.CommandPreparedStatementQuery
+      .newBuilder()
+      .setPreparedStatementHandle(result.getPreparedStatementHandle)
+      .build()
+    producer
+      .getSchemaPreparedStatement(cmd, fakeCallContext(peer), null)
+      .getSchema
+      .getFields
+      .size() should be >= 1
+    sent.size shouldBe 1
+    sent.last._2 should include("(NULL)")
+
+  it should "still answer GetSchema for a one-shot read" in:
+    val (producer, sent, _, peer) = setupProducer(skipSchemaProbe = true)
+    producer
+      .getSchemaStatement(
+        FlightSql.CommandStatementQuery.newBuilder().setQuery("SELECT a FROM t").build(),
+        fakeCallContext(peer),
+        FlightDescriptor.command(Array.emptyByteArray)
+      )
+      .getSchema
+      .getFields
+      .size() should be >= 1
+    sent.size shouldBe 1
+
+  it should "keep advertising Count for a write and (status, detail) for an admin statement" in:
+    val (producer, sent, _, peer) = setupProducer(skipSchemaProbe = true)
+    def names(sql: String)        =
+      statementInfo(producer, peer, sql).getSchema.getFields.toArray.toList
+        .map(_.asInstanceOf[org.apache.arrow.vector.types.pojo.Field].getName)
+    names("INSERT INTO t VALUES (1)") shouldBe List("Count")
+    names("CREATE ROLE analyst") shouldBe List("status", "detail")
+    sent shouldBe empty
+
+  it should "still refuse a peer with no session" in:
+    val (producer, _, _, _) = setupProducer(skipSchemaProbe = true)
+    an[org.apache.arrow.flight.FlightRuntimeException] should be thrownBy
+      statementInfo(producer, "nobody", "SELECT a FROM t")
+
+  "FlightProducerImpl.getFlightInfoStatement" should "populate FlightInfo.schema with the Count column for an INSERT" in:
     val (producer, _, _, peer) = setupProducer()
     val cmd                    = FlightSql.CommandStatementQuery
       .newBuilder()
