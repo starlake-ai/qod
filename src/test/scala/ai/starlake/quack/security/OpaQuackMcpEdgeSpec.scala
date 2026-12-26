@@ -56,7 +56,7 @@ class OpaQuackMcpEdgeSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
         opa = Some(opa),
         nodeQuery = duckNode(OrdersSetup),
         spawnNodes = true,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )

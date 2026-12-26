@@ -228,7 +228,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       adapter,
       history = history,
       journal = journal,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = guard,
       splitDecisions = decisions,
       splitRunner = runner,

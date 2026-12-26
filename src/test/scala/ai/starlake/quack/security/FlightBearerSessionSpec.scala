@@ -50,7 +50,7 @@ class FlightBearerSessionSpec extends AnyFlatSpec with Matchers:
       fix.store,
       wiring = FlightEdgeHarness.RouterWiring(
         spawnNodes = true,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ProtectedWriteGuard.disabled
       ),
       authService = Some(auth)

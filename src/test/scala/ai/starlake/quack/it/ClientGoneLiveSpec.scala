@@ -113,7 +113,8 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
         new SessionRegistry,
         tracker,
         adapter,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = false),
+        metadataFilterRewriter =
+          new MetadataFilterRewriter(enabled = false, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
       ConnectionContext.bind(

@@ -49,7 +49,8 @@ class FlightEdgeDrainSpec extends AnyFlatSpec with Matchers with Eventually:
       wiring = FlightEdgeHarness.RouterWiring(
         nodeQuery = node,
         spawnNodes = true,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = false),
+        metadataFilterRewriter =
+          new MetadataFilterRewriter(enabled = false, opaTenant = _ => false),
         protectedWriteGuard = ProtectedWriteGuard.disabled
       )
     )

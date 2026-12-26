@@ -110,7 +110,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
           tracker,
           adapter,
           adminExecutor = Some(new AdminStatementExecutor(sup)),
-          metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+          metadataFilterRewriter =
+            new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
           protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
         )
       else
@@ -119,7 +120,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
           sessions,
           tracker,
           adapter,
-          metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+          metadataFilterRewriter =
+            new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
           protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
         )
     val producer = new FlightProducerImpl(

@@ -123,7 +123,7 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       new SessionRegistry,
       tracker,
       adapter,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = false),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = false, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
       statementTimeout = limit
     )

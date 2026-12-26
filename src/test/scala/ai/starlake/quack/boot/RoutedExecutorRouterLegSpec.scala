@@ -108,8 +108,10 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
       tracker,
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral()),
       journal = journal,
-      metadataFilterRewriter =
-        new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(
+        enabled = true,
+        opaTenant = _ => false
+      ),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     Fixture(sup, router, journal, store, sup.get(poolKey).get.nodes)

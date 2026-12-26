@@ -12,7 +12,7 @@ import org.scalatest.matchers.should.Matchers
   */
 class CopyListingRefusalSpec extends AnyFlatSpec with Matchers:
 
-  private val filter    = new MetadataFilterRewriter(enabled = true)
+  private val filter    = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
   private val schemaCtx = SchemaContext(Some("lake"), Some("main"), Set("lake"))
 
   private def perm(c: String, t: String, v: String) =

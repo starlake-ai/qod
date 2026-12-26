@@ -191,8 +191,10 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
       new SessionRegistry,
       tracker,
       adapter,
-      metadataFilterRewriter =
-        new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(
+        enabled = true,
+        opaTenant = _ => false
+      ),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     (router, () => captured)

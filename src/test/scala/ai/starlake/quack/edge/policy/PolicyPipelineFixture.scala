@@ -96,7 +96,8 @@ object PolicyPipelineFixture:
   def harness(
       kc: KindCase,
       columnCatalog: ColumnCatalog = new ColumnCatalog.MapCatalog(),
-      metadataFilter: MetadataFilterRewriter = new MetadataFilterRewriter(enabled = false),
+      metadataFilter: MetadataFilterRewriter =
+        new MetadataFilterRewriter(enabled = false, opaTenant = _ => false),
       /** What the node answers to the statement it received; by default one row of `SELECT 1`. */
       respond: String => QuackResponse = _ => TestArrow.okResponse(),
       /** The control plane under the supervisor; a spec seeds principals into it. */

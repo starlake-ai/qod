@@ -134,7 +134,8 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       wiring = wire(
         FlightEdgeHarness.RouterWiring(
           spawnNodes = true,
-          metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+          metadataFilterRewriter =
+            new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
           protectedWriteGuard = ProtectedWriteGuard.disabled
         )
       ),

@@ -171,7 +171,7 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
       new SessionRegistry,
       tracker,
       new QuackHttpAdapter(client, tracker, keys),
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     val user   = RbacUser("u-1", Some("t-1"), "alice", kind = "user")

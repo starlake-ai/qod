@@ -47,7 +47,7 @@ class SessionGrantsDoorSpec extends AnyFlatSpec with Matchers:
       fix.store,
       wiring = FlightEdgeHarness.RouterWiring(
         spawnNodes = true,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )

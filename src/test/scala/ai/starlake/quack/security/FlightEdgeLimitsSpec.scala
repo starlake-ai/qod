@@ -87,7 +87,7 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
   private def wiring(spawnNodes: Boolean = false) =
     FlightEdgeHarness.RouterWiring(
       spawnNodes = spawnNodes,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
 

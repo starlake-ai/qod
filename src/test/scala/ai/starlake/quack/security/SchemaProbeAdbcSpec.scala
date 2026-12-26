@@ -74,7 +74,8 @@ class SchemaProbeAdbcSpec extends AnyFlatSpec with Matchers:
         wiring = FlightEdgeHarness.RouterWiring(
           nodeQuery = node,
           spawnNodes = true,
-          metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+          metadataFilterRewriter =
+            new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
           protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
         )
       )

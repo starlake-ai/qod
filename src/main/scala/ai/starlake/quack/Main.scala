@@ -2062,9 +2062,12 @@ object Main extends IOApp with LazyLogging:
         cacheAwareRouting = mgrCfg.routing.cacheAware,
         loadCapFactor = mgrCfg.routing.loadCapFactor,
         // Always mounted (Phase D decision 31): a tenant user's listings are narrowed to the
-        // granted objects, and nothing switches that off.
-        metadataFilterRewriter =
-          new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true),
+        // granted objects, and nothing switches that off. An OPA tenant's members read no
+        // comment (#494).
+        metadataFilterRewriter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(
+          enabled = true,
+          opaTenant = sup.isOpaTenant
+        ),
         protectedWriteGuard = protectedWriteGuard,
         adminExecutor = adminExecutor,
         splitDecisions = splitDecider,

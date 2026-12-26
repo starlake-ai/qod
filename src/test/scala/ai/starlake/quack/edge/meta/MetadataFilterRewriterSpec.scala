@@ -10,7 +10,7 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
 
   import MetadataFilterOutcome._
 
-  private val rw  = new MetadataFilterRewriter(enabled = true)
+  private val rw  = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
   private val ctx =
     SchemaContext(
       defaultDatabase = Some("acme_tpch"),
@@ -695,7 +695,11 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
     go(stmt, eff(superuser)) shouldBe Passthrough
     go(stmt, eff(tenantUser, grant("acme_tpch", "information_schema", "*"))) shouldBe Passthrough
     go(stmt, eff(tenantUser, grant("*", "*", "*", verb = "ALL"))) shouldBe Passthrough
-    go(stmt, eff(tenantUser), rewriter = new MetadataFilterRewriter(enabled = false)) shouldBe
+    go(
+      stmt,
+      eff(tenantUser),
+      rewriter = new MetadataFilterRewriter(enabled = false, opaTenant = _ => false)
+    ) shouldBe
       Passthrough
   }
 
@@ -1162,5 +1166,296 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
             columns(sql) shouldBe columns(original)
           case other => fail(s"expected Rewritten, got $other")
       }
+    finally conn.close()
+  }
+
+  // ------------------------------------------------------------------
+  // Comments (#494)
+  // ------------------------------------------------------------------
+
+  private val rwOpa = new MetadataFilterRewriter(enabled = true, opaTenant = _ == "acme")
+
+  private def mask(table: String, column: String, catalog: String = "*", schema: String = "tpch1") =
+    ai.starlake.quack.ondemand.state.RoleColumnPolicy(
+      s"rcp-$column",
+      "r-1",
+      catalog,
+      schema,
+      table,
+      column,
+      "mask",
+      Some("'***'")
+    )
+
+  private def withMasks(e: EffectiveSet, ps: ai.starlake.quack.ondemand.state.RoleColumnPolicy*) =
+    e.copy(columnPolicies = ps.toList)
+
+  private val EmailRows =
+    "lower(schema_name) = lower('tpch1') AND lower(table_name) = lower('customer') AND " +
+      "lower(column_name) = lower('c_email')"
+
+  private val tenantAdmin =
+    RbacUser(id = "u-2", tenant = Some("acme"), username = "erin", kind = "admin")
+
+  "comments" should "be NULL for a masked column in a narrowed duckdb_columns()" in {
+    go(
+      "SELECT column_name, comment FROM duckdb_columns()",
+      withMasks(
+        eff(tenantUser, grant("acme_tpch", "tpch1", "customer")),
+        mask("customer", "c_email")
+      )
+    ) match
+      case Rewritten(sql) =>
+        sql should include(s"CASE WHEN ($EmailRows) THEN NULL ELSE comment END AS comment")
+        sql should include(s"CASE WHEN ($EmailRows) THEN map() ELSE tags END AS tags")
+        sql should include("schema_name = 'tpch1' AND table_name = 'customer'")
+      case other => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "be NULL for a masked column in information_schema.columns" in {
+    go(
+      "SELECT column_name, COLUMN_COMMENT FROM information_schema.columns",
+      withMasks(
+        eff(tenantUser, grant("acme_tpch", "tpch1", "customer")),
+        mask("customer", "c_email")
+      )
+    ) match
+      case Rewritten(sql) =>
+        sql should include(
+          "CASE WHEN (lower(table_schema) = lower('tpch1') AND lower(table_name) = " +
+            "lower('customer') AND lower(column_name) = lower('c_email')) THEN NULL ELSE " +
+            "COLUMN_COMMENT END AS COLUMN_COMMENT"
+        )
+      case other => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "OR the policies, pin a named catalog and leave a wildcard part out" in {
+    val e = withMasks(
+      eff(tenantUser, grant("acme_tpch", "tpch1", "customer")),
+      mask("customer", "c_email"),
+      mask("orders", "o_note", catalog = "acme_tpch", schema = "*")
+    )
+    go("SELECT * FROM duckdb_columns()", e) match
+      case Rewritten(sql) =>
+        sql should include(
+          s"CASE WHEN ($EmailRows) OR (lower(database_name) = lower('acme_tpch') AND " +
+            "lower(table_name) = lower('orders') AND lower(column_name) = lower('o_note')) THEN " +
+            "NULL ELSE comment END AS comment"
+        )
+      case other => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "stay whole for a principal with no column policy in a QoD tenant" in {
+    go(
+      "SELECT * FROM duckdb_columns()",
+      eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
+    ) match
+      case Rewritten(sql) => sql should not include "REPLACE"
+      case other          => fail(s"expected Rewritten, got $other")
+    go("SELECT * FROM duckdb_columns()", eff(tenantUser, grant("*", "*", "*", "ALL"))) shouldBe
+      Passthrough
+  }
+
+  it should "be NULL for a *.*.* ALL holder's masked column, every other listing left alone" in {
+    val e = withMasks(eff(tenantUser, grant("*", "*", "*", "ALL")), mask("customer", "c_email"))
+    rw.narrows(e, ctx) shouldBe true
+    go("SELECT * FROM duckdb_columns()", e) match
+      case Rewritten(sql) =>
+        sql should include(s"CASE WHEN ($EmailRows) THEN NULL ELSE comment END AS comment")
+        // Not narrowed to grants.
+        sql should not include "WHERE"
+        sql should include(") duckdb_columns")
+      case other => fail(s"expected Rewritten, got $other")
+    go("SELECT * FROM information_schema.columns c", e) match
+      case Rewritten(sql) =>
+        sql should include("ELSE COLUMN_COMMENT END AS COLUMN_COMMENT")
+        sql should include(") c")
+      case other => fail(s"expected Rewritten, got $other")
+    go("SELECT * FROM information_schema.tables", e) shouldBe Passthrough
+    go("SELECT * FROM duckdb_tables()", e) shouldBe Passthrough
+    go("SELECT * FROM duckdb_views()", e) shouldBe Passthrough
+    go("SELECT * FROM tpch1.customer", e) shouldBe Passthrough
+    go("SHOW TABLES", e) shouldBe Passthrough
+    go("SELECT * FROM system.information_schema.tables", e) shouldBe Passthrough
+  }
+
+  it should "refuse a *.*.* ALL holder's column listing it cannot rewrite" in {
+    val e = withMasks(eff(tenantUser, grant("*", "*", "*", "ALL")), mask("customer", "c_email"))
+    go("SELECT * FROM system.information_schema.columns", e) shouldBe
+      Denied(MetadataFilterRewriter.CrossCatalogRefusal)
+    go("SELECT * FROM duckdb_columns", e) shouldBe a[Denied]
+    go("SELECT * FROM main.duckdb_columns()", e) shouldBe a[Denied]
+    go("SELECT * FROM query('SELECT comment FROM duckdb_columns()')", e) shouldBe a[Denied]
+    go(
+      "SELECT c_custkey FROM tpch1.customer ORDER BY (SELECT max(comment) FROM duckdb_columns())",
+      e
+    ) shouldBe a[Denied]
+    go("CREATE VIEW v AS SELECT * FROM information_schema.columns", e) shouldBe a[Denied]
+  }
+
+  it should "be NULL wherever duckdb_columns() sits in a rewritable position" in {
+    val e = withMasks(eff(tenantUser, grant("*", "*", "*", "ALL")), mask("customer", "c_email"))
+    go(
+      "WITH c AS (SELECT * FROM duckdb_columns()) SELECT (SELECT max(comment) FROM " +
+        "duckdb_columns()) AS m FROM c UNION ALL SELECT comment FROM duckdb_columns()",
+      e
+    ) match
+      case Rewritten(sql) =>
+        sql
+          .split(java.util.regex.Pattern.quote("ELSE comment END AS comment"), -1)
+          .length - 1 shouldBe
+          3
+      case other => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "all be NULL for a member of an OPA tenant, in every listing that carries one" in {
+    val e = eff(tenantUser, grant("*", "*", "*", "ALL"))
+    rwOpa.narrows(e, ctx) shouldBe true
+    for fn <- List("duckdb_tables", "duckdb_views", "duckdb_schemas", "duckdb_columns") do
+      go(s"SELECT * FROM $fn()", e, rwOpa) match
+        case Rewritten(sql) =>
+          sql should include("CASE WHEN true THEN NULL ELSE comment END AS comment")
+          sql should include("CASE WHEN true THEN map() ELSE tags END AS tags")
+        case other => fail(s"$fn: expected Rewritten, got $other")
+    go("SELECT * FROM information_schema.tables", e, rwOpa) match
+      case Rewritten(sql) =>
+        sql should include("CASE WHEN true THEN NULL ELSE TABLE_COMMENT END AS TABLE_COMMENT")
+      case other => fail(s"expected Rewritten, got $other")
+    go("SELECT * FROM information_schema.columns", e, rwOpa) match
+      case Rewritten(sql) =>
+        sql should include("CASE WHEN true THEN NULL ELSE COLUMN_COMMENT END AS COLUMN_COMMENT")
+      case other => fail(s"expected Rewritten, got $other")
+    // No comment column: left as written.
+    go("SELECT * FROM information_schema.schemata", e, rwOpa) shouldBe Passthrough
+    go("SELECT * FROM information_schema.views", e, rwOpa) shouldBe Passthrough
+    // The other tenant is not OPA's.
+    val globex = eff(tenantUser.copy(tenant = Some("globex")), grant("*", "*", "*", "ALL"))
+    go("SELECT * FROM duckdb_tables()", globex, rwOpa) shouldBe Passthrough
+  }
+
+  it should "combine with a row-policy holder's withheld estimate" in {
+    val e = withRowPolicy(eff(tenantUser, grant("*", "*", "*", "ALL")))
+    go("SELECT * FROM duckdb_tables()", e, rwOpa) match
+      case Rewritten(sql) =>
+        sql should include(
+          "REPLACE(CAST(NULL AS BIGINT) AS estimated_size, CASE WHEN true THEN NULL ELSE " +
+            "comment END AS comment"
+        )
+      case other => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "keep a narrowed OPA member's listings narrowed, comments NULL" in {
+    go(
+      "SELECT * FROM information_schema.tables",
+      eff(tenantUser, grant("acme_tpch", "tpch1", "customer")),
+      rwOpa
+    ) match
+      case Rewritten(sql) =>
+        sql should include("ELSE TABLE_COMMENT END AS TABLE_COMMENT")
+        sql should include("table_schema = 'tpch1' AND table_name = 'customer'")
+      case other => fail(s"expected Rewritten, got $other")
+    go(
+      "SELECT * FROM information_schema.views",
+      eff(tenantUser, grant("acme_tpch", "tpch1", "customer")),
+      rwOpa
+    ) match
+      case Rewritten(sql) => sql should not include "REPLACE"
+      case other          => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "stay whole for the tenant's admin, OPA tenant or policy alike" in {
+    val e = withMasks(eff(tenantAdmin, grant("*", "*", "*", "ALL")), mask("customer", "c_email"))
+    go("SELECT * FROM duckdb_columns()", e) shouldBe Passthrough
+    go("SELECT * FROM duckdb_columns()", e, rwOpa) shouldBe Passthrough
+  }
+
+  it should "not spare an admin's token that drops the admin standing" in {
+    val e = withMasks(eff(tenantAdmin, grant("*", "*", "*", "ALL")), mask("customer", "c_email"))
+      .copy(restriction =
+        Some(ai.starlake.quack.ondemand.auth.TokenRestriction.Unrestricted.copy(dropAdmin = true))
+      )
+    go("SELECT * FROM duckdb_columns()", e) match
+      case Rewritten(sql) => sql should include("ELSE comment END AS comment")
+      case other          => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "all be NULL for a non-superuser with no tenant (fail closed)" in {
+    val e = eff(tenantUser.copy(tenant = None), grant("*", "*", "*", "ALL"))
+    go("SELECT * FROM duckdb_columns()", e) match
+      case Rewritten(sql) => sql should include("CASE WHEN true THEN NULL ELSE comment END")
+      case other          => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "leave an OPA member's quack ATTACH sync working" in {
+    val e = eff(tenantUser, grant("*", "*", "*", "ALL"))
+    go(
+      "SELECT schema_oid, sql, 'table'\nFROM duckdb_tables()\nUNION ALL\n" +
+        "SELECT schema_oid, view_name, 'view'\nFROM duckdb_views()",
+      e,
+      rwOpa
+    ) shouldBe a[Rewritten]
+    go(
+      "WITH RECURSIVE schema_tree AS (SELECT oid, database_name, [schema_name] AS schema_path " +
+        "FROM duckdb_schemas() WHERE parent_schema_oid IS NULL UNION ALL SELECT nested.oid, " +
+        "nested.database_name, list_append(parent.schema_path, nested.schema_name) FROM " +
+        "duckdb_schemas() nested JOIN schema_tree parent ON nested.parent_schema_oid = parent.oid) " +
+        "SELECT oid, database_name, schema_path, current_database() FROM schema_tree " +
+        "WHERE database_name NOT IN ('system', 'temp') ORDER BY (database_name = " +
+        "current_database()) DESC, database_name, length(schema_path), schema_path",
+      e,
+      rwOpa
+    ) match
+      case Rewritten(sql) =>
+        sql
+          .split(java.util.regex.Pattern.quote("ELSE comment END AS comment"), -1)
+          .length - 1 shouldBe
+          2
+      case other => fail(s"expected Rewritten, got $other")
+  }
+
+  it should "read NULL on DuckDB, every column kept in place with its type" in {
+    val conn = java.sql.DriverManager.getConnection("jdbc:duckdb:")
+    try
+      val st = conn.createStatement()
+      st.execute("ATTACH ':memory:' AS acme_tpch")
+      st.execute("CREATE SCHEMA acme_tpch.tpch1")
+      st.execute("CREATE TABLE acme_tpch.tpch1.customer (c_custkey INTEGER, c_email VARCHAR)")
+      st.execute("COMMENT ON TABLE acme_tpch.tpch1.customer IS 'the customers'")
+      st.execute("COMMENT ON COLUMN acme_tpch.tpch1.customer.c_email IS 'the email'")
+      st.execute("COMMENT ON COLUMN acme_tpch.tpch1.customer.c_custkey IS 'the key'")
+      def columns(sql: String): List[(String, String)] =
+        val md = st.executeQuery(s"SELECT * FROM ($sql) LIMIT 0").getMetaData
+        (1 to md.getColumnCount).map(i => md.getColumnName(i) -> md.getColumnTypeName(i)).toList
+      def comments(sql: String, nameCol: String, commentCol: String): Map[String, Option[String]] =
+        val rs  = st.executeQuery(sql)
+        val out = Map.newBuilder[String, Option[String]]
+        while rs.next() do out += rs.getString(nameCol) -> Option(rs.getString(commentCol))
+        out.result()
+      val masked = withMasks(
+        eff(tenantUser, grant("acme_tpch", "tpch1", "customer")),
+        mask("customer", "c_email")
+      )
+      val opa  = eff(tenantUser, grant("*", "*", "*", "ALL"))
+      val cols =
+        "SELECT * FROM duckdb_columns() WHERE database_name = 'acme_tpch' AND table_name = 'customer'"
+      val isCols = "SELECT * FROM information_schema.columns WHERE table_name = 'customer'"
+      val tabs   = "SELECT * FROM duckdb_tables() WHERE table_name = 'customer'"
+      val isTabs = "SELECT * FROM information_schema.tables WHERE table_name = 'customer'"
+      def rewritten(sql: String, e: EffectiveSet, r: MetadataFilterRewriter): String =
+        go(sql, e, r) match
+          case Rewritten(s) =>
+            columns(s) shouldBe columns(sql)
+            s
+          case other => fail(s"expected Rewritten, got $other")
+      comments(rewritten(cols, masked, rw), "column_name", "comment") shouldBe
+        Map("c_custkey" -> Some("the key"), "c_email" -> None)
+      comments(rewritten(isCols, masked, rw), "column_name", "COLUMN_COMMENT") shouldBe
+        Map("c_custkey" -> Some("the key"), "c_email" -> None)
+      comments(rewritten(cols, opa, rwOpa), "column_name", "comment") shouldBe
+        Map("c_custkey" -> None, "c_email" -> None)
+      comments(rewritten(tabs, opa, rwOpa), "table_name", "comment") shouldBe
+        Map("customer" -> None)
+      comments(rewritten(isTabs, opa, rwOpa), "table_name", "TABLE_COMMENT") shouldBe
+        Map("customer" -> None)
     finally conn.close()
   }

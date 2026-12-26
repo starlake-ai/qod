@@ -100,7 +100,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral()),
       journal = journal,
       attachedCatalogsOf = _ => attached,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     (router, () => sent.synchronized(sent.toList))

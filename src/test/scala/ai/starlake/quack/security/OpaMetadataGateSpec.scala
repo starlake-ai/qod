@@ -39,7 +39,7 @@ class OpaMetadataGateSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
           seen.add(sql)
           TestArrow.okResponse()
         ,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         spawnNodes = true,
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )

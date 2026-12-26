@@ -100,6 +100,8 @@ class DeepNestingSpec extends AnyFunSuite with Matchers:
 
   test("MetadataFilterRewriter denies a too-deep read") {
     value(
-      onWorkerStack(new MetadataFilterRewriter(enabled = true).rewrite(chain, eff, ctx))
+      onWorkerStack(
+        new MetadataFilterRewriter(enabled = true, opaTenant = _ => false).rewrite(chain, eff, ctx)
+      )
     ) shouldBe a[MetadataFilterOutcome.Denied]
   }

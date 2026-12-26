@@ -38,7 +38,7 @@ class FlightRefusedRealClientSpec extends AnyFlatSpec with Matchers:
     val h = FlightEdgeHarness.boot(
       SecurityFixtures.freshStore().store,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )

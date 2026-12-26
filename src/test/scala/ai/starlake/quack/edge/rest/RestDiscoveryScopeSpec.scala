@@ -153,7 +153,7 @@ class RestDiscoveryScopeSpec extends AnyFlatSpec with Matchers:
       val h = harness(
         kc,
         customerColumns,
-        metadataFilter = new MetadataFilterRewriter(enabled = true),
+        metadataFilter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         respond = refusingUngranted(
           permissions,
           sql =>

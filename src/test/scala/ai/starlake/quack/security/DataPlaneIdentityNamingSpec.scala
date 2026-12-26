@@ -274,7 +274,8 @@ class DataPlaneIdentityNamingSpec extends AnyFlatSpec with Matchers:
         fix.store,
         authService = Some(auth),
         wiring = FlightEdgeHarness.RouterWiring(
-          metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+          metadataFilterRewriter =
+            new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
           protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
         )
       )
