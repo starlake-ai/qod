@@ -1,10 +1,11 @@
 package ai.starlake.quack.edge.quack
 
-import ai.starlake.quack.edge.{HandshakeBound, RouterFailure}
-import ai.starlake.quack.edge.adapter.QuackError
+import ai.starlake.quack.edge.{CallerStop, HandshakeBound, RouterFailure}
+import ai.starlake.quack.edge.adapter.{NodeInterrupt, QuackError}
 import ai.starlake.quack.model.StatementKind
 import cats.effect.IO
 import cats.effect.std.Mutex
+import cats.effect.unsafe.implicits.global
 
 import java.security.SecureRandom
 import java.time.Instant
@@ -34,21 +35,99 @@ final case class QuackStatement(
     close: () => Unit,
     excerptWithheld: Boolean,
     retire: () => Unit = () => (),
-    failed: QuackError => Option[RouterFailure] = _ => None
+    failed: QuackError => Option[RouterFailure] = _ => None,
+    stop: Option[QuackStop] = None
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
   val pendingCommit: AtomicBoolean                = new AtomicBoolean(false)
   val drainedAt: AtomicReference[Option[Instant]] = new AtomicReference(None)
 
-  /** Set once a kill or a time limit had the node interrupt the statement and released its link:
-    * finishing it later interrupts nothing more.
-    */
-  val stopped: AtomicBoolean = new AtomicBoolean(false)
-
   /** The error the client read when it ended this statement's answer: the first one, as what the
     * node says after it is about a connection already closed.
     */
   val failure: AtomicReference[Option[Array[Byte]]] = new AtomicReference(None)
+
+  /** What the client is answered once a kill or a time limit stopped the statement. */
+  def stopped: Option[String] = stop.flatMap(_.answer)
+
+/** A kill or a time limit of one relayed statement. [[fence]] runs inside the registry and never
+  * blocks: it takes a stamped write's COMMIT away and ends the client transaction in the session.
+  * [[release]] then talks to the node, on its own reference to the link, so it does not matter that
+  * the statement was finished meanwhile.
+  *
+  * Make it before reading the session's `txAborted`: a fence raises that before it clears `txLink`.
+  */
+final class QuackStop(session: QuackSession, opensTx: Boolean, unpin: () => Unit)
+    extends CallerStop:
+
+  private enum State:
+    case Armed, Taken
+    case Stopped(failure: RouterFailure)
+
+  /** One of a COMMIT and a stop wins. */
+  private val state = new AtomicReference[State](State.Armed)
+
+  /** The link of the client transaction the statement is part of. */
+  private val joined: Option[QuackNodeLink] = session.txLink.get().map(_._2)
+
+  @volatile private var opened: Option[QuackNodeLink] = None
+
+  /** The link and whether it was released, so releasing one attempt's leaves the next one's. */
+  @volatile private var link: Option[(QuackNodeLink, AtomicBoolean)] =
+    joined.map(_ -> new AtomicBoolean(false))
+
+  /** The link the statement runs on. */
+  def runsOn(l: QuackNodeLink): Unit =
+    if !link.exists(_._1 eq l) then link = Some(l -> new AtomicBoolean(false))
+    if opensTx then opened = Some(l)
+
+  /** True when the statement is part of a client transaction that `current` no longer holds. */
+  def lostTx(current: Option[QuackNodeLink]): Boolean =
+    joined.exists(l => !current.exists(_ eq l))
+
+  /** Claims the statement's effect, a COMMIT about to be sent: false once it was stopped. A claimed
+    * statement can no longer be stopped.
+    */
+  def take(): Boolean = state.compareAndSet(State.Armed, State.Taken) || state.get() == State.Taken
+
+  def failure: Option[RouterFailure] = state.get() match
+    case State.Stopped(f) => Some(f)
+    case _                => None
+
+  def answer: Option[String] =
+    failure.map(f => if joined.isDefined then QuackFrontDoor.TxKilledMessage else f.reason)
+
+  def fence(failure: RouterFailure): Boolean = synchronized {
+    state.compareAndSet(State.Armed, State.Stopped(failure))
+    val stopped = state.get() != State.Taken
+    if stopped then
+      joined.orElse(opened).foreach { l =>
+        if session.txLink.get().exists(_._2 eq l) then
+          session.txAborted.set(Some(QuackFrontDoor.TxKilledMessage))
+          session.txLink.updateAndGet(cur => if cur.exists(_._2 eq l) then None else cur)
+          unpin()
+      }
+    stopped
+  }
+
+  /** Leaves no transaction and no fence behind a stopped BEGIN, once a running [[fence]] is over.
+    */
+  def dropBegin(l: QuackNodeLink): Unit = synchronized {
+    session.txLink.updateAndGet(cur => if cur.exists(_._2 eq l) then None else cur)
+    session.txAborted.set(None)
+  }
+
+  def isReleased: Boolean = link.exists(_._2.get())
+
+  /** Interrupts the statement if asked, then DISCONNECTs its link. Once per link. */
+  def release(interrupt: Boolean): IO[Unit] = IO.defer {
+    link match
+      case Some((l, released)) if released.compareAndSet(false, true) =>
+        IO.whenA(interrupt)(l.interrupt(NodeInterrupt.Within)) *> l.close()
+      case _ => IO.unit
+  }
+
+  def cancel(): Unit = release(interrupt = true).unsafeRunSync()
 
 /** One client connection to the front door: the bound principal, the client's hello (its protocol
   * generation and DuckDB version drive what the relay may forward), the heartbeat lease, the
