@@ -3263,8 +3263,8 @@ Things to know:
   client with OAuth" lists, `/mcp` among them: for the edge, the proxy routes the `/data/`
   prefix alone (nginx, ALB `path-pattern /data/*`, GCP URL map
   prefix `/data/`, Azure path rule `/data/*` or Gateway API `PathPrefix: /data/`, Ingress
-  `path: /data/` with `pathType: Prefix`; the README's "Exposing the data edge" has an
-  nginx example). Callers inside the network bypass the proxy, and a NetworkPolicy cannot
+  `path: /data/` with `pathType: Prefix`; https://docs.starlake.ai/qod/connecting/rest-data-edge
+  has an nginx example). Callers inside the network bypass the proxy, and a NetworkPolicy cannot
   tell `/data/` from the admin API on the same port. The edge has no per-client throttle or
   per-user concurrency cap of its own yet: every bad token costs a control-plane lookup,
   and a valid token can run heavy reads concurrently, bounded only by the row, byte, time

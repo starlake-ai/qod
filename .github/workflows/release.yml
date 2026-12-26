@@ -512,7 +512,7 @@ jobs:
             org.opencontainers.image.vendor=starlakeai
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.title=quack-on-demand
-            org.opencontainers.image.description=Auto-scaling DuckDB-Quack manager with FlightSQL edge.
+            org.opencontainers.image.description=The open-source, agent-safe data plane for DuckDB and DuckLake.
             org.opencontainers.image.url=https://github.com/starlake-ai/quack-on-demand
             org.opencontainers.image.source=https://github.com/starlake-ai/quack-on-demand
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}

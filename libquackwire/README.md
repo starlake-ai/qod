@@ -57,6 +57,6 @@ is no truncation - the short SHA is the integrity check.
 
 ## Source
 
-Built from <https://github.com/starlake-ai/quack-on-demand>, directory
+Built from <https://github.com/starlake-ai/qod>, directory
 `native/quackwire/`. The build is reproducible via CMake; see
 `.github/workflows/quackwire.yml`.
