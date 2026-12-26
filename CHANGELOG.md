@@ -145,9 +145,15 @@
   admins. This also applies to users holding `*.*.* ALL` (the default built-in role), whose
   listings were left as written until now. For those users, the listing rules of filtered users now
   apply to these listings: a reference to another catalog's `information_schema.columns` is
-  refused, and so is a listing in a position the filter cannot rewrite. So is a COPY of one of
-  these listings, and any COPY in a batch, behind `EXPLAIN` or `PREPARE`, or from a `SHOW`,
-  `DESCRIBE` or `SUMMARIZE` source, as for row-policy holders.
+  refused, and so is a listing in a position the filter cannot rewrite. So is a statement with a
+  string literal that names one of these listings, such as
+  `INSERT INTO t VALUES ('duckdb_columns')`. For a member of an OPA tenant these listings also
+  include `duckdb_schemas()`, `duckdb_tables()`, `duckdb_views()` and `information_schema.tables`,
+  so a reference to another catalog's `information_schema.tables` is refused too. So is a COPY of
+  one of these listings, and any COPY in a batch, behind `EXPLAIN` or `PREPARE`, or from a `SHOW`,
+  `DESCRIBE` or `SUMMARIZE` source, as for row-policy holders. Not covered: a listing read through
+  a view someone else wrote, such as a view whose body calls `duckdb_columns()`, is not filtered,
+  so its comments reach whoever may read the view.
 
 ### Fixed
 
