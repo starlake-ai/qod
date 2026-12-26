@@ -18,7 +18,7 @@ import org.apache.arrow.flight.{
   Location
 }
 import org.apache.arrow.memory.RootAllocator
-import org.apache.arrow.vector.FieldVector
+import org.apache.arrow.vector.{BigIntVector, FieldVector, VarCharVector, VectorSchemaRoot}
 
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -242,6 +242,50 @@ final class EngineTpchWorld(
       finally stream.close()
     }.toEither.left.map(_.getMessage)
 
+  /** `sql` on `pool` as `user`, prepared, its `?` bound to `values` (text or whole numbers) and
+    * executed over Flight SQL, in the session that user keeps on that pool: its rows as [[as]]
+    * gives them, or the error. Each call reads the session's credentials again, as a prepared
+    * statement lives in the session of the bearer the first call was answered.
+    */
+  def bound(user: String, password: String)(
+      pool: String,
+      sql: String,
+      values: List[String | Long]
+  ): Either[String, List[String]] =
+    val session = sessions.computeIfAbsent((user, pool), _ => new Session(user, password, pool))
+    Try {
+      val prepared = session.sql.prepare(sql, session.option)
+      try
+        val vectors: List[FieldVector] = values.zipWithIndex.map {
+          case (v: String, i) =>
+            val vector = new VarCharVector(s"p$i", allocator)
+            vector.setSafe(0, v.getBytes(StandardCharsets.UTF_8))
+            vector
+          case (v: Long, i) =>
+            val vector = new BigIntVector(s"p$i", allocator)
+            vector.setSafe(0, v)
+            vector
+        }
+        vectors.foreach(_.setValueCount(1))
+        val root = new VectorSchemaRoot(vectors.asJava)
+        root.setRowCount(1)
+        // The prepared statement closes the row of values with itself.
+        prepared.setParameters(root)
+        val info   = prepared.execute(session.option)
+        val stream = session.sql.getStream(info.getEndpoints.get(0).getTicket, session.option)
+        try
+          val kept = List.newBuilder[String]
+          while stream.next() do
+            val rows = stream.getRoot
+            for i <- 0 until rows.getRowCount do
+              kept += rows.getFieldVectors.asScala
+                .map((v: FieldVector) => String.valueOf(v.getObject(i)))
+                .mkString(",")
+          kept.result()
+        finally stream.close()
+      finally prepared.close(session.option)
+    }.toEither.left.map(_.getMessage)
+
   /** A Flight SQL read under way, its stream read on a thread of its own: [[cancel]] is its client
     * going away.
     */
@@ -301,6 +345,11 @@ final class EngineTpchWorld(
       val rows = history(pool, sql)
       Option.when(rows.size > before)(rows.head)
     }
+
+  /** How the distributed run of the history row `row` went, as the console asks for it. */
+  def runOf(row: Json): Json =
+    val id = row.hcursor.get[String]("id").fold(e => throw e, identity)
+    stack.get(s"/api/history/statements/$id/run")
 
   /** `act`, and the history row it added for `sql` on `pool`. */
   def recorded[A](pool: String, sql: String)(act: => A): (A, Json) =

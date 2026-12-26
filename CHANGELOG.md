@@ -13,7 +13,9 @@
   other error or of a refusal that names a file. No log line holds a value. A `?` cannot be an
   argument of a table function that reads something, so a value never chooses what a statement
   reads. A bind takes at most 1000 parameters, 10000 list values and 1 MiB of text, and the finished
-  statement at most 4 MiB.
+  statement at most 4 MiB. Such a query is distributed over a pool's nodes like any other. Its run
+  detail then leaves out what a value could show in: the count of a `LIMIT`, row counts and estimates,
+  and the range each task read.
 - **Admins can list and revoke a user's personal access tokens.** A tenant admin does so for their
   own tenant's users, a superuser for anyone, on `POST /api/user/pat/list` and `revoke`, with
   `qod user pat list` and `revoke`, or from the Users table of the console. A revoke also ends the

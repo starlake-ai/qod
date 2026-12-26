@@ -1659,8 +1659,6 @@ final class FlightSqlRouter(
     // `wants` that throws is no decision, as plan C's guard reads it.
     lazy val splitAsked: Boolean =
       recordExecution && !internal && purpose == DecidePurpose.Live && !principal.system &&
-        // A run's tasks and profile would hold the bound values.
-        !boundValues &&
         scala.util.Try(splitDecisions.wants(poolKey)).getOrElse(false)
 
     // The distributed-query decision (plan C) for a statement about to go to `node`. A failing
@@ -1810,7 +1808,8 @@ final class FlightSqlRouter(
           decision = decision,
           planned = plan,
           killed = killed.get,
-          shapeShown = EngineRun.shapeShown(effectiveSet)
+          shapeShown = EngineRun.shapeShown(effectiveSet),
+          boundValues = boundValues
         )
         // The final stage: the writer's text, sent as the caller under its stage directive through
         // the door's own node call, so its bytes reach the client as the node wrote them (the

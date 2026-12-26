@@ -365,6 +365,67 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     r.slot.open shouldBe false
   }
 
+  it should "run a statement with bound values distributed, and record it with its ?" in {
+    val runner    = new StubRunner(_ => IO.never, combines = true)
+    val decisions = new StubDecisions(Some(Decision))
+    val s         = setup(decisions, runner)
+    val written   = "SELECT k, sum(v) AS s FROM t WHERE c = ? GROUP BY k"
+    val finished  = "SELECT k, sum(v) AS s FROM t WHERE c = ('s3cret') GROUP BY k"
+    s.router
+      .execute("bound-1", "alice", poolKey, finished, recordAs = Some(written))
+      .unsafeRunSync()
+      .toOption
+      .get
+      .close()
+    // Decided and run on the finished statement, its shape read from the client's.
+    decisions.asked.asScala.toList.map(r => (r.sql, r.shape)) shouldBe
+      List((finished, ShapeFingerprint.of(written)))
+    runner.requests.asScala.toList.map(r => (r.sql, r.shape, r.boundValues)) shouldBe
+      List((finished, ShapeFingerprint.of(written), true))
+    s.sent.asScala.toList shouldBe List(Combine)
+    val e = onlyRow(s)
+    e.sql shouldBe written
+    e.runMode shouldBe EngineRun.RunMode
+    e.tasks shouldBe Record.tasks
+    e.toString should not include "s3cret"
+  }
+
+  it should "share a shape between a bound value and one written in the query" in {
+    ShapeFingerprint.of("SELECT a FROM t WHERE b = ? LIMIT ?") shouldBe
+      ShapeFingerprint.of("SELECT a FROM t WHERE b = 'x' LIMIT 10")
+  }
+
+  it should "hide a bound value in the error of a distributed statement rerun on one node" in {
+    val runner =
+      new StubRunner(_ => IO.pure(SplitRunResult.Rerun(EngineReasons.TaskFailed, Record)))
+    val s = setup(
+      new StubDecisions(Some(Decision)),
+      runner,
+      answer = () =>
+        QuackResponse.Failed(
+          QuackError.Permanent("Conversion Error: Could not convert string 's3cret' to INT32")
+        )
+    )
+    val failure = s.router
+      .execute(
+        "bound-2",
+        "alice",
+        poolKey,
+        "SELECT k FROM t WHERE k = CAST(('s3cret') AS INTEGER)",
+        recordAs = Some("SELECT k FROM t WHERE k = CAST(? AS INTEGER)")
+      )
+      .unsafeRunSync()
+      .swap
+      .toOption
+      .get
+    // The client is told the whole error, the record is not.
+    failure.reason should include("s3cret")
+    val e = onlyRow(s)
+    e.runMode shouldBe EngineRun.RerunMode
+    e.splitReason shouldBe Some(EngineReasons.TaskFailed)
+    e.toString should not include "s3cret"
+  }
+
   it should "stop the run when the statement is killed, and answer it killed" in {
     val runner = new StubRunner(r => r.killed.as(SplitRunResult.Killed(Record)))
     val s      = setup(new StubDecisions(Some(Decision)), runner)

@@ -1,13 +1,18 @@
 package ai.starlake.quack.it
 
 import ai.starlake.quack.split.engine.TpchLake
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.classic.{Level, Logger}
+import ch.qos.logback.core.read.ListAppender
 import io.circe.Json
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.slf4j.LoggerFactory
 
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
 import scala.sys.process.{Process, ProcessLogger}
 
 /** The distributed engine end to end on TPC-H ([[EngineTpchWorld]]: a real manager, a pool `split`
@@ -16,10 +21,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * ([[EngineTpchWorld.forced]]). Each of the 22 queries answers on `split`, distributed, what it
   * answers on `one`; so does each query a policy reaches, for a user under a row policy on
   * `lineitem` and a mask on `customer`, except q01, whose grouped averages over `lineitem` that
-  * user runs on one node (`policy_average`). Then the faults, each ending in a rerun on one node
-  * with the right answer and nothing of the run left on any node: every stream between nodes cut, a
-  * worker frozen past the run's time (its directive expires), a worker killed while it runs a stage
-  * task.
+  * user runs on one node (`policy_average`). A statement with bound values runs distributed too,
+  * and no value of it is kept in history, in its run's profile or in a log. Then the faults, each
+  * ending in a rerun on one node with the right answer and nothing of the run left on any node:
+  * every stream between nodes cut, a worker frozen past the run's time (its directive expires), a
+  * worker killed while it runs a stage task.
   *
   * Scale factor 1, or `QOD_ENGINE_TPCH_SF`. Linux only (the CI job's platform: four nodes over 1 GB
   * of data are a laptop suite's worth of time); `QOD_ENGINE_TPCH_E2E=1` runs it elsewhere. Every
@@ -157,6 +163,106 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     same(answer, carol("one", sql))
     (runMode(row), reason(row)) shouldBe ("one_node", Some("policy_average"))
     answer should not be alice("one", sql)
+  }
+
+  // ---------- bound values ----------
+
+  /** `act`, and all the manager logs meanwhile, whatever the level, each line with the messages of
+    * what it was logged for.
+    */
+  private def logged[A](act: => A): (A, List[String]) =
+    val ours  = LoggerFactory.getLogger("ai.starlake").asInstanceOf[Logger]
+    val lines = new ListAppender[ILoggingEvent]
+    val level = ours.getLevel
+    lines.start()
+    ours.addAppender(lines)
+    ours.setLevel(Level.TRACE)
+    ours.setAdditive(false)
+    val out =
+      try act
+      finally
+        ours.setAdditive(true)
+        ours.setLevel(level)
+        ours.detachAppender(lines)
+    out -> lines.list.asScala.toList.map(e =>
+      Iterator
+        .iterate(e.getThrowableProxy)(_.getCause)
+        .takeWhile(_ != null)
+        .map(_.getMessage)
+        .mkString(e.getFormattedMessage, " <- ", "")
+    )
+
+  private def ran(answer: Either[String, List[String]]): List[String] =
+    answer.fold(why => fail(why), identity)
+
+  /** `sql` with each `?` written as the next of `values`. */
+  private def written(sql: String, values: List[String | Long]): String =
+    values.foldLeft(sql) { (s, v) =>
+      val literal = v match
+        case text: String => s"'$text'"
+        case n: Long      => n.toString
+      s.replaceFirst("\\?", literal)
+    }
+
+  it should "answer a statement with bound values distributed, and keep no value of it" in {
+    val sql = "-- bound q03\n" +
+      "SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate " +
+      "FROM customer, orders, lineitem WHERE c_mktsegment = ? AND c_custkey = o_custkey " +
+      "AND l_orderkey = o_orderkey AND o_orderdate < CAST(? AS DATE) " +
+      "AND l_shipdate > CAST(? AS DATE) GROUP BY l_orderkey, o_orderdate " +
+      "ORDER BY revenue DESC, o_orderdate, l_orderkey LIMIT ?"
+    val values: List[String | Long] = List("BUILDING", "1995-03-17", "1995-03-13", 13L)
+    val ((rows, row), lines)        = logged {
+      world.recorded("split", sql)(ran(world.bound(Reader, ReaderPw)("split", sql, values)))
+    }
+    rows should have size 13
+    same(rows, alice("one", written(sql, values)))
+    (runMode(row), reason(row)) shouldBe ("engine", None)
+    stageNodes(row).distinct.size should be >= 2
+    row.hcursor.get[String]("sql") shouldBe Right(sql)
+
+    val run    = world.runOf(row)
+    val kept   = List(row.noSpaces, run.noSpaces)
+    val labels = run.findAllByKey("label").flatMap(_.asString)
+    labels should contain("Scan lineitem")
+    labels.filter(_.contains("Top")) should not be empty
+    labels.filter(_.contains("13")) shouldBe Nil
+    List("estimate", "rows", "range").flatMap(run.findAllByKey) shouldBe Nil
+    val texts = values.collect { case text: String => text }
+    texts.filter(v => kept.exists(_.contains(v))) shouldBe Nil
+    lines should not be empty
+    texts.flatMap(v => lines.filter(_.contains(v))) shouldBe Nil
+    nothingHeld()
+  }
+
+  it should "hold a bound value to a row policy, distributed" in {
+    val sql = "-- bound modes\n" +
+      "SELECT l_shipmode, count(*) FROM lineitem, orders WHERE l_orderkey = o_orderkey " +
+      "AND l_shipmode IN (?, ?) GROUP BY l_shipmode ORDER BY l_shipmode"
+    val values: List[String | Long] = List(HiddenMode, "SHIP")
+    val (rows, row)                 =
+      world.recorded("split", sql)(ran(world.bound("carol", CarolPw)("split", sql, values)))
+    rows.map(_.takeWhile(_ != ',')) shouldBe List("SHIP")
+    same(rows, carol("one", written(sql, values)))
+    (runMode(row), reason(row)) shouldBe ("engine", None)
+  }
+
+  it should "keep a bound value out of history and the logs when the run fails on it" in {
+    val sql = "-- bound failure\n" +
+      "SELECT l_shipmode, sum(CAST(? || l_shipmode AS INTEGER)) FROM lineitem, orders " +
+      "WHERE l_orderkey = o_orderkey GROUP BY l_shipmode"
+    val ((answer, row), lines) = logged {
+      world.recorded("split", sql)(
+        world.bound(Reader, ReaderPw)("split", sql, List("s3cret-value"))
+      )
+    }
+    // The client is told which value DuckDB could not read.
+    answer.left.getOrElse(fail("ran")) should include("s3cret-value")
+    (runMode(row), reason(row)) shouldBe ("engine_rerun", Some("task_failed"))
+    row.hcursor.get[String]("error").getOrElse("") should include("details hidden")
+    List(row.noSpaces, world.runOf(row).noSpaces).filter(_.contains("s3cret-value")) shouldBe Nil
+    lines.filter(_.contains("s3cret-value")) shouldBe Nil
+    nothingHeld()
   }
 
   // ---------- faults (the kill last: it takes a node away) ----------

@@ -17,8 +17,10 @@ final case class RunTask(
     sent: Option[List[SentRows]]
 )
 
-/** An operator of a stage, as the console shows it: a short label and DuckDB's row estimate. */
-final case class ProfileOp(label: String, estimate: Long)
+/** An operator of a stage, as the console shows it: a short label and DuckDB's row estimate, None
+  * in the profile of a statement with bound values.
+  */
+final case class ProfileOp(label: String, estimate: Option[Long])
 
 /** A table a stage reads: cut on `column` in `ranges` ranges, or (no column) read whole by every
   * task.
@@ -68,7 +70,8 @@ final case class ProfileTask(
 /** What statement history keeps of a distributed run for the console's diagram (column
   * `run_profile`, format version [[RunProfile.Version]]): the stage graph summarized for display
   * and every task's timing. Never the statement's SQL or a stage's, and no row value but the cut
-  * bounds. Recorded only when the run's shape is shown ([[EngineRun.shapeShown]]).
+  * bounds. Recorded only when the run's shape is shown ([[EngineRun.shapeShown]]). The profile of a
+  * statement with bound values leaves out every figure a value shows in ([[RunProfile.of]]).
   */
 final case class RunProfile(
     wallMs: Long,
@@ -89,14 +92,25 @@ object RunProfile:
   /** How deep a column's `from` lineage is followed for its name. */
   private val NameDepth = 64
 
-  /** The profile of a run over `graph`, planned from `facts`, whose tasks ended as `tasks`. */
-  def of(facts: PlanFacts, graph: StageGraph, tasks: List[RunTask], wallMs: Long): RunProfile =
+  /** The profile of a run over `graph`, planned from `facts`, whose tasks ended as `tasks`. With
+    * `boundValues` (the statement's values were bound, and no record may hold one) it leaves out
+    * what gives a value away: the count of a limit (`LIMIT ?`), the operators' estimates and the
+    * rows each task sent, which are that count when it is small, and the tasks' ranges, whose
+    * bounds are those of the files the statement's filters left.
+    */
+  def of(
+      facts: PlanFacts,
+      graph: StageGraph,
+      tasks: List[RunTask],
+      wallMs: Long,
+      boundValues: Boolean
+  ): RunProfile =
     val stages = graph.stages.map { s =>
       ProfileStage(
         s.id,
         s.tasks,
         s.id == graph.finalStage,
-        s.ops.sortBy(_.op).flatMap(o => opOf(facts, o)),
+        s.ops.sortBy(_.op).flatMap(o => opOf(facts, o, boundValues)),
         s.reads.flatMap(r => cutOf(facts, r))
       )
     }
@@ -123,10 +137,10 @@ object RunProfile:
         t.node,
         t.startMs,
         t.durationMs,
-        t.sent.map(_.map(_.rows).sum),
+        t.sent.filterNot(_ => boundValues).map(_.map(_.rows).sum),
         t.sent.map(_.map(_.bytes).sum),
         t.status,
-        rangeOf(graph, t.stage, t.task)
+        if boundValues then None else rangeOf(graph, t.stage, t.task)
       )
     }
     RunProfile(wallMs, stages, exchanges, profiled)
@@ -142,20 +156,20 @@ object RunProfile:
       if noRanges.length <= maxBytes then noRanges
       else p.copy(tasks = Nil, tasksDropped = Some(p.tasks.size)).asJson.noSpaces
 
-  private def opOf(facts: PlanFacts, o: StageOp): Option[ProfileOp] =
+  private def opOf(facts: PlanFacts, o: StageOp, boundValues: Boolean): Option[ProfileOp] =
     facts.operators.lift(o.op).flatMap { op =>
-      labelOf(facts, op.body).map { label =>
+      labelOf(facts, op.body, boundValues).map { label =>
         val mode = o.mode match
           case OpMode.Partial => " (partial)"
           case OpMode.Final   => " (final)"
           case OpMode.Whole   => ""
-        ProfileOp(label + mode, op.estimate)
+        ProfileOp(label + mode, Option.unless(boundValues)(op.estimate))
       }
     }
 
   /** A short label for an operator; None for one that adds nothing to the picture (a projection).
     */
-  private def labelOf(facts: PlanFacts, body: OpBody): Option[String] =
+  private def labelOf(facts: PlanFacts, body: OpBody, boundValues: Boolean): Option[String] =
     def names(keys: List[FactKey]): String = keys.map(keyName(facts, _)).mkString(", ")
     body match
       case OpBody.Get(_, _, table, _, _, _, _, _) => Some(s"Scan $table")
@@ -176,14 +190,16 @@ object RunProfile:
       case OpBody.Window(_)              => Some("Window")
       case OpBody.Order(orders)          => Some(s"Order by ${names(orders.map(_.key))}")
       case OpBody.TopN(orders, limit, _) =>
-        Some(s"Top $limit by ${names(orders.map(_.key))}")
-      case OpBody.Limit(limit, _)          => Some(s"Limit ${limit.fold("all")(_.toString)}")
-      case OpBody.Distinct(_, _, _)        => Some("Distinct")
-      case OpBody.SetOperation(setOp, all) => Some(word(setOp) + (if all then " all" else ""))
-      case OpBody.MaterializedCte(cteId)   => Some(s"CTE $cteId")
-      case OpBody.CteRef(cteId)            => Some(s"Read CTE $cteId")
-      case OpBody.EmptyResult              => Some("Empty result")
-      case OpBody.DummyScan                => Some("Single row")
+        val count = if boundValues then "rows" else limit.toString
+        Some(s"Top $count by ${names(orders.map(_.key))}")
+      case OpBody.Limit(_, _) if boundValues => Some("Limit")
+      case OpBody.Limit(limit, _)            => Some(s"Limit ${limit.fold("all")(_.toString)}")
+      case OpBody.Distinct(_, _, _)          => Some("Distinct")
+      case OpBody.SetOperation(setOp, all)   => Some(word(setOp) + (if all then " all" else ""))
+      case OpBody.MaterializedCte(cteId)     => Some(s"CTE $cteId")
+      case OpBody.CteRef(cteId)              => Some(s"Read CTE $cteId")
+      case OpBody.EmptyResult                => Some("Empty result")
+      case OpBody.DummyScan                  => Some("Single row")
 
   /** `inner` reads `Inner`, `union_all` reads `Union all`. */
   private def word(s: String): String =
@@ -218,7 +234,9 @@ object RunProfile:
       .flatMap(_.ranges.lift(task))
       .map(r => ProfileRange(r.lo, r.hi, r.nulls))
 
-  given Encoder[ProfileOp]  = Encoder.forProduct2("label", "estimate")(o => (o.label, o.estimate))
+  given Encoder[ProfileOp] = Encoder.instance { o =>
+    Json.obj("label" -> o.label.asJson, "estimate" -> o.estimate.asJson).dropNullValues
+  }
   given Encoder[ProfileCut] =
     Encoder.forProduct3("table", "column", "ranges")(c => (c.table, c.column, c.ranges))
   given Encoder[ProfileStage] = Encoder.forProduct5("id", "tasks", "final", "ops", "cuts")(s =>

@@ -1501,6 +1501,9 @@ cur.execute("SELECT * FROM sales WHERE region = ? AND id IN ?", ("eu", [1, 2, 3]
   `?` for any value it quotes, and the reason of a kill or a time limit as it is. DuckDB's own errors
   repeat values, so only their kind is stored, as for a refusal that names a file. The client still
   gets the full error, and no log line holds a value.
+- On a pool with distributed queries on, such a query is distributed like any other. Its run detail
+  shows the stages, nodes, times and bytes, and leaves out the count of a `LIMIT`, row counts and
+  the range each task read, since a value could show in them.
 - Limits: 1000 parameters, 10000 list values and 1 MiB of text per bind, 4 MiB finished statement.
 - The REST, MCP and native Quack doors take no values.
 
