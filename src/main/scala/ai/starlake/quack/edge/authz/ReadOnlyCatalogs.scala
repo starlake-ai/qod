@@ -36,15 +36,29 @@ final class FederatedReadOnlyCatalogs(
   private val sourcesOf = new AtomicReference[Option[PoolKey => List[FederatedSource]]](None)
   private val sets      = new PoolSetCache(clock, ttlMs)
 
-  /** The federated sources of a pool's tenant-db ([[FederatedReadOnlyCatalogs.sourcesOf]]). */
-  def wire(sources: PoolKey => List[FederatedSource]): Unit = sourcesOf.set(Some(sources))
+  // The alias of the pool's own database when it is opened read-only.
+  private val ownAliasOf = new AtomicReference[PoolKey => Option[String]](_ => None)
+
+  /** The federated sources of a pool's tenant-db ([[FederatedReadOnlyCatalogs.sourcesOf]]), and the
+    * catalog alias of a `duckdb-file` database opened read-only. The engine refuses its writes
+    * already; its alias in the set also keeps a superuser from detaching the file and attaching it
+    * again as writable.
+    */
+  def wire(
+      sources: PoolKey => List[FederatedSource],
+      ownAlias: PoolKey => Option[String] = _ => None
+  ): Unit =
+    ownAliasOf.set(ownAlias)
+    sourcesOf.set(Some(sources))
 
   def of(key: PoolKey): Set[String] =
     sets.get(key) {
       sourcesOf.get() match
         case None =>
           throw new IllegalStateException("the read-only federated catalogs are not loaded yet")
-        case Some(sources) => FederatedAlias.readOnlySet(sources(key))
+        case Some(sources) =>
+          FederatedAlias.readOnlySet(sources(key)) ++
+            ownAliasOf.get()(key).map(FederatedAlias.fold)
     }
 
   /** Drops the set of every pool `keys` accepts: the next handle reads the sources again. */

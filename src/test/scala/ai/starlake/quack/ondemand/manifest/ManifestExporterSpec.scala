@@ -100,6 +100,24 @@ class ManifestExporterSpec extends AnyFlatSpec with Matchers:
     mtd.metastore.get("dbName") shouldBe Some("tpch_secure")
   }
 
+  it should "emit readOnly" in {
+    val store = new InMemoryControlPlaneStore()
+    store.upsertTenant(Tenant(id = "tpch", displayName = "tpch"))
+    store.upsertTenantDb(
+      TenantDb(
+        id = "td-3",
+        tenantId = "tpch",
+        name = "tpch_file",
+        kind = TenantDbKind.DuckDbFile,
+        metastore = Map("dbName" -> "tpch_file", "schemaName" -> "main"),
+        dataPath = "/srv/file.duckdb",
+        readOnly = true
+      )
+    )
+    val m = exportOk(ManifestExporter.build(store, Instant.EPOCH, "0.2.0", "test"))
+    m.tenants.head.tenantDbs.find(_.name == "tpch_file").get.readOnly shouldBe true
+  }
+
   it should "export tenant acl with the OPA token redacted" in {
     import ai.starlake.quack.model.TenantAcl
     val store = new InMemoryControlPlaneStore()

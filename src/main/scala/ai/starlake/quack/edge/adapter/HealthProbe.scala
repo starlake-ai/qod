@@ -1,6 +1,6 @@
 package ai.starlake.quack.edge.adapter
 
-import ai.starlake.quack.model.RunningNode
+import ai.starlake.quack.model.{RunningNode, TenantDb}
 import ai.starlake.quack.route.NodeUnhealthy
 import cats.effect.std.{Semaphore, Supervisor}
 import cats.effect.{Fiber, IO, Resource}
@@ -212,6 +212,29 @@ final class HealthProbe(
         }
 
 object HealthProbe:
+
+  /** What a node's first successful probe runs for the pool's default schema: it creates the
+    * schema, or on a read-only file, where DuckDB refuses the CREATE, fails with one of the two
+    * texts below when the file is not attached or the schema is not there. None without a catalog.
+    */
+  def schemaSql(metastore: Map[String, String]): Option[String] =
+    Option(TenantDb.catalogAlias(metastore)).filter(_.nonEmpty).map { db =>
+      val schema = metastore.get("schemaName").filter(_.nonEmpty).getOrElse("main")
+      if metastore.get(TenantDb.ReadOnlyKey).contains("true") then
+        val there = s"lower(database_name) = lower('$db')"
+        s"SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM duckdb_databases() WHERE $there) " +
+          s"THEN error('$ReadOnlyFileNotAttached') " +
+          s"WHEN NOT EXISTS (SELECT 1 FROM duckdb_schemas() WHERE $there " +
+          s"AND lower(schema_name) = lower('$schema')) " +
+          s"THEN error('$ReadOnlySchemaMissing') END"
+      else s"CREATE SCHEMA IF NOT EXISTS $db.$schema"
+    }
+
+  /** What [[schemaSql]] answers when the read-only file was not attached at start, or has no such
+    * schema: [[ProbeVerdict.cause]] tells the two apart by them.
+    */
+  val ReadOnlyFileNotAttached: String = "QoD: read-only file not attached"
+  val ReadOnlySchemaMissing: String   = "QoD: schema missing in read-only file"
 
   /** Checks out at once, each a blocking thread and a node connection at most. */
   val MaxConcurrentChecks: Int = 32

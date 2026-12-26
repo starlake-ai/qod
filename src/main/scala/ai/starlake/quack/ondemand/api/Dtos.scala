@@ -135,10 +135,10 @@ final case class NodeInfo(
     serverName: Option[String] = None,
     serverState: Option[String] = None,
     // Why the node is unhealthy, while it is (None when healthy): a fixed code (unreachable,
-    // database_closed, probe_lost, probe_refused, handle_refused, unenforced, local_files_on,
-    // probe_error, statement_failed, fleet_leftover, foreign_row), one line written by the manager
-    // (never a node's own error text) and when the run of failures began, ISO-8601. lastProbeAt is
-    // the health probe's last answer for it.
+    // database_closed, probe_lost, probe_refused, file_not_attached, schema_missing,
+    // handle_refused, unenforced, local_files_on, probe_error, statement_failed, fleet_leftover,
+    // foreign_row), one line written by the manager (never a node's own error text) and when the
+    // run of failures began, ISO-8601. lastProbeAt is the health probe's last answer for it.
     unhealthyReason: Option[String] = None,
     unhealthyDetail: Option[String] = None,
     unhealthySince: Option[String] = None,
@@ -927,7 +927,11 @@ final case class TenantDbRequest(
       * manages its own per-file keys, and refused without `encrypted`. Never returned by any
       * endpoint: `TenantDb.SecretKeys` keeps it out of every response.
       */
-    encryptionKey: Option[String] = None
+    encryptionKey: Option[String] = None,
+    /** Attach a `kind=duckdb-file` database's file read-only: several nodes can open it, and nobody
+      * writes it. Create-time only. Refused for the other kinds.
+      */
+    readOnly: Boolean = false
 )
 final case class TenantDbResponse(
     id: String,
@@ -957,7 +961,9 @@ final case class TenantDbResponse(
     initSqlTrusted: Boolean = false,
     // Set on a write whose tenant-admin initSql this manager could not check (no local qod-node):
     // the nodes still run only its allowlisted statements.
-    initSqlWarning: Option[String] = None
+    initSqlWarning: Option[String] = None,
+    // A duckdb-file database whose file every node attaches read-only.
+    readOnly: Boolean = false
 )
 final case class TenantDbListResponse(tenantDbs: List[TenantDbResponse])
 

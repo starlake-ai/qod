@@ -1,0 +1,14 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0074-tenant-db-read-only
+      author: qod
+      changes:
+        - addColumn:
+            tableName: qodstate_tenant_db
+            columns:
+              - column:
+                  name: read_only
+                  type: boolean
+                  defaultValueBoolean: false
+                  constraints:
+                    nullable: false

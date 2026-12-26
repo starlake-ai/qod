@@ -58,6 +58,16 @@
   an older node, and no fleet server of an earlier release gets a node. A database whose data path
   another catalog of its Postgres database records (one an older release made in `public`) is
   blocked, with the fix in the boot banner and the pool listing, and no maintenance runs on it.
+- **A `duckdb-file` database can be opened read-only.** `qod database create --kind duckdb-file
+  --read-only` (`readOnly` on REST and in the manifest, `read_only` on MCP, a checkbox in the
+  console) attaches the file `READ_ONLY` on every node. Several nodes can then open one file, which
+  DuckDB's lock prevents for a writable one, and nobody writes it, superusers included. The file and
+  its schema must be there already: if not, the node's `unhealthyReason` says `file_not_attached` or
+  `schema_missing`. The file must be at the same path on every machine that runs a node, or on S3.
+  The option is set at create and off by default. Restart the pool's nodes after you replace the
+  file: until then a node keeps reading the old one on a local disk, and its queries fail on S3.
+  Upgrade every manager replica before you use it: an older one ignores the option and opens the
+  file for writing.
 
 ### Changed
 

@@ -29,6 +29,7 @@ class NodeMetastoreSpec extends AnyFlatSpec with Matchers with OptionValues:
     "metadataSchema" -> "lake_metadata",
     "dataPath"       -> "/data/acme_lake",
     "encrypted"      -> "true",
+    "readOnly"       -> "true",
     "createDatabase" -> "true"
   )
 
@@ -94,7 +95,7 @@ class NodeMetastoreSpec extends AnyFlatSpec with Matchers with OptionValues:
     }
 
   "TenantDb.KnownMetastoreKeys" should "be the launcher's keys but the stamps, plus the secrets" in {
-    val stamps = Set(TenantDb.EncryptedKey, TenantDb.CreateDatabaseKey)
+    val stamps = Set(TenantDb.EncryptedKey, TenantDb.ReadOnlyKey, TenantDb.CreateDatabaseKey)
     TenantDb.KnownMetastoreKeys shouldBe (allowed.keySet -- stamps) ++ Set(
       "pgPassword",
       "encryptionKey"

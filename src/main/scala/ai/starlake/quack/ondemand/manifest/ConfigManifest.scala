@@ -96,6 +96,8 @@ final case class ManifestTenantDb(
     // database is never re-encrypted by an import, this only keeps the stored row's flag in
     // sync with the manifest (matching how every other field here is applied).
     encrypted: Boolean = false,
+    // TenantDb.readOnly. Fixed once the database exists, like `encrypted`.
+    readOnly: Boolean = false,
     // Round-tripped from the row's trust flag (who wrote the SQL: a superuser or the manager, or a
     // tenant admin). Absent in a hand-written manifest, a superuser's own text: imported trusted,
     // except that a row whose SQL the manifest leaves unchanged keeps its stored flag

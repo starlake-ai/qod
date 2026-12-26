@@ -383,6 +383,19 @@ class TenantDbValidationSpec extends AnyFlatSpec with Matchers {
       encrypted = encrypted
     )
 
+  "readOnly" should "be taken on kind=duckdb-file only" in {
+    TenantDb.validate(fileDb().copy(readOnly = true)) shouldBe None
+    List(TenantDbKind.DuckLake, TenantDbKind.InMemory).foreach { kind =>
+      TenantDb.validateSafety(fileDb().copy(kind = kind, readOnly = true)) shouldBe Some(
+        s"readOnly needs kind=duckdb-file, not kind=${kind.wireValue}"
+      )
+    }
+  }
+
+  it should "never be a metastore key a caller stores" in {
+    TenantDb.unknownMetastoreKeys(fileMeta + ("readOnly" -> "true")) shouldBe List("readOnly")
+  }
+
   "validate" should "refuse encryption on kind=memory" in {
     val td = TenantDb(
       id = "td_2",

@@ -154,7 +154,8 @@ final class TenantDbHandlers(
       tableCount = tableCountFor(tenantName, td),
       branchOf = td.branchOf,
       encrypted = td.encrypted,
-      initSqlTrusted = td.initSqlTrusted
+      initSqlTrusted = td.initSqlTrusted,
+      readOnly = td.readOnly
     )
 
   /** `400 init_sql_refused` with `message`. */
@@ -287,6 +288,7 @@ final class TenantDbHandlers(
                     initSqlTrusted = gateBypass,
                     managedStorage = req.managedStorage,
                     encrypted = req.encrypted,
+                    readOnly = req.readOnly,
                     gateBypass = gateBypass,
                     // What the scope states: a superuser, on REST or as the manager (`qod
                     // serve`'s boot provisioning), never a tenant admin.

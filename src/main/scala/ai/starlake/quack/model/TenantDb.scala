@@ -34,7 +34,10 @@ final case class TenantDb(
     // ENCRYPTION_KEY from `metastore(EncryptionKeyName)`. Create-time only: neither engine can
     // encrypt an existing database in place, so there is no update path and no field to refuse
     // on one.
-    encrypted: Boolean = false
+    encrypted: Boolean = false,
+    // Attach the file READ_ONLY (kind=duckdb-file only), so several nodes can open it and nobody
+    // writes it. Create-time only.
+    readOnly: Boolean = false
 )
 
 object TenantDb {
@@ -141,6 +144,11 @@ object TenantDb {
     */
   val EncryptedKey: String = "encrypted"
 
+  /** Metastore key the manager stamps from the row's own `readOnly` flag for the spawn scripts, as
+    * [[EncryptedKey]]. Never a caller's key.
+    */
+  val ReadOnlyKey: String = "readOnly"
+
   /** Metastore key the manager stamps on a DuckLake row of QoD's own server (`PoolSupervisor`'s
     * effective metastore): only then may the node's launcher run `CREATE DATABASE` for a catalog
     * database that is missing. A catalog on any other server is its owner's to manage. Never a
@@ -171,20 +179,21 @@ object TenantDb {
       "metadataSchema",
       "dataPath",
       "encrypted",
+      "readOnly",
       "createDatabase"
     )
 
   /** Every key a caller may store in a tenant-db's metastore, compared by exact name: the
-    * launcher's [[NodeEnvKeys]] minus [[EncryptedKey]] and [[CreateDatabaseKey]] (stamped by the
-    * manager), plus the secrets [[NodeSecretEnvKeys]]. They are also every metastore key
-    * manager-side code reads (the DuckLake initializer, the catalog reader, the branch cloner and
-    * merge fence). `database/create`, `database/update` and a manifest import refuse any other key
-    * with `400 invalid_metastore_key` before anything is written, except that `database/update`
-    * also takes a secret-named key ([[SecretKeys]]) sent empty, which removes it
+    * launcher's [[NodeEnvKeys]] minus [[EncryptedKey]], [[ReadOnlyKey]] and [[CreateDatabaseKey]]
+    * (stamped by the manager), plus the secrets [[NodeSecretEnvKeys]]. They are also every
+    * metastore key manager-side code reads (the DuckLake initializer, the catalog reader, the
+    * branch cloner and merge fence). `database/create`, `database/update` and a manifest import
+    * refuse any other key with `400 invalid_metastore_key` before anything is written, except that
+    * `database/update` also takes a secret-named key ([[SecretKeys]]) sent empty, which removes it
     * ([[metastoreUpdateKeyError]]).
     */
   val KnownMetastoreKeys: Set[String] =
-    (NodeEnvKeys - EncryptedKey - CreateDatabaseKey) ++ NodeSecretEnvKeys
+    (NodeEnvKeys - EncryptedKey - ReadOnlyKey - CreateDatabaseKey) ++ NodeSecretEnvKeys
 
   /** The clause naming [[KnownMetastoreKeys]], sorted, in every line that refuses or drops another
     * key: the API's refusal, a node's dropped key, a manifest export's left-out key.
@@ -772,8 +781,14 @@ object TenantDb {
       Some("invalid encryptionKey: must not contain any of ' ; \\ or a newline")
     else None
 
+  private def readOnlyError(td: TenantDb): Option[String] =
+    Option.when(td.readOnly && td.kind != TenantDbKind.DuckDbFile)(
+      s"readOnly needs kind=duckdb-file, not kind=${td.kind.wireValue}"
+    )
+
   def validateSafety(td: TenantDb): Option[String] =
     encryptionError(td)
+      .orElse(readOnlyError(td))
       .orElse(schemaNameError(td.metastore))
       .orElse(metadataSchemaError(td))
       .orElse(dbNameError(td.metastore))

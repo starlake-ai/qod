@@ -579,6 +579,31 @@ class ManifestImporterApplySpec extends AnyFlatSpec with Matchers:
     row.metastore.get("encryptionKey") shouldBe empty
   }
 
+  it should "create a read-only database, and refuse to change the flag afterwards" in {
+    val s = new InMemoryControlPlaneStore()
+    s.upsertTenant(Tenant(id = "acme", displayName = "acme"))
+    val mtd = ManifestTenantDb(
+      name = "acme_sales",
+      kind = "duckdb-file",
+      metastore = Map("dbName" -> "acme_sales", "schemaName" -> "main"),
+      dataPath = "/srv/sales.duckdb",
+      readOnly = true
+    )
+    def applied(d: ManifestTenantDb) = ManifestImporter.apply(
+      base.copy(tenants = List(ManifestTenant(name = "acme", tenantDbs = List(d)))),
+      s,
+      requireEncryption = false
+    )
+    def stored = s.listTenantDbs("acme").find(_.name == "acme_sales").get.readOnly
+    applied(mtd).isRight shouldBe true
+    stored shouldBe true
+    applied(mtd).isRight shouldBe true
+    applied(mtd.copy(readOnly = false)).swap.getOrElse(Nil).mkString("\n") should include(
+      "readOnly cannot be changed for an existing database"
+    )
+    stored shouldBe true
+  }
+
   // ---------- QOD_REQUIRE_ENCRYPTION is a deployment policy, not a REST-only one ----------
 
   /** The importer upserts tenant-db rows directly instead of going through

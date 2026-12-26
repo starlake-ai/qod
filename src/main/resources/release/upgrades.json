@@ -302,7 +302,7 @@
     },
     {
       "version": "0.19.1",
-      "changesets": ["0072-stmt-history-access-decision", "0073-fleet-heartbeat-node-protocol"],
+      "changesets": ["0072-stmt-history-access-decision", "0073-fleet-heartbeat-node-protocol", "0074-tenant-db-read-only"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

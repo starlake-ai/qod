@@ -63,3 +63,12 @@ class EffectiveMetastoreSpec extends AnyFlatSpec with Matchers:
     val m = sup.effectiveMetastoreForTest(memDb.copy(encrypted = true))
     m.get("encrypted") shouldBe None
   }
+
+  it should "emit readOnly=true for a read-only duckdb-file row only" in {
+    def stamped(td: TenantDb) = sup.effectiveMetastoreForTest(td).get("readOnly")
+    stamped(fileDb.copy(readOnly = true)) shouldBe Some("true")
+    stamped(fileDb) shouldBe None
+    stamped(fileDb.copy(metastore = fileDb.metastore + ("readOnly" -> "true"))) shouldBe None
+    stamped(lakeDb.copy(readOnly = true)) shouldBe None
+    stamped(memDb.copy(readOnly = true)) shouldBe None
+  }

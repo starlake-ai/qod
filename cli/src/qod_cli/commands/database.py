@@ -38,6 +38,7 @@ def list_(ctx: typer.Context, tenant: str = typer.Option(..., "--tenant")):
         "managedStorage": "--managed-storage",
         "encrypted": "--encrypted",
         "encryptionKey": "--encryption-key",
+        "readOnly": "--read-only",
     },
 )
 def create(
@@ -86,6 +87,12 @@ def create(
             "It is never readable back through the API. Lose it and the database is unreadable."
         ),
     ),
+    read_only: bool = typer.Option(
+        False,
+        "--read-only",
+        help="duckdb-file only: open the file read-only, so several nodes can share it and nobody "
+        "writes it. Cannot be changed later.",
+    ),
 ):
     meta = kv_pairs(metastore)
     if kind == "duckdb-file":
@@ -118,6 +125,8 @@ def create(
         body["encrypted"] = True
     if encryption_key:
         body["encryptionKey"] = encryption_key
+    if read_only:
+        body["readOnly"] = True
     warn_init_sql(call(ctx, "POST", "/api/database/create", body=body))
 
 

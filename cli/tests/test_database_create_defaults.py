@@ -62,3 +62,13 @@ def test_ducklake_metastore_is_untouched(runner, respx_mock):
 def test_memory_metastore_is_untouched(runner, respx_mock):
     body = _create(runner, respx_mock, "--tenant", "acme", "--name", "mem", "--kind", "memory")
     assert body["metastore"] == {}
+
+
+@pytest.mark.parametrize("args,sent", [([], None), (["--read-only"], True)])
+def test_read_only_is_sent_only_when_asked(runner, respx_mock, args, sent):
+    body = _create(
+        runner, respx_mock,
+        "--tenant", "acme", "--name", "sales", "--kind", "duckdb-file",
+        "--data-path", "/abs/sales.duckdb", *args,
+    )
+    assert body.get("readOnly") is sent

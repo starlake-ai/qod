@@ -126,6 +126,30 @@ class SpawnScriptEncryptionSpec extends AnyFlatSpec with Matchers with SpawnScri
     sql.indexOf("INSTALL httpfs") should be < sql.indexOf("ENCRYPTION_KEY")
   }
 
+  it should "attach READ_ONLY and create nothing when readOnly is set" in {
+    val parent = tempDir.resolve("missing")
+    val file   = parent.resolve("sales.duckdb").toString
+    val sql    = initSql("kind" -> "duckdb-file", "readOnly" -> "true", "dataPath" -> file)
+    sql should include(s"ATTACH '$file' AS \"acme_lake\" (READ_ONLY);")
+    sql should include("USE \"acme_lake\".\"main\";")
+    sql should not include "CREATE SCHEMA"
+    Files.exists(parent) shouldBe false
+  }
+
+  it should "take READ_ONLY and ENCRYPTION_KEY together" in {
+    val file = tempDir.resolve("sales.duckdb").toString
+    val sql  = initSql(
+      "kind"          -> "duckdb-file",
+      "encrypted"     -> "true",
+      "encryptionKey" -> "c2VjcmV0",
+      "readOnly"      -> "true",
+      "dataPath"      -> file
+    )
+    sql should include(
+      s"ATTACH '$file' AS \"acme_lake\" (ENCRYPTION_KEY 'c2VjcmV0', READ_ONLY);"
+    )
+  }
+
 // PowerShell twin of the suite above. scripts/spawn-quack-node.ps1 runs on Windows
 // (LocalQuackBackend.defaultCommand picks it via `powershell.exe -File` there); these dry runs run it
 // through pwsh elsewhere, and report CANCELED on a host with no PowerShell.
@@ -201,4 +225,30 @@ class SpawnScriptEncryptionWindowsSpec extends AnyFlatSpec with Matchers with Sp
     sql should include("INSTALL httpfs;")
     sql should include("LOAD httpfs;")
     sql.indexOf("INSTALL httpfs") should be < sql.indexOf("ENCRYPTION_KEY")
+  }
+
+  it should "attach READ_ONLY and create nothing when readOnly is set" in {
+    assume(PowerShell.command.nonEmpty, "no PowerShell on this host")
+    val parent = tempDir.resolve("missing")
+    val file   = parent.resolve("sales.duckdb").toString
+    val sql    = initSql("kind" -> "duckdb-file", "readOnly" -> "true", "dataPath" -> file)
+    sql should include(s"ATTACH '$file' AS \"acme_lake\" (READ_ONLY);")
+    sql should include("USE \"acme_lake\".\"main\";")
+    sql should not include "CREATE SCHEMA"
+    Files.exists(parent) shouldBe false
+  }
+
+  it should "take READ_ONLY and ENCRYPTION_KEY together" in {
+    assume(PowerShell.command.nonEmpty, "no PowerShell on this host")
+    val file = tempDir.resolve("sales.duckdb").toString
+    val sql  = initSql(
+      "kind"          -> "duckdb-file",
+      "encrypted"     -> "true",
+      "encryptionKey" -> "c2VjcmV0",
+      "readOnly"      -> "true",
+      "dataPath"      -> file
+    )
+    sql should include(
+      s"ATTACH '$file' AS \"acme_lake\" (ENCRYPTION_KEY 'c2VjcmV0', READ_ONLY);"
+    )
   }

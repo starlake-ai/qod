@@ -584,8 +584,8 @@ final class PostgresControlPlaneStore(
       """INSERT INTO qodstate_tenant_db
         |  (id, tenant_id, name, metastore_params, data_path, object_store_params, disabled,
         |   kind, default_database, default_schema, init_sql, branch_of, encrypted,
-        |   init_sql_trusted)
-        |VALUES (?, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   init_sql_trusted, read_only)
+        |VALUES (?, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (id) DO UPDATE SET
         |  tenant_id            = EXCLUDED.tenant_id,
         |  name                 = EXCLUDED.name,
@@ -599,7 +599,8 @@ final class PostgresControlPlaneStore(
         |  init_sql             = EXCLUDED.init_sql,
         |  branch_of            = EXCLUDED.branch_of,
         |  encrypted            = EXCLUDED.encrypted,
-        |  init_sql_trusted     = EXCLUDED.init_sql_trusted""".stripMargin
+        |  init_sql_trusted     = EXCLUDED.init_sql_trusted,
+        |  read_only            = EXCLUDED.read_only""".stripMargin
     )
     try
       ps.setString(1, t.id)
@@ -616,6 +617,7 @@ final class PostgresControlPlaneStore(
       setNullable(ps, 12, t.branchOf)
       ps.setBoolean(13, t.encrypted)
       ps.setBoolean(14, t.initSqlTrusted)
+      ps.setBoolean(15, t.readOnly)
       ps.executeUpdate()
     finally ps.close()
   }
@@ -624,7 +626,7 @@ final class PostgresControlPlaneStore(
     val ps = c.prepareStatement(
       """SELECT id, tenant_id, name, metastore_params, data_path, object_store_params, disabled,
         |       kind, default_database, default_schema, init_sql, branch_of, encrypted,
-        |       init_sql_trusted
+        |       init_sql_trusted, read_only
         |FROM qodstate_tenant_db WHERE tenant_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -658,7 +660,8 @@ final class PostgresControlPlaneStore(
       initSql = rs.getString("init_sql"),
       branchOf = Option(rs.getString("branch_of")),
       encrypted = rs.getBoolean("encrypted"),
-      initSqlTrusted = rs.getBoolean("init_sql_trusted")
+      initSqlTrusted = rs.getBoolean("init_sql_trusted"),
+      readOnly = rs.getBoolean("read_only")
     )
 
   // ---------------- Pool ----------------
@@ -2335,7 +2338,7 @@ final class PostgresControlPlaneStore(
       tenants = selectAll(c, SelectTenants, readTenant),
       tenantDbs = selectAll(
         c,
-        "SELECT id, tenant_id, name, metastore_params, data_path, object_store_params, disabled, kind, default_database, default_schema, init_sql, branch_of, encrypted, init_sql_trusted FROM qodstate_tenant_db ORDER BY name",
+        "SELECT id, tenant_id, name, metastore_params, data_path, object_store_params, disabled, kind, default_database, default_schema, init_sql, branch_of, encrypted, init_sql_trusted, read_only FROM qodstate_tenant_db ORDER BY name",
         readTenantDb
       ),
       pools = selectAll(

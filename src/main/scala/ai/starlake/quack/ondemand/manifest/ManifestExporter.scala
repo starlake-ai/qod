@@ -194,6 +194,7 @@ object ManifestExporter extends LazyLogging:
           initSql = d.initSql,
           federatedSources = fedSources,
           encrypted = d.encrypted,
+          readOnly = d.readOnly,
           initSqlTrusted = Some(d.initSqlTrusted),
           // By the parent's name. A parent that no longer resolves exports its id, which an import
           // refuses, rather than nothing, which would make the branch a plain (maintained) database.

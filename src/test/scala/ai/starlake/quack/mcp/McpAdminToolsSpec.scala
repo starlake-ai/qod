@@ -833,6 +833,27 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     created.toOption.get.hcursor.get[Boolean]("encrypted").toOption shouldBe Some(true)
   }
 
+  it should "accept read_only for kind=duckdb-file and refuse it for the others" in {
+    val f                    = new Fixture
+    def create(kind: String) = f.call(
+      "create_database",
+      McpSuperuserPat.principal,
+      "tenant"    -> Json.fromString(Tenant0),
+      "name"      -> Json.fromString("published"),
+      "kind"      -> Json.fromString(kind),
+      "data_path" -> Json.fromString("/tmp/qod-mcp-admin-test-published.duckdb"),
+      "metastore" -> Json.obj(
+        "dbName"     -> Json.fromString("published"),
+        "schemaName" -> Json.fromString("main")
+      ),
+      "read_only" -> Json.True
+    )
+    create("memory").left.toOption.get should include("readOnly needs kind=duckdb-file")
+    val created = create("duckdb-file")
+    withClue(created)(created.isRight shouldBe true)
+    created.toOption.get.hcursor.get[Boolean]("readOnly").toOption shouldBe Some(true)
+  }
+
   it should "refuse encryption_key on kind=ducklake, matching the REST validation" in {
     val f   = new Fixture
     val out = f.call(

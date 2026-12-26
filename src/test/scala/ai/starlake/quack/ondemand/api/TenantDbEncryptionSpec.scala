@@ -89,3 +89,22 @@ class TenantDbEncryptionSpec extends AnyFlatSpec with Matchers:
     resp.metastore.keySet should not contain "encryptionKey"
     resp.toString should not include "s3cr3tk3y"
   }
+
+  "readOnly" should "be refused with a 400 unless kind=duckdb-file, and come back when it is" in {
+    val sup                  = supWithTenant()
+    val handlers             = new TenantDbHandlers(sup, requireEncryption = false)
+    def create(kind: String) = handlers
+      .createTenantDb(
+        req(kind = kind).copy(
+          metastore = Map("dbName" -> "sales", "schemaName" -> "main"),
+          dataPath = "/var/s.duckdb",
+          readOnly = true
+        ),
+        None
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    val (status, body) = create("memory").left.toOption.get
+    status shouldBe sttp.model.StatusCode.BadRequest
+    body.message should include("readOnly needs kind=duckdb-file")
+    create("duckdb-file").toOption.get.readOnly shouldBe true
+  }

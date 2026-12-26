@@ -69,6 +69,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
 
   const [encrypted, setEncrypted]           = useState(false);
   const [encryptionKey, setEncryptionKey]   = useState('');
+  const [readOnly, setReadOnly]             = useState(false);
 
   const [editingDb, setEditingDb]             = useState<TenantDbResponse | null>(null);
   const [editDefaultDb, setEditDefaultDb]     = useState('');
@@ -114,6 +115,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
     setInitSql('');
     setEncrypted(false);
     setEncryptionKey('');
+    setReadOnly(false);
     setMsMode('default');
     setMetadataSchema('');
     setMsKeys({});
@@ -127,6 +129,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
   // body can never carry a combination the server would refuse.
   function onKindChange(next: TenantDbKind) {
     setKind(next);
+    if (next !== 'duckdb-file') setReadOnly(false);
     if (next === 'memory') {
       setEncrypted(false);
       setEncryptionKey('');
@@ -217,6 +220,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
           reqBody.encryptionKey = encryptionKey.trim();
         }
       }
+      if (kind === 'duckdb-file' && readOnly) reqBody.readOnly = true;
       const created = await api.createTenantDb(reqBody);
       setNotice(created.initSqlWarning ?? null);
       resetForm();
@@ -402,6 +406,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
                          : '#6b21a8',
                   }}>{d.kind ?? 'ducklake'}</span>
                   {d.encrypted && <span className="subtle" style={{ marginLeft: 6 }}>encrypted</span>}
+                  {d.readOnly && <span className="subtle" style={{ marginLeft: 6 }}>read-only</span>}
                 {d.initSql && d.initSqlTrusted === false && (
                   <span className="subtle" style={{ marginLeft: 6 }}
                     title="Written by a tenant admin: nodes run only its allowlisted statements">
@@ -579,7 +584,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
             </label>
             <p className="subtle" style={{ fontSize: '0.85em', marginTop: '-0.5rem' }}>
               {kind === 'ducklake'    && 'Postgres-backed DuckLake catalog + object-store data path.'}
-              {kind === 'duckdb-file' && 'Local .duckdb file attached as the default catalog. Single-node only.'}
+              {kind === 'duckdb-file' && 'Local .duckdb file attached as the default catalog. Single-node only, unless it is read-only.'}
               {kind === 'memory'      && 'No persistent default catalog. Only useful with federated sources.'}
             </p>
             <label className="checkbox-label">
@@ -610,6 +615,16 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
                 </p>
               </label>
             ) : null}
+            {kind === 'duckdb-file' && (
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={readOnly}
+                  onChange={ev => setReadOnly(ev.target.checked)}
+                />
+                {' '}Read-only: several nodes can open the file and nobody writes it. Cannot be changed later.
+              </label>
+            )}
             {kind !== 'memory' && (
               <label>
                 Schema

@@ -151,3 +151,5 @@ databaseChangeLog:
       file: db/changelog/0072-stmt-history-access-decision.yaml
   - include:
       file: db/changelog/0073-fleet-heartbeat-node-protocol.yaml
+  - include:
+      file: db/changelog/0074-tenant-db-read-only.yaml

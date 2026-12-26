@@ -64,6 +64,13 @@ class ProbeVerdictCauseSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  it should "tell a read-only file that is not there from one without the schema" in {
+    def refused(text: String) =
+      cause(ProbeVerdict.Failed(QuackError.Permanent(s"Invalid Input Error: $text")))
+    refused(HealthProbe.ReadOnlyFileNotAttached) shouldBe Some(NodeUnhealthy.FileNotAttached)
+    refused(HealthProbe.ReadOnlySchemaMissing) shouldBe Some(NodeUnhealthy.SchemaMissing)
+  }
+
   it should "tell a key mismatch and a clock refusal from another handle refusal" in {
     def handle(text: String) = cause(ProbeVerdict.HandleRefused(text)).get
     handle(s"qod-node: handle ${NodeHandles.KeyMismatchRefusal}") shouldBe

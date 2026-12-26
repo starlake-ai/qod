@@ -345,7 +345,8 @@ if [[ "$IS_REMOTE" == "0" ]]; then
       mkdir -p "$dataPath"
       ;;
     duckdb-file)
-      if [[ -n "$dataPath" ]]; then
+      # A read-only file must be there already.
+      if [[ -n "$dataPath" && "${readOnly:-}" != "true" ]]; then
         mkdir -p "$(dirname "$dataPath")"
       fi
       ;;
@@ -848,13 +849,19 @@ case "$kind" in
     INIT_SQL+="USE \"$catalogAlias\".\"$schemaName\";"$'\n'
     ;;
   duckdb-file)
+    attach_options=""
     if [[ "${encrypted:-}" == "true" ]]; then
-      INIT_SQL+="ATTACH '$data_path_sql' AS \"$catalogAlias\" (ENCRYPTION_KEY '$encryptionKey');"$'\n'
-    else
-      INIT_SQL+="ATTACH '$data_path_sql' AS \"$catalogAlias\";"$'\n'
+      attach_options="ENCRYPTION_KEY '$encryptionKey'"
     fi
+    if [[ "${readOnly:-}" == "true" ]]; then
+      attach_options+="${attach_options:+, }READ_ONLY"
+    fi
+    INIT_SQL+="ATTACH '$data_path_sql' AS \"$catalogAlias\"${attach_options:+ ($attach_options)};"$'\n'
     INIT_SQL+="USE \"$catalogAlias\";"$'\n'
-    INIT_SQL+="CREATE SCHEMA IF NOT EXISTS \"$schemaName\";"$'\n'
+    # DuckDB refuses CREATE SCHEMA on a read-only file even when the schema is there.
+    if [[ "${readOnly:-}" != "true" ]]; then
+      INIT_SQL+="CREATE SCHEMA IF NOT EXISTS \"$schemaName\";"$'\n'
+    fi
     INIT_SQL+="USE \"$catalogAlias\".\"$schemaName\";"$'\n'
     ;;
   memory)

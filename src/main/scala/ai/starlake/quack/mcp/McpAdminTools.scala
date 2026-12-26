@@ -969,6 +969,10 @@ final class McpAdminTools(
         "duckdb-file only: supply your own encryption key instead of letting QoD mint one. " +
           "Never readable back."
       ),
+      "read_only" -> boolProp(
+        "duckdb-file only: open the file read-only, so several nodes can share it and nobody " +
+          "writes it. Create-time only."
+      ),
       tenantProp
     ),
     adminOnly = true,
@@ -993,7 +997,8 @@ final class McpAdminTools(
                 initSql = args("init_sql").flatMap(_.asString).getOrElse(""),
                 managedStorage = bool(args, "managed_storage").getOrElse(false),
                 encrypted = bool(args, "encrypted").getOrElse(false),
-                encryptionKey = str(args, "encryption_key").filter(_.nonEmpty)
+                encryptionKey = str(args, "encryption_key").filter(_.nonEmpty),
+                readOnly = bool(args, "read_only").getOrElse(false)
               ),
               keyOf(principal)
             )(scopeOf)

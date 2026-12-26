@@ -93,6 +93,16 @@ class ReadOnlyCatalogsSpec extends AnyFlatSpec with Matchers:
       catalogs.of(Other) shouldBe empty
     }
 
+  it should "add the alias of a pool's own database when it is opened read-only" in {
+    val catalogs = new FederatedReadOnlyCatalogs()
+    catalogs.wire(
+      _ => List(source("crm", readOnly = true)),
+      k => Option.when(k == Pool)("Sales")
+    )
+    catalogs.of(Pool) shouldBe Set("crm", "sales")
+    catalogs.of(Other) shouldBe Set("crm")
+  }
+
   it should "keep a pool's set for its TTL, then read the sources again" in {
     val now      = new AtomicLong(0L)
     val reads    = new AtomicInteger(0)

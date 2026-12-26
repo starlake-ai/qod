@@ -212,6 +212,15 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
       store.snapshot().pools.find(_.id == p.id).map(shape) shouldBe Some(shape(p))
   }
 
+  it should "round-trip a database's read-only flag" in withStore { store =>
+    store.upsertTenant(tenant)
+    List(true, false).foreach { flag =>
+      store.upsertTenantDb(tenantDb.copy(readOnly = flag))
+      store.listTenantDbs(tenant.id).find(_.id == tenantDb.id).get.readOnly shouldBe flag
+      store.snapshot().tenantDbs.find(_.id == tenantDb.id).get.readOnly shouldBe flag
+    }
+  }
+
   it should "round-trip the pool autoscale band" in withStore { store =>
     store.upsertTenant(tenant)
     store.upsertTenantDb(tenantDb)

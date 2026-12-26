@@ -110,6 +110,23 @@ object NodeUnhealthy:
         "unreachable or refused at start"
     )
 
+  /** The node could not attach the file of its read-only database at start. */
+  val FileNotAttached: Cause =
+    Cause(
+      "file_not_attached",
+      "the node could not open the database's read-only file: it must be at the database's data " +
+        "path on the machine the node runs on, or on S3 with keys that can read it, and no other " +
+        "process may have it open for writing; then restart the node"
+    )
+
+  /** The file of the node's read-only database has no schema of the name the database gives. */
+  val SchemaMissing: Cause =
+    Cause(
+      "schema_missing",
+      "the database's read-only file does not have the schema the database names (schemaName), " +
+        "and QoD does not create it: publish a file that has it, then restart the node"
+    )
+
   /** The node refuses the manager's session handles: no statement runs on it. */
   val HandleRefused: Cause =
     Cause("handle_refused", "the node refuses the manager's session handles")

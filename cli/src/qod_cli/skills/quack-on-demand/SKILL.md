@@ -1652,7 +1652,7 @@ Quack-on-Demand supports per-tenant-db federated catalogs that attach external s
 When creating a tenant-db, pick a `kind`:
 
 - `ducklake` (default) - Postgres metastore + object-store dataPath. Production multi-node persistence.
-- `duckdb-file` - Local `.duckdb` file at `dataPath`. Single-node only (file must exist on every node).
+- `duckdb-file` - Local `.duckdb` file at `dataPath`. Single-node only (file must exist on every node), unless it is opened read-only (below).
 - `memory` - No persistent default catalog: unqualified names resolve in DuckDB's `memory` catalog. Name federated tables by their alias (`fedpg.public.orders`).
 
 For `ducklake` creates, Postgres connection keys are a superuser's to send: anything omitted resolves from the manager's `defaultMetastore` (`QOD_PG_*`) at spawn time, and the row follows later config changes.
@@ -1670,6 +1670,34 @@ where its row and column policies apply to them; any other value is refused with
 the value (one ERROR line each). A database stored with another value keeps working (the value is
 ignored, and boot prints one `WARN:` line for it); clear it with
 `qod database update --tenant <t> --name <db> --default-database ''`.
+
+### Read-only DuckDB file (create-time only)
+
+For a file built elsewhere that QoD only reads. DuckDB locks a file opened for writing, so only one
+node can open it. Opened read-only, several can.
+
+```bash
+# A local path is a superuser's to name.
+qod database create --tenant acme --name sales --kind duckdb-file \
+  --data-path /srv/qod/sales.duckdb --read-only
+```
+
+- The file and its schema (`schemaName`, `main` by default) must be there already. QoD creates
+  neither, and a node that finds one missing stays unhealthy: `qod pool list` and the console show
+  `file_not_attached` or `schema_missing`, and the manager log has an ERROR line.
+- A pool can have more than one node, as long as each node can open the file. It must be at the
+  same path on every machine that runs a node (a shared volume, or a copy on each), or on S3
+  (`--data-path s3://bucket/sales.duckdb`).
+- No other process may have the file open for writing.
+- Nobody writes it, superusers included: `QoD: catalog <alias> is read-only`.
+- After you replace the file, restart the pool's nodes. On a local disk, put the new file in place
+  with a rename: a node keeps reading the old one until it restarts. On S3 it cannot: once the object
+  is overwritten, its queries fail with an ETag error until it restarts.
+- To keep answering while you do it, take the nodes one at a time: `qod node quarantine`, wait until
+  `qod pool list` shows its `inFlight` at 0, `qod node restart` (which ends the quarantine), and wait
+  until it is healthy.
+- It cannot be changed later, by an update or a manifest import.
+- `--read-only` on `ducklake` or `memory` is refused.
 
 ### Encryption at rest (create-time only)
 
@@ -2451,6 +2479,8 @@ Per-node fields surfaced via `/api/pool/list`:
   closed, as it does while it stops, or invalidated by an internal error, when only a restart brings
   it back; `probe_lost` / `probe_refused`: the health probe's
   statement was lost, or answered with an error, often a catalog that cannot be reached;
+  `file_not_attached` / `schema_missing`: the file of a read-only `duckdb-file` database could not
+  be opened, or does not have the database's schema;
   `handle_refused`: it refuses the manager's session handles, the detail says whether a node-key
   secret or the clocks disagree; `unenforced`; `local_files_on`; `probe_error`; `statement_failed`:
   a statement sent there failed in transport; `fleet_leftover` / `foreign_row`: its row was written

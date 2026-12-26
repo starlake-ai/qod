@@ -1154,6 +1154,8 @@ object ManifestImporter extends LazyLogging:
                 // already exists, and that is what must be said.
                 val direction = if mtd.encrypted then "on" else "off"
                 errs += s"tenant '${mt.name}' tenant-db '${mtd.name}': encryption cannot be turned $direction for an existing database -- create a new database and copy the data instead"
+              else if existing.exists(_.readOnly != mtd.readOnly) then
+                errs += s"tenant '${mt.name}' tenant-db '${mtd.name}': readOnly cannot be changed for an existing database -- create a new database on the same file instead"
               else if requireEncryption && existing.isEmpty && dbKind == TenantDbKind.InMemory then
                 // Same two refusals `TenantDbHandlers.validateEncryption` applies to
                 // database/create, in the same order and with the same wording, because they are
@@ -1233,6 +1235,7 @@ object ManifestImporter extends LazyLogging:
                     existing.map(e => (e.initSql, e.initSqlTrusted))
                   ),
                   encrypted = mtd.encrypted,
+                  readOnly = mtd.readOnly,
                   // validate() resolved the parent among this tenant's databases. Absent keeps the
                   // stored row's own: an older manifest must not turn a branch into a plain
                   // database, which maintenance would then clean, deleting its parent's files.

@@ -1142,12 +1142,16 @@ final class PoolSupervisor(
       if td.encrypted && td.kind != TenantDbKind.InMemory then
         perKind.updated(TenantDb.EncryptedKey, "true")
       else perKind.removed(TenantDb.EncryptedKey)
+    val opened =
+      if td.readOnly && td.kind == TenantDbKind.DuckDbFile then
+        stamped.updated(TenantDb.ReadOnlyKey, "true")
+      else stamped.removed(TenantDb.ReadOnlyKey)
     // The same plumbing tells the bash spawn script it may create a missing catalog database: only
     // for a DuckLake row of QoD's own server, whatever the stored metastore says.
     if td.kind == TenantDbKind.DuckLake && TenantDb.onDefaultServer(td.metastore, defaultMetastore)
       && !TenantDb.opensExistingCatalog(td)
-    then stamped.updated(TenantDb.CreateDatabaseKey, "true")
-    else stamped.removed(TenantDb.CreateDatabaseKey)
+    then opened.updated(TenantDb.CreateDatabaseKey, "true")
+    else opened.removed(TenantDb.CreateDatabaseKey)
 
   /** Why `td`'s `defaultDatabase` cannot stand ([[TenantDb.defaultDatabaseError]]): it names
     * another catalog than the one its nodes resolve unqualified names in, read from the row's
@@ -4172,6 +4176,8 @@ final class PoolSupervisor(
         * response. Create-time only: neither engine can encrypt an existing database in place.
         */
       encrypted: Boolean = false,
+      /** Attach the file read-only on every node. `kind=duckdb-file` only, create-time only. */
+      readOnly: Boolean = false,
       gateBypass: Boolean = false,
       /** Whether a superuser or the manager writes this row: it may then take over a Postgres
         * database that already holds something, and choose what [[TenantDb.superuserChoiceError]]
@@ -4309,7 +4315,8 @@ final class PoolSupervisor(
                       defaultSchema = defaultSchema,
                       initSql = initSql,
                       initSqlTrusted = InitSqlTrust.onCreate(initSql, initSqlTrusted),
-                      encrypted = encrypted
+                      encrypted = encrypted,
+                      readOnly = readOnly
                     )
 
                     // A row of another server: no CREATE DATABASE anywhere, its catalog is its

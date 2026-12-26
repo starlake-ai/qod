@@ -60,8 +60,8 @@ export interface NodeInfo {
   serverName?: string | null;
   serverState?: string | null;
   // Why the node is unhealthy, while it is: a fixed code (unreachable, database_closed, probe_lost,
-  // probe_refused, handle_refused, unenforced, local_files_on, probe_error, statement_failed,
-  // fleet_leftover, foreign_row, not_checked), the manager's
+  // probe_refused, file_not_attached, schema_missing, handle_refused, unenforced, local_files_on,
+  // probe_error, statement_failed, fleet_leftover, foreign_row, not_checked), the manager's
   // one-line explanation and when the failures began (ISO-8601). lastProbeAt: the health probe's
   // last answer for the node.
   unhealthyReason?: string | null;
@@ -654,6 +654,9 @@ export interface TenantDbRequest {
   // for kind=ducklake (which manages its own per-file keys) and without
   // encrypted=true. Never returned by any endpoint -- the server never echoes it back.
   encryptionKey?: string;
+  // kind=duckdb-file only: every node opens the file read-only, so several can share it.
+  // Create-time only.
+  readOnly?: boolean;
 }
 
 // Resolved manager defaults for the database-create form's metastore section.
@@ -690,6 +693,8 @@ export interface TenantDbResponse {
   /** The parent database's id, on a branch; absent or null otherwise. */
   branchOf?: string | null;
   encrypted: boolean;
+  /** A duckdb-file database whose file every node opens read-only. */
+  readOnly?: boolean;
   /** Whether initSql was written by a superuser or the manager (nodes run it as written) rather
     * than a tenant admin (nodes run only its allowlisted statements). Read-only. */
   initSqlTrusted?: boolean;

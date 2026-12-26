@@ -80,7 +80,11 @@ object ProbeVerdict:
       case Failed(QuackError.Transient(_, true)) =>
         Some(NodeUnhealthy.unreachable(node.host, node.port))
       case Failed(QuackError.Transient(_, _)) => Some(NodeUnhealthy.ProbeLost)
-      case Failed(QuackError.Permanent(_))    => Some(NodeUnhealthy.ProbeRefused)
+      case Failed(QuackError.Permanent(m)) if m.contains(HealthProbe.ReadOnlyFileNotAttached) =>
+        Some(NodeUnhealthy.FileNotAttached)
+      case Failed(QuackError.Permanent(m)) if m.contains(HealthProbe.ReadOnlySchemaMissing) =>
+        Some(NodeUnhealthy.SchemaMissing)
+      case Failed(QuackError.Permanent(_)) => Some(NodeUnhealthy.ProbeRefused)
 
   /** What `verdict` says of the local-files hold (`NodeLoad.localFilesNotOff`): `Some(None)` lifts
     * it (the read showed the node off, or none was asked for, as with local files on),

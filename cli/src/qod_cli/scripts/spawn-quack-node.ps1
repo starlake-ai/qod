@@ -25,6 +25,7 @@
                                         tables, DuckLake's METADATA_SCHEMA; `public` when unset)
     dataPath                           (DuckLake data files directory)
     encrypted                          (`true` for an encrypted database, stamped by the manager)
+    readOnly                           (`true` for a duckdb-file opened read-only, stamped by the manager)
 
   These metastore keys are TenantDb.NodeEnvKeys: every launcher passes them and no other metastore
   key (a metastore is tenant-admin input), so a metastore key this script starts reading must be
@@ -369,6 +370,8 @@ if (-not $isRemote -and -not [string]::IsNullOrEmpty($dataPath) -and
 # The starting directory is not validated like the rest of the metastore: double any quote.
 $dataPathSql = ([string]$dataPath).Replace("'", "''")
 
+$readOnly = [Environment]::GetEnvironmentVariable('readOnly')
+
 # New-Item behaviour differs by kind: for `ducklake`, dataPath is a parquet
 # DIRECTORY, so creating the path itself is correct. For `duckdb-file`,
 # dataPath is a .duckdb FILE path - creating a directory at that exact path
@@ -381,7 +384,8 @@ if (-not $isRemote) {
       New-Item -ItemType Directory -Force -Path $dataPath | Out-Null
     }
     'duckdb-file' {
-      if (-not [string]::IsNullOrEmpty($dataPath)) {
+      # A read-only file must be there already.
+      if (-not [string]::IsNullOrEmpty($dataPath) -and $readOnly -cne 'true') {
         $parent = Split-Path -Path $dataPath -Parent
         if (-not [string]::IsNullOrEmpty($parent)) {
           New-Item -ItemType Directory -Force -Path $parent | Out-Null
@@ -875,13 +879,17 @@ switch ($kind) {
     [void]$sb.AppendLine("USE ""$catalogAlias"".""$schemaName"";")
   }
   'duckdb-file' {
-    if ($encrypted -ceq 'true') {
-      [void]$sb.AppendLine("ATTACH '$dataPathSql' AS ""$catalogAlias"" (ENCRYPTION_KEY '$encryptionKey');")
-    } else {
-      [void]$sb.AppendLine("ATTACH '$dataPathSql' AS ""$catalogAlias"";")
-    }
+    $attachOptions = @()
+    if ($encrypted -ceq 'true') { $attachOptions += "ENCRYPTION_KEY '$encryptionKey'" }
+    if ($readOnly -ceq 'true') { $attachOptions += 'READ_ONLY' }
+    $attachOptionsSql = ''
+    if ($attachOptions.Count -gt 0) { $attachOptionsSql = " ($($attachOptions -join ', '))" }
+    [void]$sb.AppendLine("ATTACH '$dataPathSql' AS ""$catalogAlias""$attachOptionsSql;")
     [void]$sb.AppendLine("USE ""$catalogAlias"";")
-    [void]$sb.AppendLine("CREATE SCHEMA IF NOT EXISTS ""$schemaName"";")
+    # DuckDB refuses CREATE SCHEMA on a read-only file even when the schema is there.
+    if ($readOnly -cne 'true') {
+      [void]$sb.AppendLine("CREATE SCHEMA IF NOT EXISTS ""$schemaName"";")
+    }
     [void]$sb.AppendLine("USE ""$catalogAlias"".""$schemaName"";")
   }
   'memory' {

@@ -1,17 +1,26 @@
 package ai.starlake.quack.it
 
+import ai.starlake.quack.ManagedObjectStoreConfig
 import ai.starlake.quack.it.authz.AuthzStack
+import ai.starlake.quack.ondemand.federation.IcebergFixture
 import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import ai.starlake.quack.ondemand.storage.S3ManagedStoreClient
 import io.circe.Json
 import io.circe.parser.parse
+import ch.qos.logback.classic.{Level, Logger}
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.slf4j.LoggerFactory
 
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, Path, StandardCopyOption}
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -620,6 +629,175 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     val tt = get(s"$db/schemas/$FileSchema/tables/f/rows", alice, "asOf=1")
     tt.status shouldBe 400
     tt.error._1 shouldBe "invalid_kind"
+  }
+
+  /** A closed DuckDB file with one table, as a job would publish it. */
+  private def publishFile(name: String, value: Int = 1): Path =
+    val file = work.resolve(name)
+    List(
+      s"ATTACH '$file' AS building",
+      s"CREATE SCHEMA building.$FileSchema",
+      s"CREATE TABLE building.$FileSchema.t AS SELECT $value AS v",
+      "DETACH building"
+    ).foreach(admin("mem", _))
+    file
+
+  /** A read-only database on `dataPath` and a pool of `size` nodes, both called `name`. */
+  private def readOnlyPool(
+      name: String,
+      dataPath: String,
+      size: Int,
+      extra: (String, Json)*
+  ): Unit =
+    val db = createDb(
+      Acme,
+      name,
+      "duckdb-file",
+      (Seq(
+        "dataPath"  -> s(dataPath),
+        "metastore" -> Json.obj("dbName" -> s(name), "schemaName" -> s(FileSchema)),
+        "readOnly"  -> Json.True
+      ) ++ extra)*
+    )
+    stack.post(
+      "/api/pool/create",
+      s"""{"tenant":"$Acme","tenantDb":"$db","pool":"$name","size":$size,
+         |"roleDistribution":{"writeonly":0,"readonly":0,"dual":$size}}""".stripMargin
+    )
+
+  private def nodesOf(pool: String): List[io.circe.HCursor] =
+    stack
+      .get("/api/pool/list")
+      .hcursor
+      .downField("pools")
+      .values
+      .toList
+      .flatten
+      .filter(_.hcursor.get[String]("pool").contains(pool))
+      .flatMap(_.hcursor.downField("nodes").values.toList.flatten)
+      .map(_.hcursor)
+
+  private def servedByTwoNodes(name: String): Unit =
+    stack.await("both nodes healthy", 120.seconds) {
+      Option.when(nodesOf(name).count(_.get[Boolean]("healthy").contains(true)) == 2)(())
+    }
+    admin(name, "SELECT v FROM t") shouldBe List("1")
+    List(s"INSERT INTO $name.$FileSchema.t VALUES (2)", s"DETACH $name").foreach { sql =>
+      withClue(s"$sql -> ") {
+        stack
+          .flight(sql, "admin", "admin", Acme, name, superuser = true)
+          .left
+          .toOption
+          .getOrElse("ran") should include(s"QoD: catalog $name is read-only")
+      }
+    }
+
+  "a read-only duckdb-file database" should "be served by two nodes and refuse a superuser's write" in {
+    readOnlyPool("published", publishFile("published.duckdb").toString, 2)
+    servedByTwoNodes("published")
+  }
+
+  it should "move to a new file one node at a time while people read" in {
+    val stop    = new AtomicBoolean(false)
+    val answers = new ConcurrentLinkedQueue[Either[String, List[String]]]()
+    // Half of them slow enough to be running when their node is taken out.
+    val slow    = "SELECT v FROM t WHERE (SELECT sum(hash(i)) FROM range(150000000) r(i)) > 0"
+    val readers = List.tabulate(8) { i =>
+      Thread.ofPlatform().start { () =>
+        while !stop.get() do
+          answers.add(
+            Try(
+              stack.flight(
+                if i % 2 == 0 then "SELECT v FROM t" else slow,
+                "admin",
+                "admin",
+                Acme,
+                "published",
+                superuser = true
+              )
+            ).fold(e => Left(e.toString), identity)
+          )
+          ()
+      }
+    }
+    try
+      stack.await("a first answer")(Option.when(!answers.isEmpty)(()))
+      Files.move(
+        publishFile("next.duckdb", value = 2),
+        work.resolve("published.duckdb"),
+        StandardCopyOption.ATOMIC_MOVE
+      )
+      val ids = nodesOf("published").flatMap(_.get[String]("nodeId").toOption)
+      ids should have size 2
+      ids.foreach { id =>
+        val body = obj(
+          "tenant"   -> s(Acme),
+          "tenantDb" -> s(s"${Acme}_published"),
+          "pool"     -> s("published"),
+          "nodeId"   -> s(id)
+        )
+        def node = nodesOf("published").find(_.get[String]("nodeId").contains(id))
+        stack.post("/api/node/quarantine", body)
+        stack.await("its statements to end")(node.filter(_.get[Int]("inFlight").contains(0)))
+        stack.post("/api/node/restart", body, timeoutSec = 90)
+        stack.await("it to be healthy")(node.filter(_.get[Boolean]("healthy").contains(true)))
+      }
+    finally
+      stop.set(true)
+      readers.foreach(_.join())
+    answers.asScala.toSet shouldBe Set(Right(List("1")), Right(List("2")))
+    admin("published", "SELECT v FROM t") shouldBe List("2")
+  }
+
+  it should "be served by two nodes from S3" in {
+    val endpoint = s"http://${IcebergFixture.s3Endpoint}"
+    val bucket   = s"qod-read-only-$run"
+    val store    = new S3ManagedStoreClient(
+      ManagedObjectStoreConfig(
+        enabled = true,
+        endpoint = endpoint,
+        bucket = bucket,
+        accessKeyId = "admin",
+        secretAccessKey = "password"
+      )
+    )
+    assume(store.ensureBucket().isRight, IcebergFixture.missingFixture)
+    store.putObject(
+      "sales.duckdb",
+      Files.readAllBytes(publishFile("for-s3.duckdb"))
+    ) shouldBe Right(())
+    readOnlyPool(
+      "bucketed",
+      s"s3://$bucket/sales.duckdb",
+      2,
+      "objectStore" -> Json.obj(
+        "s3_endpoint"          -> s(endpoint),
+        "s3_access_key_id"     -> s("admin"),
+        "s3_secret_access_key" -> s("password"),
+        "s3_region"            -> s("us-east-1"),
+        "s3_url_style"         -> s("path")
+      )
+    )
+    servedByTwoNodes("bucketed")
+  }
+
+  it should "say in the pool listing and once in the log that its file is not there" in {
+    val log = LoggerFactory.getLogger("ai.starlake.quack.Main$").asInstanceOf[Logger]
+    val app = new ListAppender[ILoggingEvent]()
+    app.start()
+    log.addAppender(app)
+    def lines = app.list.asScala.toList
+      .filter(e => e.getLevel == Level.ERROR && e.getFormattedMessage.contains("read-only file"))
+    try
+      readOnlyPool("absent", work.resolve("absent.duckdb").toString, 1)
+      def probedAt(reason: String) = nodesOf("absent").headOption
+        .filter(_.get[String]("unhealthyReason").contains(reason))
+        .flatMap(_.get[String]("lastProbeAt").toOption)
+      val first = stack.await("the node's reason", 60.seconds)(probedAt("file_not_attached"))
+      stack.await("another check", 60.seconds)(probedAt("file_not_attached").filter(_ != first))
+      lines should have size 1
+    finally log.detachAppender(app)
+    Files.exists(work.resolve("absent.duckdb")) shouldBe false
   }
 
   "a memory database" should "be qualified as \"memory\".\"main\" and refuse asOf" in {
