@@ -11,7 +11,7 @@
       "source": "./plugins/qod",
       "description": "Operate a Quack on Demand FlightSQL gateway through the qod CLI: boot/stop the manager, manage tenants, pools, RBAC and policies, inspect nodes, run SQL.",
       "homepage": "https://docs.starlake.ai/qod",
-      "repository": "https://github.com/starlake-ai/quack-on-demand"
+      "repository": "https://github.com/starlake-ai/qod"
     }
   ]
 }

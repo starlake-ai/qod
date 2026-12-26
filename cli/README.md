@@ -20,7 +20,7 @@ pip install -e 'cli[dev]'
 ```
 
 Released versions are published to PyPI as `qod` (`qod-cli`, the original name,
-remains as a compatibility alias built from [shim-qod-cli/](shim-qod-cli/)):
+remains as a compatibility alias built from [shim-qod-cli/](https://github.com/starlake-ai/qod/tree/main/cli/shim-qod-cli)):
 
 ```bash
 pip install qod
@@ -460,7 +460,7 @@ credentials the workload already holds, as the tenant user its role is mapped to
 profile's), TLS too, and the edge certificate is always verified (`QOD_TLS_CA_FILE` for a private
 CA). `--workload ""` (or `QOD_WORKLOAD=`) turns a profile's workload off. Tenant admins manage
 issuers and mappings with `qod tenant workload ...`. See
-[Workload identity for Flight SQL](../examples/python/WORKLOAD_IDENTITY.md).
+[Workload identity for Flight SQL](https://github.com/starlake-ai/qod/blob/main/examples/python/WORKLOAD_IDENTITY.md).
 
 For password connections, credentials are resolved in this order:
 

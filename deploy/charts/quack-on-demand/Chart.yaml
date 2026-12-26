@@ -1,16 +1,17 @@
 apiVersion: v2
 name: quack-on-demand
 description: |
-  A production-FlightSQL gateway in front of DuckDB Quack + DuckLake.
+  Quack on Demand, the open-source, agent-safe data plane for DuckDB and
+  DuckLake: one governed endpoint for people, BI tools and AI agents.
   This chart deploys the manager process which serves the admin REST/UI and
   the FlightSQL edge, and supervises Quack node pods in the same namespace
   via the manager's built-in KubernetesQuackBackend.
 type: application
 version: 0.19.0
 appVersion: 0.19.0
-home: https://github.com/starlake-ai/quack-on-demand
+home: https://github.com/starlake-ai/qod
 sources:
-  - https://github.com/starlake-ai/quack-on-demand
+  - https://github.com/starlake-ai/qod
 maintainers:
   - name: Starlake
     url: https://starlake.ai
@@ -21,4 +22,4 @@ keywords:
   - arrow
   - sql
   - analytics
-icon: https://raw.githubusercontent.com/starlake-ai/quack-on-demand/main/assets/icon.png
+icon: https://raw.githubusercontent.com/starlake-ai/qod/main/assets/public/png/mark-light-512.png

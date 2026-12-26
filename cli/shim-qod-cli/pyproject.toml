@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/starlake-ai/quack-on-demand"
+Homepage = "https://github.com/starlake-ai/qod"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/qod_cli_shim"]

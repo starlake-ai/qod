@@ -1,6 +1,6 @@
 # quack-on-demand Helm chart
 
-Deploys the [quack-on-demand](https://github.com/starlake-ai/quack-on-demand) manager onto Kubernetes. The manager serves the admin REST/UI on `:20900`, the FlightSQL edge on `:31338` and the native Quack protocol front door on `:9494`, and supervises Quack node pods in the same namespace via its built-in `KubernetesQuackBackend`.
+Deploys the [quack-on-demand](https://github.com/starlake-ai/qod) manager onto Kubernetes. The manager serves the admin REST/UI on `:20900`, the FlightSQL edge on `:31338` and the native Quack protocol front door on `:9494`, and supervises Quack node pods in the same namespace via its built-in `KubernetesQuackBackend`.
 
 ## Prerequisites
 
@@ -33,8 +33,8 @@ from a checkout:
 The bundled `run-local-stack-k8s.sh` script handles everything: creates a kind cluster, applies an in-cluster Postgres + SeaweedFS, then `helm install`s the chart wired against them. Requires `kind`, `kubectl`, `helm`, and `docker`.
 
 ```bash
-git clone https://github.com/starlake-ai/quack-on-demand
-cd quack-on-demand
+git clone https://github.com/starlake-ai/qod
+cd qod
 
 ./deploy/charts/quack-on-demand/local-stack-k8s/run-local-stack-k8s.sh
 # NUKE=1            wipe the namespace before reinstalling
