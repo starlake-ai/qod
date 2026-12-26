@@ -350,10 +350,14 @@ class McpCatalogReachSpec extends AnyFlatSpec with Matchers:
     superuserAdmissible = false
   )
 
-  "reach" should "withhold the comments a member's column policies cover" in {
+  /** bob's reach through `reach()`, holding `policy` and a grant on the fixture's pool. The
+    * fixture's database is in memory: its name is `acme_main`, and the node binds its tables under
+    * the catalog `memory`.
+    */
+  private def reachUnder(policy: RoleColumnPolicy): McpCatalogReach.Reach =
     val fix = SecurityFixtures.freshStore()
     fix.store.upsertRole(RbacRole("r-masked", SecurityFixtures.TenantId, "masked", None))
-    fix.store.insertColumnPolicy(emailMask().copy(roleId = "r-masked"))
+    fix.store.insertColumnPolicy(policy.copy(roleId = "r-masked"))
     fix.store.addUserRole(fix.bobUserId, "r-masked")
     fix.store.insertPoolPermission(
       PoolPermission(
@@ -365,13 +369,31 @@ class McpCatalogReachSpec extends AnyFlatSpec with Matchers:
     )
     val sup = new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, fix.store)
     sup.restore()
-    val reach = new McpCatalogReach(sup, anyScope)
+    new McpCatalogReach(sup, anyScope)
       .reach(Some("key"), bob, SecurityFixtures.TenantId, SecurityFixtures.TenantDbName)
       .fold(fail(_), identity)
+
+  "reach" should "withhold the comments a member's column policies cover" in {
+    val reach = reachUnder(emailMask())
     reach.comments shouldBe a[CommentView.HideUnder]
     commentsOf(reach.detail(described)) shouldBe List(
       ("id", Some("key"), false),
       ("email", None, false)
+    )
+  }
+
+  it should "match a member's column policy on the database's catalog alias, never its name" in {
+    SecurityFixtures.TenantDbName shouldBe "acme_main"
+    val underAlias = reachUnder(emailMask("memory"))
+    underAlias.catalog shouldBe "memory"
+    commentsOf(underAlias.detail(described)) shouldBe List(
+      ("id", Some("key"), false),
+      ("email", None, false)
+    )
+    // A policy naming the database's name covers no table the node binds, so it hides nothing.
+    commentsOf(reachUnder(emailMask("acme_main")).detail(described)) shouldBe List(
+      ("id", Some("key"), false),
+      ("email", Some("xxx"), true)
     )
   }
 
