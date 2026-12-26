@@ -4190,6 +4190,15 @@ abstract class AuthzEndToEndCases(
     allowed("fran", "lake", viaFunction, Some(shown))
     allowed("fran", "lake", viaInformationSchema, Some(shown))
     allowed("tess", "lake", viaFunction, Some(shown))
+    // pg_catalog.pg_description lists every comment, column comments included (its body reads the
+    // listing functions' comment, duckdb_columns()'s among them), and the gateway's filter does not
+    // rewrite it: only the node's refusal keeps it shut.
+    refused(
+      "mona",
+      "lake",
+      "SELECT description FROM pg_catalog.pg_description",
+      node = "pg_catalog.pg_description is reserved to superusers"
+    )
     // A column policy withholds no table comment.
     allowed(
       "mona",
