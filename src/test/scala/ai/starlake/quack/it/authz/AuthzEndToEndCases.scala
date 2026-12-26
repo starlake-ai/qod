@@ -6,6 +6,7 @@ import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.storage.S3ManagedStoreClient
 import io.circe.Json
+import org.apache.arrow.flight.FlightStatusCode
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -2110,6 +2111,172 @@ abstract class AuthzEndToEndCases(
       // Status only: a grant the case already revoked answers an error, which is expected here.
       grants.foreach(id => stack.postStatus("/api/pool/permission/revoke", obj("id" -> s(id))))
       stack.postStatus("/api/user/delete", obj("id" -> s(frankId)))
+  }
+
+  // ---------- access removed while a result streams ----------
+
+  // Far more than the edge and the client buffer, so most of it is unsent at the first batch.
+  private val LongRows = 5000000L
+
+  private def longRead: String =
+    s"SELECT o.id FROM $lake.main.orders o, range(${LongRows / 10}) r(i)"
+
+  private def stillRunning(user: String): Unit =
+    val running = stack.get("/api/node/active-statements").hcursor.downField("statements")
+    val users   = running.as[List[Json]].fold(e => throw e, identity)
+    users.flatMap(_.hcursor.get[String]("user").toOption) should contain(user)
+
+  "a grant revoked while a result streams" should "leave that result whole and refuse the next statement" in {
+    ready()
+    val held = stack.heldFlight("alice", AlicePw, Acme, "lake")
+    try
+      val (rows, error) = held.stream(longRead) {
+        stillRunning("alice")
+        stack.post("/api/role/permission/revoke", obj("id" -> s(ordersGrant)))
+      }
+      error shouldBe None
+      rows shouldBe LongRows
+      held.run(s"SELECT count(*) FROM $lake.main.orders") match
+        case Left(err) => err should include("lacks grants")
+        case Right(r)  => fail(s"expected a refusal, got rows $r")
+    finally
+      held.close()
+      // Fails harmlessly when the case stopped before the revoke.
+      stack.postStatus("/api/role/permission/revoke", obj("id" -> s(ordersGrant)))
+      ordersGrant = grant(lake, "main", "orders", "RO")
+  }
+
+  "a user disabled while a result streams" should "leave that result whole and be refused the next statement" in {
+    ready()
+    val gusPw = "gus-e2e-pw-1"
+    val gusId = stack
+      .post(
+        "/api/user/create",
+        obj(
+          "tenant"   -> s(Acme),
+          "username" -> s("gus"),
+          "password" -> s(gusPw),
+          "kind"     -> s("user"),
+          "roles"    -> Json.arr(s("e2e_reader")),
+          "groups"   -> Json.arr(s("qod_all_pools"))
+        )
+      )
+      .hcursor
+      .get[String]("id")
+      .fold(e => throw e, identity)
+    try
+      val held = stack.heldFlight("gus", gusPw, Acme, "lake")
+      try
+        val (rows, error) = held.stream(longRead) {
+          stillRunning("gus")
+          stack.post("/api/user/update", obj("id" -> s(gusId), "enabled" -> Json.False))
+        }
+        error shouldBe None
+        rows shouldBe LongRows
+        held.run(s"SELECT count(*) FROM $lake.main.orders") shouldBe a[Left[?, ?]]
+      finally held.close()
+      stack.flight("SELECT 1", "gus", gusPw, Acme, "lake") shouldBe a[Left[?, ?]]
+    finally stack.postStatus("/api/user/delete", obj("id" -> s(gusId)))
+  }
+
+  "a token revoked while its result streams" should "end the stream with an error, short of its rows" in {
+    ready()
+    val session = stack.login(Some(Acme), "alice", AlicePw)
+    val created = stack.post(
+      "/api/auth/pat/create",
+      obj("name" -> s(s"stream-revoke-$run"), "dropAdmin" -> Json.False),
+      token = session
+    )
+    val tok  = created.hcursor.get[String]("token").fold(e => throw e, identity)
+    val id   = created.hcursor.get[String]("id").fold(e => throw e, identity)
+    val held = stack.heldFlight("token", tok, Acme, "lake")
+    try
+      val (rows, error) = held.stream(longRead) {
+        stillRunning("alice")
+        stack.post("/api/auth/pat/revoke", obj("id" -> s(id)), token = session)
+      }
+      error.map(_.status.code) shouldBe Some(FlightStatusCode.UNAUTHORIZED)
+      rows should be < LongRows
+      held.run("SELECT 1") shouldBe a[Left[?, ?]]
+    finally held.close()
+  }
+
+  // ---------- MCP run_sql ----------
+
+  private val mcpTokens = scala.collection.mutable.Map.empty[String, String]
+
+  /** `sql` through MCP `run_sql` under a token of `user`: every row as `a,b`, as the doors give
+    * them (Right), or the tool's error (Left).
+    */
+  private def overMcp(user: String, database: String, sql: String): Either[String, List[String]] =
+    val pat = mcpTokens.getOrElseUpdate(user, patOf(user, s"mcp-door-$user"))
+    stack.mcp(pat, sql, database).map { text =>
+      val answer = io.circe.parser.parse(text).fold(e => throw e, identity).hcursor
+      answer.get[Boolean]("truncated") shouldBe Right(false)
+      answer
+        .get[List[List[Json]]]("rows")
+        .fold(e => throw e, identity)
+        .map(_.map(c => c.asString.getOrElse(c.noSpaces)).mkString(","))
+    }
+
+  private def refusedOverMcp(user: String, database: String, sql: String): Unit =
+    withClue(s"[mcp] $user: $sql -> ") {
+      overMcp(user, database, sql) match
+        case Left(err) => err should (include("QoD: ") and include("lacks grants"))
+        case Right(r)  => fail(s"expected a refusal, got rows $r")
+    }
+
+  "MCP run_sql" should "allow and refuse by grant, on the node" in {
+    ready()
+    overMcp("alice", lake, s"SELECT count(*) FROM $lake.main.orders") shouldBe Right(List("10"))
+    overMcp("alice", lake, s"INSERT INTO $lake.main.events VALUES (900, 'mcp')") shouldBe
+      a[Right[?, ?]]
+    try
+      overMcp("alice", lake, s"SELECT v FROM $lake.main.events WHERE id = 900") shouldBe
+        Right(List("mcp"))
+    finally admin("lake", s"DELETE FROM $lake.main.events WHERE id = 900")
+    List(
+      s"SELECT x FROM $lake.main.secret",
+      s"SELECT x FROM $lake.main.v_secret",
+      s"UPDATE $lake.main.orders SET v = 'x'",
+      s"DELETE FROM $lake.main.orders",
+      s"INSERT INTO $lake.main.events SELECT x, 'leak' FROM $lake.main.secret",
+      s"SELECT 1; INSERT INTO $lake.main.orders VALUES (99, 'batch')"
+    ).foreach(refusedOverMcp("alice", lake, _))
+    admin("lake", s"SELECT count(*) FROM $lake.main.orders WHERE v <> 'x'") shouldBe List("10")
+    admin("lake", s"SELECT count(*) FROM $lake.main.events WHERE v = 'leak'") shouldBe List("0")
+  }
+
+  it should "answer only the rows a row policy keeps" in {
+    ready()
+    val cases = List(
+      "SELECT id, v FROM pgfed.e2e.orders ORDER BY id" -> List("1,a"),
+      "SELECT count(*) FROM pgfed.e2e.orders"          -> List("1"),
+      "SELECT v FROM pgfed.e2e.orders WHERE id = 2"    -> Nil
+    )
+    cases.foreach { (sql, rows) =>
+      withClue(s"$sql -> ")(overMcp("rhea", fed, sql) shouldBe Right(rows))
+    }
+  }
+
+  it should "answer a masked column masked, a predicate on it included" in {
+    ready()
+    feedRange // feed_a, whose email column mona reads masked
+    overMcp("maya", fed, "SELECT * FROM pgfed.e2e.orders WHERE id <= 2 ORDER BY id") shouldBe
+      Right(List("1,***", "2,***"))
+    overMcp("maya", fed, "SELECT id FROM pgfed.e2e.orders WHERE v = 'a'") shouldBe Right(Nil)
+    overMcp("mona", lake, s"SELECT email FROM $lake.main.feed_a WHERE id = 1") shouldBe
+      Right(List("***"))
+  }
+
+  it should "refuse on the next call under the same token once a grant is revoked" in {
+    ready()
+    val sql         = s"SELECT x FROM $lake.main.secret"
+    val secretGrant = grant(lake, "main", "secret", "RO")
+    try overMcp("alice", lake, sql) shouldBe Right(List("42"))
+    finally stack.post("/api/role/permission/revoke", obj("id" -> s(secretGrant)))
+    refusedOverMcp("alice", lake, sql)
+    overMcp("alice", lake, s"SELECT count(*) FROM $lake.main.orders") shouldBe Right(List("10"))
   }
 
   "a dead decision replica" should "give a retryable error, and the retry pass" in {

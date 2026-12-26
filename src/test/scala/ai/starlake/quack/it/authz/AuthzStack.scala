@@ -747,6 +747,25 @@ final class HeldFlight(port: Int, user: String, password: String, tenant: String
     catch case e: FlightRuntimeException => Left(e.getMessage)
     finally if session.isEmpty then session = Option(bearer.getCredentialCallOption)
 
+  /** `sql` on this connection with `between` run after the first batch, the rest of the result
+    * still unsent: the rows read, and the error that ended the stream if one did.
+    */
+  def stream(sql: String)(between: => Unit): (Long, Option[FlightRuntimeException]) =
+    var rows = 0L
+    try
+      val info =
+        try fsql.execute(sql, session.getOrElse(basic))
+        finally if session.isEmpty then session = Option(bearer.getCredentialCallOption)
+      val result = fsql.getStream(info.getEndpoints.get(0).getTicket, session.getOrElse(basic))
+      try
+        if result.next() then
+          rows += result.getRoot.getRowCount
+          between
+          while result.next() do rows += result.getRoot.getRowCount
+        (rows, None)
+      finally result.close()
+    catch case e: FlightRuntimeException => (rows, Some(e))
+
   /** `sql` as a FlightSQL prepared statement on this connection (prepare, then execute the handle):
     * every row as `a,b` (Right), or the error the client got (Left).
     */

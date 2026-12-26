@@ -645,6 +645,82 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       .header("Cache-Control") shouldBe Some("private, max-age=300")
   }
 
+  "a principal with a row policy and a mask" should "see them through /rows, its filters included" in {
+    val role = stack
+      .post("/api/role/create", obj("tenant" -> s(Acme), "name" -> s("rest_limited")))
+      .hcursor
+      .get[String]("id")
+      .fold(e => throw e, identity)
+    val table = List(
+      "catalogName" -> s(lakeDb),
+      "schemaName"  -> s(LakeSchema),
+      "tableName"   -> s("orders")
+    )
+    stack.post(
+      "/api/role/permission/grant",
+      obj(
+        "roleId"  -> s(role),
+        "catalog" -> s(lakeDb),
+        "schema"  -> s(LakeSchema),
+        "table"   -> s("orders"),
+        "verb"    -> s("RO")
+      )
+    )
+    stack.post(
+      "/api/role/row-policy/create",
+      obj(
+        (List(
+          "roleId"       -> s(role),
+          "name"         -> s("rest_rows"),
+          "predicateSql" -> s("o_customer = 'alice'")
+        ) ++ table)*
+      )
+    )
+    stack.post(
+      "/api/role/column-policy/create",
+      obj(
+        (List(
+          "roleId"       -> s(role),
+          "columnName"   -> s("o_total"),
+          "action"       -> s("mask"),
+          "transformSql" -> s("TRY_CAST(0.0 AS DECIMAL(12,2))")
+        ) ++ table)*
+      )
+    )
+    val pw = "carol-e2e-pw-1"
+    stack.post(
+      "/api/user/create",
+      obj(
+        "tenant"   -> s(Acme),
+        "username" -> s("carol"),
+        "password" -> s(pw),
+        "roles"    -> Json.arr(s("rest_limited")),
+        "groups"   -> Json.arr(s("qod_all_pools"))
+      )
+    )
+    val minted = stack
+      .post(
+        "/api/auth/pat/create",
+        obj("name" -> s(s"e2e-carol-$run")),
+        token = stack.login(Some(Acme), "carol", pw)
+      )
+      .hcursor
+    val carol = Some(
+      Pat(
+        minted.get[String]("id").fold(e => throw e, identity),
+        minted.get[String]("token").fold(e => throw e, identity)
+      )
+    )
+    def rows(query: String): Resp = okResp(get(rowsOf("orders"), carol, query))
+
+    val all = rows("select=o_id,o_total&order=o_id&limit=6")
+    ints(all, "o_id") shouldBe List(10, 30, 50, 70, 90)
+    field(all, "o_total").map(_.asNumber.map(_.toDouble)).distinct shouldBe List(Some(0.0))
+    // Neither filter may reach the hidden row or the stored value.
+    ints(rows("select=o_id&o_customer=eq.bob"), "o_id") shouldBe Nil
+    ints(rows("select=o_id&o_total=gt.0"), "o_id") shouldBe Nil
+  }
+
 object RestEdgeEndToEndSpec:
 
   /** The stack's manager port, which also serves the REST data edge under `/data/v1`. */
