@@ -82,17 +82,26 @@ private[parser] object DuckDBDialectMapper extends DialectMapper:
     * calling toTableRef. If encountered here, they are treated as regular table names.
     */
   def toTableRef(table: Table, config: Config): Either[DenyReason, TableRef] =
-    val tableName  = table.getUnquotedName
-    val schemaName = Option(table.getUnquotedSchemaName)
-    val dbName     = Option(table.getUnquotedDatabaseName)
-    // More than three parts: refused by the ANSI mapper (NestedSchemaRef), ahead of this check.
-    (dbName, schemaName) match
-      case (None, Some(head))
-          if table.getNameParts.size <= 3 &&
-            config.normalizedAttachedCatalogs.contains(IdentifierFold.fold(head)) =>
-        Left(DenyReason.AmbiguousCatalogRef(s"$head.$tableName", head))
-      case _ =>
-        AnsiDialectMapper.toTableRef(table, config)
+    // DuckLake 1.1 supports nested schemas (e.g. catalog.partner.project.main.table).
+    // JSqlParser stores getNameParts in reverse order: [table, leafSchema, ..., rootSchema, catalog].
+    // Fold intermediate schema segments into a dotted schema path on TableRef so the catalog is
+    // preserved and a >3-part name never collapses to a wrong 3-part ref.
+    if table.getNameParts.size > 3 then
+      val parts = table.getNameParts.asScala.toList.map(p => p.stripPrefix("\"").stripSuffix("\""))
+      val tableName    = parts.head
+      val dbName       = parts.last
+      val nestedSchema = parts.tail.init.reverse.mkString(".")
+      Right(TableRef(dbName, nestedSchema, tableName))
+    else
+      val tableName  = table.getUnquotedName
+      val schemaName = Option(table.getUnquotedSchemaName)
+      val dbName     = Option(table.getUnquotedDatabaseName)
+      (dbName, schemaName) match
+        case (None, Some(head))
+            if config.normalizedAttachedCatalogs.contains(IdentifierFold.fold(head)) =>
+          Left(DenyReason.AmbiguousCatalogRef(s"$head.$tableName", head))
+        case _ =>
+          AnsiDialectMapper.toTableRef(table, config)
 
   /** Check whether DuckDB reads a JSqlParser Table as a file rather than a table. The caller should
     * use this to filter before calling toTableRef.
