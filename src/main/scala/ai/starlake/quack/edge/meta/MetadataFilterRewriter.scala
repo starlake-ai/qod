@@ -109,11 +109,15 @@ enum MetadataFilterOutcome:
   *
   * A filterable reference of any other catalog is refused, never left alone: DuckDB resolves
   * `system.information_schema.tables` to the very view this filter narrows, and no other catalog
-  * has an information_schema. Neither these nor DuckDB's other built-in views (pg_catalog's,
-  * `sqlite_master`, the parenless `duckdb_tables`) reach a node unrefused: qod-node refuses a
-  * non-superuser's read of any built-in view but the four filtered ones, and of those any name but
-  * `information_schema.<view>` in the statement's own text (a search path through
-  * information_schema, a string, a view's body), which is the one spelling this filter rewrites.
+  * has an information_schema. That holds for the listings the scope substitutes (every one when it
+  * narrows, else those whose estimates or comments it withholds), so a scope that does not narrow
+  * leaves to the node another catalog's reference to a listing it does not substitute, such as
+  * `system.information_schema.tables` under a column policy. Neither these nor DuckDB's other
+  * built-in views (pg_catalog's, `sqlite_master`, the parenless `duckdb_tables`) reach a node
+  * unrefused: qod-node refuses a non-superuser's read of any built-in view but the four filtered
+  * ones, and of those any name but `information_schema.<view>` in the statement's own text (a
+  * search path through information_schema, a string, a view's body), which is the one spelling this
+  * filter rewrites.
   */
 final class MetadataFilterRewriter(
     /** False only in specs isolating the node: production (`Main`) always mounts it enabled. */
