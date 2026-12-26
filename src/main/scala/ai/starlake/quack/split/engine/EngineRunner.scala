@@ -33,7 +33,9 @@ final case class EnginePlanned(
 /** What the router hands a run: the pool and its snapshot, the node it picked (the coordinator when
   * idle) and the statement's slot there, the caller as every task runs, the pool's USE prelude, the
   * statement's shape and text as the decision read them, the decision and its plan. `killed`
-  * completes when the statement is killed.
+  * completes when the statement is killed. `boundValues` says that values were bound to the
+  * statement: `sql` holds them, so nothing the run records or logs may come from it, and the
+  * profile leaves out the figures they show in ([[RunProfile.of]]).
   */
 final case class EngineRunRequest(
     poolKey: PoolKey,
@@ -48,7 +50,8 @@ final case class EngineRunRequest(
     decision: SplitDecision,
     planned: EnginePlanned,
     killed: IO[Unit],
-    shapeShown: Boolean
+    shapeShown: Boolean,
+    boundValues: Boolean
 )
 
 /** A distributed run of the engine ([[EngineRunner]] in production). `finalStage` sends the final
@@ -364,7 +367,7 @@ final class EngineRunner(
           )
           val ran = runTasks.get.toList ++ last
           // A run that ended before any task started has nothing to draw.
-          Option.when(ran.nonEmpty)(RunProfile.of(planned.facts, graph, ran, now))
+          Option.when(ran.nonEmpty)(RunProfile.of(planned.facts, graph, ran, now, r.boundValues))
         catch
           case scala.util.control.NonFatal(_) =>
             quietly("profile")(EngineRunner.log.error(s"engine run $runId: no run profile"))

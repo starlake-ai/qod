@@ -1715,7 +1715,11 @@ compute time (`computeMs`, every task's duration, a rerun's included), which met
 profile (`run_profile` JSONB, Liquibase `0067`, `split.engine.RunProfile`, format `v` 1): each stage's
 operators labelled from the facts (projections left out) with DuckDB's estimates, its cuts, each
 exchange's kind, keys and the bytes its producers sent, and every task's node, start offset, duration,
-rows and bytes sent, outcome and cut range; no SQL and no row value but the cut bounds; at most 256 KiB
+rows and bytes sent, outcome and cut range; no SQL and no row value but the cut bounds. A statement
+with bound values (`EngineRunRequest.boundValues`) is distributed like any other, on the finished SQL
+under the shape of the client's text, and its profile leaves out every figure a value shows in: a
+limit's count, the estimates, the rows sent and the cut ranges (`RunProfile.of`, whose flag has no
+default). Hold anything new a profile, a task or an engine log line carries to that. At most 256 KiB
 (ranges dropped first, then the tasks, counted in `tasksDropped`); left out of the audit sink's lines.
 `GET /api/history/statements/{id}/run` (an admin, under the history list's tenant scope) and `GET
 /api/profile/statements/{id}/run` (the caller's own rows, a profile route matched as a template on

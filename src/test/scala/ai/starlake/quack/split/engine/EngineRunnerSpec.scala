@@ -160,6 +160,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       snapshot: Option[Long] = Some(7L),
       plannedNodes: Option[Int] = None,
       shapeShown: Boolean = true,
+      boundValues: Boolean = false,
       plannedBytes: Map[Int, Double] = Map.empty,
       bytesRead: Option[Long] = Some(4L << 30),
       /** The bytes the plan reads ([[EnginePlan.readBytes]]); None: the decision's `bytesRead`, as
@@ -269,7 +270,8 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
               replanner
             ),
             killed,
-            shapeShown
+            shapeShown,
+            boundValues
           ),
           (n, sql, p, interrupt) =>
             IO(finalSent.add((n.nodeId, sql, p))) *> IO(pinsAtFinal.set(pins.runIds)) *>
@@ -982,6 +984,21 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
       case SplitRunResult.Answered(_, close, _, _, record) =>
         close()
         record.profile shouldBe None
+      case other => fail(s"not answered: $other")
+  }
+
+  it should "record a profile without a bound value's figures, its tasks and stages kept" in {
+    val h = new Harness(boundValues = true)
+    h.run() match
+      case SplitRunResult.Answered(_, close, _, _, record) =>
+        close()
+        val p = record.profile.getOrElse(fail("no profile"))
+        p.tasks.size shouldBe 17
+        p.tasks.flatMap(_.rows) shouldBe Nil
+        p.tasks.flatMap(_.range) shouldBe Nil
+        p.stages.flatMap(_.ops).flatMap(_.estimate) shouldBe Nil
+        record.tasks.size shouldBe 17
+        h.tasks(StatementTask.Ok) shouldBe 17.0
       case other => fail(s"not answered: $other")
   }
 

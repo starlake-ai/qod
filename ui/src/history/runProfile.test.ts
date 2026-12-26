@@ -33,6 +33,15 @@ describe('parseProfile', () => {
   });
 });
 
+describe('a statement with bound values', () => {
+  it('reads a profile with no estimate, row count or range', () => {
+    const p = parseProfile({ ...ok, stages: [{ ...ok.stages[0], ops: [{ label: 'Top rows by revenue' }] }, ok.stages[1]] });
+    expect(p?.stages[0].ops[0]).toEqual({ label: 'Top rows by revenue' });
+    expect(p?.tasks[0].rows).toBeUndefined();
+    expect(formatRange(p?.tasks[0].range)).toBe('');
+  });
+});
+
 describe('exchanges', () => {
   it('labels a range exchange with its partitions and shows wire bytes in its title', () => {
     const e = { id: 0, kind: 'range', from: 0, readers: [1], partitions: 8, keys: ['o_orderkey'], bytes: 4e9, wireBytes: 1e9 };

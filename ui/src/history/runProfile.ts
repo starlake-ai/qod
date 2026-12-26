@@ -1,7 +1,7 @@
 /** How one distributed statement ran, as statement history keeps it (`run_profile`, format v1),
  * and the answer of `GET /api/history/statements/{id}/run` and `GET /api/profile/statements/{id}/run`. */
 
-export interface ProfileOp { label: string; estimate: number }
+export interface ProfileOp { label: string; estimate?: number }
 /** A table a stage reads: cut on `column` in `ranges` ranges, or (no column) read whole by every task. */
 export interface ProfileCut { table: string; column?: string; ranges: number }
 export interface ProfileStage {

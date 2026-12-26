@@ -32,7 +32,7 @@ class RunProfileSpec extends AnyFlatSpec with Matchers:
     task(2, 0, "n0", 1300L, 40L, None)
   )
 
-  private val Profile = RunProfile.of(Facts, Graph, Tasks, wallMs = 1400L)
+  private val Profile = RunProfile.of(Facts, Graph, Tasks, wallMs = 1400L, boundValues = false)
 
   "RunProfile.of" should "label each stage's operators in plan order with their split mode" in {
     Profile.stages.map(_.id) shouldBe List(0, 1, 2)
@@ -40,7 +40,7 @@ class RunProfileSpec extends AnyFlatSpec with Matchers:
     Profile.stages.map(_.isFinal) shouldBe List(false, false, true)
     Profile.stages(0).ops.map(_.label) shouldBe
       List("Scan lineitem", "Aggregate by l_returnflag, l_linestatus (partial)")
-    Profile.stages(0).ops.head.estimate shouldBe 12035L
+    Profile.stages(0).ops.head.estimate shouldBe Some(12035L)
     // The projection carries nothing worth a line.
     Profile.stages(1).ops.map(_.label) shouldBe
       List("Aggregate by l_returnflag, l_linestatus (final)")
@@ -71,7 +71,7 @@ class RunProfileSpec extends AnyFlatSpec with Matchers:
       task(0, 1, "n1", 0L, 800L, Some(List(SentRows(0, 1, 10L, 1000L, 200L)))),
       task(2, 0, "n0", 1300L, 40L, None)
     )
-    val p = RunProfile.of(Facts, Graph, wired, wallMs = 1400L)
+    val p = RunProfile.of(Facts, Graph, wired, wallMs = 1400L, boundValues = false)
     p.exchanges.map(e => (e.id, e.bytes, e.wireBytes)) shouldBe
       List((0, 2000L, Some(500L)), (1, 0L, Some(0L)))
     val json = RunProfile.json(p)
@@ -92,6 +92,51 @@ class RunProfileSpec extends AnyFlatSpec with Matchers:
     Profile.wallMs shouldBe 1400L
   }
 
+  it should "leave out every figure a bound value can show in, and keep the rest" in {
+    // q10 ends in a top 20, a count a client can bind (`LIMIT ?`); its reads are cut.
+    val graph = ScheduleSpec.golden("q10")
+    val facts = TpchStageGraphsSpec.facts("q10")
+    val tasks = graph.stages.map { s =>
+      task(s.id, 0, "n0", 0L, 10L, Some(List(SentRows(0, 0, 20L, 1000L, 300L))))
+    }
+    def of(bound: Boolean) =
+      RunProfile.of(facts, graph, tasks, wallMs = 10L, boundValues = bound)
+    val shown  = of(bound = false)
+    val hidden = of(bound = true)
+
+    def top(p: RunProfile) = p.stages.flatMap(_.ops.map(_.label)).filter(_.startsWith("Top"))
+    top(shown).head should startWith("Top 20 by ")
+    top(hidden).head should startWith("Top rows by ")
+    // How many rows an operator is to give, and how many a task gave, follow the limit too.
+    shown.stages.flatMap(_.ops).forall(_.estimate.isDefined) shouldBe true
+    hidden.stages.flatMap(_.ops).flatMap(_.estimate) shouldBe Nil
+    shown.tasks.flatMap(_.rows).toSet shouldBe Set(20L)
+    hidden.tasks.flatMap(_.rows) shouldBe Nil
+    // The cuts cover the files the filters left.
+    shown.tasks.flatMap(_.range) should not be empty
+    hidden.tasks.flatMap(_.range) shouldBe Nil
+
+    hidden.exchanges shouldBe shown.exchanges
+    hidden.stages.map(_.cuts) shouldBe shown.stages.map(_.cuts)
+    hidden.stages.map(_.ops.size) shouldBe shown.stages.map(_.ops.size)
+    hidden.tasks.map(t => (t.stage, t.node, t.durationMs, t.bytes, t.status)) shouldBe
+      shown.tasks.map(t => (t.stage, t.node, t.durationMs, t.bytes, t.status))
+    val json = RunProfile.json(hidden)
+    List("estimate", "\"rows\"", "range\":{").filter(json.contains) shouldBe Nil
+  }
+
+  it should "leave the count out of a limit under a bound value" in {
+    val facts = Facts.copy(operators =
+      Facts.operators.map(o =>
+        if o.id == 0 then o.copy(body = OpBody.Limit(Some(42L), None)) else o
+      )
+    )
+    def first(bound: Boolean) =
+      RunProfile.of(facts, Graph, Tasks, 10L, boundValues = bound).stages.head.ops.head.label
+    first(bound = false) shouldBe "Limit 42"
+    first(bound = true) shouldBe "Limit"
+  }
+
   "RunProfile.json" should "write version 1 with no SQL" in {
     val json = parse(RunProfile.json(Profile)).toOption.get
     json.hcursor.get[Int]("v") shouldBe Right(1)
@@ -102,7 +147,7 @@ class RunProfileSpec extends AnyFlatSpec with Matchers:
 
   it should "drop every task's range first, then the tasks, to stay within its bound" in {
     val many  = (0 until 8).toList.map(t => task(0, t, s"n$t", 0L, 10L, Some(Nil)))
-    val p     = RunProfile.of(Facts, Graph, many, wallMs = 10L)
+    val p     = RunProfile.of(Facts, Graph, many, wallMs = 10L, boundValues = false)
     val full  = RunProfile.json(p)
     val noRng = RunProfile.json(p, maxBytes = full.length - 1)
     noRng should not include "\"range\""
