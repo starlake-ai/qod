@@ -64,7 +64,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   private val poolKey: PoolKey = PoolKey("acme", "acme_default", "sales")
 
   /** The metadata filter as `Main` mounts it: every router here is built with it. */
-  private def mountedFilter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true)
+  private def mountedFilter =
+    new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
 
   private val mmReg = new SimpleMeterRegistry
   private val si    = new StatementInstruments(mmReg)
@@ -4418,7 +4419,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
   // "memory" and the session schema is "main"; grants must name that catalog to be
   // read-covering (see FlightSqlRouter.perKindDb).
 
-  private val metaFilterOn = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true)
+  private val metaFilterOn =
+    new ai.starlake.quack.edge.meta.MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
 
   private def grant(catalog: String, schema: String, table: String, verb: String) =
     ai.starlake.quack.ondemand.state.RolePermission(

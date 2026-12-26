@@ -57,7 +57,7 @@ class FlightBoundParametersSpec extends AnyFlatSpec with Matchers with BeforeAnd
             .getOrElse(TestArrow.okResponse())
         ,
         spawnNodes = true,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ProtectedWriteGuard.disabled
       )
     )

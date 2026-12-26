@@ -72,6 +72,16 @@
   an older node, and no fleet server of an earlier release gets a node. A database whose data path
   another catalog of its Postgres database records (one an older release made in `public`) is
   blocked, with the fix in the boot banner and the pool listing, and no maintenance runs on it.
+- **MCP shows table and column comments.** `list_tables` gives each table its `COMMENT ON` text,
+  and `describe_table` the table's and each column's, as `comment`. The REST catalog routes carry
+  the same fields. A comment is cut at 4096 characters, with `commentTruncated` set. A comment is
+  read at the snapshot read (`asOf`, `asOfTag` or `asOfTs` on the REST table route). Comments are
+  written with `COMMENT ON`, which needs a `DDL` or `ALL` grant on the table. Comments on views and
+  schemas, and Iceberg and federated catalogs, are not listed.
+  - A user never gets the comment of a column that one of their column policies covers, deny or
+    mask.
+  - In a tenant whose access OPA decides, only its admins get comments.
+  - Superusers and tenant admins get every comment. A row policy alone hides none.
 
 ### Changed
 
@@ -128,6 +138,22 @@
   (`QOD_SPLIT_DEFAULT_SEC_PER_GIB`) and a fixed exchange speed. If your nodes read much faster than
   that setting, a query may be split for little gain: lower it. `QOD_SPLIT_LEARN=true` brings the
   previous behaviour back. The row counts that runs measure are still learned.
+- **DuckDB's catalog listings no longer show comments a user may not read.** In `duckdb_columns()`
+  and `information_schema.columns`, a column that one of the user's column policies covers now
+  reads `comment` NULL and `tags` empty, `COLUMN_COMMENT` NULL. In a tenant whose access OPA
+  decides, every comment of every listing reads NULL for anyone but superusers and the tenant's
+  admins. This also applies to users holding `*.*.* ALL` (the default built-in role), whose
+  listings were left as written until now. For those users, the listing rules of filtered users now
+  apply to these listings: a reference to another catalog's `information_schema.columns` is
+  refused, and so is a listing in a position the filter cannot rewrite. So is a statement with a
+  string literal that names one of these listings, such as
+  `INSERT INTO t VALUES ('duckdb_columns')`. For a member of an OPA tenant these listings also
+  include `duckdb_schemas()`, `duckdb_tables()`, `duckdb_views()` and `information_schema.tables`,
+  so a reference to another catalog's `information_schema.tables` is refused too. So is a COPY of
+  one of these listings, and any COPY in a batch, behind `EXPLAIN` or `PREPARE`, or from a `SHOW`,
+  `DESCRIBE` or `SUMMARIZE` source, as for row-policy holders. Not covered: a listing read through
+  a view someone else wrote, such as a view whose body calls `duckdb_columns()`, is not filtered,
+  so its comments reach whoever may read the view.
 
 ### Fixed
 
@@ -360,6 +386,12 @@
   serve REST, the Quack front door and the timers, so a handful of such statements at once stopped
   them all, for every tenant, for seconds at a time: up to `QOD_OPA_TIMEOUT_MS` (2 seconds) for each
   round of them.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@ak-workit](https://github.com/ak-workit) (#494)
 
 ## 0.19.0
 

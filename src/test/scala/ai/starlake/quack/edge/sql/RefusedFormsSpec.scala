@@ -268,7 +268,7 @@ class RefusedFormsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     }
     val alice = EffectiveSet(RbacUser("u-1", Some("acme"), "alice", "user"), Nil, Nil, grants, Nil)
     val ctx   = SchemaContext(Some("acme_db"), Some("tpch1"), Set.empty)
-    new MetadataFilterRewriter(enabled = true).rewrite(
+    new MetadataFilterRewriter(enabled = true, opaTenant = _ => false).rewrite(
       RefusedForms.showTables(path.get),
       alice,
       ctx

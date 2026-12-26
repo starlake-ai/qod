@@ -72,7 +72,7 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
       new SessionRegistry,
       tracker,
       adapter,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     new FlightProducerImpl(

@@ -102,7 +102,8 @@ class QuackClientSyncFunctionsSpec extends AnyFlatSpec with Matchers:
     )
     queries.foreach { (file, sql) =>
       withClue(s"$file load query:\n$sql\n") {
-        new MetadataFilterRewriter(enabled = true).rewrite(sql, eff, ctx) match
+        new MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
+          .rewrite(sql, eff, ctx) match
           case MetadataFilterOutcome.Rewritten(_) => succeed
           case other                              => fail(s"expected Rewritten, got $other")
       }
@@ -135,7 +136,8 @@ class QuackClientSyncFunctionsSpec extends AnyFlatSpec with Matchers:
     )
     queries.foreach { (file, sql) =>
       withClue(s"$file load query:\n$sql\n") {
-        new MetadataFilterRewriter(enabled = true).rewrite(sql, eff, ctx) should not be a[
+        new MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
+          .rewrite(sql, eff, ctx) should not be a[
           MetadataFilterOutcome.Denied
         ]
       }

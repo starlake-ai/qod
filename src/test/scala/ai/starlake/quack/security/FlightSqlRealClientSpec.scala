@@ -88,7 +88,8 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
         enableProviders = true,
         tls = false,
         wiring = FlightEdgeHarness.RouterWiring(
-          metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+          metadataFilterRewriter =
+            new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
           protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
         )
       )
@@ -205,7 +206,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -237,7 +238,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -265,7 +266,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = false,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -299,7 +300,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -347,7 +348,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -405,7 +406,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -434,7 +435,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -465,7 +466,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )
@@ -506,7 +507,7 @@ class FlightSqlRealClientSpec extends AnyFlatSpec with Matchers:
       enableProviders = true,
       tls = false,
       wiring = FlightEdgeHarness.RouterWiring(
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
       )
     )

@@ -14,7 +14,7 @@ class FlightEdgeHarnessPortSpec extends AnyFlatSpec with Matchers:
   private def boot() = FlightEdgeHarness.boot(
     SecurityFixtures.freshStore().store,
     wiring = FlightEdgeHarness.RouterWiring(
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ProtectedWriteGuard.disabled
     )
   )

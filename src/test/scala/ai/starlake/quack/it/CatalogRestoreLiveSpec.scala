@@ -164,7 +164,7 @@ class CatalogRestoreLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       tracker,
       new QuackHttpAdapter(client, tracker, keys),
       stampWrites = stampWrites,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ProtectedWriteGuard.disabled
     )
 

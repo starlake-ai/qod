@@ -1744,11 +1744,14 @@ final case class CatalogSchemaEntry(
 final case class CatalogTableEntry(
     schema: String,
     name: String,
-    rowCount: Long,        // best-effort; -1 when DuckLake stats are missing
-    dataFileCount: Int,    // count of __ducklake_data_file rows
-    folder: Option[String] // parent dir of the table's parquet files, derived
-    // from a sample ducklake_data_file.path. None when
-    // no committed data file exists yet.
+    rowCount: Long,         // best-effort; -1 when DuckLake stats are missing
+    dataFileCount: Int,     // count of __ducklake_data_file rows
+    folder: Option[String], // parent dir of the table's parquet files, derived from a sample
+    // ducklake_data_file.path. None when no committed data file exists yet.
+    // COMMENT ON TABLE, at most CatalogComments.MaxChars code points (issue #494). None when the
+    // table has none, or when the caller may not read it (a withheld comment reads as none).
+    comment: Option[String] = None,
+    commentTruncated: Boolean = false
 )
 
 final case class CatalogColumnEntry(
@@ -1756,7 +1759,10 @@ final case class CatalogColumnEntry(
     name: String,
     typeName: String,
     nullable: Boolean,
-    isPrimaryKey: Boolean
+    isPrimaryKey: Boolean,
+    // COMMENT ON COLUMN, cut and withheld as CatalogTableEntry.comment is.
+    comment: Option[String] = None,
+    commentTruncated: Boolean = false
 )
 
 final case class CatalogDataFileEntry(

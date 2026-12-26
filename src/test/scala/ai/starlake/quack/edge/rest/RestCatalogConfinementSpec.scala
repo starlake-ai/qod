@@ -32,7 +32,7 @@ class RestCatalogConfinementSpec extends AnyFlatSpec with Matchers:
   import ai.starlake.quack.edge.policy.PolicyPipelineFixture.*
 
   private def pipeline(kc: KindCase) =
-    harness(kc, metadataFilter = new MetadataFilterRewriter(enabled = true))
+    harness(kc, metadataFilter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false))
 
   private def schemaWide(catalog: String) = RolePermission("p-1", "r-1", catalog, "*", "*", "RO")
 

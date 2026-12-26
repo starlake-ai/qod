@@ -82,7 +82,7 @@ class OpaGuardsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         protectedWriteGuard =
           new ProtectedWriteGuard(catalog, clsEnabled = true, rlsEnabled = true),
         spawnNodes = true,
-        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+        metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
         keys = keys
       )
     )

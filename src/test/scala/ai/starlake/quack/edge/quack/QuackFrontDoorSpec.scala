@@ -349,7 +349,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       adminExecutor =
         if withAdmin then Some(new ai.starlake.quack.edge.admin.AdminStatementExecutor(sup))
         else None,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
       refsConfigFor = _ =>
         beforePick(tracker)

@@ -7420,6 +7420,18 @@ final class PoolSupervisor(
   def wireOpa(access: ai.starlake.quack.ondemand.rbac.OpaPoolAccess): Unit =
     opaAccess = Some(access)
 
+  /** Whether tenant `tenantId`'s data access is decided by its OPA, as the handshake reads it:
+    * `OpaPoolAccess.isOpa` once wired, else the tenant's own mode (anything but exactly `qod`).
+    * True for a tenant this replica does not hold, so a caller withholding on it fails closed (the
+    * catalog comments of issue #494).
+    */
+  def isOpaTenant(tenantId: String): Boolean = getTenant(tenantId).forall(opaTenant)
+
+  private def opaTenant(t: Tenant): Boolean =
+    opaAccess
+      .map(_.isOpa(t))
+      .getOrElse(t.acl.mode.exists(_ != ai.starlake.quack.model.TenantAcl.Qod))
+
   /** Handshake gate with the legacy string-left contract; see [[authorizeHandshakeDetailed]].
     * `superuserAdmissible` has no default: the caller states whether its credential may bind a
     * superuser row (false for a credential validated in a tenant realm).
@@ -7588,11 +7600,7 @@ final class PoolSupervisor(
                         // unwired. Main always calls wireOpa(...) before either edge starts
                         // accepting connections, so in production this branch is unreachable; it
                         // only fires for a bare PoolSupervisor built directly in a test.
-                        val isOpaTenant = opaAccess
-                          .map(_.isOpa(tenantRow))
-                          .getOrElse(
-                            tenantRow.acl.mode.exists(_ != ai.starlake.quack.model.TenantAcl.Qod)
-                          )
+                        val isOpaTenant = opaTenant(tenantRow)
                         if user.tenant.isEmpty then Right(authorized)
                         else if isOpaTenant then
                           opaAccess match

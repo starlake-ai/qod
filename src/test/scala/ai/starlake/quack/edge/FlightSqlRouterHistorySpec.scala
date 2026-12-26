@@ -117,7 +117,7 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       tracker,
       adapter,
       journal = journal,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = guard,
       events = events,
       recordAccess = tenant =>
@@ -199,7 +199,7 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       sessions,
       tracker,
       adapter,
-      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     val result =

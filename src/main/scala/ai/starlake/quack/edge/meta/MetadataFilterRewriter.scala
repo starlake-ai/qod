@@ -2,9 +2,9 @@ package ai.starlake.quack.edge.meta
 
 import java.util.Locale
 import ai.starlake.quack.edge.cls.SchemaContext
-import ai.starlake.quack.edge.policy.TableClauses
+import ai.starlake.quack.edge.policy.{CommentView, TableClauses}
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
-import ai.starlake.quack.ondemand.state.RolePermission
+import ai.starlake.quack.ondemand.state.{RoleColumnPolicy, RolePermission, UserKind}
 import ai.starlake.sql.{IdentifierFold, TooDeep}
 import net.sf.jsqlparser.expression.operators.relational.{
   ExistsExpression,
@@ -68,6 +68,18 @@ enum MetadataFilterOutcome:
   * reach, as the narrowing does. No other listing a non-superuser may call carries a row count or a
   * size ([[EstimateListing]]).
   *
+  * Comments (#494). DuckDB lists `COMMENT ON` text in the catalog functions' `comment` and `tags`
+  * and in information_schema's `TABLE_COMMENT` and `COLUMN_COMMENT`. A principal who is not an
+  * admin of the tenant reads NULL (and an empty `tags`) for a column a column policy of theirs
+  * covers, deny or mask, in `duckdb_columns()` and `information_schema.columns`, matched on
+  * `lower()` of each part (`policyRows`); a member of an OPA tenant reads every comment NULL
+  * (`CommentView`). This holds whether or not the filter narrows the principal's listings: for a
+  * `*.*.* ALL` holder only the listings whose comments it withholds are rewritten, the rest left as
+  * written, and a reference to one of those it cannot reach, another catalog's included, is
+  * refused. Superusers and the tenant's admins read every comment. Not covered: a comment on a view
+  * or a view's column (policies name tables), and a listing read through another user's view body,
+  * as for the narrowing.
+  *
   * Fail-closed, and DENIAL is how it stays that way: a filterable reference the substitution walk
   * cannot reach is refused, not filtered. The walk alone cannot promise this (SQL puts tables in
   * more places than it visits), so two independent counts of the statement's filterable references
@@ -97,24 +109,34 @@ enum MetadataFilterOutcome:
   *
   * A filterable reference of any other catalog is refused, never left alone: DuckDB resolves
   * `system.information_schema.tables` to the very view this filter narrows, and no other catalog
-  * has an information_schema. Neither these nor DuckDB's other built-in views (pg_catalog's,
-  * `sqlite_master`, the parenless `duckdb_tables`) reach a node unrefused: qod-node refuses a
-  * non-superuser's read of any built-in view but the four filtered ones, and of those any name but
-  * `information_schema.<view>` in the statement's own text (a search path through
-  * information_schema, a string, a view's body), which is the one spelling this filter rewrites.
+  * has an information_schema. That holds for the listings the scope substitutes (every one when it
+  * narrows, else those whose estimates or comments it withholds), so a scope that does not narrow
+  * leaves to the node another catalog's reference to a listing it does not substitute, such as
+  * `system.information_schema.tables` under a column policy. Neither these nor DuckDB's other
+  * built-in views (pg_catalog's, `sqlite_master`, the parenless `duckdb_tables`) reach a node
+  * unrefused: qod-node refuses a non-superuser's read of any built-in view but the four filtered
+  * ones, and of those any name but `information_schema.<view>` in the statement's own text (a
+  * search path through information_schema, a string, a view's body), which is the one spelling this
+  * filter rewrites.
   */
 final class MetadataFilterRewriter(
     /** False only in specs isolating the node: production (`Main`) always mounts it enabled. */
-    enabled: Boolean
+    enabled: Boolean,
+    /** Whether a tenant's data access is decided by its OPA (`PoolSupervisor.isOpaTenant`): its
+      * members read no comment in any listing (#494). No default: a filter built without it would
+      * show an OPA tenant's comments.
+      */
+    opaTenant: String => Boolean
 ):
 
   import MetadataFilterOutcome._
   import MetadataFilterRewriter._
 
-  /** Whether the filter changes `eff`'s catalog reads in `ctx` at all: off, for a superuser, for a
-    * principal holding `*.*.* ALL` or an explicit information_schema grant and no row policy, it
-    * passes them through. A row-policy holder's `duckdb_tables()` estimates are withheld whatever
-    * its grants.
+  /** Whether the filter changes `eff`'s catalog reads in `ctx` at all: off, for a superuser, and
+    * for a principal holding `*.*.* ALL` or an explicit information_schema grant who holds no row
+    * policy and reads every comment, it passes them through. A row-policy holder's
+    * `duckdb_tables()` estimates and a principal's withheld comments are rewritten whatever its
+    * grants.
     */
   def narrows(eff: EffectiveSet, ctx: SchemaContext): Boolean = scopeOf(eff, ctx).isDefined
 
@@ -127,13 +149,38 @@ final class MetadataFilterRewriter(
   /** What the filter changes for `eff`, or None when it passes every statement through. */
   private def scopeOf(eff: EffectiveSet, ctx: SchemaContext): Option[Scope] =
     val withholds = withholdsEstimates(eff)
+    val comments  = commentsOf(eff)
     if !enabled || eff.user.isSuperuser then None // superuser: unfiltered, as today
     else if hasWildcardAll(eff) ||
       // Operator escape hatch: an EXPLICIT (schema named literally) information_schema grant
       // keeps today's unfiltered read.
       readGrants(eff, ctx).exists(g => IdentifierFold.same(g.schemaName, InformationSchema))
-    then Option.when(withholds)(Scope(Nil, narrows = false, withholdsEstimates = true))
-    else Some(Scope(listedGrants(eff), narrows = true, withholdsEstimates = withholds))
+    then
+      Option.when(withholds || comments != CommentView.ShowAll)(
+        Scope(Nil, narrows = false, withholdsEstimates = withholds, comments = comments)
+      )
+    else
+      Some(
+        Scope(
+          listedGrants(eff),
+          narrows = true,
+          withholdsEstimates = withholds,
+          comments = comments
+        )
+      )
+
+  /** The comments `eff` reads (#494), as MCP's `list_tables` shows them: every one for an admin of
+    * the tenant (a token dropping its owner's admin standing reads as a member); none for any other
+    * member of an OPA tenant, whose QoD grants and policies say nothing of what its OPA lets them
+    * read; else all but those of a column a column policy of theirs covers. A non-superuser with no
+    * tenant reads none (fail closed).
+    */
+  private def commentsOf(eff: EffectiveSet): CommentView =
+    val admin = eff.user.tenant.nonEmpty &&
+      eff.user.kind.trim.equalsIgnoreCase(UserKind.Admin) &&
+      !eff.restriction.exists(_.dropsAdmin)
+    if admin then CommentView.ShowAll
+    else CommentView.forMember(eff.columnPolicies, opaTenant = eff.user.tenant.forall(opaTenant))
 
   /** A principal holding any row policy reads no row-count estimate (MCP's rule,
     * `McpCatalogReach.countsRows`): matching each policy's table here would be a second copy of the
@@ -144,7 +191,7 @@ final class MetadataFilterRewriter(
   private def filtered(sql: String, scope: Scope, ctx: SchemaContext): MetadataFilterOutcome =
     val grants = scope.grants
     // Fast path for a bare SHOW TABLES, which never reaches the parse path below. Only a
-    // narrowing filter rewrites it: the listing carries no estimate.
+    // narrowing filter rewrites it: the listing carries no estimate and no comment.
     (if scope.narrows then ShowTables.replace(sql, grants, ctx) else None) match
       case Some(outcome) => outcome
       case None          =>
@@ -205,7 +252,8 @@ final class MetadataFilterRewriter(
   ): StmtOutcome =
     st match
       case sel: Select => processSelect(sel, scope, ctx)
-      // A filter that only withholds estimates leaves SHOW TABLES alone: it lists no estimate.
+      // A filter that does not narrow leaves SHOW TABLES alone: it lists no estimate and no
+      // comment.
       case show: ShowTablesStatement if !scope.narrows => StmtOutcome.Kept(show.toString)
       case show: ShowTablesStatement                   =>
         // Also the arm for a SHOW TABLES the textual fast path did not recognise (leading
@@ -442,33 +490,37 @@ final class MetadataFilterRewriter(
       case _                      => ()
 
     /** Some(tableName) when `t` is a filterable session-catalog information_schema table this scope
-      * narrows (none when the filter only withholds estimates).
+      * substitutes: every one when it narrows, else those whose comments it withholds.
       */
     private def filterableName(t: Table): Option[String] =
-      if scope.narrows then filterableMeta(t, ctx.defaultDatabase.getOrElse("")) else None
+      filterableMeta(t, ctx.defaultDatabase.getOrElse("")).filter(scope.listings.views.contains)
 
     /** The derived table replacing `t`, carrying t's alias (or its name when it had none) so outer
-      * `alias.col` references still resolve. Built by parsing a one-off `SELECT * FROM (...) x`
-      * rather than assembling the node tree by hand.
+      * `alias.col` references still resolve, narrowed to the grants when the scope narrows and its
+      * withheld comments NULL ([[Scope.projection]]). Built by parsing a one-off
+      * `SELECT * FROM (...) x` rather than assembling the node tree by hand.
       */
     private def replacementFor(t: Table, meta: String): Option[FromItem] =
+      val source =
+        if scope.narrows then
+          s"information_schema.$meta WHERE " +
+            predicateFor(meta, grants, ctx.defaultDatabase.getOrElse(""))
+        else s"information_schema.$meta"
       derivedTable(
-        "*",
-        s"information_schema.$meta WHERE " +
-          predicateFor(meta, grants, ctx.defaultDatabase.getOrElse("")),
+        scope.projection(meta),
+        source,
         Option(t.getAlias).getOrElse(new Alias(t.getName, false))
       )
 
     /** The derived table replacing the catalog function call `fn()`, pinned to the session catalog
       * and the principal's grants when the scope narrows, and with `estimated_size` NULL when it
-      * withholds estimates. DuckDB's default alias for a table function is the function name, so an
-      * outer `duckdb_tables.schema_name` keeps resolving.
+      * withholds estimates and the comments it withholds NULL. DuckDB's default alias for a table
+      * function is the function name, so an outer `duckdb_tables.schema_name` keeps resolving.
       */
     private def functionReplacementFor(tf: TableFunction, fn: String): Option[FromItem] =
       val sessionCat = ctx.defaultDatabase.getOrElse("")
-      val projection =
-        if scope.withholdsEstimates && fn == EstimateListing then WithheldEstimate else "*"
-      val source =
+      val projection = scope.projection(fn)
+      val source     =
         if scope.narrows then s"$fn() WHERE ${functionPredicateFor(fn, grants, sessionCat)}"
         else s"$fn()"
       derivedTable(projection, source, Option(tf.getAlias).getOrElse(new Alias(fn, false)))
@@ -506,39 +558,133 @@ object MetadataFilterRewriter:
     */
   val EstimateListing: String = "duckdb_tables"
 
-  /** The projection a row-policy holder reads [[EstimateListing]] through: every column in place,
-    * `estimated_size` NULL.
-    */
-  private[meta] val WithheldEstimate: String =
-    "* REPLACE (CAST(NULL AS BIGINT) AS estimated_size)"
+  /** The column a row-policy holder reads [[EstimateListing]]'s estimate through. */
+  private[meta] val WithheldEstimate: String = "CAST(NULL AS BIGINT) AS estimated_size"
 
   /** What one principal's rewrite changes: with `narrows`, every filterable reference, narrowed to
-    * `grants`; without it, only [[EstimateListing]], and only to withhold its estimate.
+    * `grants`; without it, only the listings whose rows it changes ([[replaced]]). `comments`: the
+    * `COMMENT ON` text it reads (#494).
     */
   private final case class Scope(
       grants: List[RolePermission],
       narrows: Boolean,
-      withholdsEstimates: Boolean
+      withholdsEstimates: Boolean,
+      comments: CommentView
   ):
-    def listings: Listings = if narrows then Listings.All else Listings.Estimates
+    /** The columns replacing `listing`'s own (`<expr> AS <column>`), empty when its rows stay as
+      * they are. `listing` is a catalog function's name or an information_schema view's.
+      */
+    def replaced(listing: String): List[String] =
+      (if withholdsEstimates && listing == EstimateListing then List(WithheldEstimate)
+       else Nil) ++ commentsReplaced(comments, listing)
 
-  /** The catalog functions a scope substitutes, and the textual tripwire that counts them. */
-  private final class Listings(val functions: Set[String], val informationSchema: Boolean):
-    private val names = functions.toList.sorted.mkString("|")
+    /** `listing`'s projection: every column, the [[replaced]] ones in place. */
+    def projection(listing: String): String = replaced(listing) match
+      case Nil     => "*"
+      case columns => columns.mkString("* REPLACE (", ", ", ")")
+
+    lazy val listings: Listings =
+      if narrows then Listings.All
+      else
+        new Listings(
+          FilterableFunctions.filter(replaced(_).nonEmpty),
+          FilterableTables.filter(replaced(_).nonEmpty)
+        )
+
+  /** The catalog functions and information_schema views a scope substitutes, and the textual
+    * tripwires that count them.
+    */
+  private final class Listings(val functions: Set[String], val views: Set[String]):
+    // An empty set matches nothing (an empty alternation would match everywhere).
+    private def alternation(names: Set[String]): String =
+      if names.isEmpty then "(?!)" else names.toList.sorted.mkString("|")
+    private val fns = alternation(functions)
+    private val vs  = alternation(views)
 
     /** Every spelling of a function name: the call, the bare table reference, a qualified form, an
       * argument-carrying call. Anything the walk did not substitute is a refusal. A name followed
       * by a dot is a column qualifier (`duckdb_tables.schema_name`, DuckDB's default alias for the
       * call), not a reference: the function name is always the LAST segment of one.
       */
-    val functionRef: scala.util.matching.Regex = s"""(?i)\\b(?:$names)\\b(?!\\s*\\.)""".r
+    val functionRef: scala.util.matching.Regex = s"""(?i)\\b(?:$fns)\\b(?!\\s*\\.)""".r
 
     /** A function name as a word inside a string literal. */
-    val functionWord: scala.util.matching.Regex = s"""(?i)\\b(?:$names)\\b""".r
+    val functionWord: scala.util.matching.Regex = s"""(?i)\\b(?:$fns)\\b""".r
+
+    /** `information_schema.<view>` in every quote form the printer can emit around either name. */
+    val viewRef: scala.util.matching.Regex =
+      s"""(?i)["`\\[]?information_schema["`\\]]?\\s*\\.\\s*["`\\[]?(?:$vs)["`\\]]?\\b""".r
+
+    /** A view name as a word inside a string literal. */
+    val viewWord: scala.util.matching.Regex = s"""(?i)\\b(?:$vs)\\b""".r
 
   private object Listings:
-    val All       = new Listings(FilterableFunctions, informationSchema = true)
-    val Estimates = new Listings(Set(EstimateListing), informationSchema = false)
+    val All = new Listings(FilterableFunctions, FilterableTables)
+
+  /** The comment columns of each listing (DuckDB 2.0.1), with the value a withheld one reads: the
+    * catalog functions' `comment` and `tags`, information_schema's `TABLE_COMMENT` and
+    * `COLUMN_COMMENT`; `schemata` and `views` carry none. `CASE` keeps each column's type
+    * (`VARCHAR`, `MAP(VARCHAR, VARCHAR)`). Re-check at every DuckDB pin bump.
+    */
+  private val CommentColumns: Map[String, List[(String, String)]] =
+    val tagged = List("comment" -> "NULL", "tags" -> "map()")
+    Map(
+      "duckdb_schemas" -> tagged,
+      "duckdb_tables"  -> tagged,
+      "duckdb_views"   -> tagged,
+      "duckdb_columns" -> tagged,
+      "tables"         -> List("TABLE_COMMENT" -> "NULL"),
+      "columns"        -> List("COLUMN_COMMENT" -> "NULL")
+    )
+
+  /** The columns naming the column each row of a per-column listing describes. */
+  private final case class ColumnKeys(
+      catalog: String,
+      schema: String,
+      table: String,
+      column: String
+  )
+
+  private val PerColumn: Map[String, ColumnKeys] = Map(
+    "duckdb_columns" -> ColumnKeys("database_name", "schema_name", "table_name", "column_name"),
+    "columns"        -> ColumnKeys("table_catalog", "table_schema", "table_name", "column_name")
+  )
+
+  /** The comment columns of `listing` that `view` withholds, as `CASE` expressions: every one under
+    * [[CommentView.HideAll]], a per-column listing's on the rows a policy covers under
+    * [[CommentView.HideUnder]], none otherwise.
+    */
+  private def commentsReplaced(view: CommentView, listing: String): List[String] =
+    val when = view match
+      case CommentView.ShowAll             => None
+      case CommentView.HideAll             => Some("TRUE")
+      case CommentView.HideUnder(policies) =>
+        PerColumn
+          .get(listing)
+          .filter(_ => policies.nonEmpty)
+          .map(keys => policies.map(policyRows(_, keys)).distinct.mkString("(", ") OR (", ")"))
+    when.toList.flatMap { cond =>
+      CommentColumns.getOrElse(listing, Nil).map { (column, hidden) =>
+        s"CASE WHEN $cond THEN $hidden ELSE $column END AS $column"
+      }
+    }
+
+  /** The rows of a per-column listing that `p` covers, over its `keys`: a part `*` matches every
+    * value, any other compares with DuckDB's `lower()` on both sides. That folds every cased letter
+    * where the node folds ASCII letters only (`IdentifierFold`), so it can withhold the comment of
+    * a column the policy does not cover, and never shows one it does.
+    */
+  private def policyRows(p: RoleColumnPolicy, keys: ColumnKeys): String =
+    val parts = List(
+      p.catalogName -> keys.catalog,
+      p.schemaName  -> keys.schema,
+      p.tableName   -> keys.table,
+      p.columnName  -> keys.column
+    ).collect {
+      case (value, col) if value != RoleColumnPolicy.Wildcard =>
+        s"lower($col) = lower(${lit(value)})"
+    }
+    if parts.isEmpty then "TRUE" else parts.mkString(" AND ")
 
   private val InformationSchema      = "information_schema"
   private val DefaultSchema          = "main"
@@ -660,25 +806,28 @@ object MetadataFilterRewriter:
     def crossCatalogCount: Int = crossSeen.size
 
     override def visit[S](table: Table, context: S): java.lang.Void =
-      if scope.narrows then
-        if filterableMeta(table, sessionCat).isDefined then seen.add(table)
-        else if crossCatalogFilterable(table, sessionCat) then crossSeen.add(table)
+      val views = scope.listings.views
+      if filterableMeta(table, sessionCat).exists(views.contains) then seen.add(table)
+      else if crossCatalogFilterable(table, sessionCat).exists(views.contains) then
+        crossSeen.add(table)
       super.visit(table, context)
 
     override def visit[S](tf: TableFunction, context: S): java.lang.Void =
       if filterableFunction(tf).exists(scope.listings.functions.contains) then fnSeen.add(tf)
       super.visit(tf, context)
 
-  /** A filterable information_schema table of some OTHER catalog (`system.` included): refused,
-    * since the substitution walk rewrites the session catalog's only.
+  /** The name of a filterable information_schema table of some OTHER catalog (`system.` included):
+    * refused when the scope substitutes that view, since the walk rewrites the session catalog's
+    * only.
     */
-  private def crossCatalogFilterable(t: Table, sessionCat: String): Boolean =
+  private def crossCatalogFilterable(t: Table, sessionCat: String): Option[String] =
     val schema = Option(t.getSchemaName).getOrElse("")
     val cat    = Option(t.getDatabase).flatMap(d => Option(d.getDatabaseName)).getOrElse("")
-    val name   = Option(t.getName).getOrElse("")
-    cat.nonEmpty && !IdentifierFold.same(cat, sessionCat) &&
-    IdentifierFold.same(schema, InformationSchema) &&
-    FilterableTables.contains(IdentifierFold.fold(name))
+    val name   = IdentifierFold.fold(Option(t.getName).getOrElse(""))
+    Option.when(
+      cat.nonEmpty && !IdentifierFold.same(cat, sessionCat) &&
+        IdentifierFold.same(schema, InformationSchema) && FilterableTables.contains(name)
+    )(name)
 
   private final case class RefCounts(nodes: Int, crossCatalog: Int)
 
@@ -708,8 +857,8 @@ object MetadataFilterRewriter:
     math.max(spelledRefCount(normalizedSql, l), spelledRefCount(commentFree(normalizedSql), l))
 
   private def spelledRefCount(text: String, l: Listings): Int =
-    (if l.informationSchema then TextualRefRe.findAllMatchIn(text).size else 0) +
-      l.functionRef.findAllMatchIn(text).size + literalMentions(text, l)
+    l.viewRef.findAllMatchIn(text).size + l.functionRef.findAllMatchIn(text).size +
+      literalMentions(text, l)
 
   /** `text` as DuckDB's tokenizer splits it, comments dropped and tokens joined by one space (a
     * literal kept whole). The serialization of a statement jsqlparser read holds no comment, but
@@ -729,11 +878,11 @@ object MetadataFilterRewriter:
     * inside them. A literal survives serialization verbatim, comments and escapes included, and
     * query() / query_table() hand it to DuckDB's parser, which reads
     * `information_schema./**/tables` or `E'information\x5fschema.tables'` as the listing while
-    * [[TextualRefRe]] does not. So a literal is read as words instead: it names a listing when it
-    * holds the word `information_schema` and one of the filterable view names, or a catalog
-    * function's name, in its text or in its text with backslash escapes decoded (an E-string, at
-    * any nesting depth). A comment cannot split a word, so no spelling escapes; a literal that only
-    * mentions both words is over-denied, the accepted direction.
+    * `Listings.viewRef` does not. So a literal is read as words instead: it names a listing when it
+    * holds the word `information_schema` and the name of a view the scope substitutes, or of a
+    * catalog function it substitutes, in its text or in its text with backslash escapes decoded (an
+    * E-string, at any nesting depth). A comment cannot split a word, so no spelling escapes; a
+    * literal that only mentions both words is over-denied, the accepted direction.
     *
     * Where a literal ends depends on whether a backslash escapes the quote after it (jsqlparser
     * reads it so, DuckDB does not), so the literals of both readings are judged.
@@ -746,13 +895,12 @@ object MetadataFilterRewriter:
   private def namesListing(literal: String, l: Listings): Boolean =
     val decoded = Iterator.iterate(literal)(Literals.decodeEscapes).take(4).toList
     decoded.exists { t =>
-      (l.informationSchema && InformationSchemaWord.findFirstIn(t).isDefined &&
-        ListingWord.findFirstIn(t).isDefined) ||
+      (l.views.nonEmpty && InformationSchemaWord.findFirstIn(t).isDefined &&
+        l.viewWord.findFirstIn(t).isDefined) ||
       l.functionWord.findFirstIn(t).isDefined
     }
 
   private val InformationSchemaWord = """(?i)\binformation_schema\b""".r
-  private val ListingWord           = """(?i)\b(?:schemata|tables|columns|views)\b""".r
 
   /** The string literals of a statement's text: `'...'` (`''` a quote, optionally `\'`),
     * `$tag$...$tag$`, skipping comments and quoted identifiers outside them. An unterminated
@@ -836,10 +984,6 @@ object MetadataFilterRewriter:
 
     private val EscapeRe =
       """\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|.)""".r
-
-  /** Tolerates every quote form the printer can emit around either identifier. */
-  private val TextualRefRe =
-    """(?i)["`\[]?information_schema["`\]]?\s*\.\s*["`\[]?(?:schemata|tables|columns|views)["`\]]?\b""".r
 
   /** One clause per grant over the given column names. `tableCol` None means schema-level
     * visibility (a table grant exposes its schema).

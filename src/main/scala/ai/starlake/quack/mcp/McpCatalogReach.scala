@@ -1,9 +1,11 @@
 package ai.starlake.quack.mcp
 
+import ai.starlake.quack.edge.policy.CommentView
 import ai.starlake.quack.model.TenantDb
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   BranchHandlers,
+  CatalogColumnEntry,
   CatalogHistoryCommit,
   CatalogHistoryResponse,
   CatalogSnapshotEntry,
@@ -36,7 +38,9 @@ import java.util.Locale
   * with it (the branch endpoints give such a viewer no counts either). And a member holding a
   * column or a row policy reads the author and the commit message of their own commits only (#314):
   * another writer's are free text and an identity that may tell what the policy keeps from them.
-  * For the same reason they get no tag another user's name is on (a branch merge's).
+  * For the same reason they get no tag another user's name is on (a branch merge's). Comments
+  * (#494): a member reads no comment of a column a column policy of theirs covers, and a member of
+  * an OPA tenant none at all (`CommentView`); an admin reads every one.
   */
 private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionScope.Resolver):
 
@@ -58,14 +62,25 @@ private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionSc
       tenant: String,
       database: String
   ): Either[String, Reach] =
+    val tid = tenantId(tenant)
+    // The one spelling pool keys and `findTenantDb` hold.
+    val db = database.toLowerCase(Locale.ROOT)
+    // The catalog the node binds the database's tables under, which column policies name.
+    lazy val alias = TenantDb.catalogAlias(sup.effectiveMetastoreFor(tid, db), db)
     if asAdmin(apiKey, tenant) then
-      Right(Reach(scopeOf, None, countsRows = true, underPolicy = false, ownAuthor = None))
+      Right(
+        Reach(
+          scopeOf,
+          None,
+          countsRows = true,
+          underPolicy = false,
+          ownAuthor = None,
+          comments = CommentView.ShowAll,
+          catalog = alias
+        )
+      )
     else
-      val tid = tenantId(tenant)
-      // The one spelling pool keys and `findTenantDb` hold.
-      val db = database.toLowerCase(Locale.ROOT)
       connectable(caller, tid, db).map { eff =>
-        val alias = TenantDb.catalogAlias(sup.effectiveMetastoreFor(tid, db), db)
         Reach(
           decided(tid),
           Some(BranchHandlers.seenBy(eff, alias)),
@@ -77,6 +92,9 @@ private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionSc
           underPolicy = eff.columnPolicies.nonEmpty || eff.rowPolicies.nonEmpty,
           // What a commit of theirs is stamped with: the tenant's id and their user name.
           ownAuthor = Some(BranchMergeSql.author(tid, caller.identity)),
+          // #494: none of a column their column policies cover, none at all in an OPA tenant.
+          comments = CommentView.forMember(eff.columnPolicies, opaTenant = sup.isOpaTenant(tid)),
+          catalog = alias,
           ownName = Some(caller.identity)
         )
       }
@@ -142,8 +160,10 @@ object McpCatalogReach:
   /** What the catalog handlers are handed and what a reply may name. `sees` None: an admin, who
     * sees every table. `countsRows` false: the reply carries [[Withheld]] for every row count and
     * [[WithheldFiles]] for every file count. `ownAuthor`: the author stamp of a member's own
-    * commits, the only ones whose author and message they read while `underPolicy`. `ownName`: the
-    * member's user name, the only `createdBy` a tag they get may carry while `underPolicy`.
+    * commits, the only ones whose author and message they read while `underPolicy`. `comments`: the
+    * `COMMENT ON` text the reply may carry (#494), matched against `catalog`, the database's
+    * catalog alias. `ownName`: the member's user name, the only `createdBy` a tag they get may
+    * carry while `underPolicy`.
     */
   final case class Reach(
       scopeOf: SessionScope.Resolver,
@@ -151,6 +171,8 @@ object McpCatalogReach:
       countsRows: Boolean,
       underPolicy: Boolean,
       ownAuthor: Option[String],
+      comments: CommentView,
+      catalog: String,
       ownName: Option[String] = None
   ):
     def visible(schema: String, table: String): Boolean = sees.forall(_(schema, table))
@@ -158,15 +180,24 @@ object McpCatalogReach:
     def isMember: Boolean = sees.isDefined
 
     private def entry(t: CatalogTableEntry): CatalogTableEntry =
-      if countsRows then t.copy(folder = None)
-      else t.copy(folder = None, rowCount = Withheld, dataFileCount = WithheldFiles)
+      val shown =
+        if comments.hidesTable then t.copy(comment = None, commentTruncated = false) else t
+      if countsRows then shown.copy(folder = None)
+      else shown.copy(folder = None, rowCount = Withheld, dataFileCount = WithheldFiles)
+
+    /** `c` of table `t`, its comment withheld when the member may not read it. */
+    private def column(t: CatalogTableEntry)(c: CatalogColumnEntry): CatalogColumnEntry =
+      if comments.hidesColumn(catalog, t.schema, t.name, c.name) then
+        c.copy(comment = None, commentTruncated = false)
+      else c
 
     def tables(ts: List[CatalogTableEntry]): List[CatalogTableEntry] =
       if !isMember then ts
       else ts.filter(t => visible(t.schema, t.name)).map(entry)
 
     def detail(d: CatalogTableDetailResponse): CatalogTableDetailResponse =
-      if !isMember then d else d.copy(table = entry(d.table), dataFiles = Nil)
+      if !isMember then d
+      else d.copy(table = entry(d.table), columns = d.columns.map(column(d.table)), dataFiles = Nil)
 
     /** Whether the reply may carry the author and the message of a commit stamped `author`. Under a
       * policy only an exact match with the member's own stamp does: no author, or any other

@@ -322,7 +322,7 @@ class BoundStatementSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     BoundStatement.bind("SELECT 1 IN ?", List(Value.Many(Vector.empty))).isLeft shouldBe true
   }
 
-  private val filter = new MetadataFilterRewriter(enabled = true)
+  private val filter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
   private val alice  = EffectiveSet(
     RbacUser("u", Some("acme"), "alice", "user"),
     Nil,

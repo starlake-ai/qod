@@ -1,21 +1,33 @@
 package ai.starlake.quack.mcp
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
-import ai.starlake.quack.model.Tenant
+import ai.starlake.quack.edge.policy.CommentView
+import ai.starlake.quack.model.{PoolKey, Tenant, TenantAcl}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
+  CatalogColumnEntry,
   CatalogHistoryCommit,
   CatalogHistoryResponse,
   CatalogHistoryTableRef,
   CatalogSnapshotEntry,
+  CatalogTableDetailResponse,
+  CatalogTableEntry,
   CatalogTableRef,
   ExecCaller
 }
 import ai.starlake.quack.ondemand.auth.{SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader.MemberSnapshot
 import ai.starlake.quack.ondemand.catalog.HistoryOperation
+import ai.starlake.quack.ondemand.rbac.{EffectiveSet, HandshakeDenial, OpaPoolAccess}
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
-import ai.starlake.quack.ondemand.state.{PoolPermission, RbacRole, RoleRowPolicy}
+import ai.starlake.quack.ondemand.state.{
+  PoolPermission,
+  RbacRole,
+  RbacUser,
+  RoleColumnPolicy,
+  RolePermission,
+  RoleRowPolicy
+}
 import ai.starlake.quack.security.SecurityFixtures
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -110,7 +122,9 @@ class McpCatalogReachSpec extends AnyFlatSpec with Matchers:
       Some((schema, table) => schema == "sales" && table == "orders"),
       countsRows = countsRows,
       underPolicy = underPolicy,
-      ownAuthor = Some(own)
+      ownAuthor = Some(own),
+      comments = CommentView.ShowAll,
+      catalog = "acme_main"
     )
 
   private val rowPolicy    = memberReach(underPolicy = true, countsRows = false)
@@ -245,4 +259,170 @@ class McpCatalogReachSpec extends AnyFlatSpec with Matchers:
     )
     named(shown(2L).author, shown(2L).commitMessage) shouldBe named(Some(other), Some("message 2"))
     named(shown(3L).author, shown(3L).commitMessage) shouldBe named(None, Some("message 3"))
+  }
+
+  // ------------------------------------------------------------------
+  // Comments (#494)
+  // ------------------------------------------------------------------
+
+  private val described = CatalogTableDetailResponse(
+    table =
+      CatalogTableEntry("sales", "orders", 10L, 1, Some("s3://b/x/"), comment = Some("the orders")),
+    columns = List(
+      CatalogColumnEntry(
+        1,
+        "id",
+        "INTEGER",
+        nullable = false,
+        isPrimaryKey = false,
+        comment = Some("key")
+      ),
+      CatalogColumnEntry(
+        2,
+        "email",
+        "VARCHAR",
+        nullable = true,
+        isPrimaryKey = false,
+        comment = Some("x" * 4096),
+        commentTruncated = true
+      )
+    ),
+    dataFiles = Nil
+  )
+
+  private def emailMask(catalog: String = "*") =
+    RoleColumnPolicy("rcp-email", "r-1", catalog, "sales", "orders", "email", "mask", Some("'***'"))
+
+  private def commentsOf(d: CatalogTableDetailResponse) =
+    d.columns.map(c => (c.name, c.comment.map(_.take(3)), c.commentTruncated))
+
+  "a member's comments" should "lose only those of a column under their policy, flag included" in {
+    val d = noPolicy.copy(comments = CommentView.HideUnder(List(emailMask()))).detail(described)
+    d.table.comment shouldBe Some("the orders")
+    commentsOf(d) shouldBe List(("id", Some("key"), false), ("email", None, false))
+  }
+
+  it should "match the policy's catalog against the database's alias" in {
+    commentsOf(
+      noPolicy.copy(comments = CommentView.HideUnder(List(emailMask("other_db")))).detail(described)
+    ) shouldBe List(("id", Some("key"), false), ("email", Some("xxx"), true))
+    commentsOf(
+      noPolicy
+        .copy(comments = CommentView.HideUnder(List(emailMask("ACME_MAIN"))))
+        .detail(described)
+    ) shouldBe List(("id", Some("key"), false), ("email", None, false))
+  }
+
+  it should "all stay under a row policy alone" in {
+    val d = rowPolicy.detail(described)
+    d.table.rowCount shouldBe McpCatalogReach.Withheld
+    d.table.comment shouldBe Some("the orders")
+    commentsOf(d) shouldBe List(("id", Some("key"), false), ("email", Some("xxx"), true))
+    rowPolicy.tables(List(described.table)).map(_.comment) shouldBe List(Some("the orders"))
+  }
+
+  it should "read as none to an OPA tenant's member" in {
+    val r = noPolicy.copy(comments = CommentView.HideAll)
+    r.tables(List(described.table)).map(t => (t.comment, t.commentTruncated)) shouldBe
+      List((None, false))
+    val d = r.detail(described)
+    d.table.comment shouldBe None
+    commentsOf(d) shouldBe List(("id", None, false), ("email", None, false))
+  }
+
+  "an admin's reach" should "carry every comment" in {
+    val admin = McpCatalogReach.Reach(
+      anyScope,
+      None,
+      countsRows = true,
+      underPolicy = false,
+      ownAuthor = None,
+      comments = CommentView.ShowAll,
+      catalog = "acme_main"
+    )
+    admin.detail(described) shouldBe described
+  }
+
+  private val bob = ExecCaller(
+    "mcp-test",
+    SecurityFixtures.BobUsername,
+    TokenRestriction.Unrestricted,
+    superuserAdmissible = false
+  )
+
+  /** bob's reach through `reach()`, holding `policy` and a grant on the fixture's pool. The
+    * fixture's database is in memory: its name is `acme_main`, and the node binds its tables under
+    * the catalog `memory`.
+    */
+  private def reachUnder(policy: RoleColumnPolicy): McpCatalogReach.Reach =
+    val fix = SecurityFixtures.freshStore()
+    fix.store.upsertRole(RbacRole("r-masked", SecurityFixtures.TenantId, "masked", None))
+    fix.store.insertColumnPolicy(policy.copy(roleId = "r-masked"))
+    fix.store.addUserRole(fix.bobUserId, "r-masked")
+    fix.store.insertPoolPermission(
+      PoolPermission(
+        id = "pp-bob-sales",
+        tenantId = SecurityFixtures.TenantId,
+        poolId = Some(SecurityFixtures.PoolId),
+        userId = Some(fix.bobUserId)
+      )
+    )
+    val sup = new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, fix.store)
+    sup.restore()
+    new McpCatalogReach(sup, anyScope)
+      .reach(Some("key"), bob, SecurityFixtures.TenantId, SecurityFixtures.TenantDbName)
+      .fold(fail(_), identity)
+
+  "reach" should "withhold the comments a member's column policies cover" in {
+    val reach = reachUnder(emailMask())
+    reach.comments shouldBe a[CommentView.HideUnder]
+    commentsOf(reach.detail(described)) shouldBe List(
+      ("id", Some("key"), false),
+      ("email", None, false)
+    )
+  }
+
+  it should "match a member's column policy on the database's catalog alias, never its name" in {
+    SecurityFixtures.TenantDbName shouldBe "acme_main"
+    val underAlias = reachUnder(emailMask("memory"))
+    underAlias.catalog shouldBe "memory"
+    commentsOf(underAlias.detail(described)) shouldBe List(
+      ("id", Some("key"), false),
+      ("email", None, false)
+    )
+    // A policy naming the database's name covers no table the node binds, so it hides nothing.
+    commentsOf(reachUnder(emailMask("acme_main")).detail(described)) shouldBe List(
+      ("id", Some("key"), false),
+      ("email", Some("xxx"), true)
+    )
+  }
+
+  it should "withhold every comment from a member of an OPA tenant" in {
+    val fix = SecurityFixtures.freshStore()
+    // An existing row's ACL changes only through updateTenantAcl (upsertTenant keeps it).
+    fix.store.updateTenantAcl(SecurityFixtures.TenantId, TenantAcl(Some("opa"), Some("http://opa")))
+    // An OPA member's listings still follow QoD read grants: bob reads every table, as the default
+    // built-in qod_all_tables gives, so the listing below names the table.
+    fix.store.upsertRole(RbacRole("r-reader", SecurityFixtures.TenantId, "reader", None))
+    fix.store.insertRolePermission(RolePermission("rp-reader", "r-reader", "*", "*", "*", "RO"))
+    fix.store.addUserRole(fix.bobUserId, "r-reader")
+    val sup = new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, fix.store)
+    sup.restore()
+    val admitting = new OpaPoolAccess:
+      def isOpa(t: Tenant): Boolean = t.acl.mode.contains("opa")
+      def connect(
+          t: Tenant,
+          k: PoolKey,
+          parents: List[String],
+          u: RbacUser,
+          e: EffectiveSet,
+          edge: String
+      ): Either[HandshakeDenial, Unit] = Right(())
+    sup.wireOpa(admitting)
+    val reach = new McpCatalogReach(sup, anyScope)
+      .reach(Some("key"), bob, SecurityFixtures.TenantId, SecurityFixtures.TenantDbName)
+      .fold(fail(_), identity)
+    reach.comments shouldBe CommentView.HideAll
+    reach.tables(List(described.table)).map(_.comment) shouldBe List(None)
+    commentsOf(reach.detail(described)) shouldBe List(("id", None, false), ("email", None, false))
   }

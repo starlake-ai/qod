@@ -4168,3 +4168,74 @@ abstract class AuthzEndToEndCases(
       finally opa.stop()
     allowed("alice", "lake", s"SELECT count(*) FROM $lake.main.orders", Some(List("10")))
   }
+
+  // Last, so that no earlier case reads feed_a's comments.
+  "a column comment" should "read as none to a holder of a policy on its column (#494)" in {
+    ready()
+    feedRange // feed_a (id, v, email), whose email column mona reads masked
+    admin("lake", s"COMMENT ON COLUMN $lake.main.feed_a.email IS 'contact'")
+    admin("lake", s"COMMENT ON COLUMN $lake.main.feed_a.v IS 'value_v'")
+    admin("lake", s"COMMENT ON TABLE $lake.main.feed_a IS 'feed_table'")
+    // coalesce: the two doors print a NULL cell differently (FlightSQL "null", the CLI nothing).
+    val viaFunction =
+      "SELECT column_name, coalesce(comment, '-') FROM duckdb_columns() " +
+        s"WHERE database_name = '$lake' AND table_name = 'feed_a' ORDER BY column_index"
+    val viaInformationSchema =
+      "SELECT column_name, coalesce(COLUMN_COMMENT, '-') FROM information_schema.columns " +
+        s"WHERE table_catalog = '$lake' AND table_name = 'feed_a' ORDER BY ordinal_position"
+    val hidden = List("id,-", "v,value_v", "email,-")
+    val shown  = List("id,-", "v,value_v", "email,contact")
+    allowed("mona", "lake", viaFunction, Some(hidden))
+    allowed("mona", "lake", viaInformationSchema, Some(hidden))
+    allowed("fran", "lake", viaFunction, Some(shown))
+    allowed("fran", "lake", viaInformationSchema, Some(shown))
+    allowed("tess", "lake", viaFunction, Some(shown))
+    // pg_catalog.pg_description lists every comment, column comments included (its body reads the
+    // listing functions' comment, duckdb_columns()'s among them), and the gateway's filter does not
+    // rewrite it: only the node's refusal keeps it shut.
+    refused(
+      "mona",
+      "lake",
+      "SELECT description FROM pg_catalog.pg_description",
+      node = "pg_catalog.pg_description is reserved to superusers"
+    )
+    // A column policy withholds no table comment.
+    allowed(
+      "mona",
+      "lake",
+      "SELECT coalesce(comment, '-') FROM duckdb_tables() " +
+        s"WHERE database_name = '$lake' AND table_name = 'feed_a'",
+      Some(List("feed_table"))
+    )
+    // MCP: run_sql over the same listing, then describe_table.
+    val pat = patOf("mona", "comments-494")
+    stack.mcp(pat, viaFunction, lake) match
+      case Right(text) =>
+        text should include("value_v")
+        text should not include "contact"
+      case Left(err) => fail(s"run_sql: $err")
+    stack.mcpTool(
+      pat,
+      "describe_table",
+      Json.obj("database" -> s(lake), "schema" -> s("main"), "table" -> s("feed_a"))
+    ) match
+      case Right(text) =>
+        // {"table": {"table": {.., "comment"}, "columns": [{"name", .., "comment"}], ..}, ..}
+        val detail = io.circe.parser
+          .parse(text)
+          .fold(e => fail(s"describe_table answered no JSON: $e: $text"), identity)
+          .hcursor
+          .downField("table")
+        withClue(s"describe_table: $text -> ") {
+          detail.downField("table").get[Option[String]]("comment") shouldBe Right(
+            Some("feed_table")
+          )
+          val columns =
+            detail.downField("columns").as[List[Json]].fold(e => fail(e.toString), identity)
+          columns.map(c =>
+            c.hcursor.get[String]("name").getOrElse("?") ->
+              c.hcursor.get[Option[String]]("comment").getOrElse(None)
+          ) shouldBe List("id" -> None, "v" -> Some("value_v"), "email" -> None)
+        }
+      case Left(err) => fail(s"describe_table: $err")
+  }

@@ -233,7 +233,8 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
         tracker,
         ai.starlake.quack.edge.authz.NodeKeys.ephemeral()
       ),
-      metadataFilterRewriter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(true),
+      metadataFilterRewriter =
+        new ai.starlake.quack.edge.meta.MetadataFilterRewriter(true, _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
       // A woken pool's nodes answer their readiness check, which the node client above would hold.
       nodeAnswers = Some(_ => IO.pure(true)),

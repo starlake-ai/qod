@@ -67,7 +67,8 @@ class StreamArrowBackpressureSpec extends AnyFlatSpec with Matchers:
       new SessionRegistry,
       tracker,
       adapter,
-      metadataFilterRewriter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(true),
+      metadataFilterRewriter =
+        new ai.starlake.quack.edge.meta.MetadataFilterRewriter(true, _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
     new FlightProducerImpl(

@@ -9672,6 +9672,7 @@ components:
       - typeName
       - nullable
       - isPrimaryKey
+      - commentTruncated
       properties:
         ordinal:
           type: integer
@@ -9683,6 +9684,10 @@ components:
         nullable:
           type: boolean
         isPrimaryKey:
+          type: boolean
+        comment:
+          type: string
+        commentTruncated:
           type: boolean
     CatalogDataFileEntry:
       title: CatalogDataFileEntry
@@ -9857,6 +9862,7 @@ components:
       - name
       - rowCount
       - dataFileCount
+      - commentTruncated
       properties:
         schema:
           type: string
@@ -9870,6 +9876,10 @@ components:
           format: int32
         folder:
           type: string
+        comment:
+          type: string
+        commentTruncated:
+          type: boolean
     CatalogTableRef:
       title: CatalogTableRef
       type: object
