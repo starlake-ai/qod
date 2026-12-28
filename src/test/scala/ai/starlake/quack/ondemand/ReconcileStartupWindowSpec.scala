@@ -16,9 +16,11 @@ import ai.starlake.quack.ondemand.runtime.{
   NodeProcess,
   QuackBackend
 }
+import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import ch.qos.logback.classic.Level
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -209,6 +211,67 @@ class ReconcileStartupWindowSpec extends AnyFlatSpec with Matchers:
           stray.waitFor(10, TimeUnit.SECONDS) shouldBe true
         }
       finally kill(stray.toHandle)
+    }
+
+  /** The ERROR lines the local backend logs while `body` runs. */
+  private def errorsOf(body: => Unit): List[String] =
+    LogCapture
+      .logged(classOf[LocalQuackBackend].getName)(body)
+      ._2
+      .filter(_.getLevel == Level.ERROR)
+      .map(_.getFormattedMessage)
+
+  // Two managers on one control plane with HA off (#593): the other one finds this one's node dead,
+  // as its process runs elsewhere, starts its own under the same id and overwrites the row.
+  it should "say at ERROR that another manager overwrote its node's row, each time it did" in:
+    assume(!LocalQuackBackendSpec.isWindows)
+    withPool(23185, 23189, grace = 1.minute) { (sup, backend, store) =>
+      def otherManagerWrites(token: String): Unit =
+        val n = sup.get(poolKey).get.nodes.head
+        // A pid of another container names nothing here.
+        store.upsertNode(
+          n.copy(token = token, pid = Some(Long.MaxValue), startedAt = Instant.now()),
+          store.snapshot().pools.head.id
+        )
+      errorsOf(sup.reconcile().unsafeRunSync()) shouldBe empty
+      List("theirs-1", "theirs-2").foreach { theirs =>
+        otherManagerWrites(theirs)
+        val errors = errorsOf(sup.reconcile().unsafeRunSync())
+        errors should have size 1
+        errors.head should startWith(PoolSupervisor.nodeId(poolKey, 1))
+        errors.head should include("another manager is using this control plane")
+        errors.head should not include theirs
+      }
+      backend.started.size shouldBe 3
+      withClue("a pass after this manager wrote its row again: ") {
+        errorsOf(sup.reconcile().unsafeRunSync()) shouldBe empty
+      }
+    }
+
+  it should "name no other manager when its own node hangs or dies" in:
+    assume(!LocalQuackBackendSpec.isWindows)
+    withPool(23200, 23204, grace = 100.millis) { (sup, backend, _) =>
+      Thread.sleep(300) // past the window, and it never listens
+      errorsOf(sup.reconcile().unsafeRunSync()) shouldBe empty
+      backend.started.size shouldBe 2
+      backend.all.last.handle.foreach(kill)
+      errorsOf(sup.reconcile().unsafeRunSync()) shouldBe empty
+      backend.started.size shouldBe 3
+    }
+
+  it should "name no other manager for the row an earlier manager left" in:
+    assume(!LocalQuackBackendSpec.isWindows)
+    withPool(23205, 23209, grace = 1.minute) { (sup, backend, store) =>
+      val n = sup.get(poolKey).get.nodes.head
+      // What a manager finds in a new container: it holds no node yet, and the row names a process
+      // of the old one.
+      backend.cleanup().unsafeRunSync()
+      store.upsertNode(
+        n.copy(token = "earlier", pid = Some(Long.MaxValue)),
+        store.snapshot().pools.head.id
+      )
+      errorsOf(sup.reconcile().unsafeRunSync()) shouldBe empty
+      backend.started.size shouldBe 2
     }
 
   it should "replace a row another runtime wrote, which carries no pid, on the local runtime" in:

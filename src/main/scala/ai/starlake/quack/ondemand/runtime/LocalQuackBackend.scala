@@ -231,8 +231,16 @@ final class LocalQuackBackend(
   /** A node's process from an earlier manager generation that this backend never adopted (it was
     * not listening when reconcile first saw it) is not reached by `release`, so a replacement would
     * orphan it. Stop it here, but only when its identity is verified ([[NodeProcess]]).
+    *
+    * `node` is the row as read under the pool's lock. This backend's own write of it carries the
+    * token it holds, a new one at each start, so another token is another manager's (#593): with HA
+    * off, which the local runtime implies, the two restart each other's nodes until one stops. Said
+    * at ERROR, the default level, each time. A backend that holds no node of that id, as after a
+    * restart, says nothing: the row is then an earlier manager's.
     */
   override def stopStray(node: RunningNode): IO[Unit] = IO.blocking {
+    if tokens.get(node.nodeId).exists(_ != node.token) then
+      logger.error(LocalQuackBackend.overwrittenRowMessage(node.nodeId))
     NodeProcess
       .of(node)
       .filterNot(h => held(node.nodeId).exists(_.pid() == h.pid()))
@@ -334,6 +342,15 @@ final class LocalQuackBackend(
   }
 
 object LocalQuackBackend:
+
+  /** What [[LocalQuackBackend.stopStray]] logs when another manager wrote this manager's node row.
+    */
+  def overwrittenRowMessage(nodeId: String): String =
+    s"$nodeId: another manager is using this control plane, and HA is off. It replaced this " +
+      "manager's node in the control-plane database, so this manager restarts its own. The two " +
+      "keep restarting each other's nodes, and queries fail meanwhile. Stop one of them, or give " +
+      "each its own control-plane database. To run several managers on one, use HA, which needs " +
+      "Kubernetes or fleet mode."
 
   /** Per-process grace seconds inside `cleanup()` between SIGTERM and the SIGKILL fallback. 5 s
     * matches the per-node grace used by `stop(nodeId)`.

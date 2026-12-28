@@ -56,7 +56,6 @@ import ai.starlake.quack.ondemand.ha.{
   PgPoolLocker,
   PgStateChangePublisher,
   PoolLocker,
-  SecondManagerWarning,
   StateChangePublisher
 }
 import ai.starlake.quack.ondemand.auth.GrantsLookup
@@ -74,7 +73,7 @@ import ai.starlake.quack.ondemand.state.{
   ReleaseGate,
   UserStore
 }
-import cats.effect.{ExitCode, IO, IOApp, Resource}
+import cats.effect.{ExitCode, IO, IOApp}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.foldable.*
 import cats.syntax.semigroupk.*
@@ -3482,21 +3481,9 @@ object Main extends IOApp with LazyLogging:
           }
         }
 
-    // HA off: says so when another manager uses this control plane, from before the boot reconcile.
-    val secondManagerWarning: Resource[IO, Unit] =
-      if haOn then Resource.unit
-      else
-        new SecondManagerWarning(
-          cpJdbcUrl,
-          meta("pgUser"),
-          meta("pgPassword"),
-          LockSession(SecondManagerWarning.TickSec),
-          report = logger.error(_)
-        ).running
-
     val program: IO[ExitCode] =
-      secondManagerWarning
-        .flatMap(_ => MetricsRegistry.resource(metricsCfg))
+      MetricsRegistry
+        .resource(metricsCfg)
         .use { metricsReg =>
           val bindings =
             new MetricsBindings(

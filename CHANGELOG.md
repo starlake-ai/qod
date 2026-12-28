@@ -14,12 +14,10 @@
   file: until then a node keeps reading the old one on a local disk, and its queries fail on S3.
   Upgrade every manager replica, `qod fleet join` server and node image before you use it: an older
   one ignores the option and opens the file for writing.
-- **A manager says so when another one uses its control plane with HA off.** Two such managers work
-  against each other: with local nodes, each restarts the other's, and queries fail with nothing in
-  the default log to tell why. The one that started later now logs one ERROR, once the other has
-  stayed for about 40 s, so a new container that overlaps the old one briefly logs nothing. It only
-  reports: both keep running, and nothing changes with HA on. Each manager with HA off keeps one more
-  connection to the control-plane Postgres for it, named `qod-single-manager` in `pg_stat_activity`.
+- **A manager says so when another one uses its control plane with HA off.** With local nodes, two
+  such managers restart each other's nodes and queries fail, and the default log did not tell why.
+  Each one now logs an ERROR when it finds that the other replaced its node. Nothing else changes:
+  this set-up stays unsupported. It is not reported with `QOD_RECONCILE_INTERVAL_SEC=0`.
 
 ## 0.20.0
 
