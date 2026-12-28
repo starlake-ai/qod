@@ -2078,6 +2078,14 @@ an outage write again first. Residual: with `QOD_FLEET_EPHEMERAL=local` a follow
 a host that stays up leaves its node running until swept on that host. Maintenance metrics are
 recorded where a run executes (a reaped run's on the leader): sum them across replicas.
 
+With HA off, two managers on one control plane are unsupported: with local nodes, each one's
+reconcile restarts the other's node (#593). `SecondManagerWarning` (`ondemand/ha/`) holds a session
+advisory lock of its own key, on a connection of its own named `qod-single-manager`, from before the
+boot reconcile to the end of the program. A manager refused the lock for longer than the server
+keeps a lost client's session (`LockSession.releaseAfterSec`, 40 s at its 5 s tick) logs one ERROR,
+so a restart, a short overlap or a lost host logs nothing. It only reports, never refuses a boot,
+and does not see HA replicas, which take another key.
+
 ### `qod serve` boot provisioning (`ServeProvisionHook`)
 
 `qod serve` has the manager provision its tenant, database and pool, so it holds no credential

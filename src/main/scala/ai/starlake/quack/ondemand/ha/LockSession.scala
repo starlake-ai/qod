@@ -133,7 +133,9 @@ object LockSession:
 
   /** Who holds a lock session, which decides whether the server enforces a heartbeat deadline. */
   enum Holder:
-    /** The [[HaCoordinator]]'s session, which sends a statement every tick. */
+    /** The [[HaCoordinator]]'s session, which sends a statement every tick, and so does
+      * [[SecondManagerWarning]]'s.
+      */
     case Coordinator
 
     /** A [[PgPoolLocker]] session, idle while its mutation runs. */
