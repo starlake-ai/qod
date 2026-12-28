@@ -881,7 +881,11 @@ switch ($kind) {
       [void]$sb.AppendLine("ATTACH '$dataPathSql' AS ""$catalogAlias"";")
     }
     [void]$sb.AppendLine("USE ""$catalogAlias"";")
-    [void]$sb.AppendLine("CREATE SCHEMA IF NOT EXISTS ""$schemaName"";")
+    # Local files only (mirrors spawn-quack-node.sh): DuckDB attaches a remote file read-only and
+    # refuses any CREATE in it, IF NOT EXISTS included.
+    if (-not $isRemote) {
+      [void]$sb.AppendLine("CREATE SCHEMA IF NOT EXISTS ""$schemaName"";")
+    }
     [void]$sb.AppendLine("USE ""$catalogAlias"".""$schemaName"";")
   }
   'memory' {

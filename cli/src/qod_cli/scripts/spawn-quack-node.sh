@@ -854,7 +854,12 @@ case "$kind" in
       INIT_SQL+="ATTACH '$data_path_sql' AS \"$catalogAlias\";"$'\n'
     fi
     INIT_SQL+="USE \"$catalogAlias\";"$'\n'
-    INIT_SQL+="CREATE SCHEMA IF NOT EXISTS \"$schemaName\";"$'\n'
+    # A new local file starts empty, so its schema is created here. DuckDB attaches a remote file
+    # read-only and refuses any CREATE in it, IF NOT EXISTS included, whether the schema is there or
+    # not: the statement would log a failure at every start. A schema the file lacks fails the USE below.
+    if [[ "$IS_REMOTE" == "0" ]]; then
+      INIT_SQL+="CREATE SCHEMA IF NOT EXISTS \"$schemaName\";"$'\n'
+    fi
     INIT_SQL+="USE \"$catalogAlias\".\"$schemaName\";"$'\n'
     ;;
   memory)

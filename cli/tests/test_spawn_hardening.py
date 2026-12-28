@@ -175,6 +175,24 @@ def test_local_files_off_holds_on_every_kind(tmp_path, kind, extra):
     assert res.stdout.splitlines()[-len(LOCAL_FILES_OFF):] == LOCAL_FILES_OFF
 
 
+@pytest.mark.parametrize("path", ["s3://b/x.duckdb", "gs://b/x.duckdb"])
+def test_a_remote_duckdb_file_gets_no_create_schema(tmp_path, path):
+    # DuckDB attaches a remote file read-only and refuses any CREATE in it, IF NOT EXISTS included.
+    res = _dry_run(tmp_path, kind="duckdb-file", dataPath=path, dbName="d", schemaName="main")
+    assert res.returncode == 0, res.stderr
+    assert f"ATTACH '{path}'" in res.stdout
+    assert "CREATE SCHEMA" not in res.stdout
+    assert 'USE "d"."main";' in res.stdout.splitlines()
+
+
+def test_a_local_duckdb_file_still_gets_its_schema(tmp_path):
+    # A new local file starts empty.
+    res = _dry_run(tmp_path, kind="duckdb-file", dataPath=str(tmp_path / "x.duckdb"), dbName="d",
+                   schemaName="reporting")
+    assert res.returncode == 0, res.stderr
+    assert 'CREATE SCHEMA IF NOT EXISTS "reporting";' in res.stdout.splitlines()
+
+
 def test_the_sweep_never_follows_a_symlinked_node_directory(tmp_path):
     victim = tmp_path / "victim"
     victim.mkdir()

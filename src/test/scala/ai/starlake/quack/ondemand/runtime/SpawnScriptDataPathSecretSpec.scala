@@ -394,6 +394,19 @@ private trait SpawnScriptDataPathSecretCases extends Matchers with SpawnScriptTe
       file.indexOf("CREATE OR REPLACE SECRET qod_data_s3") should be < file.indexOf("ATTACH 's3://")
     }
 
+    // DuckDB attaches a remote file read-only and refuses any CREATE in it, IF NOT EXISTS included:
+    // the statement would log a failure at every start of a healthy node.
+    it should "create no schema in a remote duckdb-file, which is read-only" in {
+      List("s3://lake/acme.duckdb", "gs://lake/acme.duckdb").foreach { path =>
+        val sql = initSql(path, "kind" -> "duckdb-file")
+        withClue(path) {
+          sql should include(s"ATTACH '$path'")
+          sql should not include "CREATE SCHEMA"
+        }
+      }
+      initSql("s3://lake/acme_lake") should include("CREATE SCHEMA IF NOT EXISTS")
+    }
+
     it should "double a quote in the manager's keys" in {
       secret(
         initSql("s3://lake/acme_lake", "QOD_S3_SECRET_ACCESS_KEY" -> "it's"),

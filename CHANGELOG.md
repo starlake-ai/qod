@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.1
+
+### Fixed
+
+- **A node on a DuckDB file in object storage no longer logs a failed statement at each start.** Its
+  start-up SQL held a `CREATE SCHEMA IF NOT EXISTS`, which DuckDB refuses on a remote file, attached
+  read-only. The node logged the failure and served the file. The statement now runs on local files
+  only.
+
 ## 0.20.0
 
 ### Added
