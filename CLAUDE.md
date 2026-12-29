@@ -627,6 +627,14 @@ dropped. A bare name in a `query()` / `query_table()` literal or under an `AT` c
 is stored as written, and views made before 0.20.0 are left as they are (owner ruling 2026-12-25).
 A plain view still runs with its reader's rights.
 
+**A view under `AT`.** DuckDB binds the definition the view had at that snapshot and reads all of it
+as of then, and a plain view leaves nothing of itself in the plan. The name walk judges a view by its
+definition now, so for a non-superuser it refuses `AT` on any name that was a view at that snapshot
+(`CallNames::RefuseViewAt`: `a time-travel (AT) read of a view or of a missing table`, one text for
+both), and in an `AT` clause a volatile function, which could name one snapshot to DuckDB and another
+to the walk, and a `PREPARE`'s parameter, whose value the walk does not have. A door's bound values are
+literals by then (`BoundStatement.bind`), so they are not concerned.
+
 **One session path.** A pool's unqualified table names resolve in one place,
 `FlightSqlRouter.sessionPath`: `<catalog alias>.<schema>`, the alias being `TenantDb.catalogAlias` of
 the resolved metastore (`catalogAlias`, else `dbName`, which `effectiveMetastoreFor` fills with the

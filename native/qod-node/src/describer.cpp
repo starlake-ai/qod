@@ -72,7 +72,9 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/list.hpp"
 #include "duckdb/parser/tableref/list.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/planner/constraints/bound_check_constraint.hpp"
 #include "duckdb/planner/expression/list.hpp"
@@ -815,6 +817,9 @@ private:
 	void Reached(const ReachedName &reached, CatalogEntryRetriever &retriever) {
 		switch (reached.kind) {
 		case ReachedName::Kind::RELATION:
+			if (reached.at) {
+				RefuseViewAt(reached.name, *reached.at, retriever, reached.cte || reached.scoped);
+			}
 			Relation(reached.name, retriever, Rules {}, !reached.literal);
 			break;
 		case ReachedName::Kind::INSERT_TARGET:
@@ -1026,6 +1031,36 @@ private:
 			}
 		}
 		path_.erase(&entry);
+	}
+
+	//! A read of a view at another snapshot is refused. DuckDB binds the definition the view had then, and all
+	//! it reads as of then, while this walk judges a name's definition now: a view replaced or dropped since
+	//! would run a body nobody judged, and a plain view leaves nothing of itself in the plan. The name is
+	//! looked up as DuckDB binds it (Binder::BindAtClause, Binder::Bind(BaseTableRef)); `may_miss`: one that
+	//! is not found is no error (a CTE's, or one bound on another search path). Elsewhere one text answers for
+	//! a view and for a name that is not found, so it does not tell which.
+	void RefuseViewAt(const QualifiedName &name, const AtClause &clause, CatalogEntryRetriever &retriever,
+	                  bool may_miss) {
+		if (clause.Expression()->HasParameter()) {
+			// Its value comes with the EXECUTE, so the snapshot is not known here.
+			Unsupported("a parameter in an AT clause");
+		}
+		auto binder = Binder::CreateBinder(context_);
+		ConstantBinder constant(*binder, context_, "AT clause");
+		auto copy = clause.Copy();
+		auto expression = constant.Bind(copy->ExpressionMutable());
+		if (expression->IsVolatile()) {
+			// Evaluated again here, it could name another snapshot than the one DuckDB read.
+			Unsupported("a volatile function in an AT clause");
+		}
+		BoundAtClause at(copy->Unit(), ExpressionExecutor::EvaluateScalar(context_, *expression));
+		auto entry = retriever.GetEntry(EntryLookupInfo(CatalogType::TABLE_ENTRY,
+		                                                Binder::BindTableName(retriever, name), &at,
+		                                                QueryErrorContext()),
+		                                OnEntryNotFound::RETURN_NULL);
+		if (entry ? entry->type != CatalogType::TABLE_ENTRY : !may_miss) {
+			Unsupported("a time-travel (AT) read of a view or of a missing table");
+		}
 	}
 
 	//! A relation a statement or a body reads. `own`: named in the statement's own text, outside any query()
@@ -1329,6 +1364,7 @@ private:
 			auto &base = ref.Cast<BaseTableRef>();
 			if (base.at_clause && base.at_clause->ExpressionMutable()) {
 				Expr(*base.at_clause->ExpressionMutable(), retriever, rules);
+				RefuseViewAt(base.GetQualifiedName(), *base.at_clause, retriever, true);
 			}
 			Relation(base.GetQualifiedName(), retriever, rules);
 			break;

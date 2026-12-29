@@ -3827,6 +3827,25 @@ abstract class AuthzEndToEndCases(
     refused("alice", "lake", s"SELECT * FROM $lake.main.m_dict()")
   }
 
+  it should "be refused in a view read at another snapshot, whatever the view is now" in {
+    ready()
+    val view                          = s"$lake.main.v_dict_then"
+    val travels                       = "a time-travel (AT) read of a view"
+    def refusedThen(at: String): Unit =
+      List("alice", "bob").foreach { user =>
+        refused(user, "lake", s"SELECT * FROM $view AT (VERSION => $at)", node = travels)
+      }
+    admin("lake", s"CREATE OR REPLACE VIEW $view AS SELECT table_name FROM duckdb_tables()")
+    grant(lake, "main", "v_dict_then", "RO")
+    val at = admin("lake", s"SELECT max(snapshot_id) FROM ducklake_snapshots('$lake')").head
+    refusedThen(at)
+    admin("lake", s"CREATE OR REPLACE VIEW $view AS SELECT 1 AS a")
+    refusedThen(at)
+    doors.foreach(d => as(d, "alice", "lake", s"SELECT * FROM $view") shouldBe Right(List("1")))
+    admin("lake", s"DROP VIEW $view")
+    refusedThen(at)
+  }
+
   it should "be refused when a user creates the view, the filtered information_schema views included" in {
     ready()
     // bob holds `*.*.* ALL` and no policy, so the gateway rewrites none of these.

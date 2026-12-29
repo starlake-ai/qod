@@ -203,6 +203,66 @@ int main() {
 		}
 	}
 
+	// ---- a view read at another snapshot is refused: DuckDB binds the definition it had then, which nobody
+	// judged. Here that one lists the catalog, which the gateway filters only in the statement's own text.
+	{
+		auto snapshot = [&] { return Run(internal, "SELECT max(snapshot_id) FROM ducklake_snapshots('lake')"); };
+		auto setup = [&](const std::string &sql) {
+			auto done = Run(internal, sql);
+			if (done.rfind("ERROR: ", 0) == 0) {
+				Fail(sql + ": " + done);
+			}
+		};
+		auto refused = [&](const std::string &what, const std::string &sql, const std::string &why) {
+			auto got = as_tina(sql);
+			if (got.rfind("ERROR: ", 0) != 0 || got.find(why) == std::string::npos) {
+				Fail(what + ": " + got);
+			}
+		};
+		const std::string of_a_view = "a time-travel (AT) read of a view";
+		const std::string listing = " AS SELECT table_name FROM duckdb_tables()";
+		for (std::string name : {"replaced", "dropped", "retyped", "inner_view"}) {
+			setup("CREATE VIEW lake.main." + name + listing);
+		}
+		setup("CREATE VIEW lake.main.schemas_view AS SELECT table_name FROM information_schema.tables");
+		setup("CREATE VIEW lake.main.outer_view AS SELECT * FROM lake.main.inner_view");
+		setup("CREATE VIEW lake.main.plain AS SELECT id FROM lake.main.t");
+		setup("CREATE TABLE lake.main.old_table AS SELECT 7 AS id");
+		auto then = snapshot();
+		auto at = " AT (VERSION => " + then + ")";
+		setup("CREATE OR REPLACE VIEW lake.main.replaced AS SELECT 1 AS a");
+		setup("CREATE OR REPLACE VIEW lake.main.schemas_view AS SELECT 1 AS a");
+		setup("CREATE OR REPLACE VIEW lake.main.inner_view AS SELECT 1 AS a");
+		setup("DROP VIEW lake.main.dropped");
+		setup("DROP VIEW lake.main.retyped");
+		setup("CREATE TABLE lake.main.retyped AS SELECT 1 AS a");
+		setup("DROP TABLE lake.main.old_table");
+		setup("CREATE VIEW lake.main.travels AS SELECT * FROM lake.main.replaced" + at);
+		for (std::string name : {"replaced", "dropped", "retyped", "schemas_view", "outer_view", "plain"}) {
+			refused(name + " at an older snapshot", "SELECT * FROM lake.main." + name + at, of_a_view);
+		}
+		refused("the bare name", "SELECT * FROM replaced" + at, of_a_view);
+		refused("a timestamp", "SELECT * FROM replaced AT (TIMESTAMP => now())", of_a_view);
+		refused("a subquery", "SELECT (SELECT count(*) FROM dropped" + at + ")", of_a_view);
+		refused("a query() literal", "SELECT * FROM query('SELECT * FROM lake.main.dropped" + at + "')", of_a_view);
+		refused("a view whose body travels", "SELECT * FROM travels", of_a_view);
+		refused("a view created over one", "CREATE VIEW lake.main.mine AS SELECT * FROM lake.main.dropped" + at,
+		        of_a_view);
+		refused("a volatile version", "SELECT * FROM t AT (VERSION => (random() * 0)::BIGINT + " + then + ")",
+		        "a volatile function in an AT clause");
+		refused("a parameter as the version", "PREPARE p AS SELECT * FROM replaced AT (VERSION => $1)",
+		        "a parameter in an AT clause");
+		// The same text for a name that is no view: it does not tell which names were views.
+		refused("a missing name", "SELECT * FROM nothing_here" + at, of_a_view);
+		// Views now and tables then still read.
+		expect("the view now", as_tina("SELECT * FROM replaced"), "1");
+		expect("a table at an older snapshot", as_tina("SELECT count(*) FROM t" + at), "2");
+		expect("a table by an expression", as_tina("SELECT count(*) FROM t AT (VERSION => " + then + " + 0)"), "2");
+		expect("a dropped table at an older snapshot", as_tina("SELECT id FROM old_table" + at), "7");
+		expect("a prepared read of a table", as_tina("PREPARE q AS SELECT count(*) FROM t" + at + "; EXECUTE q"), "2");
+		expect("a CTE beside it", as_tina("WITH c AS (SELECT * FROM t" + at + ") SELECT count(*) FROM c"), "2");
+	}
+
 	// ---- where the data files are: never shown to a tenant user, whatever the decision endpoint says.
 	// DuckLake's `filename` virtual column is refused by the node itself, wherever the statement references
 	// it (a correlated subquery here, which the walk reaches after the scan); DuckLake's own UPDATE, DELETE
