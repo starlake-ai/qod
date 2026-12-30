@@ -64,11 +64,35 @@ final class FakeCatalog(val tables: List[FakeCatalog.Table]) extends SplitCatalo
       }
     }.toMap
 
+  /** With no column bytes given for the table, nothing: every file reads whole. */
+  def readBytes(
+      tableId: Long,
+      columnIds: List[Long],
+      files: List[DataFileInfo],
+      snapshot: Long
+  ): Map[Long, FileRead] =
+    val t = table(tableId)
+    if t.columnBytes.isEmpty then Map.empty
+    else
+      val names = columnIds.flatMap(id => columns(tableId, snapshot).find(_.id == id).map(_.name))
+      val bytes = names.map(t.columnBytes.get)
+      files.map { f =>
+        f.id -> FileRead(t.footerBytes, Option.when(bytes.forall(_.isDefined))(bytes.flatten.sum))
+      }.toMap
+
   def partitionColumns(tableId: Long, snapshot: Long): List[Long] = Nil
 
   def sortExpressions(tableId: Long, snapshot: Long): List[String] = table(tableId).sorted.toList
 
 object FakeCatalog:
+
+  /** The prices the plans over these tables are pinned at: the sizes of the cases, the TPC-H shapes
+    * and qod-node's golden stage graphs are chosen for them. Written out, not the defaults, so that
+    * a default can move without reshaping a plan that a test of something else runs over; what the
+    * defaults choose is pinned over the recorded catalogs ([[TpchLakePlanSpec]],
+    * [[TpcdsLakePlanSpec]]).
+    */
+  val Prices: CostModel = CostModel(2.5, exchangeBytesPerSec = 256.0 * 1024 * 1024)
 
   /** A file's least and greatest value of a column (None when it holds only NULLs there) and its
     * NULLs in it.
@@ -78,7 +102,9 @@ object FakeCatalog:
   /** A table: its rows, its files and their bytes, its columns with their DuckLake types, the
     * column its files are written in order of and how many values that column takes; and, when not
     * empty, that column's statistics in each file, in file order (a skewed key spans several files,
-    * the NULLs sort last), instead of even ranges and no NULL.
+    * the NULLs sort last), instead of even ranges and no NULL. `columnBytes`, when not empty: the
+    * bytes each named column takes in every file (a column it does not name has no stored size),
+    * every file's footer taking `footerBytes`.
     */
   final case class Table(
       name: String,
@@ -88,7 +114,9 @@ object FakeCatalog:
       columns: List[(String, String)],
       sorted: Option[String],
       keys: Long,
-      bounds: Vector[FileBounds] = Vector.empty
+      bounds: Vector[FileBounds] = Vector.empty,
+      columnBytes: Map[String, Long] = Map.empty,
+      footerBytes: Long = 0L
   ):
     require(bounds.isEmpty || bounds.size == files, s"$name: one pair of bounds per file")
 

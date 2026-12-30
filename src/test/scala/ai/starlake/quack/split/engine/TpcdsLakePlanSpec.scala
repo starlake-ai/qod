@@ -107,7 +107,7 @@ class TpcdsLakePlanSpec extends AnyFlatSpec with Matchers:
       }
     }
 
-  it should "spread q51's and q97's full joins and q89's window over the pool, and still split q17" in
+  it should "spread q51's and q97's full joins over the pool" in
     TpcdsSf1000.Schemas.foreach { s =>
       val dir     = TpcdsSf1000.Dir.resolve(s)
       val catalog =
@@ -147,11 +147,6 @@ class TpcdsLakePlanSpec extends AnyFlatSpec with Matchers:
           withClue(q)(fullJoins should not be empty)
           fullJoins.foreach(j => withClue(s"$q join $j: ")(spread(g, j) shouldBe true))
         }
-        val (q89, g89) = planned("q89")
-        val windows    = ops(q89)(_.isInstanceOf[OpBody.Window])
-        withClue("q89")(windows should not be empty)
-        windows.foreach(w => withClue(s"q89 window $w: ")(spread(g89, w) shouldBe true))
-        planned("q17")
       }
     }
 

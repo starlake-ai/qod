@@ -322,7 +322,7 @@
     },
     {
       "version": "1.0.0",
-      "changesets": ["0076-tenant-db-read-only", "0077-pat-retired", "0078-bootstrap-once", "0079-export-signed-in-links"],
+      "changesets": ["0076-tenant-db-read-only", "0077-pat-retired", "0078-bootstrap-once", "0079-export-signed-in-links", "0080-stmt-history-column-bytes"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

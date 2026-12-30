@@ -731,7 +731,9 @@ object EngineDifferentialSpec:
         targetPartitionBytes = 65536,
         smallTableBytes = 4096
       ),
-      CostModel(1000000),
+      // Its exchange speed is written out, not the default's: at a faster one, gathering a few rows
+      // into one task saves a stage, and fj3's full join is no longer spread.
+      CostModel(1000000, exchangeBytesPerSec = 256.0 * 1024 * 1024),
       Set(ExchangeKind.Hash, ExchangeKind.Gather, ExchangeKind.Range)
     ),
     (

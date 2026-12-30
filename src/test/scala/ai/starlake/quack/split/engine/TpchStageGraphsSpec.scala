@@ -11,11 +11,11 @@ import scala.jdk.CollectionConverters.*
 /** The 22 TPC-H stage graphs qod-node's composition test runs (`native/qod-node/tests/golden/
   * stage-sql/qNN.graph`, plan 3) are the ones this planner chooses: for each query's facts as
   * qod-node answers them over dbgen's SF0.01 (`src/test/resources/engine/tpch-stage-facts`, written
-  * by `stage_sql_tpch_test --write-facts`), on eight nodes at the default settings and 2.5 s/GiB,
-  * the estimates times 10000 and the gets read as DuckLake gets of a catalog with TpchSf100's sizes
-  * and SF0.01's key ranges (plan 3, Appendix A). A planner change that moves a graph fails here,
-  * naming the query: regenerate the graphs with [[WriteTpchStageGraphs]] and run qod-node's
-  * `stage_sql_tpch` again.
+  * by `stage_sql_tpch_test --write-facts`), on eight nodes at the default settings and
+  * [[FakeCatalog.Prices]], the estimates times 10000 and the gets read as DuckLake gets of a
+  * catalog with TpchSf100's sizes and SF0.01's key ranges (plan 3, Appendix A). A planner change
+  * that moves a graph fails here, naming the query: regenerate the graphs with
+  * [[WriteTpchStageGraphs]] and run qod-node's `stage_sql_tpch` again.
   */
 class TpchStageGraphsSpec extends AnyFlatSpec with Matchers:
   import TpchStageGraphsSpec.*
@@ -119,7 +119,7 @@ object TpchStageGraphsSpec:
       1L,
       8,
       EngineSettings.Default,
-      CostModel(2.5)
+      FakeCatalog.Prices
     )
 
   /** Writes every query's graph file as the planner chooses it now, for qod-node's test. */

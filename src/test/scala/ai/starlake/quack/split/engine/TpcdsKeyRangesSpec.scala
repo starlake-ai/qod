@@ -113,7 +113,7 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     */
   private def filesByRange(p: Prepared, leaf: Leaf, cut: LeafCut): Option[Vector[Int]] =
     val stats  = p.catalog.columnStats(leaf.tableId, List(cut.column.id), leaf.kept)
-    val spans  = FileSpan.of(leaf.kept, stats.getOrElse(cut.column.id, Nil), cut.splitType)
+    val spans  = leaf.spans(stats.getOrElse(cut.column.id, Nil), cut.splitType)
     val ranges = Cutting.ranges(cut.bounds)
     val opened = spans.map(s => ranges.indices.filter(i => ranges(i).touches(s)))
     Option.when(opened.forall(_.size == 1))(
@@ -136,8 +136,8 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     )
   }
 
-  it should "ask q17's catalog_sales and q72's inventory a range on their date key, kept by every task" in
-    List("q17" -> ("catalog_sales", "cs_sold_date_sk"), "q72" -> ("inventory", "inv_date_sk"))
+  it should "ask q25's catalog_sales and q72's inventory a range on their date key, kept by every task" in
+    List("q25" -> ("catalog_sales", "cs_sold_date_sk"), "q72" -> ("inventory", "inv_date_sk"))
       .foreach { case (q, (table, column)) =>
         val (p, sql) = prepared(q)
         // The target's own ask: its range has bounds, and every read of the table keeps exactly
@@ -176,11 +176,10 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     // The files are counted from the narrowed leaves, the kept files each range opens, only for a
     // read past twice the median; one whose kept files open in several ranges has no count per
     // range, and fails. The median is the upper middle of an even count, `sorted(size / 2)`: the
-    // fifth smallest of eight ranges. A read the planner keeps whole (q17's narrowed catalog_sales
-    // in one task, q72's narrowed inventory in every task) has no ranges and is pinned by its
-    // graph. Reads of each of the three tables must be judged, and how many: 36 today, 31 of
-    // catalog_sales, 3 of catalog_returns (q77, q81, q91) and 2 of inventory (q22, q39), so a
-    // re-pin that loses a table's keeps or cuts fails here instead of passing it vacuously. q22's
+    // fifth smallest of eight ranges. A read the planner keeps whole (q33's and
+    // q56's narrowed catalog_sales, q37's and q82's narrowed inventory) has no ranges and is pinned
+    // by its graph. Reads of each of the three tables must be judged, and how many: 28 today, 24 of
+    // catalog_sales, 1 of catalog_returns (q77) and 3 of inventory (q22, q39, q72), so a re-pin that loses a table's keeps or cuts fails here instead of passing it vacuously. q22's
     // narrowed inventory is cut because its rollup's partials hash into eight final tasks
     // ([[CostModel.setPartialRows]]): with its final in one task, the narrowed plan's cheapest
     // form runs whole in one task, which is no split.
@@ -206,28 +205,33 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     val byTable = cut.groupMapReduce(_._2)(_ => 1)(_ + _).toList.sorted
     withClue(s"reads judged by table: ${byTable.map((t, n) => s"$t $n").mkString(", ")}: ") {
       cut.map(_._2).toSet shouldBe FactTables
-      cut.size shouldBe 36
+      cut.size shouldBe 28
     }
-    cut.foreach { (q, table, p, leaf, leafCut) =>
-      val bytes  = leafCut.rangeBytes
-      val sorted = bytes.sorted
-      val median = sorted(sorted.size / 2)
-      val ratio  = sorted.last.toDouble / math.max(median, 1L)
-      info(f"$q $table max/median $ratio%.4f")
-      if sorted.last > 2 * median then
-        val files  = leaf.kept.size
-        val even   = (files + bytes.size - 1) / bytes.size
-        val counts = filesByRange(p, leaf, leafCut)
-        val shown  =
-          counts.fold("not defined (a kept file opens in several ranges)")(_.mkString(","))
-        info(s"$q $table files per range $shown, $files files over ${bytes.size} ranges")
-        withClue(
-          f"$q $table: slowest range $ratio%.4f times the median (bytes by range " +
-            s"${bytes.mkString(",")}), files per range $shown, an even split of $files files " +
-            s"over ${bytes.size} ranges gives at most $even: "
-        ) {
-          counts.exists(_.max <= even) shouldBe true
-        }
+    // Cut in the ranges of another get it joins, which reads more: the narrowed files hold one short
+    // stretch of its order numbers, so one range opens them all. The planner prices that task at
+    // everything it reads, and it costs less than a stage of its own for the join.
+    val following = List("q40" -> "catalog_sales")
+    cut.filterNot((q, table, _, _, _) => following.contains(q -> table)).foreach {
+      (q, table, p, leaf, leafCut) =>
+        val bytes  = leafCut.rangeBytes
+        val sorted = bytes.sorted
+        val median = sorted(sorted.size / 2)
+        val ratio  = sorted.last.toDouble / math.max(median, 1L)
+        info(f"$q $table max/median $ratio%.4f")
+        if sorted.last > 2 * median then
+          val files  = leaf.kept.size
+          val even   = (files + bytes.size - 1) / bytes.size
+          val counts = filesByRange(p, leaf, leafCut)
+          val shown  =
+            counts.fold("not defined (a kept file opens in several ranges)")(_.mkString(","))
+          info(s"$q $table files per range $shown, $files files over ${bytes.size} ranges")
+          withClue(
+            f"$q $table: slowest range $ratio%.4f times the median (bytes by range " +
+              s"${bytes.mkString(",")}), files per range $shown, an even split of $files files " +
+              s"over ${bytes.size} ranges gives at most $even: "
+          ) {
+            counts.exists(_.max <= even) shouldBe true
+          }
     }
   }
 

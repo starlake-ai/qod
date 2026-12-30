@@ -39,6 +39,12 @@ final case class FileStat(
   */
 final case class TableStats(recordCount: Long, fileSizeBytes: Long)
 
+/** What reading some columns of one data file costs: the bytes of its footer, which every read of
+  * the file reads, and the bytes DuckLake stored for those columns in the file (`column_size_bytes`
+  * summed over their leaf columns); None when it stored no size for one of those leaf columns.
+  */
+final case class FileRead(footerBytes: Long, columnBytes: Option[Long])
+
 /** What the split planner reads of a DuckLake catalog at one snapshot: metadata only, never data.
   */
 trait SplitCatalogReads:
@@ -57,6 +63,21 @@ trait SplitCatalogReads:
       columnIds: List[Long],
       files: List[DataFileInfo]
   ): Map[Long, List[FileStat]]
+
+  /** By file id, what reading the top-level columns `columnIds` costs in each of `files` (a list
+    * [[files]] answered): its footer and the bytes DuckLake stored for those columns in it, summed
+    * over the leaf columns they hold at `snapshot` (a STRUCT, LIST or MAP column's bytes lie on its
+    * children). A file with no stored size for one of those leaf columns (a column added after the
+    * file was written, or a NULL size) has no column bytes. A file deleted since its listing, or
+    * whose id now names another path, is absent, and so is every file when a column asked for is
+    * not visible at `snapshot`.
+    */
+  def readBytes(
+      tableId: Long,
+      columnIds: List[Long],
+      files: List[DataFileInfo],
+      snapshot: Long
+  ): Map[Long, FileRead]
   def partitionColumns(tableId: Long, snapshot: Long): List[Long]
   def sortExpressions(tableId: Long, snapshot: Long): List[String]
 
@@ -97,6 +118,12 @@ trait SplitCatalogAccess extends SplitCatalogReads:
   * (the one in-place change DuckLake has made, clearing the bounds of retyped columns), since the
   * statistics read selects `min_is_exact`, which that migration adds, so a catalog awaiting it
   * fails every statistics read.
+  *
+  * [[readBytes]] goes through the same cache: it reads the table's columns visible at the snapshot
+  * to find the leaf columns asked for, then answers each file from the cache, keyed by the file and
+  * those leaf columns, and reads every missing file in one statement that sums the leaf columns'
+  * stored bytes per file, so it answers one row per file whatever the number of columns. A file's
+  * statistics rows never change, and a leaf column added later is another key.
   *
   * The cache is one for the whole process, shared by every SplitCatalog and bounded by an estimate
   * of its heap bytes, [[SplitCatalog.MaxCacheBytes]] for the whole manager, however many catalogs
@@ -235,7 +262,9 @@ final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalo
   ): Map[Long, List[FileStat]] =
     val columns = columnIds.distinct
     val keys    = for column <- columns; file <- files yield key(file, column)
-    val cached  = stats.getAllPresent(keys.asJava).asScala.toMap
+    val cached  = stats.getAllPresent(keys.asJava).asScala.toMap.collect {
+      case (k: StatKey, Cached.Stat(stat)) => k -> stat
+    }
     val missing = keys.filterNot(cached.contains)
     val fresh   =
       if missing.isEmpty then Map.empty[StatKey, Option[FileStat]]
@@ -248,12 +277,72 @@ final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalo
           )
           .toMap
         missing.map(k => k -> found.get(k)).toMap
-    fresh.foreach((k, stat) => stats.put(k, stat))
+    fresh.foreach((k, stat) => stats.put(k, Cached.Stat(stat)))
     val known = cached ++ fresh
     columns.map(column => column -> files.flatMap(f => known.get(key(f, column)).flatten)).toMap
 
   private def key(file: DataFileInfo, column: Long): StatKey =
     StatKey(catalogKey, file.id, file.pathHash, column)
+
+  def readBytes(
+      tableId: Long,
+      columnIds: List[Long],
+      files: List[DataFileInfo],
+      snapshot: Long
+  ): Map[Long, FileRead] =
+    leafColumns(tableId, columnIds.distinct, snapshot).fold(Map.empty[Long, FileRead]) { leaves =>
+      val keys   = files.map(f => ReadKey(catalogKey, f.id, f.pathHash, leaves))
+      val cached = stats.getAllPresent(keys.asJava).asScala.toMap.collect {
+        case (k: ReadKey, Cached.Read(read)) => k -> read
+      }
+      val missing = keys.filterNot(cached.contains)
+      val fresh   =
+        if missing.isEmpty then Map.empty[ReadKey, Option[FileRead]]
+        else
+          val found = readFileBytes(tableId, leaves, missing.map(k => (k.fileId, k.pathHash)))
+          missing.map(k => k -> found.get((k.fileId, k.pathHash))).toMap
+      fresh.foreach((k, read) => stats.put(k, Cached.Read(read)))
+      val known = cached ++ fresh
+      files.flatMap { f =>
+        known.get(ReadKey(catalogKey, f.id, f.pathHash, leaves)).flatten.map(f.id -> _)
+      }.toMap
+    }
+
+  /** The leaf columns of the top-level columns `columnIds` at the snapshot, sorted: each column
+    * itself when nothing nests under it, else every column under it that nothing nests under. None
+    * when one of them is not visible at the snapshot.
+    */
+  private def leafColumns(
+      tableId: Long,
+      columnIds: List[Long],
+      snapshot: Long
+  ): Option[List[Long]] =
+    if columnIds.isEmpty then Some(Nil)
+    else
+      val visibleColumns = read(
+        s"""SELECT c.column_id, c.parent_column FROM ducklake_column c
+           |WHERE c.table_id = ? AND ${visible("c")}""".stripMargin,
+        tableId,
+        snapshot,
+        snapshot
+      )(rs => (rs.getLong(1), Option(rs.getObject(2)).map(_ => rs.getLong(2))))
+      val ids      = visibleColumns.map(_._1).toSet
+      val children = visibleColumns
+        .collect { case (id, Some(parent)) => parent -> id }
+        .groupMap(_._1)(_._2)
+      Option.when(columnIds.forall(ids)) {
+        // A worklist, not recursion: a column nests as deep as its type.
+        val leaves = scala.collection.mutable.ListBuffer.empty[Long]
+        var todo   = columnIds
+        while todo.nonEmpty do
+          val column = todo.head
+          todo = children.get(column) match
+            case Some(under) => under ++ todo.tail
+            case None        =>
+              leaves += column
+              todo.tail
+        leaves.toList.distinct.sorted
+      }
 
   def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
     read(
@@ -314,6 +403,38 @@ final class SplitCatalog(ds: DataSource, catalogKey: String) extends SplitCatalo
       )
     )
 
+  // What reading the leaf columns costs in each file given as (id, path hash) whose catalog row
+  // holds both, keyed so: its footer, and the sum of the leaf columns' stored bytes, known when the
+  // file holds one statistics row with a size for each of them. One row per file, whatever the
+  // number of columns.
+  private def readFileBytes(
+      tableId: Long,
+      leaves: List[Long],
+      files: List[(Long, Long)]
+  ): Map[(Long, Long), FileRead] =
+    read(
+      """SELECT g.data_file_id, g.path_hash, coalesce(f.footer_size, 0),
+         |       count(st.column_id) = ? AND count(DISTINCT st.column_id) = ?
+         |         AND count(st.column_size_bytes) = ?,
+         |       coalesce(sum(st.column_size_bytes), 0)::bigint
+         |FROM unnest(?::bigint[], ?::bigint[]) AS g(data_file_id, path_hash)
+         |JOIN ducklake_data_file f
+         |  ON f.data_file_id = g.data_file_id AND hashtextextended(f.path, 0) = g.path_hash
+         |LEFT JOIN ducklake_file_column_stats st
+         |  ON st.data_file_id = f.data_file_id AND st.table_id = ? AND st.column_id = ANY(?)
+         |GROUP BY g.data_file_id, g.path_hash, f.footer_size""".stripMargin,
+      leaves.size,
+      leaves.size,
+      leaves.size,
+      files.map(_._1).toArray,
+      files.map(_._2).toArray,
+      tableId,
+      leaves.toArray
+    )(rs =>
+      (rs.getLong(1), rs.getLong(2)) ->
+        FileRead(rs.getLong(3), Option.when(rs.getBoolean(4))(rs.getLong(5)))
+    ).toMap
+
   /** Visible at the snapshot bound by the next two parameters. */
   private def visible(alias: String): String =
     s"$alias.begin_snapshot <= ? AND ($alias.end_snapshot IS NULL OR $alias.end_snapshot > ?)"
@@ -368,16 +489,39 @@ object SplitCatalog:
 
   private def textBytes(text: String): Int = TextBytes + 2 * text.length
 
+  /** A cached entry's key: a statistic's or a read's. */
+  private sealed trait CacheKey
+
   /** A cached statistic's key: the catalog database, the data file (its id and its path's hash) and
     * the column.
     */
   private final case class StatKey(catalog: String, fileId: Long, pathHash: Long, columnId: Long)
+      extends CacheKey
 
-  // The process's one statistics cache, after the bounds it reads. None: the file holds no
-  // statistics row for the column.
-  private val stats: Cache[StatKey, Option[FileStat]] = Caffeine
+  /** A cached read's key: the catalog database, the data file and the leaf columns read, sorted. */
+  private final case class ReadKey(
+      catalog: String,
+      fileId: Long,
+      pathHash: Long,
+      leaves: List[Long]
+  ) extends CacheKey
+
+  /** A cached entry: a statistic, None when the file holds no statistics row for the column; or a
+    * read, None when the file was not found under its id and path.
+    */
+  private enum Cached:
+    case Stat(stat: Option[FileStat])
+    case Read(read: Option[FileRead])
+
+  // The process's one statistics cache, after the bounds and the reads it reads. A read weighs what
+  // a cached absence does: its key's leaf list is the one every file of its read shares.
+  private val stats: Cache[CacheKey, Cached] = Caffeine
     .newBuilder()
     .maximumWeight(MaxCacheBytes)
-    .weigher((_: StatKey, v: Option[FileStat]) => v.fold(EntryBytes)(entryBytes))
+    .weigher((_: CacheKey, v: Cached) =>
+      v match
+        case Cached.Stat(stat) => stat.fold(EntryBytes)(entryBytes)
+        case Cached.Read(_)    => EntryBytes
+    )
     .expireAfterWrite(CacheMinutes, TimeUnit.MINUTES)
-    .build[StatKey, Option[FileStat]]()
+    .build[CacheKey, Cached]()

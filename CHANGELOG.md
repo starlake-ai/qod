@@ -100,6 +100,18 @@
   to every node, are still counted in full. With `QOD_SPLIT_LEARN=true`, the speed at which nodes
   exchange rows is now learned only from work that reads no table, so slow reads no longer make
   exchanges look slow. That setting stays off by default.
+- **Distributed queries price a table read by the columns it reads.** The decision to split a query
+  counted the whole size of every data file a query reads, so a query reading a few columns of a
+  wide table was predicted to run many times longer than it does on one node. It now counts the
+  stored size of the columns each table read outputs or filters on, from the DuckLake catalog's
+  column statistics, and the whole file where the catalog has none. The rows nodes send each other
+  have prices of their own, taken from recorded runs. Some queries that were split now run on one
+  node. Most of them take one node about as long; a few large ones would take several nodes less.
+  The default `QOD_SPLIT_DEFAULT_SEC_PER_GIB` falls from 2.5 to 2.0 seconds per GiB, now of columns
+  read. If you set it, set it again for the new unit, which counts fewer bytes per query: a higher
+  value splits more queries. `QOD_SPLIT_MIN_BYTES` and `QOD_SPLIT_SMALL_TABLE_BYTES` still compare
+  the files' sizes, and statement history still shows the bytes of files read. With
+  `QOD_SPLIT_LEARN=true`, a pool learns its read rates again from the runs of this release only.
 
 ### Fixed
 

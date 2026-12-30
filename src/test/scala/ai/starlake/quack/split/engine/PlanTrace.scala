@@ -74,7 +74,9 @@ object PlanTrace:
           s"children=${o.children.mkString(",")} out=${cols(o.output)}"
       val alts = search.alternativesOf(o.id).sortBy(search.total).map { a =>
         s"  ${dist(a.dist)} total=${f(search.total(a))} closed=${f(a.closedSec)} " +
-          s"work=${gib(a.work)} rep=${gib(a.replicated)} top=${top(a.plan)}"
+          s"scanned=${gib(a.scanned.aligned)} scanned_whole=${gib(a.scanned.whole)} " +
+          s"received=${gib(a.received.aligned)} received_whole=${gib(a.received.whole)} " +
+          s"top=${top(a.plan)}"
       }
       (head :: alts).mkString("\n")
     }

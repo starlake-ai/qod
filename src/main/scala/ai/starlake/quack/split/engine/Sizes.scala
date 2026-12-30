@@ -276,12 +276,13 @@ object Sizes:
       .collect { case (ask, i) if ranges.contains(i) => ask.fact -> ask.join }
       .groupMapReduce(_._1)(_._2)(math.min)
 
-  /** By get, the share of its files `narrowed` keeps of what `measured` reads (its narrowed bytes
-    * over its measured bytes), for each get the key ranges narrowed; none for a get they did not,
-    * nor for one measured at no byte.
+  /** By get, the share of its files `narrowed` keeps of what `measured` keeps (the bytes of its
+    * narrowed files over those of its measured files, [[Leaf.fileBytes]]), for each get the key
+    * ranges narrowed; none for a get they did not, nor for one measured at no byte.
     */
   def keptShares(measured: Leaves, narrowed: Leaves): Map[Int, Double] =
     narrowed.byOp.collect {
-      case (op, leaf) if measured.byOp.get(op).exists(m => m.bytes > 0 && leaf.bytes < m.bytes) =>
-        op -> leaf.bytes.toDouble / measured.byOp(op).bytes
+      case (op, leaf)
+          if measured.byOp.get(op).exists(m => m.fileBytes > 0 && leaf.fileBytes < m.fileBytes) =>
+        op -> leaf.fileBytes.toDouble / measured.byOp(op).fileBytes
     }

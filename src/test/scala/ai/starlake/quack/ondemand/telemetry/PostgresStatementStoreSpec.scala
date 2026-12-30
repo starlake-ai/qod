@@ -243,13 +243,15 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
           status: String = "ok",
           mode: String = "one_node",
           tenantDb: Option[String] = Some("tpch"),
-          breaker: Boolean = true
+          breaker: Boolean = true,
+          columns: Option[Long] = Some(40L)
       ) =
         ev(s"SELECT $second", durationMs = ms, status = status, ts = t0.plusSeconds(second))
           .copy(
             tenantDb = tenantDb,
             shape = shape,
             bytesRead = bytes,
+            columnBytes = columns,
             runMode = mode,
             pipelineBreaker = breaker
           )
@@ -268,7 +270,10 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
           // A row with no tenant-db (none is written after 0065) is never loaded.
           run(Some("c"), 100L, Some(100L), 10, tenantDb = None),
           // A streaming statement (not a pipeline breaker) never teaches a rate.
-          run(Some("d"), 110L, Some(100L), 11, breaker = false)
+          run(Some("d"), 110L, Some(100L), 11, breaker = false),
+          // A row written before the columns' bytes were kept priced whole files: never loaded.
+          run(Some("e"), 120L, Some(100L), 12, columns = None),
+          run(Some("e"), 130L, Some(100L), 13, columns = Some(0L))
         )
       )
       val runs = s.recentMeasuredRuns(perShape = 2, limit = 100)
@@ -278,7 +283,7 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
         ("tpch", "b", 40L),
         ("sales", "a", 90L)
       )
-      runs.head shouldBe MeasuredRun("acme", "tpch", "bi", "a", 20L, 100L)
+      runs.head shouldBe MeasuredRun("acme", "tpch", "bi", "a", 20L, 40L)
       runs.head.poolKey shouldBe PoolKey("acme", "tpch", "bi")
       s.recentMeasuredRuns(perShape = 2, limit = 1).map(_.durationMs) shouldBe List(90L)
   }

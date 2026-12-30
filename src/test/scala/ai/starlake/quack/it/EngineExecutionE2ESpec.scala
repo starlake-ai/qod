@@ -558,8 +558,9 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
   it should "split a statement of a policy holder over a table no policy names" in {
     // carol's policies name `facts` and `dim`; `moved`, renamed before the run's snapshot, is read
     // by each stage task under the name it has there, its current one, so the node's time-travel
-    // rule for policy holders (an old name read) refuses nothing.
-    val sql           = "SELECT g, count(*) FROM moved GROUP BY g ORDER BY g"
+    // rule for policy holders (an old name read) refuses nothing. It reads `k` too, as `g`'s five
+    // values take too few bytes for a second stage to pay, even at this spec's read rate.
+    val sql           = "SELECT g, count(*), sum(k) FROM moved GROUP BY g ORDER BY g"
     val (answer, row) = recorded("split", sql)(carol("split", sql))
     answer shouldBe carol("one", sql)
     answer should have size 5
@@ -710,16 +711,6 @@ class EngineExecutionE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
         reason(row) shouldBe None
         stages(row).getOrElse(fail("no stage count")) should be >= 2
         stageNodes(row).distinct.size should be >= 2
-      }
-    }
-
-  it should "run on one node the groups DuckDB cannot count over fewer rows per task than the assumed groups" in
-    SmallGroups.foreach { c =>
-      withClue(c.name) {
-        val (answer, row) = recorded("split", c.sql)(alice("split", c.sql))
-        same(answer, alice("one", c.sql), c.ordered)
-        runMode(row) shouldBe "one_node"
-        reason(row) shouldBe Some("one_node_cheaper")
       }
     }
 
@@ -1175,24 +1166,6 @@ object EngineExecutionE2ESpec:
     )
   )
 
-  /** Plan E's group-by shapes over `facts` and `events`, at most 10,000 rows per task on three
-    * nodes: fewer than `CostModel.AssumedGroups`, so each task's partial is priced at the rows it
-    * reads, and the planner keeps them on one node (one_node_cheaper).
-    */
-  val SmallGroups: List[Case] = List(
-    Case(
-      "a group by an expression",
-      "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7",
-      ordered = false
-    ),
-    Case("text groups", "SELECT label, count(*) FROM facts GROUP BY label", ordered = false),
-    Case(
-      "DECIMAL groups",
-      "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
-      ordered = false
-    )
-  )
-
   /** Plan E's shapes the engine's planner keeps on one node, on three nodes, as one_node_cheaper,
     * from a gap of plan 2's cost model: a cut whose every file holds NULLs reads every file in the
     * task of the NULL range, so cutting saves nothing.
@@ -1211,13 +1184,13 @@ object EngineExecutionE2ESpec:
   )
 
   /** The correctness corpus plan E split, every case of which the engine splits too (plan E's other
-    * shapes are its group-by shapes, which the engine splits over a large table, [[LargeGroups]],
-    * and keeps on one node over a small one, [[SmallGroups]], and [[CostGaps]]): every decomposable
-    * aggregate (count, count(*), sum, min, max, avg, bool_and, bool_or), with and without GROUP BY,
-    * HAVING, ORDER BY, LIMIT and expressions over aggregates, groups on the sort column, rows in
-    * order under a LIMIT and rows as they come, each join shape with the small `dim` (inner, left,
-    * right with the small table on the left, a semi-join), NULLs in a column, a TIMESTAMPTZ sort
-    * column, DATE groups. `facts` holds an inlined row and delete files.
+    * shapes are its group-by shapes over a large table, [[LargeGroups]], split too, and
+    * [[CostGaps]], which stay on one node), and its group-by shapes over a small one: every
+    * decomposable aggregate (count, count(*), sum, min, max, avg, bool_and, bool_or), with and
+    * without GROUP BY, HAVING, ORDER BY, LIMIT and expressions over aggregates, groups on the sort
+    * column, rows in order under a LIMIT and rows as they come, each join shape with the small
+    * `dim` (inner, left, right with the small table on the left, a semi-join), NULLs in a column, a
+    * TIMESTAMPTZ sort column, DATE groups. `facts` holds an inlined row and delete files.
     */
   val Corpus: List[Case] = List(
     Case("a count", "SELECT count(*) FROM facts", ordered = true),
@@ -1287,5 +1260,23 @@ object EngineExecutionE2ESpec:
       "SELECT g, avg(d), count(n) FROM facts GROUP BY g ORDER BY g",
       ordered = true
     ),
-    Case("rows concatenated", "SELECT k, v FROM facts WHERE k % 1000 = 3", ordered = false)
+    Case("rows concatenated", "SELECT k, v FROM facts WHERE k % 1000 = 3", ordered = false),
+    // DuckDB cannot count the groups of these three, so each task is priced as sending a row per row
+    // it reads, which costs less than one node's read at this spec's rate. What the default prices
+    // choose over so few rows is GroupEstimatesLiveSpec's.
+    Case(
+      "a group by an expression over a small table",
+      "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7",
+      ordered = false
+    ),
+    Case(
+      "text groups over a small table",
+      "SELECT label, count(*) FROM facts GROUP BY label",
+      ordered = false
+    ),
+    Case(
+      "DECIMAL groups over a small table",
+      "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
+      ordered = false
+    )
   )

@@ -18,7 +18,8 @@ class PruningSpec extends AnyFlatSpec with Matchers:
         FileStat(1, Some("200"), Some("399"), exact = true, nullCount = Some(0)),
         FileStat(2, Some("400"), Some("599"), exact = true, nullCount = Some(0))
       ),
-      Int64
+      Int64,
+      _.sizeBytes
     )
     .map(s => s.fileId -> s)
     .toMap

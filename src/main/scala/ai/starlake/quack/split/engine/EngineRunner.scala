@@ -982,7 +982,7 @@ final class EngineRunner(
     private def completed(rec: SplitRecord, state: RunState): Unit =
       teach(state, None)
       val now      = clock()
-      val bytes    = r.decision.bytesRead.getOrElse(0L)
+      val bytes    = r.decision.bytesRead.fold(0L)(_.columns)
       val baseline = feedback.baseline(r.poolKey, r.shape, bytes)
       val ownMs    = rec.computeMs - earlier.fold(0L)(_.record.computeMs)
       val judged   = feedback.completed(

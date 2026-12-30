@@ -17,43 +17,15 @@
       "from" : 1,
       "id" : 1,
       "keys" : [
-        {
-          "col" : 24,
-          "type" : "VARCHAR"
-        },
-        {
-          "col" : 25,
-          "type" : "VARCHAR"
-        },
-        {
-          "col" : 26,
-          "type" : "VARCHAR"
-        },
-        {
-          "col" : 27,
-          "type" : "VARCHAR"
-        }
-      ],
-      "kind" : "hash",
-      "partitions" : 8,
-      "readers" : [
-        2
-      ]
-    },
-    {
-      "cut" : null,
-      "from" : 2,
-      "id" : 2,
-      "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        3
+        2
       ]
     }
   ],
-  "final" : 3,
+  "final" : 2,
   "shared" : [
   ],
   "stages" : [
@@ -105,13 +77,13 @@
                 "nulls" : true
               },
               {
-                "hi" : "60450588",
+                "hi" : "60000001",
                 "lo" : "30000001",
                 "nulls" : false
               },
               {
                 "hi" : "90450573",
-                "lo" : "60450588",
+                "lo" : "60000001",
                 "nulls" : false
               },
               {
@@ -162,13 +134,13 @@
                 "nulls" : true
               },
               {
-                "hi" : "60450588",
+                "hi" : "60000001",
                 "lo" : "30000001",
                 "nulls" : false
               },
               {
                 "hi" : "90450573",
-                "lo" : "60450588",
+                "lo" : "60000001",
                 "nulls" : false
               },
               {
@@ -269,38 +241,38 @@
             "column" : "cs_order_number",
             "ranges" : [
               {
-                "hi" : "20395841",
+                "hi" : "20000001",
                 "lo" : null,
                 "nulls" : true
               },
               {
-                "hi" : "40395814",
-                "lo" : "20395841",
+                "hi" : "40000001",
+                "lo" : "20000001",
                 "nulls" : false
               },
               {
-                "hi" : "60395804",
-                "lo" : "40395814",
+                "hi" : "60000001",
+                "lo" : "40000001",
                 "nulls" : false
               },
               {
-                "hi" : "80395994",
-                "lo" : "60395804",
+                "hi" : "80000001",
+                "lo" : "60000001",
                 "nulls" : false
               },
               {
-                "hi" : "100396399",
-                "lo" : "80395994",
+                "hi" : "100000001",
+                "lo" : "80000001",
                 "nulls" : false
               },
               {
-                "hi" : "120395689",
-                "lo" : "100396399",
+                "hi" : "120000001",
+                "lo" : "100000001",
                 "nulls" : false
               },
               {
                 "hi" : "140396177",
-                "lo" : "120395689",
+                "lo" : "120000001",
                 "nulls" : false
               },
               {
@@ -356,30 +328,7 @@
           "op" : 16
         },
         {
-          "mode" : "partial",
-          "op" : 17
-        }
-      ],
-      "outputs" : [
-        2
-      ],
-      "reads" : [
-      ],
-      "root" : 17,
-      "tasks" : 8
-    },
-    {
-      "id" : 3,
-      "inputs" : [
-        {
-          "exchange" : 2,
-          "op" : 17,
-          "slot" : 0
-        }
-      ],
-      "ops" : [
-        {
-          "mode" : "final",
+          "mode" : "whole",
           "op" : 17
         }
       ],

@@ -76,13 +76,13 @@
             "column" : "ss_ticket_number",
             "ranges" : [
               {
-                "hi" : "30000001",
+                "hi" : "30450336",
                 "lo" : null,
                 "nulls" : true
               },
               {
                 "hi" : "60450588",
-                "lo" : "30000001",
+                "lo" : "30450336",
                 "nulls" : false
               },
               {

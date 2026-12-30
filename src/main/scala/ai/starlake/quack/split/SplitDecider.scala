@@ -7,6 +7,7 @@ import ai.starlake.quack.model.{PoolKey, RunningNode, SplitSettings, StatementKi
 import ai.starlake.quack.observability.metrics.SplitInstruments
 import ai.starlake.quack.route.{PoolSnapshot, RoleMatcher}
 import ai.starlake.quack.split.engine.{
+  BytesRead,
   Correction,
   CostModel,
   EnginePlanned,
@@ -38,17 +39,18 @@ import scala.util.control.NonFatal
   * with the reason it does not split, or `split` (reason `would_split`) with the engine's plan,
   * which the engine runs ([[engine.EngineRunner]]). `basis` is the rate it was judged by, for
   * `qod_split_decisions_total`; `bytesRead` the bytes the planner measured after pruning and before
-  * any key range (the statement's own gets, what one node reads), which history keeps and the shape
-  * learns from. `pipelineBreaker`: the node answers the statement only once it has read every row
-  * it reads ([[SplitDecider.pipelineBreaker]]), so its latency to the first answer is the run's
-  * duration; only such a decision teaches a rate (owner, 2026-12-02). False for every decision made
-  * before the facts.
+  * any key range (the statement's own gets, what one node reads), which history keeps (both
+  * figures) and the shape learns from (the bytes of the columns read). `pipelineBreaker`: the node
+  * answers the statement only once it has read every row it reads
+  * ([[SplitDecider.pipelineBreaker]]), so its latency to the first answer is the run's duration;
+  * only such a decision teaches a rate (owner, 2026-12-02). False for every decision made before
+  * the facts.
   */
 final case class SplitDecision(
     decision: String,
     reason: String,
     basis: Option[String],
-    bytesRead: Option[Long],
+    bytesRead: Option[BytesRead],
     plan: Option[EnginePlanned],
     pipelineBreaker: Boolean = false
 )
@@ -63,7 +65,7 @@ object SplitDecision:
   def oneNode(
       reason: String,
       basis: Option[String] = None,
-      bytesRead: Option[Long] = None,
+      bytesRead: Option[BytesRead] = None,
       pipelineBreaker: Boolean = false
   ): SplitDecision =
     SplitDecision(OneNode, label(reason), basis, bytesRead, None, pipelineBreaker)
@@ -244,7 +246,7 @@ final class SplitDecider(
       for
         s <- shape
         b <- decision.bytesRead
-      do stats.learn(poolKey, s, durationMs, b)
+      do stats.learn(poolKey, s, durationMs, b.columns)
 
   private def count(poolKey: PoolKey, d: SplitDecision): Unit =
     d.basis.foreach(b => instruments.decision(poolKey.tenant, poolKey.pool, d.decision, b))
@@ -507,7 +509,7 @@ final class SplitDecider(
       breaker: Boolean,
       replan: Option[Replanner]
   ): SplitDecision =
-    val bytes = p.bytesRead.filter(_ > 0)
+    val bytes = p.bytesRead.filter(_.files > 0)
     val basis = Some(rate.basis.label)
     if r.shape.exists(stats.coolingDown(r.poolKey, _)) then
       oneNode(CoolingDown, Some(CoolingDown), bytes, breaker)

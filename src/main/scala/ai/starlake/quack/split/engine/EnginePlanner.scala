@@ -5,13 +5,13 @@ import ai.starlake.quack.split.{ShapeStats, SplitCatalogReads}
 /** A distributed plan: its stage graph, the seconds the cost model predicts for it, the bytes it
   * priced each exchange at by exchange id ([[Assembly.plannedBytes]]; none for an exchange a CTE
   * definition feeds), which the run holds every gather closing a partial aggregate to
-  * ([[ExchangeGuard]]), and `readBytes`, the bytes of files the distributed run reads: those of the
-  * gets its plan reaches ([[EnginePlanner.readBytes]]: the statement's own, a chosen share's cover
-  * in place of its consumers) in the leaves its search ran over, after pruning and after its key
-  * ranges, which the guard judges those gathers' share against. With no share and no range, that is
-  * [[EnginePlanning.bytesRead]]. `sizes`: the rows the plan assumed for each operator ([[Sizes]]),
-  * which a run's measurements are taught against ([[Measured.corrections]]); None for a plan built
-  * by hand, read as DuckDB's estimates.
+  * ([[ExchangeGuard]]), and `readBytes`, the bytes of the files the distributed run reads: those of
+  * the gets its plan reaches ([[EnginePlanner.readBytes]]: the statement's own, a chosen share's
+  * cover in place of its consumers) in the leaves its search ran over, after pruning and after its
+  * key ranges, which the guard judges those gathers' share against. With no share and no range,
+  * that is the files of [[EnginePlanning.bytesRead]]. `sizes`: the rows the plan assumed for each
+  * operator ([[Sizes]]), which a run's measurements are taught against ([[Measured.corrections]]);
+  * None for a plan built by hand, read as DuckDB's estimates.
   */
 final case class EnginePlan(
     graph: StageGraph,
@@ -21,13 +21,20 @@ final case class EnginePlan(
     sizes: Option[Sizes] = None
 )
 
+/** The bytes the statement's own gets read after pruning and before any key range, what one node
+  * reads: `columns`, what they read of their files ([[Leaves.statementBytes]]), which one node is
+  * priced at and a shape's rate is learned from, and `files`, the bytes of those files and of their
+  * inlined rows ([[Leaves.statementFileBytes]]), which statement history shows.
+  */
+final case class BytesRead(files: Long, columns: Long)
+
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
   * not be measured), the bytes the statement's own gets read after pruning and before any key range
-  * ([[Leaves.statementBytes]]), what one node reads (None likewise), and the plan, or why there is
-  * none: a refusal code of the facts, `facts_unreadable` (an answer that could not be read, or
-  * facts that break the format's invariants), `plan_too_deep` (operators or column lineage deeper
-  * than [[PlanFacts.MaxDepth]]), `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join
-  * past [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
+  * ([[BytesRead]], None likewise), and the plan, or why there is none: a refusal code of the facts,
+  * `facts_unreadable` (an answer that could not be read, or facts that break the format's
+  * invariants), `plan_too_deep` (operators or column lineage deeper than [[PlanFacts.MaxDepth]]),
+  * `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join past
+  * [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
   * `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking the format's rules
   * or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the statement stays on
   * one node. `rangedRefusal`: when the answer is the plan with no key range because the plan its
@@ -38,7 +45,7 @@ final case class EnginePlan(
 final case class EnginePlanning(
     oneNodeSec: Option[Double],
     outcome: Either[String, EnginePlan],
-    bytesRead: Option[Long] = None,
+    bytesRead: Option[BytesRead] = None,
     rangedRefusal: Option[String] = None,
     sharedRefusal: Option[String] = None
 )
@@ -189,7 +196,7 @@ object EnginePlanner:
       if unranged.outcome.isRight then unranged.copy(rangedRefusal = ranged.outcome.left.toOption)
       else ranged
 
-  /** The predicted seconds on one node: the statement's own gets as measured
+  /** The predicted seconds on one node: the bytes the statement's own gets read as measured
     * ([[Leaves.statementBytes]]: a share's cover is a way to run the statement, not part of what
     * one node reads), before any key range, at the pool's rate. Every answer of [[finish]] for
     * `prepared` carries it, whatever the ranges.
@@ -234,7 +241,7 @@ object EnginePlanner:
     EnginePlanning(
       Some(oneNode),
       outcome,
-      Some(p.leaves.statementBytes(p.facts)),
+      Some(BytesRead(p.leaves.statementFileBytes(p.facts), p.leaves.statementBytes(p.facts))),
       sharedRefusal = sharedRefusal
     )
 
@@ -337,7 +344,7 @@ object EnginePlanner:
     * shared plan reads each chosen cover's gets in place of its consumers'.
     */
   private[engine] def readBytes(facts: PlanFacts, leaves: Leaves, shared: Iterable[Int]): Long =
-    reached(facts, shared).iterator.flatMap(leaves.byOp.get).map(_.bytes).sum
+    reached(facts, shared).iterator.flatMap(leaves.byOp.get).map(_.fileBytes).sum
 
   /** Whether `graph` runs the facts whole, as the first gap: every share it names is one the facts
     * offer; every operator the plan running those shares reaches ([[reached]]) runs in exactly one

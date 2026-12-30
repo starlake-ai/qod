@@ -3,6 +3,7 @@ package ai.starlake.quack.split.engine
 import ai.starlake.quack.split.{
   CatalogColumn,
   DataFileInfo,
+  FileRead,
   FileStat,
   SplitCatalogAccess,
   TableStats
@@ -62,6 +63,28 @@ final class RecordedCatalog(record: RecordedCatalog.Record) extends SplitCatalog
       c -> files.flatMap(f => recorded.get(f.id))
     }.toMap
 
+  def readBytes(
+      tableId: Long,
+      columnIds: List[Long],
+      files: List[DataFileInfo],
+      snapshot: Long
+  ): Map[Long, FileRead] =
+    byId.get(tableId).fold(Map.empty[Long, FileRead]) { t =>
+      val positions = columnIds.distinct.map(id => t.columns.indexWhere(_.id == id))
+      if positions.contains(-1) then Map.empty
+      else
+        val byFile = t.reads.map(r => r.fileId -> r).toMap
+        files.flatMap { f =>
+          byFile.get(f.id).map { r =>
+            val bytes = positions.map(r.columnBytes)
+            f.id -> FileRead(
+              r.footerBytes,
+              Option.when(bytes.forall(_.isDefined))(bytes.flatten.sum)
+            )
+          }
+        }.toMap
+    }
+
   def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
     byId.get(tableId).map(_.partitionColumns).getOrElse(Nil)
 
@@ -69,6 +92,11 @@ final class RecordedCatalog(record: RecordedCatalog.Record) extends SplitCatalog
     byId.get(tableId).map(_.sortExpressions).getOrElse(Nil)
 
 object RecordedCatalog:
+
+  /** What reading each column of one file costs: the file's footer and, in the table's column
+    * order, each column's stored bytes ([[SplitCatalogAccess.readBytes]] of that column alone).
+    */
+  final case class RecordedRead(fileId: Long, footerBytes: Long, columnBytes: List[Option[Long]])
 
   final case class RecordedTable(
       schema: String,
@@ -78,6 +106,7 @@ object RecordedCatalog:
       columns: List[CatalogColumn],
       files: List[DataFileInfo],
       columnStats: Map[Long, List[FileStat]],
+      reads: List[RecordedRead],
       partitionColumns: List[Long],
       sortExpressions: List[String]
   )
@@ -101,7 +130,22 @@ object RecordedCatalog:
     )
   given Decoder[FileStat] =
     Decoder.forProduct5("fileId", "min", "max", "exact", "nullCount")(FileStat.apply)
-  given Encoder[RecordedTable] = Encoder.forProduct9(
+  // A file's column bytes as one line of text, each column's bytes or `-` for none, so that a
+  // recording holds one line per file rather than one per column.
+  given Encoder[RecordedRead] =
+    Encoder.forProduct3("fileId", "footerBytes", "columnBytes")(r =>
+      (r.fileId, r.footerBytes, r.columnBytes.map(_.fold("-")(_.toString)).mkString(" "))
+    )
+  given Decoder[RecordedRead] =
+    Decoder.forProduct3("fileId", "footerBytes", "columnBytes")(
+      (fileId: Long, footerBytes: Long, columnBytes: String) =>
+        RecordedRead(
+          fileId,
+          footerBytes,
+          columnBytes.split(' ').toList.filter(_.nonEmpty).map(b => b.toLongOption)
+        )
+    )
+  given Encoder[RecordedTable] = Encoder.forProduct10(
     "schema",
     "name",
     "id",
@@ -109,6 +153,7 @@ object RecordedCatalog:
     "columns",
     "files",
     "columnStats",
+    "reads",
     "partitionColumns",
     "sortExpressions"
   )(t =>
@@ -120,11 +165,12 @@ object RecordedCatalog:
       t.columns,
       t.files,
       t.columnStats.toList.sortBy(_._1).map((c, s) => c.toString -> s).toMap,
+      t.reads,
       t.partitionColumns,
       t.sortExpressions
     )
   )
-  given Decoder[RecordedTable] = Decoder.forProduct9(
+  given Decoder[RecordedTable] = Decoder.forProduct10(
     "schema",
     "name",
     "id",
@@ -132,6 +178,7 @@ object RecordedCatalog:
     "columns",
     "files",
     "columnStats",
+    "reads",
     "partitionColumns",
     "sortExpressions"
   )(
@@ -143,6 +190,7 @@ object RecordedCatalog:
         columns: List[CatalogColumn],
         files: List[DataFileInfo],
         columnStats: Map[String, List[FileStat]],
+        reads: List[RecordedRead],
         partitionColumns: List[Long],
         sortExpressions: List[String]
     ) =>
@@ -154,6 +202,7 @@ object RecordedCatalog:
         columns,
         files,
         columnStats.map((c, s) => c.toLong -> s),
+        reads,
         partitionColumns,
         sortExpressions
       )
@@ -161,8 +210,8 @@ object RecordedCatalog:
   given Encoder[Record] = Encoder.forProduct2("snapshot", "tables")(r => (r.snapshot, r.tables))
   given Decoder[Record] = Decoder.forProduct2("snapshot", "tables")(Record.apply)
 
-  /** What `catalog` answers now for each of `tables` (schema, table): every column's statistics
-    * over every file. Fails when the catalog has no snapshot or a table is missing.
+  /** What `catalog` answers now for each of `tables` (schema, table): every column's statistics and
+    * stored bytes over every file. Fails when the catalog has no snapshot or a table is missing.
     */
   def record(catalog: SplitCatalogAccess, tables: List[(String, String)]): Record =
     val snapshot = catalog.currentSnapshot().getOrElse(sys.error("the catalog has no snapshot"))
@@ -172,6 +221,7 @@ object RecordedCatalog:
         val id = catalog.tableId(schema, name, snapshot).getOrElse(sys.error(s"no table $name"))
         val columns = catalog.columns(id, snapshot)
         val files   = catalog.files(id, snapshot)
+        val each    = columns.map(c => catalog.readBytes(id, List(c.id), files, snapshot))
         RecordedTable(
           schema,
           name,
@@ -180,6 +230,12 @@ object RecordedCatalog:
           columns,
           files,
           catalog.columnStats(id, columns.map(_.id), files),
+          files.flatMap { f =>
+            val read = each.map(_.get(f.id))
+            read.flatten.headOption.map { r =>
+              RecordedRead(f.id, r.footerBytes, read.map(_.flatMap(_.columnBytes)))
+            }
+          },
           catalog.partitionColumns(id, snapshot),
           catalog.sortExpressions(id, snapshot)
         )

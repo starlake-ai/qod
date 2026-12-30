@@ -157,12 +157,9 @@ class TpcdsLearnedSizesSpec extends AnyFlatSpec with Matchers:
       )
       info(s"$q: ${out.resolve(s"$q.txt")}")
     }
-    // The exchanges planned at the rows they carried: q25's hash exchange of op 7, its range
-    // exchange and its gather, q35's three range exchanges and q72's gather.
+    // The exchanges planned at the rows they carried: one of q25's, q35's three and q72's gather.
     checked.toSet shouldBe Set(
-      ("q25", 1, 7),
-      ("q25", 2, 8),
-      ("q25", 3, 11),
+      ("q25", 1, 11),
       ("q35", 0, 6),
       ("q35", 1, 13),
       ("q35", 2, 18),

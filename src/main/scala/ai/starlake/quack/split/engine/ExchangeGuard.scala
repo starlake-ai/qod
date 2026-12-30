@@ -47,7 +47,7 @@ object ExchangeGuard:
     * its key ranges, [[EnginePlan.readBytes]]) any gather may hold: past it, the one task reading
     * the gather holds a large share of the run's whole input. A gather of narrow keys that do not
     * shrink (TPC-DS q97) stays well under it and keeps its gain. Not the statement's unnarrowed
-    * bytes ([[EnginePlanning.bytesRead]]): a key range keeping a quarter of a fact or less would
+    * files ([[EnginePlanning.bytesRead]]): a key range keeping a quarter of a fact or less would
     * put that share past everything the run reads, and the guard would never end it.
     */
   val ReadShare: Double = 0.25

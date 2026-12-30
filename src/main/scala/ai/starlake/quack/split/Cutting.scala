@@ -5,8 +5,8 @@ package ai.starlake.quack.split
   */
 final case class Bound(key: BigDecimal, text: String)
 
-/** One data file seen through one column: its bytes and, when its statistics are exact and
-  * readable, the least and greatest value it holds. Without them it may hold any value.
+/** One data file seen through one column: the bytes a read of it reads and, when its statistics are
+  * exact and readable, the least and greatest value it holds. Without them it may hold any value.
   * `mayHoldNulls` is false only when its statistics count no NULL in the column.
   */
 final case class FileSpan(
@@ -20,10 +20,16 @@ final case class FileSpan(
 
 object FileSpan:
 
-  /** Each file through one column: known when its statistics are exact and both read as keys; free
-    * of NULLs only when they count none (an unknown count, or no statistics, may hide some).
+  /** Each file through one column, sized at `bytesOf` it (what a read of it reads): known when its
+    * statistics are exact and both read as keys; free of NULLs only when they count none (an
+    * unknown count, or no statistics, may hide some).
     */
-  def of(files: List[DataFileInfo], stats: List[FileStat], splitType: SplitType): List[FileSpan] =
+  def of(
+      files: List[DataFileInfo],
+      stats: List[FileStat],
+      splitType: SplitType,
+      bytesOf: DataFileInfo => Long
+  ): List[FileSpan] =
     val byFile = stats.map(s => s.fileId -> s).toMap
     files.map { f =>
       val stat   = byFile.get(f.id)
@@ -36,7 +42,7 @@ object FileSpan:
         yield (Bound(lk, least), Bound(gk, greatest))
       }
       val nulls = !stat.exists(_.nullCount.contains(0L))
-      FileSpan(f.id, f.sizeBytes, bounds.map(_._1), bounds.map(_._2), mayHoldNulls = nulls)
+      FileSpan(f.id, bytesOf(f), bounds.map(_._1), bounds.map(_._2), mayHoldNulls = nulls)
     }
 
 /** lo <= x < hi (an absent bound is open), and the NULLs when `nulls`. */

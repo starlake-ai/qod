@@ -82,7 +82,8 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
       val spans = FileSpan.of(
         catalog.files(holes, snapshot),
         statsAt(catalog, holes, hk.id, snapshot),
-        SplitType.of("int64").get
+        SplitType.of("int64").get,
+        _.sizeBytes
       )
       spans.map(_.mayHoldNulls) shouldBe List(true)
     }
@@ -315,6 +316,161 @@ class SplitCatalogSpec extends AnyFlatSpec with Matchers with PostgresFixture:
         Some(Map(("tpch1", "facts") -> sizes(("tpch1", "facts"))))
       catalog.cachedSizes(Set(("tpch1", "facts"), ("tpch1", "other"))) shouldBe None
       recording.statements - start shouldBe 1
+    }
+
+  /** What the catalog itself stores for the columns `ids` in each file of `table`: by file id, the
+    * sum of their `column_size_bytes` and the file's footer and size.
+    */
+  private def stored(
+      reader: DuckLakeCatalogReader,
+      table: Long,
+      ids: List[Long]
+  ): Map[Long, (Long, Long, Long)] =
+    val conn = reader.dataSource.getConnection()
+    try
+      val ps = conn.prepareStatement(
+        """SELECT f.data_file_id, coalesce(sum(st.column_size_bytes), 0)::bigint, f.footer_size,
+          |       f.file_size_bytes
+          |FROM ducklake_data_file f
+          |LEFT JOIN ducklake_file_column_stats st
+          |  ON st.data_file_id = f.data_file_id AND st.column_id = ANY(?)
+          |WHERE f.table_id = ? GROUP BY f.data_file_id, f.footer_size, f.file_size_bytes""".stripMargin
+      )
+      ps.setArray(1, conn.createArrayOf("bigint", ids.map(java.lang.Long.valueOf).toArray))
+      ps.setLong(2, table)
+      val rs  = ps.executeQuery()
+      val out = scala.collection.mutable.Map.empty[Long, (Long, Long, Long)]
+      while rs.next() do out(rs.getLong(1)) = (rs.getLong(2), rs.getLong(3), rs.getLong(4))
+      out.toMap
+    finally conn.close()
+
+  /** The ids of the columns nested under `column`, at any depth. */
+  private def nestedUnder(reader: DuckLakeCatalogReader, column: Long): List[Long] =
+    val conn = reader.dataSource.getConnection()
+    try
+      val ps = conn.prepareStatement(
+        """WITH RECURSIVE under(id) AS (
+          |  SELECT column_id FROM ducklake_column WHERE parent_column = ?
+          |  UNION ALL
+          |  SELECT c.column_id FROM ducklake_column c JOIN under u ON c.parent_column = u.id)
+          |SELECT id FROM under""".stripMargin
+      )
+      ps.setLong(1, column)
+      val rs  = ps.executeQuery()
+      val out = List.newBuilder[Long]
+      while rs.next() do out += rs.getLong(1)
+      out.result()
+    finally conn.close()
+
+  it should "read what a get reads of each file: its footer and the bytes of its columns" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val catalog          = new SplitCatalog(reader.dataSource, currentDbName.get)
+      val s                = catalog.currentSnapshot().get
+      val facts            = catalog.tableId("tpch1", "facts", s).get
+      val columns          = catalog.columns(facts, s)
+      def id(name: String) = columns.find(_.name == name).get.id
+      val files            = catalog.files(facts, s)
+      val k                = catalog.readBytes(facts, List(id("k")), files, s)
+      val every            = catalog.readBytes(facts, columns.map(_.id), files, s)
+      val kStored          = stored(reader, facts, List(id("k")))
+      k.keySet shouldBe files.map(_.id).toSet
+      files.foreach { f =>
+        val (bytes, footer, size) = kStored(f.id)
+        k(f.id) shouldBe FileRead(footer, Some(bytes))
+        footer should be > 0L
+        bytes should be > 0L
+        val all = every(f.id).columnBytes.get
+        all should be > bytes
+        all + footer should be <= size
+        all shouldBe columns
+          .map(c => catalog.readBytes(facts, List(c.id), List(f), s)(f.id))
+          .map(_.columnBytes.get)
+          .sum
+      }
+      // No column: the footer alone.
+      catalog.readBytes(facts, Nil, files, s).values.map(_.columnBytes).toSet shouldBe
+        Set(Some(0L))
+      // A column the table does not hold at the snapshot: nothing is known of any file.
+      catalog.readBytes(facts, List(id("k"), -1L), files, s) shouldBe Map.empty
+    }
+
+  it should "read a nested column's bytes from the columns under it" in
+    withCatalog(
+      "split",
+      """CREATE TABLE lake.tpch1.nested (k BIGINT, s STRUCT(x INTEGER, y VARCHAR), l INTEGER[], m MAP(VARCHAR, INTEGER), deep STRUCT(p INTEGER[], q STRUCT(r VARCHAR)));
+        |INSERT INTO lake.tpch1.nested SELECT i, {'x': i::INTEGER, 'y': 'v' || i}, [i::INTEGER, 1], MAP {'a': i::INTEGER}, {'p': [i::INTEGER], 'q': {'r': 'w' || i}} FROM range(0, 300) r(i);
+        |""".stripMargin
+    ) { (reader, _) =>
+      val catalog = new SplitCatalog(reader.dataSource, currentDbName.get)
+      val s       = catalog.currentSnapshot().get
+      val nested  = catalog.tableId("tpch1", "nested", s).get
+      val columns = catalog.columns(nested, s)
+      columns.map(_.name) shouldBe List("k", "s", "l", "m", "deep")
+      val files = catalog.files(nested, s)
+      files should have size 1
+      val f = files.head
+      columns.filter(_.name != "k").foreach { c =>
+        val under = nestedUnder(reader, c.id)
+        under should not be empty
+        // DuckLake stores no size for the column itself, only for the columns under it.
+        stored(reader, nested, List(c.id))(f.id)._1 shouldBe 0L
+        val read = catalog.readBytes(nested, List(c.id), files, s)(f.id).columnBytes
+        read shouldBe Some(stored(reader, nested, under)(f.id)._1)
+        read.get should be > 0L
+      }
+    }
+
+  it should "know no column bytes of a file that stored no size for a column read" in
+    withCatalog("split", Seed) { (reader, _) =>
+      runSqlOnCatalog("ALTER TABLE lake.tpch1.facts ADD COLUMN e BIGINT;")
+      runSqlOnCatalog(
+        "INSERT INTO lake.tpch1.facts SELECT i, DATE '2020-03-01', 0, 0, i FROM range(600, 800) r(i);"
+      )
+      val catalog          = new SplitCatalog(reader.dataSource, currentDbName.get)
+      val s                = catalog.currentSnapshot().get
+      val facts            = catalog.tableId("tpch1", "facts", s).get
+      val columns          = catalog.columns(facts, s)
+      def id(name: String) = columns.find(_.name == name).get.id
+      val files            = catalog.files(facts, s)
+      files should have size 4
+      // e was added after the first three files were written: they hold no row for it.
+      val read  = catalog.readBytes(facts, List(id("k"), id("e")), files, s)
+      val known = read.collect { case (f, FileRead(_, Some(_))) => f }
+      known should have size 1
+      read.values.count(_.columnBytes.isEmpty) shouldBe 3
+      // A NULL size, read through a fresh key so that nothing comes from the cache.
+      val first = files.head.id
+      val conn  = reader.dataSource.getConnection()
+      try
+        conn
+          .createStatement()
+          .executeUpdate(
+            s"UPDATE ducklake_file_column_stats SET column_size_bytes = NULL WHERE data_file_id = $first AND column_id = ${id("k")}"
+          )
+      finally conn.close()
+      val fresh = new SplitCatalog(reader.dataSource, s"${currentDbName.get}/null-size")
+        .readBytes(facts, List(id("k")), files, s)
+      fresh(first).columnBytes shouldBe None
+      fresh.values.count(_.columnBytes.isDefined) shouldBe 3
+    }
+
+  it should "read every missing file's bytes in one statement, and each only once" in
+    withCatalog("split", Seed) { (reader, _) =>
+      val recording = Recording(reader.dataSource)
+      val catalog   = new SplitCatalog(recording, currentDbName.get)
+      val s         = catalog.currentSnapshot().get
+      val facts     = catalog.tableId("tpch1", "facts", s).get
+      val columns   = catalog.columns(facts, s)
+      val files     = catalog.files(facts, s)
+      val start     = recording.statsReads
+      val first     = catalog.readBytes(facts, columns.map(_.id), files, s)
+      recording.statsReads - start shouldBe 1
+      first should have size 3
+      catalog.readBytes(facts, columns.map(_.id).reverse, files, s) shouldBe first
+      recording.statsReads - start shouldBe 1
+      // Another set of columns is another read.
+      catalog.readBytes(facts, columns.take(1).map(_.id), files, s) should have size 3
+      recording.statsReads - start shouldBe 2
     }
 
   "SplitCatalog.entryBytes" should "weigh a cached statistic by its bounds' text, under 64 MiB for the whole manager" in {

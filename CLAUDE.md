@@ -1544,67 +1544,88 @@ times the facts call, the key range read and the planner together, for statement
 cut column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMESTAMP WITH TIME ZONE`
 for DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
 
-**The cost model** (`split.engine.CostModel`, `ExchangeRates`). A stage costs the bytes its busiest
-node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s. A hash or range exchange is sent
-while its stage works, so the stage takes the longer of the two, never their sum (Ganguly, Hasan and
-Krishnamurthy, SIGMOD 1992); the stage of a CTE's definition shares its work among its readers'
-exchanges (`Search.readersOf`), so none of it hides two. A gather or a broadcast adds its whole sending
-(`Search.sendingSec`): one node receives every byte, DuckDB's estimate of a join's rows is often far too
-low, and with that sending hidden the planner gathered raw join rows into one task where it had
-aggregated or spread them, which no exchange guard judges. An exchange moves each node's bytes
-at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
-64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Only a stage that reads no
-table teaches it (`EngineRunner`), as a task that scans lasts as long as its scan; a pool with no such
-stage stays at 256 MiB/s. The median, never the best: a task whose rows stay on its own node sends at
-memory speed. Rates are kept per
-replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
-is the median of its last 20 measured runs that read at least 64 MiB, a measured run being a one-node
-run whose first answer waits for every row the node reads (`SplitDecider.pipelineBreaker`, which walks
-the path the first answer comes up: an ORDER BY, a top-n, an aggregate, a DISTINCT, a window with a
-partitioned or ordered call, a set operation other than UNION ALL; under a LIMIT, a DISTINCT or a
-grouping with no aggregate call streams) (`ShapeStats`, per replica, loaded
-from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
+**The cost model** (`split.engine.CostModel`, `ExchangeRates`). A stage's work is the stored bytes its
+busiest node scans at the shape's rate (`secPerGib`) and the bytes it receives from exchanges, rows at
+their width in memory, at `CostModel.ReceiveSecPerGib` (0.6 s per GiB, no setting, taken from the
+recorded durations of stage tasks that read no table: a GiB of rows in memory costs a stage much less
+than a GiB of columns read from files). A stage takes its work plus a fixed 0.25 s. A hash or range
+exchange is sent while its stage works, so the stage takes the longer of the two, never their sum
+(Ganguly, Hasan and Krishnamurthy, SIGMOD 1992); the stage of a CTE's definition shares its work among
+its readers' exchanges (`Search.readersOf`), so none of it hides two. A gather or a broadcast adds its
+whole sending (`Search.sendingSec`): one node receives every byte, DuckDB's estimate of a join's rows
+is often far too low, and with that sending hidden the planner gathered raw join rows into one task
+where it had aggregated or spread them, which no exchange guard judges.
+A get reads, in each file it keeps, the stored size of the columns it outputs or filters on
+(`ducklake_file_column_stats.column_size_bytes`, a nested column's summed over its leaves visible at
+the snapshot, read for every file in one statement by `SplitCatalog.readBytes` and cached with the
+column statistics) plus the file's footer, never more than the file nor less than one byte, so a
+`count(*)` costs its footers. A file whose sizes the catalog lacks counts whole, and so does every
+file of a get whose read columns the facts may hide: a row policy, a masked column, a name the table
+does not hold, or no filter reported while DuckDB estimates fewer rows than the table holds
+(`Leaves.readsOf`). Inlined rows count whole. One node's seconds, a broadcast small table read in
+every task and the balance of the cut ranges are priced so (`Leaf.columnBytes`, `Leaf.readOf`); every
+threshold that is a size compares the files' bytes (`Leaf.fileBytes`): `QOD_SPLIT_MIN_BYTES`,
+`QOD_SPLIT_SMALL_TABLE_BYTES`, `QOD_ENGINE_DIMENSION_MAX_BYTES`, the exchange guard's quarter of the
+bytes read, the share of files a key range keeps, and history's `bytes_read`. One node's price counts
+every file of the statement, a key range's too, so a statement whose range keeps few files looks
+longer on one node than it is.
+An exchange moves each node's bytes at the pool's learned rate: the median of the last 32 rates of
+producer tasks that sent at least 64 MiB, each its bytes over its duration, and
+`CostModel.DefaultExchangeBytesPerSec` (1.5 s per GiB, about 683 MiB/s, taken from the recorded
+durations of stage tasks that read no table) until a pool has one. The three defaults (a read, a
+receive, a send) sit on the same dear side of what was recorded, so change one only with the others.
+Only a stage that reads no table teaches the exchange rate (`EngineRunner`), as a task that scans lasts
+as long as its scan; a pool with no such stage stays at the default. The median, never the best: a task
+whose rows stay on its own node sends at memory speed. Rates are kept per replica and per pool, in
+memory: a restart, or another replica, starts from the default. A shape's rate is the median of its
+last 20 measured runs that read at least 64 MiB of columns, a measured run being a one-node run whose
+first answer waits for every row the node reads (`SplitDecider.pipelineBreaker`, which walks the path
+the first answer comes up: an ORDER BY, a top-n, an aggregate, a DISTINCT, a window with a partitioned
+or ordered call, a set operation other than UNION ALL; under a LIMIT, a DISTINCT or a grouping with no
+aggregate call streams) (`ShapeStats`, per replica, loaded from statement history at boot, only from
+rows that record the columns' bytes, `column_bytes`, Liquibase `0080`: a row written before it priced
+whole files, a unit the rate no longer has), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`
+(2.0 s per GiB of columns read).
 Both rates are learned only with `QOD_SPLIT_LEARN=true` (`quack-on-demand.split.learn`, default
-false). By default neither is, from runs or from history: every decision reads the configured rate
-and 256 MiB/s. It is off because statements that split faster still stay on one node with it on, for
-two reasons. `SplitDecider.gate` multiplies the shape's rate by each table's size counted once, while
-the rate was learned over every read of the statement, so a statement that reads one table several
-times looks short (`not_worth_it`), and one the gate refuses teaches nothing, so nothing corrects it.
-And a pool that has learned how fast it reads but no exchange rate still prices its exchanges at 256
-MiB/s. Turn it back on by default only once both are fixed and a benchmark with it on is no slower than
-with it off. Sizes are learned
-whatever it says ("Learned sizes" below). Groups DuckDB
-does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
-DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
-column), and over any table when the key is an aggregate's result. An estimate of at least half the
-input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): the partials are then
-priced at their expected rows (`CostModel.expectedPartialRows`, the least expected cost of Chu, Halpern and
+false). By default neither is, from runs or from history: every decision reads the two defaults. It is
+off because statements that split faster still stay on one node with it on, for two reasons.
+`SplitDecider.gate` multiplies the shape's rate by each table's size counted once, while the rate was
+learned over every read of the statement, so a statement that reads one table several times looks short
+(`not_worth_it`), and one the gate refuses teaches nothing, so nothing corrects it. And a pool that has
+learned how fast it reads but no exchange rate still prices its exchanges at the default. Turn it back
+on by default only once both are fixed and a benchmark with it on is no slower than with it off. Sizes
+are learned whatever it says ("Learned sizes" below).
+Groups DuckDB does not know (owner ruling): DuckDB counts a key's distinct values only on its own
+tables, so over a DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all
+of them (a column), and over any table when the key is an aggregate's result. An estimate of at least
+half the input, the half rounded down, reads as unknown (`CostModel.groupsUnknown`): the partials are
+then priced at their expected rows (`CostModel.expectedPartialRows`, the least expected cost of Chu, Halpern and
 Seshadri, PODS 1999): the assumed bound, each task's partial at no more than its rows and
 `CostModel.AssumedGroups` (100,000), plus `CostModel.UnknownGroupsWeight` (1%) of the gap up to the
 most the input allows (DuckDB's estimate of the groups per task, at most the input's rows), and the
-exchange, the final stage and the exchange guard's planned bytes from that, so a plan that gathers the
-partials into one task pays for the chance that the groups do not shrink; a lower estimate is used
-as it is. No setting changes either constant. The risk: a
-GROUP BY on a nearly unique key, an id over a large table, is distributed and shuffles every row,
-which may take longer than one node would. A deduplicating split's partial is priced at the larger of
-the aggregate's own partial and the column's values read as unknown (their expected rows, as above),
-each row wider by the column, or, once a run measured its partials (`Sizes.partialLearned`), at what
-it measured; those partials bound the aggregate's groups from above only, never from below
-(`Measured.groupsWithin`), as a task sends a row per group and value; a global one over a nearly unique column (an order
-number) gathers about every row into its final, which the gather guard judges. A gathered
-grouping-sets split is priced as a GROUP BY at its finest grouping and its final's work over the
-sets is not, so a rollup over a nearly unique key tuple gathered into its one final task may take
-longer than one node would. A hashed one's partials are priced over every set
-(`CostModel.setPartialRows`: the finest grouping's for a set of every group, one row per task for
-the empty set, and each other set's as groups nothing counts, bounded by the finest grouping's),
-each row wider by its set id; hashed on a subset of few values, few final tasks receive rows, a skew
-the model does not price. Both splits start from the finest grouping's partials
-(`Sizes.pricedPartials`), priced from the aggregate's rows unless none of its sets is its finest
-grouping (`holdsFinest`; GROUPING SETS ((g), (x)), never a ROLLUP or a CUBE): its rows then count
-its sets' groups, never its finest grouping's, so neither DuckDB's estimate of them nor a figure a
-run measured or corrected is read as its finest groups, and its finest partials are priced as groups
-nothing counts, their expected rows with its input as the most groups. A cut whose every file holds
-NULLs saves nothing, so such a statement stays on one node (`one_node_cheaper`).
+exchange, the final stage and the exchange guard's planned bytes from that, so a plan that gathers
+the partials into one task pays for the chance that the groups do not shrink; a lower estimate is
+used as it is. No setting changes either constant. The risk: a GROUP BY on a nearly unique key, an
+id over a large table, is distributed and shuffles every row, which may take longer than one node
+would. A deduplicating split's partial is priced at the larger of the aggregate's own partial and
+the column's values read as unknown (their expected rows, as above), each row wider by the column,
+or, once a run measured its partials (`Sizes.partialLearned`), at what it measured; those partials
+bound the aggregate's groups from above only, never from below (`Measured.groupsWithin`), as a task
+sends a row per group and value; a global one over a nearly unique column (an order number) gathers
+about every row into its final, which the gather guard judges. A gathered grouping-sets split is
+priced as a GROUP BY at its finest grouping and its final's work over the sets is not, so a rollup
+over a nearly unique key tuple gathered into its one final task may take longer than one node would.
+A hashed one's partials are priced over every set (`CostModel.setPartialRows`: the finest grouping's
+for a set of every group, one row per task for the empty set, and each other set's as groups nothing
+counts, bounded by the finest grouping's), each row wider by its set id; hashed on a subset of few
+values, few final tasks receive rows, a skew the model does not price. Both splits start from the
+finest grouping's partials (`Sizes.pricedPartials`), priced from the aggregate's rows unless none of
+its sets is its finest grouping (`holdsFinest`; GROUPING SETS ((g), (x)), never a ROLLUP or a CUBE):
+its rows then count its sets' groups, never its finest grouping's, so neither DuckDB's estimate of
+them nor a figure a run measured or corrected is read as its finest groups, and its finest partials
+are priced as groups nothing counts, their expected rows with its input as the most groups. A cut
+whose every file holds NULLs saves nothing, so such a statement stays on one node
+(`one_node_cheaper`).
 
 **Learned sizes** (`split.engine.LearnedSizes`, `Measured`, `Sizes`, `OperatorSignature`). What runs
 measure of a statement's operators is learned always, with no switch (`QOD_SPLIT_LEARN` gates the
@@ -1660,7 +1681,8 @@ logged at ERROR.
 
 **Key ranges** (`split.engine.KeyRanges`, `KeyRangeSql`, `Leaves.narrowed`). For each equality join
 that restricts a large fact get (above `QOD_SPLIT_SMALL_TABLE_BYTES`, its key a plain unmasked
-integral, decimal or date column that cuts well) to a small filtered dimension (its gets within
+integral, decimal or date column that cuts well, judged on the bytes of its files, as how a key
+cuts the files is their layout's) to a small filtered dimension (its gets within
 `QOD_ENGINE_DIMENSION_MAX_BYTES`, default 64 MiB, none row-filtered, at least one filter term),
 along a path on which a fact row whose key matches no dimension row cannot reach the answer (inner
 joins, the preserved side of a left or right join, the kept side of a semi, anti or mark join,
@@ -1686,7 +1708,9 @@ plan runs (`EnginePlan.readBytes`: the gets it reaches, a chosen share's cover i
 it covers). The search prices a narrowed get, and the operators between it and its key range's join,
 at the share of files the range keeps, and that join and what lies above it as if the get kept every
 file (`Sizes.keptUntil`, "Learned sizes" above); a fact narrowed to few files may still be read
-whole by one task rather than cut (TPC-DS q17's catalog_sales). The decider's read is pinned to the
+whole by one task rather than cut, or cut by the bounds of a larger read of its family in its stage,
+which may leave all its files in one range (TPC-DS q40's catalog_sales). The decider's read is
+pinned to the
 run's snapshot, so a range holds every key the run's tasks meet. `0` turns the reads off.
 
 **Shared scans** (qod-node's `shared_scans.cpp`, `split.engine.Sharing`). The facts call groups the
@@ -1907,9 +1931,10 @@ compute time stay, for metering, and the console's line names the mode alone.
 
 **Tests.** `EngineTpchE2ESpec` (workflow `engine e2e`, Linux; `QOD_ENGINE_TPCH_E2E=1` runs it
 elsewhere) loads TPC-H at SF1 into DuckLake (`QOD_ENGINE_TPCH_SF` changes the scale), splits each of
-the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`) and
-compares it with one node's answer, for a user under a row policy and a mask too, then cuts every
-stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
+the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`), but
+q01 and q17, which the planner prices cheaper on one node at that scale
+(`TpchLakePlans.OneNodeForcedAtSf1`), and compares it with one node's answer, for a user under a row
+policy and a mask too, then cuts every stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
 run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
 nodes' `exchange_runs` and `exchange_partitions` return to 0. A client that cancels its stream
 while a frozen worker holds the run ends it as a kill, recorded `cancelled`, with the same return to
@@ -1938,8 +1963,11 @@ against the `pg_dump` file `QOD_SF1000_DUMP` names, restored into a fresh databa
 moved to a missing folder, so no byte of data is read; the recording holds no path). On eight nodes
 at SF1000 the product's settings distribute every TPC-H query but q14 in `by_date`
 (`one_node_cheaper`: its month lies in 12 date-sorted files, so one node reads little, and a cut by
-date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q09
-and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
+date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep on one
+node (`not_worth_it`) q09 and q11 in `by_key`, and q11, q12 and q15 in `by_date`. These and the TPC-DS
+plans (`TpcdsLakePlanSpec`, `TpcdsKeyRangesSpec`) follow the default prices; the hand-built cases, the
+TPC-H shapes and qod-node's golden stage graphs are planned at `FakeCatalog.Prices`, written out, so a
+default can move without reshaping them. `scripts/dev/engine-benchmark.sh` runs the benchmark
 (`EngineBenchmark`, opt-in), one CSV line per measured run: both times (one node's empty when not
 compared), run mode and reason, stages, tasks, bytes read, and over the statement's runs the decision
 time and the streams between nodes with their mean rate, read from `/metrics` before and after

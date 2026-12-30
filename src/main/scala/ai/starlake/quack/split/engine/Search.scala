@@ -42,22 +42,52 @@ enum PNode:
       case m: Move            => m.below.subsetMoves + (if m.subset then 1 else 0)
       case r: CteRead         => if r.subset then 1 else 0
 
-/** One way to build a subtree: where its rows are, the seconds of the stages it closed, the bytes
-  * the busiest node of its open stage reads from inputs aligned with the stage's tasks (`work`),
-  * the bytes every task of the open stage reads whole (`replicated`), and how it is built.
+/** Bytes of one kind that a stage handles: those the busiest node handles from inputs aligned with
+  * the stage's tasks (`aligned`), and those every task handles whole (`whole`).
   */
-final case class Alt(dist: Dist, closedSec: Double, work: Double, replicated: Double, plan: PNode)
+final case class StageBytes(aligned: Double, whole: Double):
+  def +(other: StageBytes): StageBytes = StageBytes(aligned + other.aligned, whole + other.whole)
+
+  /** All of them in one task. */
+  def inOneTask: StageBytes = StageBytes(aligned + whole, 0)
+
+  /** What the busiest node handles when the stage runs `tasks` tasks on `nodes` nodes: the aligned
+    * bytes, and the whole bytes once for each task it runs.
+    */
+  def perNode(tasks: Int, nodes: Int): Double =
+    aligned + whole * math.ceil(tasks.toDouble / nodes)
+
+object StageBytes:
+  val Zero: StageBytes = StageBytes(0, 0)
+
+  def aligned(b: Double): StageBytes = StageBytes(b, 0)
+
+  def whole(b: Double): StageBytes = StageBytes(0, b)
+
+/** One way to build a subtree: where its rows are, the seconds of the stages it closed, what its
+  * open stage scans of tables (`scanned`: the stored bytes of the columns it reads) and what it
+  * receives from exchanges (`received`: rows at their width in memory), each priced at a rate of
+  * its own, and how it is built.
+  */
+final case class Alt(
+    dist: Dist,
+    closedSec: Double,
+    scanned: StageBytes,
+    received: StageBytes,
+    plan: PNode
+)
 
 /** A CTE definition's plan, its task count, its seconds through its own last stage, and the seconds
   * of that stage's work each of its readers' exchanges sends over ([[Search.sendingSec]]).
   */
 final case class CteDef(alt: Alt, tasks: Int, seconds: Double, workPerReader: Double)
 
-/** The cost model's inputs: the shape's rate, the exchange throughput of one node and the fixed
-  * cost of a stage. A stage whose rows go to every node, by hash or by range, sends them while it
-  * works, so it takes the longer of its work and its sending, never their sum (Ganguly, Hasan and
-  * Krishnamurthy, SIGMOD 1992), plus the fixed cost. A gather or a broadcast adds its whole sending
-  * ([[Search.sendingSec]]).
+/** The cost model's inputs: the shape's rate (`secPerGib`, which prices the stored bytes a stage
+  * scans, never the bytes it receives: [[CostModel.ReceiveSecPerGib]]), the exchange throughput of
+  * one node and the fixed cost of a stage. A stage whose rows go to every node, by hash or by
+  * range, sends them while it works, so it takes the longer of its work and its sending, never
+  * their sum (Ganguly, Hasan and Krishnamurthy, SIGMOD 1992), plus the fixed cost. A gather or a
+  * broadcast adds its whole sending ([[Search.sendingSec]]).
   */
 final case class CostModel(
     secPerGib: Double,
@@ -67,10 +97,22 @@ final case class CostModel(
 
 object CostModel:
 
-  /** What one node sends or receives per second until the pool's producer tasks teach its own
-    * ([[ExchangeRates]]).
+  /** What one node sends or receives per second, rows at their width in memory, until the pool's
+    * producer tasks teach its own ([[ExchangeRates]]): 1.5 s per GiB, about 683 MiB/s. Taken from
+    * the recorded durations of stage tasks that read no table and send to every node, on the dear
+    * side of them, as [[ReceiveSecPerGib]] and the default rate of a read are: prices taken on
+    * different sides would favour one node, or several, whatever the statement.
     */
-  val DefaultExchangeBytesPerSec: Double = 256.0 * 1024 * 1024
+  val DefaultExchangeBytesPerSec: Double = ShapeStats.Gib / 1.5
+
+  /** What a stage spends on each GiB it receives from exchanges, rows at their width in memory
+    * ([[Widths]], or the bytes per row a run measured): reading them from the node's exchange store
+    * and running the stage's operators over them. A shape's rate prices the stored bytes a stage
+    * scans, a unit of its own: a GiB of rows in memory costs a stage much less than a GiB of
+    * columns read from files. Taken from the recorded durations of stage tasks that read no table,
+    * on the dear side of them; no setting changes it.
+    */
+  val ReceiveSecPerGib: Double = 0.6
 
   /** The fixed cost of a stage: its statements bound and started on every node. */
   val DefaultStageOverheadSec: Double = 0.25
@@ -256,10 +298,11 @@ final class Search(
       case Dist.Spread(tasks, _) => tasks
       case _                     => 1
 
-  /** The seconds the busiest node of `a`'s open stage works on what it reads. */
+  /** The seconds the busiest node of `a`'s open stage works on what it scans and receives. */
   private def workSec(a: Alt): Double =
-    val perNode = a.work + a.replicated * math.ceil(tasksOf(a.dist).toDouble / nodes)
-    perNode / ShapeStats.Gib * cost.secPerGib
+    val tasks = tasksOf(a.dist)
+    a.scanned.perNode(tasks, nodes) / ShapeStats.Gib * cost.secPerGib +
+      a.received.perNode(tasks, nodes) / ShapeStats.Gib * CostModel.ReceiveSecPerGib
 
   private def stageSec(a: Alt): Double = workSec(a) + cost.stageOverheadSec
 
@@ -317,7 +360,7 @@ final class Search(
   // ---- exchanges ----
 
   private def asSingle(a: Alt): Alt =
-    a.copy(dist = Dist.Single, work = a.work + a.replicated, replicated = 0)
+    a.copy(dist = Dist.Single, scanned = a.scanned.inOneTask, received = a.received.inOneTask)
 
   /** `a` closed into an exchange of `b` bytes of the given kind. A partitioned move places its rows
     * by `placement` (by default a hash of `keys`); a range move sends by `cut`. `subset`: a hash on
@@ -343,15 +386,15 @@ final class Search(
       PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, b, cut, subset)
     kind match
       case ExchangeKind.Gather =>
-        Alt(Dist.Single, closedSending(b), b, 0, plan)
+        Alt(Dist.Single, closedSending(b), StageBytes.Zero, StageBytes.aligned(b), plan)
       case ExchangeKind.Broadcast =>
-        Alt(Dist.Replicated, closedSending(b), 0, b, plan)
+        Alt(Dist.Replicated, closedSending(b), StageBytes.Zero, StageBytes.whole(b), plan)
       case ExchangeKind.Hash | ExchangeKind.Range =>
         Alt(
           Dist.Spread(p, placement.getOrElse(hashPlacement(keys))),
           closedSending(b / nodes),
-          b / p * math.ceil(p.toDouble / nodes),
-          0,
+          StageBytes.Zero,
+          StageBytes.aligned(b / p * math.ceil(p.toDouble / nodes)),
           plan
         )
 
@@ -514,16 +557,30 @@ final class Search(
         PNode.CteRead(ref.id, cteId, kind, defKeys, if kind.partitioned then p else 1, subset)
       val b = bytes(ref)
       kind match
-        case ExchangeKind.Gather    => Alt(Dist.Single, sendingSec(kind, worked, b), b, 0, plan)
-        case ExchangeKind.Broadcast => Alt(Dist.Replicated, sendingSec(kind, worked, b), 0, b, plan)
-        case ExchangeKind.Range     =>
+        case ExchangeKind.Gather =>
+          Alt(
+            Dist.Single,
+            sendingSec(kind, worked, b),
+            StageBytes.Zero,
+            StageBytes.aligned(b),
+            plan
+          )
+        case ExchangeKind.Broadcast =>
+          Alt(
+            Dist.Replicated,
+            sendingSec(kind, worked, b),
+            StageBytes.Zero,
+            StageBytes.whole(b),
+            plan
+          )
+        case ExchangeKind.Range =>
           sys.error(s"a CTE reference (op ${ref.id}) is never read through a range exchange")
         case ExchangeKind.Hash =>
           Alt(
             Dist.Spread(p, hashPlacement(keys)),
             sendingSec(kind, worked, b / nodes),
-            b / p * math.ceil(p.toDouble / nodes),
-            0,
+            StageBytes.Zero,
+            StageBytes.aligned(b / p * math.ceil(p.toDouble / nodes)),
             plan
           )
     }
@@ -652,7 +709,12 @@ final class Search(
       case OpBody.CteRef(_)                      => Right(cteRef(op))
       case OpBody.EmptyResult | OpBody.DummyScan =>
         val plan = PNode.Op(op.id, OpMode.Whole, Nil)
-        Right(List(Alt(Dist.Single, 0, 0, 0, plan), Alt(Dist.Replicated, 0, 0, 0, plan)))
+        Right(
+          List(
+            Alt(Dist.Single, 0, StageBytes.Zero, StageBytes.Zero, plan),
+            Alt(Dist.Replicated, 0, StageBytes.Zero, StageBytes.Zero, plan)
+          )
+        )
 
   /** `op` run whole over `a`. An operator over rows every task holds runs in every task only when
     * each task's run gives the same rows ([[stable]]); else it runs once, in one task.
@@ -701,12 +763,14 @@ final class Search(
     shareEdges.getOrElse(op.id, op.output.flatMap(o => facts.column(o).from.map(_ -> o)))
 
   private def get(op: FactOp): List[Alt] =
-    val leaf  = leaves.byOp(op.id)
-    val read  = PNode.Read(op.id, None)
-    val whole = Alt(Dist.Single, 0, leaf.bytes.toDouble, 0, read)
+    val leaf = leaves.byOp(op.id)
+    val read = PNode.Read(op.id, None)
+    // Priced at the bytes it reads; the small table limit judges its files' bytes.
+    val whole =
+      Alt(Dist.Single, 0, StageBytes.aligned(leaf.columnBytes.toDouble), StageBytes.Zero, read)
     val small =
-      Option.when(leaf.bytes <= settings.smallTableBytes)(
-        Alt(Dist.Replicated, 0, 0, leaf.bytes.toDouble, read)
+      Option.when(leaf.fileBytes <= settings.smallTableBytes)(
+        Alt(Dist.Replicated, 0, StageBytes.whole(leaf.columnBytes.toDouble), StageBytes.Zero, read)
       )
     val cuts = leaves.cuts.getOrElse(op.id, Nil).map { cut =>
       val placement =
@@ -714,8 +778,8 @@ final class Search(
       Alt(
         Dist.Spread(cut.tasks, placement),
         0,
-        cut.rangeBytes.max.toDouble,
-        0,
+        StageBytes.aligned(cut.rangeBytes.max.toDouble),
+        StageBytes.Zero,
         PNode.Read(op.id, Some(cut))
       )
     }
@@ -793,8 +857,8 @@ final class Search(
       Alt(
         dist,
         a.closedSec + b.closedSec,
-        a.work + b.work,
-        a.replicated + b.replicated,
+        a.scanned + b.scanned,
+        a.received + b.received,
         PNode.Op(op.id, OpMode.Whole, List(a.plan, b.plan))
       )
     def combine(a: Alt, b: Alt): Option[Alt] =
@@ -1163,8 +1227,8 @@ final class Search(
       Alt(
         dist,
         as.map(_.closedSec).sum,
-        as.map(_.work).sum,
-        as.map(_.replicated).sum,
+        as.map(_.scanned).foldLeft(StageBytes.Zero)(_ + _),
+        as.map(_.received).foldLeft(StageBytes.Zero)(_ + _),
         PNode.Op(op.id, OpMode.Whole, as.map(_.plan))
       )
     def each(pick: FactOp => Option[Alt]): Option[List[Alt]] =

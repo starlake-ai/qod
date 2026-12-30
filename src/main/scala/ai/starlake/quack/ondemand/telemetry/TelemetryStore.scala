@@ -123,8 +123,15 @@ final case class StatementEvent(
       * node.
       */
     fragments: Option[Int] = None,
-    /** The bytes the split decision measured it reads after pruning, when it measured them. */
+    /** The bytes of the files the split decision measured it reads after pruning, when it measured
+      * them.
+      */
     bytesRead: Option[Long] = None,
+    /** What it reads of those files, the bytes of the columns it reads and of each file's footer,
+      * which a rate is learned over ([[ai.starlake.quack.split.ShapeStats]]); None on rows before
+      * 0080 and where `bytesRead` is None.
+      */
+    columnBytes: Option[Long] = None,
     /** The split decision's reason (`would_split` for a statement the decision split that ran on
       * one node all the same), or why a run ended without its answer, on a statement of a pool
       * whose `split` is on.
@@ -166,7 +173,8 @@ object StatementEvent:
     */
   val StopStatuses: Set[String] = Set(Killed, TimedOut)
 
-/** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot.
+/** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot:
+  * `columnBytes`, the bytes of the columns it read ([[StatementEvent.columnBytes]]).
   */
 final case class MeasuredRun(
     tenant: String,
@@ -174,7 +182,7 @@ final case class MeasuredRun(
     pool: String,
     shape: String,
     durationMs: Long,
-    bytesRead: Long
+    columnBytes: Long
 ):
   def poolKey: PoolKey = PoolKey(tenant, tenantDb, pool)
 
@@ -343,9 +351,11 @@ trait TelemetryStore:
 
   /** The latest measured one-node runs, for the shape statistics' boot load: per tenant, tenant-db,
     * pool and shape at most `perShape`, at most `limit` in all, the newest kept, answered oldest
-    * first. A run is measured when the split decision measured its bytes (`bytesRead` > 0) and it
-    * ended `ok`, and it is a pipeline breaker (`pipelineBreaker`: only those teach a rate); a row
-    * with no tenant-db is never one. Nothing for a store that keeps no history.
+    * first. A run is measured when the split decision measured its bytes (`bytesRead` and
+    * `columnBytes` > 0: a row written before `columnBytes` was kept is never one, as its bytes
+    * count whole files, which a rate learned now is not priced over) and it ended `ok`, and it is a
+    * pipeline breaker (`pipelineBreaker`: only those teach a rate); a row with no tenant-db is
+    * never one. Nothing for a store that keeps no history.
     */
   def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] = Nil
 
