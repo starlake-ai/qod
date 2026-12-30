@@ -221,12 +221,15 @@ int main() {
 		};
 		const std::string of_a_view = "a time-travel (AT) read of a view";
 		const std::string listing = " AS SELECT table_name FROM duckdb_tables()";
-		for (std::string name : {"replaced", "dropped", "retyped", "inner_view"}) {
+		for (std::string name : {"replaced", "dropped", "renamed", "retyped", "inner_view"}) {
 			setup("CREATE VIEW lake.main." + name + listing);
 		}
 		setup("CREATE VIEW lake.main.schemas_view AS SELECT table_name FROM information_schema.tables");
 		setup("CREATE VIEW lake.main.outer_view AS SELECT * FROM lake.main.inner_view");
 		setup("CREATE VIEW lake.main.plain AS SELECT id FROM lake.main.t");
+		// Superuser-only functions. The second is a macro: its call is gone from the plan.
+		setup("CREATE VIEW lake.main.secrets_view AS SELECT name FROM duckdb_secrets()");
+		setup("CREATE VIEW lake.main.viewdef_view AS SELECT pg_get_viewdef(1) AS d");
 		setup("CREATE TABLE lake.main.old_table AS SELECT 7 AS id");
 		auto then = snapshot();
 		auto at = " AT (VERSION => " + then + ")";
@@ -235,10 +238,14 @@ int main() {
 		setup("CREATE OR REPLACE VIEW lake.main.inner_view AS SELECT 1 AS a");
 		setup("DROP VIEW lake.main.dropped");
 		setup("DROP VIEW lake.main.retyped");
+		setup("DROP VIEW lake.main.secrets_view");
+		setup("DROP VIEW lake.main.viewdef_view");
+		setup("ALTER VIEW lake.main.renamed RENAME TO renamed_since");
 		setup("CREATE TABLE lake.main.retyped AS SELECT 1 AS a");
 		setup("DROP TABLE lake.main.old_table");
 		setup("CREATE VIEW lake.main.travels AS SELECT * FROM lake.main.replaced" + at);
-		for (std::string name : {"replaced", "dropped", "retyped", "schemas_view", "outer_view", "plain"}) {
+		for (std::string name : {"replaced", "dropped", "renamed", "retyped", "schemas_view", "outer_view", "plain",
+		                         "secrets_view", "viewdef_view"}) {
 			refused(name + " at an older snapshot", "SELECT * FROM lake.main." + name + at, of_a_view);
 		}
 		refused("the bare name", "SELECT * FROM replaced" + at, of_a_view);
@@ -254,6 +261,7 @@ int main() {
 		        "a parameter in an AT clause");
 		// The same text for a name that is no view: it does not tell which names were views.
 		refused("a missing name", "SELECT * FROM nothing_here" + at, of_a_view);
+		refused("a view under a name it did not have then", "SELECT * FROM renamed_since" + at, of_a_view);
 		// Views now and tables then still read.
 		expect("the view now", as_tina("SELECT * FROM replaced"), "1");
 		expect("a table at an older snapshot", as_tina("SELECT count(*) FROM t" + at), "2");

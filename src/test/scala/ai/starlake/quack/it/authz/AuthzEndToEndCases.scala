@@ -3846,6 +3846,35 @@ abstract class AuthzEndToEndCases(
     refusedThen(at)
   }
 
+  it should "be refused in a view read as it was before it was renamed or dropped" in {
+    ready()
+    val views = List(
+      "v_then_tables" -> "SELECT table_name FROM duckdb_tables()",
+      // Superuser-only functions. The second is a macro: its call is gone from the plan.
+      "v_then_secrets" -> "SELECT name FROM duckdb_secrets()",
+      "v_then_viewdef" -> "SELECT pg_get_viewdef(1) AS d"
+    )
+    views.foreach { (name, body) =>
+      admin("lake", s"CREATE OR REPLACE VIEW $lake.main.$name AS $body")
+      grant(lake, "main", name, "RO")
+    }
+    val at = admin("lake", s"SELECT max(snapshot_id) FROM ducklake_snapshots('$lake')").head
+    admin("lake", s"ALTER VIEW $lake.main.v_then_tables RENAME TO v_then_renamed")
+    admin("lake", s"DROP VIEW $lake.main.v_then_secrets")
+    admin("lake", s"DROP VIEW $lake.main.v_then_viewdef")
+    for
+      (name, _) <- views
+      user      <- List("alice", "bob")
+    do
+      refused(
+        user,
+        "lake",
+        s"SELECT * FROM $lake.main.$name AT (VERSION => $at)",
+        node = "a time-travel (AT) read of a view"
+      )
+    admin("lake", s"DROP VIEW $lake.main.v_then_renamed")
+  }
+
   it should "be refused when a user creates the view, the filtered information_schema views included" in {
     ready()
     // bob holds `*.*.* ALL` and no policy, so the gateway rewrites none of these.
