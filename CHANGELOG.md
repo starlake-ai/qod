@@ -104,8 +104,10 @@
   counted the whole size of every data file a query reads, so a query reading a few columns of a
   wide table was predicted to run many times longer than it does on one node. It now counts the
   stored size of the columns each table read outputs or filters on, from the DuckLake catalog's
-  column statistics, and the whole file where the catalog has none. The rows nodes send each other
-  have prices of their own, taken from recorded runs. Some queries that were split now run on one
+  column statistics, and the whole file where the catalog has none. A join with a small filtered
+  table lets one node skip the files that hold none of its keys, and one node's time now leaves them
+  out, as the distributed plan already did. The rows nodes send each other have prices of their own,
+  taken from recorded runs. Some queries that were split now run on one
   node. Most of them take one node about as long; a few large ones would take several nodes less.
   The default `QOD_SPLIT_DEFAULT_SEC_PER_GIB` falls from 2.5 to 2.0 seconds per GiB, now of columns
   read. If you set it, set it again for the new unit, which counts fewer bytes per query: a higher

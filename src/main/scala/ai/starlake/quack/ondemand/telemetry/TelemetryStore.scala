@@ -127,9 +127,10 @@ final case class StatementEvent(
       * them.
       */
     bytesRead: Option[Long] = None,
-    /** What it reads of those files, the bytes of the columns it reads and of each file's footer,
-      * which a rate is learned over ([[ai.starlake.quack.split.ShapeStats]]); None on rows before
-      * 0080 and where `bytesRead` is None.
+    /** What one node reads of those files, less the files the statement's key ranges drop: the
+      * bytes of the columns it reads and of each file's footer, which a rate is learned over
+      * ([[ai.starlake.quack.split.ShapeStats]]); None on rows before 0080 and where `bytesRead` is
+      * None.
       */
     columnBytes: Option[Long] = None,
     /** The split decision's reason (`would_split` for a statement the decision split that ran on

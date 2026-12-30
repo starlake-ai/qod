@@ -1566,9 +1566,7 @@ does not hold, or no filter reported while DuckDB estimates fewer rows than the 
 every task and the balance of the cut ranges are priced so (`Leaf.columnBytes`, `Leaf.readOf`); every
 threshold that is a size compares the files' bytes (`Leaf.fileBytes`): `QOD_SPLIT_MIN_BYTES`,
 `QOD_SPLIT_SMALL_TABLE_BYTES`, `QOD_ENGINE_DIMENSION_MAX_BYTES`, the exchange guard's quarter of the
-bytes read, the share of files a key range keeps, and history's `bytes_read`. One node's price counts
-every file of the statement, a key range's too, so a statement whose range keeps few files looks
-longer on one node than it is.
+bytes read, the share of files a key range keeps, and history's `bytes_read`.
 An exchange moves each node's bytes at the pool's learned rate: the median of the last 32 rates of
 producer tasks that sent at least 64 MiB, each its bytes over its duration, and
 `CostModel.DefaultExchangeBytesPerSec` (1.5 s per GiB, about 683 MiB/s, taken from the recorded
@@ -1698,20 +1696,21 @@ shape is cooling down or one node's predicted seconds are under `QOD_SPLIT_MIN_S
 changes that decision. A read that fails, is refused (logged at ERROR: the manager's own SQL refused,
 or the node failed to run it) or times out plans the statement without ranges; so does a busy
 catalog permit at the second step. A ranged plan the planner would refuse while the plan without
-ranges splits answers the plan without ranges (`finish`: a range never makes a plan worse than
-none), and a ranged `invalid_graph` is still logged at ERROR. A graph of fewer than two stages is
+ranges splits answers the plan without ranges (`finish`), and a ranged `invalid_graph` is still logged at ERROR. A graph of fewer than two stages is
 `one_node_cheaper` (`StageGraph.tooFewStages`, which the node refuses); a final stage that is not
-last is `invalid_graph`. One node's predicted seconds and the bytes read stay
-those of the statement's own reads of the whole fact (`Leaves.statementBytes`), which favours
-splitting a narrowed statement; the exchange guard judges the narrowed bytes of the reads the chosen
+last is `invalid_graph`. One node is priced on the files the ranges keep too, whichever of the two
+plans is judged, and so are the bytes its run teaches a rate from (`BytesRead.columns`, history's
+`column_bytes`): DuckDB hands a join's least and greatest key to the scan under it, so one node skips
+the files a range drops, and a statement whose range keeps few of them stays there. History's
+`bytes_read` counts the files before any range. A one-node run whose ranges were not read (the read
+failed, or was skipped) teaches over every file, so its shape's rate reads low until later runs
+outvote it. The exchange guard judges the narrowed bytes of the reads the chosen
 plan runs (`EnginePlan.readBytes`: the gets it reaches, a chosen share's cover in place of the parts
 it covers). The search prices a narrowed get, and the operators between it and its key range's join,
 at the share of files the range keeps, and that join and what lies above it as if the get kept every
 file (`Sizes.keptUntil`, "Learned sizes" above); a fact narrowed to few files may still be read
 whole by one task rather than cut, or cut by the bounds of a larger read of its family in its stage,
-which may leave all its files in one range (TPC-DS q40's catalog_sales). The decider's read is
-pinned to the
-run's snapshot, so a range holds every key the run's tasks meet. `0` turns the reads off.
+which may leave all its files in one range. The decider's read is pinned to the run's snapshot, so a range holds every key the run's tasks meet. `0` turns the reads off.
 
 **Shared scans** (qod-node's `shared_scans.cpp`, `split.engine.Sharing`). The facts call groups the
 parts of a statement that read the same tables through the same joins and groupings, and differ only

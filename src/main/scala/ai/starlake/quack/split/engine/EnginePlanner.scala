@@ -21,26 +21,26 @@ final case class EnginePlan(
     sizes: Option[Sizes] = None
 )
 
-/** The bytes the statement's own gets read after pruning and before any key range, what one node
-  * reads: `columns`, what they read of their files ([[Leaves.statementBytes]]), which one node is
-  * priced at and a shape's rate is learned from, and `files`, the bytes of those files and of their
-  * inlined rows ([[Leaves.statementFileBytes]]), which statement history shows.
+/** The bytes the statement's own gets read on one node: `columns`, what they read of the files
+  * pruning and the key ranges keep ([[Leaves.statementBytes]]), which one node is priced at and a
+  * shape's rate is learned from, and `files`, the bytes of the files pruning keeps, before any key
+  * range, and of their inlined rows ([[Leaves.statementFileBytes]]), which statement history shows.
   */
 final case class BytesRead(files: Long, columns: Long)
 
 /** The planner's answer: the predicted seconds on one node (None when the statement's tables could
-  * not be measured), the bytes the statement's own gets read after pruning and before any key range
-  * ([[BytesRead]], None likewise), and the plan, or why there is none: a refusal code of the facts,
-  * `facts_unreadable` (an answer that could not be read, or facts that break the format's
-  * invariants), `plan_too_deep` (operators or column lineage deeper than [[PlanFacts.MaxDepth]]),
-  * `facts_too_large` (text past [[PlanFacts.MaxTextBytes]], or a join past
-  * [[PlanFacts.MaxJoinConditions]] conditions), `nodes_busy`, `unknown_size`, `multi_catalog`,
-  * `delim_join`, `no_plan`, `too_many_stages`, `invalid_graph` (a graph breaking the format's rules
-  * or not running the facts whole) or `one_node_cheaper`. Each is a refusal: the statement stays on
-  * one node. `rangedRefusal`: when the answer is the plan with no key range because the plan its
-  * ranges narrowed was refused ([[EnginePlanner.finish]]), that refusal, so that an `invalid_graph`
-  * only a range's keeps bring is still reported. `sharedRefusal`: likewise when the answer is the
-  * plan with no share because the plan running the chosen shares was refused.
+  * not be measured), the bytes the statement's own gets read there ([[BytesRead]], None likewise),
+  * and the plan, or why there is none: a refusal code of the facts, `facts_unreadable` (an answer
+  * that could not be read, or facts that break the format's invariants), `plan_too_deep` (operators
+  * or column lineage deeper than [[PlanFacts.MaxDepth]]), `facts_too_large` (text past
+  * [[PlanFacts.MaxTextBytes]], or a join past [[PlanFacts.MaxJoinConditions]] conditions),
+  * `nodes_busy`, `unknown_size`, `multi_catalog`, `delim_join`, `no_plan`, `too_many_stages`,
+  * `invalid_graph` (a graph breaking the format's rules or not running the facts whole) or
+  * `one_node_cheaper`. Each is a refusal: the statement stays on one node. `rangedRefusal`: when
+  * the answer is the plan with no key range because the plan its ranges narrowed was refused
+  * ([[EnginePlanner.finish]]), that refusal, so that an `invalid_graph` only a range's keeps bring
+  * is still reported. `sharedRefusal`: likewise when the answer is the plan with no share because
+  * the plan running the chosen shares was refused.
   */
 final case class EnginePlanning(
     oneNodeSec: Option[Double],
@@ -173,52 +173,58 @@ object EnginePlanner:
 
   /** The second step: the facts' leaves narrowed to the key ranges `ranges` answers (by the ask's
     * position in `prepared.asks`, as [[KeyRangeSql.read]] answers), searched and judged, every read
-    * of a fact keeping its ranges; one node's seconds and the bytes read are those of the
-    * statement's own gets in the unnarrowed leaves (what one node reads,
-    * [[Leaves.statementBytes]]), the plan's [[EnginePlan.readBytes]] those of the gets its plan
-    * reaches in the narrowed leaves (what the distributed run reads, [[readBytes]]). With no range
-    * it searches the leaves as measured and no read keeps anything. A key range never makes a plan
-    * worse than none: when `ranges` holds one and the narrowed plan is refused (any reason) while
-    * the plan with no range splits, it answers the plan with no range, exactly as
-    * `finish(prepared, Map.empty)` answers it (no read keeping anything, its `readBytes` read in
-    * the unnarrowed leaves), since a range that keeps few files can make one task cheapest, a graph
-    * no node runs, even with the narrowed get and the operators under its key range's join priced
-    * at its kept share ([[sizesOver]]). That answer carries the narrowed plan's refusal as its
-    * `rangedRefusal`, so that the caller still reports an `invalid_graph` only the ranges' keeps
-    * bring. When both are refused it answers the narrowed plan's refusal. A failure of the catalog
-    * while narrowing is not an answer: it throws out of [[Leaves.narrowed]], for the caller to map.
+    * of a fact keeping its ranges. One node is priced on the narrowed leaves too
+    * ([[Leaves.statementBytes]]): DuckDB hands a join's least and greatest key to the scan under
+    * it, so one node skips the files a range drops. The plan's [[EnginePlan.readBytes]] are those
+    * of the gets it reaches in the narrowed leaves ([[readBytes]]). With no range it searches the
+    * leaves as measured and no read keeps anything. When `ranges` holds one and the narrowed plan
+    * is refused (any reason) while the plan with no range splits, it answers the plan with no range
+    * (no read keeping anything, its `readBytes` read in the unnarrowed leaves), judged against the
+    * same one node: a range that keeps so little that one task is cheapest leaves the statement on
+    * one node, never split over files one node would skip. That answer carries the narrowed plan's
+    * refusal as its `rangedRefusal`, so that the caller still reports an `invalid_graph` only the
+    * ranges' keeps bring. When both are refused it answers the narrowed plan's refusal. A failure
+    * of the catalog while narrowing is not an answer: it throws out of [[Leaves.narrowed]], for the
+    * caller to map.
     */
   def finish(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
-    val ranged = finishWith(prepared, ranges)
+    val leaves = narrowedLeaves(prepared, ranges)
+    val read   = leaves.statementBytes(prepared.facts)
+    val ranged = finishWith(prepared, ranges, leaves, read)
     if ranges.isEmpty || ranged.outcome.isRight then ranged
     else
-      val unranged = finishWith(prepared, Map.empty)
+      val unranged = finishWith(prepared, Map.empty, prepared.leaves, read)
       if unranged.outcome.isRight then unranged.copy(rangedRefusal = ranged.outcome.left.toOption)
       else ranged
 
-  /** The predicted seconds on one node: the bytes the statement's own gets read as measured
-    * ([[Leaves.statementBytes]]: a share's cover is a way to run the statement, not part of what
-    * one node reads), before any key range, at the pool's rate. Every answer of [[finish]] for
-    * `prepared` carries it, whatever the ranges.
+  /** The predicted seconds on one node before any key range: the bytes the statement's own gets
+    * read as measured ([[Leaves.statementBytes]]: a share's cover is a way to run the statement,
+    * not part of what one node reads), at the pool's rate. No answer of [[finish]] for `prepared`
+    * carries more, whatever the ranges.
     */
   def oneNodeSec(prepared: Prepared): Double =
-    prepared.leaves.statementBytes(prepared.facts) / ShapeStats.Gib * prepared.cost.secPerGib
+    oneNodeSec(prepared, prepared.leaves.statementBytes(prepared.facts))
 
-  /** [[finish]] over exactly `ranges`, with no key range fallback: the shares chosen as the
-    * settings say ([[searchOver]]), each set searched over the narrowed leaves, and the chosen plan
-    * judged. When it runs a share and is refused (any reason: a cover's stage can take a plan past
-    * `maxStages`) while the plan with no share splits, that plan is the answer, carrying the chosen
-    * plan's refusal as its `sharedRefusal`; when both are refused, the chosen plan's refusal is the
-    * answer.
+  private def oneNodeSec(prepared: Prepared, bytes: Long): Double =
+    bytes / ShapeStats.Gib * prepared.cost.secPerGib
+
+  /** [[finish]] over exactly `ranges` and the leaves they keep, `leaves`, with no key range
+    * fallback, one node reading `oneNodeBytes`: the shares chosen as the settings say
+    * ([[searchOver]]), each set searched over `leaves`, and the chosen plan judged. When it runs a
+    * share and is refused (any reason: a cover's stage can take a plan past `maxStages`) while the
+    * plan with no share splits, that plan is the answer, carrying the chosen plan's refusal as its
+    * `sharedRefusal`; when both are refused, the chosen plan's refusal is the answer.
     */
-  private def finishWith(prepared: Prepared, ranges: Map[Int, KeyRange]): EnginePlanning =
+  private def finishWith(
+      prepared: Prepared,
+      ranges: Map[Int, KeyRange],
+      leaves: Leaves,
+      oneNodeBytes: Long
+  ): EnginePlanning =
     val p       = prepared
-    val oneNode = oneNodeSec(p)
-    val byFact  = KeyRanges.byFact(p.asks, ranges)
-    val keeps   = KeyRanges.keepsOf(byFact)
-    val leaves  =
-      Leaves.narrowed(p.facts, p.leaves, byFact, p.catalog, p.nodes, p.settings)
-    val sizes = sizesOver(p, leaves, ranges)
+    val oneNode = oneNodeSec(p, oneNodeBytes)
+    val keeps   = KeyRanges.keepsOf(KeyRanges.byFact(p.asks, ranges))
+    val sizes   = sizesOver(p, leaves, ranges)
 
     def judged(s: Shared): Either[String, EnginePlan] =
       judge(
@@ -241,7 +247,7 @@ object EnginePlanner:
     EnginePlanning(
       Some(oneNode),
       outcome,
-      Some(BytesRead(p.leaves.statementFileBytes(p.facts), p.leaves.statementBytes(p.facts))),
+      Some(BytesRead(p.leaves.statementFileBytes(p.facts), oneNodeBytes)),
       sharedRefusal = sharedRefusal
     )
 
@@ -290,10 +296,9 @@ object EnginePlanner:
 
   /** What follows assembly, in this order: too many stages; a graph of fewer than two stages
     * ([[StageGraph.tooFewStages]], which qod-node refuses), `one_node_cheaper` whatever it costs (a
-    * plan of one stage is one node's own plan, and it can cost less than one node only when a key
-    * range narrowed its fact); a graph that does not run the facts whole or breaks the graph's own
-    * rules (a final stage that is not the last among them), `invalid_graph`; a plan no cheaper than
-    * one node.
+    * plan of one stage is one node's own plan); a graph that does not run the facts whole or breaks
+    * the graph's own rules (a final stage that is not the last among them), `invalid_graph`; a plan
+    * no cheaper than one node.
     */
   private[engine] def judge(
       facts: PlanFacts,

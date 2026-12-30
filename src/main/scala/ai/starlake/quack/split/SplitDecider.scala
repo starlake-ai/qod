@@ -415,8 +415,8 @@ final class SplitDecider(
 
   /** Whether [[rule]] answers one node whatever key ranges the read would find, so the read is not
     * worth its round trip: the shape is cooling down (the rule's first answer), or one node reads
-    * the facts under `QOD_SPLIT_MIN_SECONDS` (a range narrows what the distributed run reads, never
-    * the one-node seconds the rule weighs, so a plan the ranges would find is `not_worth_it`).
+    * the facts under `QOD_SPLIT_MIN_SECONDS` (a range only lowers the one-node seconds the rule
+    * weighs, so a plan the ranges would find is `not_worth_it`).
     */
   private def rangesMoot(r: SplitRequest, p: Prepared): Boolean =
     r.shape.exists(stats.coolingDown(r.poolKey, _)) ||

@@ -1,7 +1,7 @@
 package ai.starlake.quack.split.engine
 
 import ai.starlake.quack.edge.adapter.{EngineCell, SystemRows}
-import ai.starlake.quack.split.{Cutting, FileSpan, SplitDecision}
+import ai.starlake.quack.split.{Cutting, FileSpan, ShapeStats, SplitDecision}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -166,6 +166,30 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
         all(reads.map(_.keep)) shouldBe List(keep)
       }
 
+  it should "answer the plan with no range, against the same one node, when only the narrowed plan is refused" in
+    // Their narrowed plans have one stage more than their plans with no range: allowed no more
+    // stages than the latter, the narrowed one is refused and the other splits.
+    List("q49", "q75", "q80").foreach { q =>
+      val (p, sql) = prepared(q)
+      val rows     = known.getOrElse(sha256(sql), fail(s"$q's read is not in the fixture"))
+      val ranges   = KeyRangeSql.read(rows, p.asks)
+      val stages   = EnginePlanner.finish(p, Map.empty).outcome.map(_.graph.stages.size)
+      val limited  = p.copy(settings =
+        p.settings.copy(maxStages = stages.fold(r => fail(s"$q refused: $r"), identity))
+      )
+      val whole    = EnginePlanner.finish(limited, Map.empty)
+      val planning = EnginePlanner.finish(limited, ranges)
+      val kept     = EnginePlanner.narrowedLeaves(limited, ranges).statementBytes(p.facts)
+      withClue(s"$q: ") {
+        planning.rangedRefusal shouldBe Some("too_many_stages")
+        planning.outcome shouldBe whole.outcome
+        planning.outcome.isRight shouldBe true
+        kept should be < p.leaves.statementBytes(p.facts)
+        planning.bytesRead shouldBe whole.bytesRead.map(_.copy(columns = kept))
+        planning.oneNodeSec shouldBe Some(kept / ShapeStats.Gib * p.cost.secPerGib)
+      }
+    }
+
   it should "cut evenly every narrowed read of catalog_sales, catalog_returns and inventory: its slowest range at most twice the median, or no range holding more files than an even split of its files gives it" in {
     // Every read of those tables that keeps a key range and is cut, in the graphs the defaults
     // split on eight nodes, against the narrowed leaves' cut it reads by. It passes when the bytes
@@ -178,11 +202,10 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     // range, and fails. The median is the upper middle of an even count, `sorted(size / 2)`: the
     // fifth smallest of eight ranges. A read the planner keeps whole (q33's and
     // q56's narrowed catalog_sales, q37's and q82's narrowed inventory) has no ranges and is pinned
-    // by its graph. Reads of each of the three tables must be judged, and how many: 28 today, 24 of
-    // catalog_sales, 1 of catalog_returns (q77) and 3 of inventory (q22, q39, q72), so a re-pin that loses a table's keeps or cuts fails here instead of passing it vacuously. q22's
-    // narrowed inventory is cut because its rollup's partials hash into eight final tasks
-    // ([[CostModel.setPartialRows]]): with its final in one task, the narrowed plan's cheapest
-    // form runs whole in one task, which is no split.
+    // by its graph. Reads of each of the three tables must be judged, and how many: 23 today, 21 of
+    // catalog_sales, 1 of catalog_returns (q77) and 1 of inventory (q72), so a re-pin that loses a
+    // table's keeps or cuts fails here instead of passing it vacuously. q22, q32, q39 and q40 are
+    // not among them: one node skips the files their ranges drop, and splitting gains too little.
     val cut = for
       q <- TpcdsSf1000.Queries
       d = graphs(q)
@@ -205,33 +228,28 @@ class TpcdsKeyRangesSpec extends AnyFlatSpec with Matchers:
     val byTable = cut.groupMapReduce(_._2)(_ => 1)(_ + _).toList.sorted
     withClue(s"reads judged by table: ${byTable.map((t, n) => s"$t $n").mkString(", ")}: ") {
       cut.map(_._2).toSet shouldBe FactTables
-      cut.size shouldBe 28
+      cut.size shouldBe 23
     }
-    // Cut in the ranges of another get it joins, which reads more: the narrowed files hold one short
-    // stretch of its order numbers, so one range opens them all. The planner prices that task at
-    // everything it reads, and it costs less than a stage of its own for the join.
-    val following = List("q40" -> "catalog_sales")
-    cut.filterNot((q, table, _, _, _) => following.contains(q -> table)).foreach {
-      (q, table, p, leaf, leafCut) =>
-        val bytes  = leafCut.rangeBytes
-        val sorted = bytes.sorted
-        val median = sorted(sorted.size / 2)
-        val ratio  = sorted.last.toDouble / math.max(median, 1L)
-        info(f"$q $table max/median $ratio%.4f")
-        if sorted.last > 2 * median then
-          val files  = leaf.kept.size
-          val even   = (files + bytes.size - 1) / bytes.size
-          val counts = filesByRange(p, leaf, leafCut)
-          val shown  =
-            counts.fold("not defined (a kept file opens in several ranges)")(_.mkString(","))
-          info(s"$q $table files per range $shown, $files files over ${bytes.size} ranges")
-          withClue(
-            f"$q $table: slowest range $ratio%.4f times the median (bytes by range " +
-              s"${bytes.mkString(",")}), files per range $shown, an even split of $files files " +
-              s"over ${bytes.size} ranges gives at most $even: "
-          ) {
-            counts.exists(_.max <= even) shouldBe true
-          }
+    cut.foreach { (q, table, p, leaf, leafCut) =>
+      val bytes  = leafCut.rangeBytes
+      val sorted = bytes.sorted
+      val median = sorted(sorted.size / 2)
+      val ratio  = sorted.last.toDouble / math.max(median, 1L)
+      info(f"$q $table max/median $ratio%.4f")
+      if sorted.last > 2 * median then
+        val files  = leaf.kept.size
+        val even   = (files + bytes.size - 1) / bytes.size
+        val counts = filesByRange(p, leaf, leafCut)
+        val shown  =
+          counts.fold("not defined (a kept file opens in several ranges)")(_.mkString(","))
+        info(s"$q $table files per range $shown, $files files over ${bytes.size} ranges")
+        withClue(
+          f"$q $table: slowest range $ratio%.4f times the median (bytes by range " +
+            s"${bytes.mkString(",")}), files per range $shown, an even split of $files files " +
+            s"over ${bytes.size} ranges gives at most $even: "
+        ) {
+          counts.exists(_.max <= even) shouldBe true
+        }
     }
   }
 
