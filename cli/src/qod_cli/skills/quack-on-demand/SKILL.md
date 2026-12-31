@@ -2866,10 +2866,10 @@ qod node restart --tenant acme --db acme_tpch --pool bi --node-id bi-1
 qod node active-statements
 
 # Kill by statement id from the list above: the node interrupts the statement, then the manager
-# disconnects. Response is "accepted", "committing" (a DuckLake write whose COMMIT is under way, on
-# the replica that runs it: it can no longer be stopped, and its rows are kept if the COMMIT
-# succeeds) or "already-completed" (it no longer runs, whether or not it succeeded). History shows a
-# killed statement as "killed".
+# disconnects. Response is "accepted", "committing" (a DuckLake write whose COMMIT the manager
+# already sent, on the replica that runs it: it can no longer be stopped, and its rows are kept if
+# the COMMIT succeeds) or "already-completed" (it is no longer tracked: history says how it ended).
+# History shows a killed statement as "killed".
 # Escalate with node restart only when a node from before the upgrade keeps it running (restart
 # every node after upgrading).
 qod statement kill <statement-id>

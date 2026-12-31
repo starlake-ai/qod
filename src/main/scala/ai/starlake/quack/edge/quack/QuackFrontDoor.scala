@@ -1167,7 +1167,9 @@ final class QuackFrontDoor(
                 case Some(err) =>
                   val answer = firstFailure(st, encodeError(err))
                   finishStatement(s, st, commit = false).as(answer)
-                case None =>
+                // Another FETCH of the client sent the COMMIT, and ends the statement with it.
+                case None if st.commit.underWay => IO.pure(resp)
+                case None                       =>
                   // Served in full: its registration ends (no kill or time limit reaches a
                   // statement that ran to its end), and its link stays for the drain grace.
                   IO {

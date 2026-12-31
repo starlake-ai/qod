@@ -39,6 +39,9 @@ final class OwedCommit(stamped: Boolean) extends CommitOnClose:
   override def tryDisarm(): Boolean =
     state.compareAndSet(State.Owed, State.CalledOff) || state.get() != State.Taken
 
+  /** The COMMIT was sent and has not succeeded so far. */
+  def underWay: Boolean = state.get() == State.Taken && !committed
+
   /** A stop called the COMMIT off: the write is not kept, whatever the node answers. */
   def calledOff: Boolean = state.get() == State.CalledOff
 
