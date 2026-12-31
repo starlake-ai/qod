@@ -1457,8 +1457,8 @@ object QuackFrontDoor:
 
   /** What the client reads of a stamped write that was stopped before its COMMIT. */
   val StoppedWriteMessage: String =
-    "the statement was killed by an administrator, ran past its time limit or was left by its " +
-      "client: its rows were not kept"
+    "the statement was stopped before its COMMIT, for example by a kill or by its time limit: " +
+      "its rows were not kept"
 
   /** Answer to a statement that failed (`f`) on its client transaction's link, and to every
     * statement after it until ROLLBACK. When the node says the transaction is aborted (DuckDB 2.0

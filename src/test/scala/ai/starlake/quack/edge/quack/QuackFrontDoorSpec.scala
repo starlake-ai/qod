@@ -1627,9 +1627,13 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         fx.transport.held shouldBe 1
         fx.door.handle(encodeDisconnect(connId)).unsafeRunSync()
         onConnection(fx, conn) should not contain Type.Disconnect
-        committing.cancel.start.unsafeRunSync()
+        val asked = committing.cancel.start.unsafeRunSync()
+        // Not over while the node holds the COMMIT, so the cancel has reached the FETCH by then.
+        asked.joinWithNever.timeout(300.millis).attempt.unsafeRunSync().isLeft shouldBe true
+        asked
       finally fx.transport.letGo(prepareResp(false))
     cancelled.joinWithNever.timeout(5.seconds).unsafeRunSync()
+    committing.join.timeout(5.seconds).unsafeRunSync().isCanceled shouldBe true
     fx.router.registry.list() shouldBe empty
     onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
 
