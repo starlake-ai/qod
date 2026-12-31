@@ -1212,8 +1212,10 @@ final class QuackFrontDoor(
       stop: QuackFrontDoor.StopRunning
   ): IO[Option[String]] = IO.defer {
     // Read before the statement is retired: whether it still produces on its node, and whether it
-    // runs on its client transaction's link.
-    val producing = !st.finished.get() && st.drainedAt.get().isEmpty && !st.stopped.get()
+    // runs on its client transaction's link. Its COMMIT is never interrupted: the node would answer
+    // it cancelled though it may keep the rows.
+    val producing =
+      !st.finished.get() && st.drainedAt.get().isEmpty && !st.stopped.get() && !st.commit.underWay
     val onTxLink  = s.txLink.get().exists(_._2 eq st.link)
     val interrupt = producing && (stop match
       case QuackFrontDoor.StopRunning.Never              => false

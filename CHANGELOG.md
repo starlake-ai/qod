@@ -151,7 +151,9 @@
 - **A kill of a DuckLake write that is committing says so.** It answered `already-completed`,
   and the console said that the statement had completed, while its commit still ran. On the
   replica that runs it, the kill now answers `committing`: the write can no longer be stopped,
-  and its rows are kept if the commit succeeds. The console shows the same.
+  and its rows are kept if the commit succeeds. The console shows the same. A script that reads
+  any answer but `accepted` as finished needs an update. On the native Quack front door, the
+  client's next statement or its disconnection no longer interrupts that commit.
 - **A DuckLake write whose commit loses its answer no longer reads as failed.** On the native Quack
   front door, the client read `commit failed` although its rows could have been written. Running
   the statement again could then load them twice. The client now reads that the outcome is unknown

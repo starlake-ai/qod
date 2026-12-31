@@ -1490,6 +1490,22 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     }
     statuses shouldBe hows.map(_ -> Some(Right(KillStatementResponse("committing"))))
 
+  /** A stamped write whose COMMIT the node holds, sent by a FETCH still running, until `letGo`. */
+  private def whileCommitting(
+      fx: Fixture,
+      connId: String
+  )(check: => Unit): Array[Byte] =
+    fx.transport.holdWhen = _.sql == "COMMIT"
+    val committing =
+      fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)).start.unsafeRunSync()
+    try
+      val until = System.nanoTime() + 5.seconds.toNanos
+      while fx.transport.held == 0 && System.nanoTime() < until do Thread.sleep(10)
+      fx.transport.held shouldBe 1
+      check
+    finally fx.transport.letGo(prepareResp(false))
+    committing.joinWithNever.timeout(5.seconds).unsafeRunSync()
+
   it should "still answer committing once the client's other FETCH read the end too" in:
     import java.util.concurrent.{CountDownLatch, TimeUnit}
     val fx = setup(stamping = true)
@@ -1505,33 +1521,51 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       new InMemoryControlPlaneStore(),
       haEnabled = false
     )
-    def eventually(holds: => Boolean): Unit =
-      val until = System.nanoTime() + 5.seconds.toNanos
-      while !holds && System.nanoTime() < until do Thread.sleep(10)
-      holds shouldBe true
-    fx.transport.holdWhen = _.sql == "COMMIT"
     val atNode = new CountDownLatch(1)
     val answer = new CountDownLatch(1)
     fx.transport.duringFetch = Some { () =>
       atNode.countDown(); answer.await(20, TimeUnit.SECONDS); ()
     }
-    def fetching = fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)).start
     // At the node before the COMMIT goes out, answered while it runs.
-    val other = fetching.unsafeRunSync()
-    atNode.await(5, TimeUnit.SECONDS) shouldBe true
-    val committing = fetching.unsafeRunSync()
-    eventually(fx.transport.held > 0)
-    answer.countDown()
-    isTerminalFetch(other.joinWithNever.timeout(5.seconds).unsafeRunSync()) shouldBe true
-    fx.router.registry.list().map(_.id) shouldBe List(id)
-    handlers
-      .kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
-      .unsafeRunSync() shouldBe Right(KillStatementResponse("committing"))
-    fx.transport.letGo(prepareResp(false))
-    isTerminalFetch(committing.joinWithNever.timeout(5.seconds).unsafeRunSync()) shouldBe true
+    val other =
+      fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)).start.unsafeRunSync()
+    val last =
+      try
+        atNode.await(5, TimeUnit.SECONDS) shouldBe true
+        whileCommitting(fx, connId) {
+          answer.countDown()
+          isTerminalFetch(other.joinWithNever.timeout(5.seconds).unsafeRunSync()) shouldBe true
+          fx.router.registry.list().map(_.id) shouldBe List(id)
+          handlers
+            .kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
+            .unsafeRunSync() shouldBe Right(KillStatementResponse("committing"))
+          ()
+        }
+      finally answer.countDown()
+    isTerminalFetch(last) shouldBe true
     fx.router.registry.list() shouldBe empty
     commits(fx) shouldBe 1
     outcomes(fx) shouldBe List("ok" -> None)
+
+  "a stamped write's COMMIT" should "not be interrupted by the client's next statement or its leaving" in:
+    for leaves <- List(false, true) do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = true
+      fx.transport.fetchChunksBeforeEnd = 0
+      val connId = connect(fx)
+      prepare(fx, connId, StampedWrite)
+      withClue(s"leaves=$leaves: ") {
+        val last = whileCommitting(fx, connId) {
+          fx.transport.prepareNeedsMore = false
+          if leaves then fx.door.handle(encodeDisconnect(connId)).unsafeRunSync()
+          else prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+          fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+          ()
+        }
+        isTerminalFetch(last) shouldBe true
+        commits(fx) shouldBe 1
+        outcomes(fx).filterNot(_._1 == "ok") shouldBe Nil
+      }
 
   "SEND_DATA_REQUEST" should "answer like a node when no statement is streaming" in:
     val fx     = setup()
