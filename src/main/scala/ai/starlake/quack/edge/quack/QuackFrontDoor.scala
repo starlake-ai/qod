@@ -1092,10 +1092,9 @@ final class QuackFrontDoor(
   /** Commits `st` when it is a stamped write whose COMMIT is still owed. The client-facing error
     * when that failed, or when a stop called it off.
     */
-  private def commitPending(st: QuackStatement): IO[Option[String]] =
+  private def commitPending(st: QuackStatement): IO[Option[String]] = IO.uncancelable { poll =>
     if st.commit.take() then
-      st.link
-        .runDiscard("COMMIT", st.clientQueryId)
+      poll(st.link.runDiscard("COMMIT", st.clientQueryId))
         .map {
           case Left(fail) =>
             Some(st.failed(errorOf(fail)).fold(commitMessage(fail))(_.reason))
@@ -1105,6 +1104,25 @@ final class QuackFrontDoor(
         }
         .guarantee(IO(st.commit.ended()))
     else IO.pure(Option.when(st.commit.calledOff)(QuackFrontDoor.StoppedWriteMessage))
+  }
+
+  /** Ends `st` with the `error` that a FETCH or a SEND_DATA of it read: the client reads `relayed`,
+    * or the router's own words for it. A COMMIT still owed is called off first, so no other FETCH
+    * sends it. Once it was sent, the write is that COMMIT's: the FETCH that carries it ends the
+    * statement, and this one only relays its error.
+    */
+  private def endWith(
+      s: QuackSession,
+      st: QuackStatement,
+      error: QuackError,
+      relayed: Array[Byte],
+      stop: QuackFrontDoor.StopRunning = QuackFrontDoor.StopRunning.Never
+  ): IO[Array[Byte]] = IO.defer {
+    if !st.commit.tryDisarm() then IO.pure(relayed)
+    else
+      val answer = answerFailed(st, error, relayed)
+      finishStatement(s, st, commit = false, stop).as(answer)
+  }
 
   /** The node's answer `sent` to `f`, a FETCH of the client's for `st`. A stamped write commits
     * once the node has nothing left to send, which its PREPARE or a terminal FETCH tells. A DuckDB
@@ -1152,9 +1170,8 @@ final class QuackFrontDoor(
             // The rest of the result is lost. Recorded, the statement is out of reach of a kill and
             // of its time limit, so it is stopped here. Not on a client transaction's link, where
             // that would abort the transaction: there it stays registered, within reach of both.
-            val answer = answerFailed(st, errorOf(fail), encodeError(fail.message))
-            finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.OutsideTransaction)
-              .as(answer)
+            val stop = QuackFrontDoor.StopRunning.OutsideTransaction
+            endWith(s, st, errorOf(fail), encodeError(fail.message), stop)
           case Left(fail)   => IO.pure(encodeError(fail.message))
           case Right(resp0) =>
             val resp = if st.excerptWithheld then shownToHolder(resp0, st) else resp0
@@ -1187,9 +1204,7 @@ final class QuackFrontDoor(
               // cause any other (a stream id that names none) while its statement runs on, which
               // must stay within reach of a kill.
               if isFetch || FlightSqlRouter.readsAsRefusal(FlightSqlRouter.plainRefusal(error))
-              then
-                val answer = answerFailed(st, QuackError.Permanent(error), resp)
-                finishStatement(s, st, commit = false).as(answer)
+              then endWith(s, st, QuackError.Permanent(error), resp)
               else IO.pure(resp)
             else IO.pure(resp)
         }
@@ -1440,12 +1455,10 @@ object QuackFrontDoor:
     "transaction aborted: a statement was killed by an administrator or ran past its time " +
       "limit; ROLLBACK to continue"
 
-  /** What the client reads of a stamped write that a kill or its time limit stopped before its
-    * COMMIT.
-    */
+  /** What the client reads of a stamped write that was stopped before its COMMIT. */
   val StoppedWriteMessage: String =
-    "the statement was killed by an administrator, ran past its time limit or was replaced by " +
-      "the client's next one: its rows were not kept"
+    "the statement was killed by an administrator, ran past its time limit or was left by its " +
+      "client: its rows were not kept"
 
   /** Answer to a statement that failed (`f`) on its client transaction's link, and to every
     * statement after it until ROLLBACK. When the node says the transaction is aborted (DuckDB 2.0

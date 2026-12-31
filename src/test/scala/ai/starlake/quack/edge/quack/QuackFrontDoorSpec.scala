@@ -1606,8 +1606,69 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         commits(fx) shouldBe 1
         fx.router.registry.list() shouldBe empty
         onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
-        outcomes(fx).count(_._1 == "permanent") shouldBe (if refused then 1 else 0)
+        outcomes(fx).map(_._1).filterNot(_ == "ok") shouldBe
+          (if refused then List("permanent") else Nil)
       }
+
+  it should "be closed when the FETCH that carries the COMMIT is cancelled" in:
+    val fx = setup(stamping = true)
+    fx.transport.prepareNeedsMore = true
+    fx.transport.fetchChunksBeforeEnd = 0
+    val connId = connect(fx)
+    prepare(fx, connId, StampedWrite)
+    val conn = fx.sessions.get(connId).get.current.get().get.link.nodeConnectionId
+    fx.transport.holdWhen = _.sql == "COMMIT"
+    val committing =
+      fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)).start.unsafeRunSync()
+    val cancelled =
+      try
+        val until = System.nanoTime() + 5.seconds.toNanos
+        while fx.transport.held == 0 && System.nanoTime() < until do Thread.sleep(10)
+        fx.transport.held shouldBe 1
+        fx.door.handle(encodeDisconnect(connId)).unsafeRunSync()
+        onConnection(fx, conn) should not contain Type.Disconnect
+        committing.cancel.start.unsafeRunSync()
+      finally fx.transport.letGo(prepareResp(false))
+    cancelled.joinWithNever.timeout(5.seconds).unsafeRunSync()
+    fx.router.registry.list() shouldBe empty
+    onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
+
+  "an error another FETCH reads during a stamped write's COMMIT" should "leave the write to that COMMIT" in:
+    for lost <- List(false, true) do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = true
+      fx.transport.fetchChunksBeforeEnd = 0
+      val connId = connect(fx)
+      prepare(fx, connId, StampedWrite)
+      val id = fx.router.registry.list().head.id
+      withClue(s"lost=$lost: ") {
+        val last = whileCommitting(fx, connId) {
+          if lost then fx.transport.losesFetches = true
+          else fx.transport.fetchReply = Some(encodeError("Result has been closed"))
+          messageType(fetch(fx, connId)) shouldBe Type.ErrorResponse
+          fx.router.registry.list().map(_.id) shouldBe List(id)
+          ()
+        }
+        isTerminalFetch(last) shouldBe true
+        commits(fx) shouldBe 1
+        fx.router.registry.list() shouldBe empty
+        outcomes(fx) shouldBe List("ok" -> None)
+      }
+
+  "a stamped write whose FETCH read an error" should "not be committed by another FETCH" in:
+    val fx = setup(stamping = true)
+    fx.transport.prepareNeedsMore = true
+    fx.transport.fetchChunksBeforeEnd = 0
+    val connId = connect(fx)
+    prepare(fx, connId, StampedWrite)
+    fx.transport.duringFetch = Some { () =>
+      fx.transport.fetchReply = Some(encodeError("Invalid Input Error: boom"))
+      errorText(fetch(fx, connId)) should include("boom")
+      fx.transport.fetchReply = None
+    }
+    errorText(fetch(fx, connId)) should include("boom")
+    commits(fx) shouldBe 0
+    outcomes(fx).map(_._1) should contain("permanent")
 
   "SEND_DATA_REQUEST" should "answer like a node when no statement is streaming" in:
     val fx     = setup()
