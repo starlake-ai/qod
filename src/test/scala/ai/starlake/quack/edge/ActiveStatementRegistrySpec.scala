@@ -263,3 +263,15 @@ class ActiveStatementRegistrySpec extends AnyFlatSpec with Matchers:
     expired.takeOverdue(now) should have size 1
     val (left, leftId) = fencedAsItEnds { (r, id) => r.leave(id); () }
     left.kill(leftId).map(_.id) shouldBe Some(leftId)
+
+  "isCommitting" should "be true only while a taken COMMIT has not succeeded" in:
+    val r = new ActiveStatementRegistry()
+    r.isCommitting("unknown") shouldBe false
+    val id        = r.register("alice", "acme", "bi", "n1", "INSERT INTO t VALUES (1)")
+    var committed = false
+    r.attachCancel(id, () => (), fence = () => false, committed = () => committed)
+    r.kill(id) shouldBe None
+    r.isCommitting(id) shouldBe true
+    committed = true
+    r.kill(id) shouldBe None
+    r.isCommitting(id) shouldBe false

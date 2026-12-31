@@ -22,6 +22,12 @@ final class OwedCommit(stamped: Boolean) extends CommitOnClose:
   import OwedCommit.State
 
   private val state = new AtomicReference(if stamped then State.Owed else State.NotOwed)
+  @volatile private var committed = false
+
+  /** The COMMIT [[take]] handed out succeeded. */
+  def succeeded(): Unit = committed = true
+
+  override def committedAtEnd: Boolean = committed
 
   /** True for the one caller that is to send the COMMIT. */
   def take(): Boolean = state.compareAndSet(State.Owed, State.Taken)

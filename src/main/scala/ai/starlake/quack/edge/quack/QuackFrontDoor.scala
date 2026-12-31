@@ -67,9 +67,10 @@ final class QuackFrontDoor(
       systemAnswered: Boolean
   ) extends ai.starlake.quack.edge.adapter.CommitOnClose:
     /** The COMMIT `stamped` asks for, which the router calls off when it stops the statement. */
-    val commit: OwedCommit            = new OwedCommit(stamped)
-    def disarm(): Unit                = commit.disarm()
-    override def tryDisarm(): Boolean = commit.tryDisarm()
+    val commit: OwedCommit               = new OwedCommit(stamped)
+    def disarm(): Unit                   = commit.disarm()
+    override def tryDisarm(): Boolean    = commit.tryDisarm()
+    override def committedAtEnd: Boolean = commit.committedAtEnd
 
   private val Supported = Set(
     Type.PrepareRequest,
@@ -1096,7 +1097,9 @@ final class QuackFrontDoor(
       st.link.runDiscard("COMMIT", st.clientQueryId).map {
         case Left(fail) =>
           Some(st.failed(errorOf(fail)).fold(commitMessage(fail))(_.reason))
-        case Right(()) => None
+        case Right(()) =>
+          st.commit.succeeded()
+          None
       }
     else IO.pure(Option.when(st.commit.calledOff)(QuackFrontDoor.StoppedWriteMessage))
 
