@@ -2,7 +2,16 @@
 package ai.starlake.quack.mcp
 
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
-import ai.starlake.quack.edge.{ActiveStatementRegistry, StatementHistoryStore}
+import ai.starlake.quack.edge.adapter.{QuackHttpAdapter, QuackHttpClient, QuackResponse, TestArrow}
+import ai.starlake.quack.edge.authz.NodeKeys
+import ai.starlake.quack.edge.meta.MetadataFilterRewriter
+import ai.starlake.quack.edge.policy.ProtectedWriteGuard
+import ai.starlake.quack.edge.{
+  ActiveStatementRegistry,
+  FlightSqlRouter,
+  SessionRegistry,
+  StatementHistoryStore
+}
 import ai.starlake.quack.model.{PoolKey, RoleDistribution, SplitSettings, Tenant, TenantDbKind}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
@@ -21,8 +30,10 @@ import ai.starlake.quack.ondemand.ha.StateChangePublisher
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.ondemand.telemetry.{AuditRecorder, NoopTelemetryStore}
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import java.time.Instant
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import io.circe.{Json, JsonObject}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -296,6 +307,51 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     // Unknown id: not an error (it may simply have finished) -- the handler's contract.
     val unknown = f.call("kill_statement", adminPat(), "id" -> Json.fromString("nope"))
     unknown.toOption.get.hcursor.get[String]("status").toOption shouldBe Some("already-completed")
+  }
+
+  it should "report committing for a write whose COMMIT is under way" in {
+    val f       = new Fixture
+    val started = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val reader  = TestArrow.stampedReader { () =>
+      started.countDown()
+      release.await(30, TimeUnit.SECONDS)
+      ()
+    }
+    val client = new QuackHttpClient(TestArrow.sharedAllocator):
+      override def query(
+          endpoint: String,
+          token: String,
+          sql: String,
+          session: Option[String],
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
+      ) = IO(QuackResponse.Ok(reader, 5L, () => reader.close()))
+    val router = new FlightSqlRouter(
+      f.sup,
+      new SessionRegistry,
+      f.tracker,
+      new QuackHttpAdapter(client, f.tracker, NodeKeys.ephemeral()),
+      registry = f.registry,
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
+      protectedWriteGuard = ProtectedWriteGuard.disabled
+    )
+    val answer = router
+      .execute("mcp-kill", "alice", Key, "INSERT INTO t VALUES (1)", recordAs = None)
+      .unsafeRunSync()
+      .fold(e => fail(s"the write did not run: $e"), identity)
+    val reading = new Thread(() => while answer.rows.loadNextBatch() do ())
+    reading.start()
+    val out =
+      try
+        started.await(5, TimeUnit.SECONDS) shouldBe true
+        val List(running) = f.registry.list()
+        f.call("kill_statement", adminPat(), "id" -> Json.fromString(running.id))
+      finally release.countDown()
+    reading.join(5000)
+    answer.close()
+    f.registry.list() shouldBe Nil
+    out.flatMap(_.hcursor.get[String]("status")) shouldBe Right("committing")
   }
 
   "protect_tag" should "protect a tag when is_protected=true" in {

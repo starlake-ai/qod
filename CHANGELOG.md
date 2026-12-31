@@ -147,8 +147,11 @@
   to DuckLake was being committed. The write was then recorded as `killed` or `timeout` although
   its rows were kept. Now, if the stop comes first, the rows are not written and the client reads
   an error. If the commit has already started, the write is left to finish and a kill on the
-  replica that runs it answers `already-completed`. The same rule applies on FlightSQL, REST and
-  MCP.
+  replica that runs it answers `committing`. The same rule applies on FlightSQL, REST and MCP.
+- **A kill of a write that is committing says so.** It answered `already-completed`, and the
+  console said that the statement had completed, while the statement was still listed and its
+  commit still ran. It now answers `committing`: the statement is still running, it can no longer
+  be stopped, and its rows are kept if the commit succeeds. The console shows the same.
 - **A DuckLake write whose commit loses its answer no longer reads as failed.** On the native Quack
   front door, the client read `commit failed` although its rows could have been written. Running
   the statement again could then load them twice. The client now reads that the outcome is unknown

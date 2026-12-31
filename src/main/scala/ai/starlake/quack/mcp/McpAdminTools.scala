@@ -311,7 +311,9 @@ final class McpAdminTools(
     name = "kill_statement",
     description =
       "Kill one running statement by id (from active_statements). An id that is no longer " +
-        "running answers status already-completed, not an error.",
+        "running answers status already-completed, not an error. A write whose COMMIT is under " +
+        "way answers status committing: it still runs, can no longer be stopped, and its rows " +
+        "are kept if the COMMIT succeeds.",
     inputSchema = objectSchema(
       required = List("id"),
       props = "id" -> strProp("Statement id from active_statements.")

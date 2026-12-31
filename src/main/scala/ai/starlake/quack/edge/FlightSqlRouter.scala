@@ -67,6 +67,12 @@ object QueryResults:
     tryDisarm(answer)
     ()
 
+  /** True once `answer`'s COMMIT succeeded ([[ai.starlake.quack.edge.adapter.CommitOnClose]]). */
+  def committedAtEnd(answer: Any): Boolean =
+    answer match
+      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.committedAtEnd
+      case _                                               => false
+
   /** [[disarm]], false when the answer's COMMIT was already taken. */
   def tryDisarm(answer: Any): Boolean =
     answer match
@@ -256,9 +262,16 @@ final class FlightSqlRouter(
         registry.attachCancel(
           id,
           () => StoppableReader.interruptAndCloseUnread(reader, closeUnread),
-          fence = () => reader.fence(stopFailure(id, limit))
+          fence = () => reader.fence(stopFailure(id, limit)),
+          committed = () => reader.committedAtEnd
         )
-      case _ => registry.attachCancel(id, release, fence = () => QueryResults.tryDisarm(answer))
+      case _ =>
+        registry.attachCancel(
+          id,
+          release,
+          fence = () => QueryResults.tryDisarm(answer),
+          committed = () => QueryResults.committedAtEnd(answer)
+        )
 
   /** A node call of the statement registered as `id`, handed an interrupt that a kill or the
     * statement's deadline completes (the entry's cancel while the call is in flight), so the node

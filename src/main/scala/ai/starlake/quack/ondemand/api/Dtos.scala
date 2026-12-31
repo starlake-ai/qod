@@ -542,7 +542,7 @@ final case class ActiveStatementInfo(
 )
 final case class ActiveStatementsResponse(statements: List[ActiveStatementInfo])
 final case class KillStatementRequest(id: String)
-final case class KillStatementResponse(status: String) // accepted | already-completed
+final case class KillStatementResponse(status: String) // accepted | committing | already-completed
 
 /** A suggested fix attached to an error. `where` is `manager` (any host with an admin qod profile)
   * or `server` (the fleet server named in the error's `details("server")`). Several actions on one

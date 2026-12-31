@@ -48,7 +48,11 @@ final case class ActiveStatement(
   */
 final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
 
-  private final case class Handle(fence: () => Boolean, cancel: () => Unit)
+  private final case class Handle(
+      fence: () => Boolean,
+      cancel: () => Unit,
+      committed: () => Boolean = () => false
+  )
 
   private final case class Entry(
       info: ActiveStatement,
@@ -90,12 +94,17 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     id
 
   /** Swap in the real cancel handle once the node starts streaming, with its `fence`, which must
-    * not block.
+    * not block, and `committed`, true once the statement's COMMIT succeeded.
     */
-  def attachCancel(id: String, cancel: () => Unit, fence: () => Boolean = () => true): Unit =
+  def attachCancel(
+      id: String,
+      cancel: () => Unit,
+      fence: () => Boolean = () => true,
+      committed: () => Boolean = () => false
+  ): Unit =
     // Locked on the entry, as `take` is: a stop never fences the old handle while the statement
     // goes on under the new one.
-    entries.get(id).foreach(e => e.synchronized(e.handle.set(Handle(fence, cancel))))
+    entries.get(id).foreach(e => e.synchronized(e.handle.set(Handle(fence, cancel, committed))))
 
   /** Fences `id` and removes it, with its cancel handle; None when it is gone or its fence says to
     * leave it.
@@ -124,6 +133,11 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
 
   /** True while `id` is registered: neither killed nor deregistered. */
   def isRegistered(id: String): Boolean = entries.contains(id)
+
+  /** Asked of a statement [[kill]] left registered, whose COMMIT was therefore taken: true while
+    * that COMMIT has not succeeded. Never waits for it.
+    */
+  def isCommitting(id: String): Boolean = entries.get(id).exists(e => !e.handle.get().committed())
 
   /** Removes `id` for a client that left before its answer's end, and returns it to be recorded.
     * None when a kill, its deadline or its own end removed it first.

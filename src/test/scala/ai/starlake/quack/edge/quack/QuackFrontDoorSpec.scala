@@ -8,7 +8,12 @@ import ai.starlake.quack.edge.config.AuthenticationConfig
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.model.*
 import ai.starlake.quack.ondemand.PoolSupervisor
-import ai.starlake.quack.ondemand.api.ActiveStatementHandlers
+import ai.starlake.quack.ondemand.api.{
+  ActiveStatementHandlers,
+  KillStatementRequest,
+  KillStatementResponse
+}
+import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, EffectiveSet}
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser, RoleColumnPolicy}
@@ -1437,6 +1442,53 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         outcomes(fx) shouldBe List("ok" -> None)
         fx.router.registry.list() shouldBe empty
       }
+
+  it should "answer committing, then already-completed once the write ended" in:
+    val hows     = List("fed by its client", "served in full", "fetched")
+    val statuses = hows.map { how =>
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = how != "served in full"
+      fx.transport.fetchChunksBeforeEnd = if how == "fed by its client" then 1 else 0
+      val connId   = connect(fx)
+      val handlers = new ActiveStatementHandlers(
+        fx.router.registry,
+        fx.router.history,
+        fx.journal,
+        new InMemoryControlPlaneStore(),
+        haEnabled = false
+      )
+      def kill(id: String) =
+        handlers
+          .kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
+          .unsafeRunTimed(10.seconds)
+      @volatile var before = List.empty[String]
+      @volatile var after  = List.empty[String]
+      @volatile var during = Option.empty[Either[Any, KillStatementResponse]]
+      // Runs while the node holds the COMMIT. A failure raised here would read as a lost connection,
+      // so everything is checked below.
+      fx.transport.onPrepare = p =>
+        if p.sql == "COMMIT" then
+          before = fx.router.registry.list().map(_.id)
+          during = before.headOption.flatMap(kill)
+          after = fx.router.registry.list().map(_.id)
+      withClue(s"$how: ") {
+        val prepared =
+          prepare(fx, connId, if how == "fed by its client" then FedWrite else StampedWrite)
+        if how == "fed by its client" then
+          fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync() shouldBe success
+        val answer = if how == "served in full" then prepared else fetch(fx, connId)
+        messageType(answer) should not be Type.ErrorResponse
+        before should have size 1
+        after shouldBe before
+        commits(fx) shouldBe 1
+        outcomes(fx) shouldBe List("ok" -> None)
+        fx.router.registry.list() shouldBe empty
+        kill(before.head) shouldBe Some(Right(KillStatementResponse("already-completed")))
+        outcomes(fx) shouldBe List("ok" -> None)
+      }
+      how -> during
+    }
+    statuses shouldBe hows.map(_ -> Some(Right(KillStatementResponse("committing"))))
 
   "SEND_DATA_REQUEST" should "answer like a node when no statement is streaming" in:
     val fx     = setup()

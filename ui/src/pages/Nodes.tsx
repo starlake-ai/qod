@@ -8,6 +8,7 @@ import { busyCount } from '../components/nodeBusy';
 import { avgTaskMs, tasksShown } from '../components/nodeTasks';
 import SqlHighlight from '../components/SqlHighlight';
 import { fmtBytes } from '../format';
+import { killNotice } from '../nodes/killNotice';
 import { dashboardPath, poolPath, statementsPath, tenantHome } from '../nav/links';
 import { useTenantScope } from '../nav/TenantScope';
 
@@ -51,7 +52,7 @@ export default function Nodes() {
   // Keyed by the statement's stable `id`, not its row index, so a scope or list change
   // (refresh reordering/filtering visibleActive) cannot expand a different row.
   const [activeExpanded, setActiveExpanded] = useState<string | null>(null);
-  // Transient notice shown when a kill reports already-completed. Cleared after ~3s.
+  // Transient notice about a kill's answer. Cleared after ~3s.
   const [killNote, setKillNote] = useState<string | null>(null);
   // 1s ticker so the live elapsed counter updates without waiting for the 2s pool poll.
   const [, setTick] = useState(0);
@@ -158,9 +159,10 @@ export default function Nodes() {
       `finish executing internally. Restart the node to guarantee termination.`)) return;
     try {
       const resp = await api.killStatement({ id: a.id });
-      if (resp.status === 'already-completed') {
-        setKillNote('Statement had already completed before the kill reached it.');
-        window.setTimeout(() => setKillNote(n => n === 'Statement had already completed before the kill reached it.' ? null : n), 3000);
+      const note = killNotice(resp.status);
+      if (note) {
+        setKillNote(note);
+        window.setTimeout(() => setKillNote(n => n === note ? null : n), 3000);
       }
       await refresh();
     } catch (e) {
