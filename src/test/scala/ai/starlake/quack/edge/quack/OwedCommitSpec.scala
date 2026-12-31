@@ -14,5 +14,7 @@ class OwedCommitSpec extends AnyFlatSpec with Matchers:
     commit.tryDisarm() shouldBe false
     commit.succeeded()
     commit.committedAtEnd shouldBe true
+    commit.underWay shouldBe true
+    commit.ended()
     commit.underWay shouldBe false
     commit.tryDisarm() shouldBe false

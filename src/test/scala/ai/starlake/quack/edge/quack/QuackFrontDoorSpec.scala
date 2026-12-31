@@ -1490,10 +1490,13 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     }
     statuses shouldBe hows.map(_ -> Some(Right(KillStatementResponse("committing"))))
 
-  /** A stamped write whose COMMIT the node holds, sent by a FETCH still running, until `letGo`. */
+  /** `check` while the node holds the COMMIT a FETCH of the client's sent, then answers it
+    * `answered`; what that FETCH reads.
+    */
   private def whileCommitting(
       fx: Fixture,
-      connId: String
+      connId: String,
+      answered: Array[Byte] = prepareResp(false)
   )(check: => Unit): Array[Byte] =
     fx.transport.holdWhen = _.sql == "COMMIT"
     val committing =
@@ -1503,7 +1506,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       while fx.transport.held == 0 && System.nanoTime() < until do Thread.sleep(10)
       fx.transport.held shouldBe 1
       check
-    finally fx.transport.letGo(prepareResp(false))
+    finally fx.transport.letGo(answered)
     committing.joinWithNever.timeout(5.seconds).unsafeRunSync()
 
   it should "still answer committing once the client's other FETCH read the end too" in:
@@ -1547,7 +1550,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     commits(fx) shouldBe 1
     outcomes(fx) shouldBe List("ok" -> None)
 
-  "a stamped write's COMMIT" should "not be interrupted by the client's next statement or its leaving" in:
+  "a stamped write replaced while a FETCH of it is at the node" should "never send its COMMIT" in:
     for leaves <- List(false, true) do
       val fx = setup(stamping = true)
       fx.transport.prepareNeedsMore = true
@@ -1555,16 +1558,55 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       val connId = connect(fx)
       prepare(fx, connId, StampedWrite)
       withClue(s"leaves=$leaves: ") {
-        val last = whileCommitting(fx, connId) {
+        fx.transport.duringFetch = Some { () =>
+          fx.transport.prepareNeedsMore = false
+          if leaves then fx.door.handle(encodeDisconnect(connId)).unsafeRunSync()
+          else prepare(fx, connId, "SELECT 2")
+          ()
+        }
+        errorText(fetch(fx, connId)) shouldBe QuackFrontDoor.StoppedWriteMessage
+        fx.transport.typesSinceHandshake should contain(Type.CancelRequest)
+        commits(fx) shouldBe 0
+        fx.router.registry.list() shouldBe empty
+      }
+
+  "a stamped write whose client moves on during its COMMIT" should "stay listed, uninterrupted, until the COMMIT ends" in:
+    for leaves <- List(false, true); refused <- List(false, true) do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = true
+      fx.transport.fetchChunksBeforeEnd = 0
+      val connId = connect(fx)
+      prepare(fx, connId, StampedWrite)
+      val id       = fx.router.registry.list().head.id
+      val conn     = fx.sessions.get(connId).get.current.get().get.link.nodeConnectionId
+      val handlers = new ActiveStatementHandlers(
+        fx.router.registry,
+        fx.router.history,
+        fx.journal,
+        new InMemoryControlPlaneStore(),
+        haEnabled = false
+      )
+      withClue(s"leaves=$leaves refused=$refused: ") {
+        val answered =
+          if refused then encodeError("Invalid Input Error: boom") else prepareResp(false)
+        val last = whileCommitting(fx, connId, answered) {
           fx.transport.prepareNeedsMore = false
           if leaves then fx.door.handle(encodeDisconnect(connId)).unsafeRunSync()
           else prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
           fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+          onConnection(fx, conn) should not contain Type.Disconnect
+          fx.router.registry.list().map(_.id) shouldBe List(id)
+          handlers
+            .kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
+            .unsafeRunSync() shouldBe Right(KillStatementResponse("committing"))
           ()
         }
-        isTerminalFetch(last) shouldBe true
+        if refused then errorText(last) should include("boom")
+        else isTerminalFetch(last) shouldBe true
         commits(fx) shouldBe 1
-        outcomes(fx).filterNot(_._1 == "ok") shouldBe Nil
+        fx.router.registry.list() shouldBe empty
+        onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
+        outcomes(fx).count(_._1 == "permanent") shouldBe (if refused then 1 else 0)
       }
 
   "SEND_DATA_REQUEST" should "answer like a node when no statement is streaming" in:

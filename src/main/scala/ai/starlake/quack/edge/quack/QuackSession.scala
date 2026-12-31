@@ -23,9 +23,13 @@ final class OwedCommit(stamped: Boolean) extends CommitOnClose:
 
   private val state = new AtomicReference(if stamped then State.Owed else State.NotOwed)
   @volatile private var committed = false
+  @volatile private var over      = false
 
   /** The COMMIT [[take]] handed out succeeded. */
   def succeeded(): Unit = committed = true
+
+  /** The COMMIT [[take]] handed out was answered, or its answer is lost. */
+  def ended(): Unit = over = true
 
   override def committedAtEnd: Boolean = committed
 
@@ -39,8 +43,8 @@ final class OwedCommit(stamped: Boolean) extends CommitOnClose:
   override def tryDisarm(): Boolean =
     state.compareAndSet(State.Owed, State.CalledOff) || state.get() != State.Taken
 
-  /** The COMMIT was sent and has not succeeded so far. */
-  def underWay: Boolean = state.get() == State.Taken && !committed
+  /** The COMMIT was sent and has not ended so far. */
+  def underWay: Boolean = state.get() == State.Taken && !over
 
   /** A stop called the COMMIT off: the write is not kept, whatever the node answers. */
   def calledOff: Boolean = state.get() == State.CalledOff
@@ -79,6 +83,7 @@ final case class QuackStatement(
     failed: QuackError => Option[RouterFailure] = _ => None
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
+  val closed: AtomicBoolean                       = new AtomicBoolean(false)
   val drainedAt: AtomicReference[Option[Instant]] = new AtomicReference(None)
 
   /** Set once a kill or a time limit had the node interrupt the statement and released its link:
