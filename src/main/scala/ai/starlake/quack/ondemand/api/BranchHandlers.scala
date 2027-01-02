@@ -3,6 +3,7 @@ package ai.starlake.quack.ondemand.api
 import ai.starlake.acl.parser.Verb
 import ai.starlake.quack.edge.sql.GrantMatch
 import ai.starlake.quack.model.{Branch, BranchMerge, TenantDb}
+import ai.starlake.quack.ondemand.catalog.SchemaPath
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.branch.{
@@ -325,7 +326,7 @@ final class BranchHandlers(
             cursor,
             changeType,
             apiKey,
-            (s, t) => !a.actor.sees(s, t)
+            hiddenFrom(a.actor)
           )(BranchHandlers.decided(a.tid))
       }
     }
@@ -350,10 +351,16 @@ final class BranchHandlers(
             from,
             to,
             apiKey,
-            (s, t) => !a.actor.sees(s, t)
+            hiddenFrom(a.actor)
           )(BranchHandlers.decided(a.tid))
       }
     }
+
+  /** What a diff must answer as absent: a table `actor` does not see, every table of a nested
+    * schema for one who sees by their grants.
+    */
+  private def hiddenFrom(actor: BranchActor): (String, String) => Boolean =
+    (path, table) => !actor.isAdmin && !SchemaPath.topLevelOf(path).exists(actor.sees(_, table))
 
   /** `(branch, fork, head)` as the numeric bound strings the catalog diff handlers parse. */
   private def bounds(
@@ -590,7 +597,7 @@ object BranchHandlers:
         .filter(actor.seesTable)
         .map(t =>
           BranchTableChange(
-            schema = t.schema,
+            schema = SchemaPath.top(t.schema),
             table = t.table,
             kind = t.kind.wire,
             inserted = t.inserted,
@@ -611,7 +618,7 @@ object BranchHandlers:
         ),
       conflicts = cs.conflicts
         .filter(c => actor.sees(c.schema, c.table))
-        .map(c => BranchConflictEntry(c.schema, c.table, c.reason)),
+        .map(c => BranchConflictEntry(SchemaPath.top(c.schema), c.table, c.reason)),
       unsupported = if actor.isAdmin then cs.unsupported else Nil,
       mergeable = cs.mergeable,
       otherTables = if actor.isAdmin then 0 else others + cs.unsupported.size,
@@ -678,6 +685,14 @@ object BranchHandlers:
   def seenBy(eff: EffectiveSet, alias: String): (String, String) => Boolean =
     (schema, table) =>
       GrantMatch.covers(eff.permissions, Set(alias), alias, schema, table, Verb.Read)
+
+  /** [[seenBy]] for a schema named by its path text, as the catalog browser gives it. A nested one
+    * is not seen, whatever the grants: none has a form for it yet (#203), and a wildcard must not
+    * reach it by default.
+    */
+  def seenByPath(eff: EffectiveSet, alias: String): (String, String) => Boolean =
+    val seen = seenBy(eff, alias)
+    (path, table) => SchemaPath.topLevelOf(path).exists(seen(_, table))
 
   /** What [[gate]] hands [[CatalogPreviewHandlers]] for its own gate, and its own for the kind
     * check: this tenant, admitted. The branch gate has decided who may come this far, and the

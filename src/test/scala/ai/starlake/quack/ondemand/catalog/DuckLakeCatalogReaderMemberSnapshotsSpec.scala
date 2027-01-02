@@ -48,8 +48,12 @@ class DuckLakeCatalogReaderMemberSnapshotsSpec
   }
 
   it should "keep a dot or a comma inside a name" in {
-    DuckLakeCatalogReader.parseQualified(q("'sa.les'.'a,b'")) shouldBe Some(("sa.les", "a,b"))
-    DuckLakeCatalogReader.parseQualified(q("'s'.'a'.'b'")) shouldBe None
+    DuckLakeCatalogReader.parseQualified(q("'sa.les'.'a,b'")) shouldBe
+      Some((q("'sa.les'"), "a,b"))
+  }
+
+  it should "read a table of a nested schema under the schema's path" in {
+    DuckLakeCatalogReader.parseQualified(q("'s'.'a'.'b'")) shouldBe Some(("s.a", "b"))
   }
 
   it should "answer nothing for what is not two quoted names" in

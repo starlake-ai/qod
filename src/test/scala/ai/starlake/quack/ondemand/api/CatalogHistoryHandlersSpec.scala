@@ -130,6 +130,17 @@ class CatalogHistoryHandlersSpec extends AnyFlatSpec with Matchers:
       case Left(e) => fail(s"expected Right, got $e")
   }
 
+  it should "name the schema by its one path text, however it was spelled" in {
+    val reader = new StubReader(Some(TableHistoryPage(42L, List(sampleCommit), hasMore = false)))
+    def named(schema: String) = handlers(reader)
+      .history("acme", "acme_default", schema, "t", None, None, None, None, None, None, NoKey)(
+        SuperuserScope
+      )
+      .map(_.table.schema)
+    named("\"a\".main") shouldBe Right("a.main")
+    named("\"a.main\"") shouldBe Right("\"a.main\"")
+  }
+
   it should "clamp limit to [1, 200] and pass filters through" in {
     val reader = new StubReader(Some(TableHistoryPage(42L, Nil, hasMore = false)))
     val from   = Instant.parse("2026-07-01T00:00:00Z")

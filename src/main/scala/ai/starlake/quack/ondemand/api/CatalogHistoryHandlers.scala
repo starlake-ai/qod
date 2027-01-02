@@ -82,28 +82,34 @@ final class CatalogHistoryHandlers(
           else
             val effectiveLimit = limit.getOrElse(50).max(1).min(200)
             val filter         = TableHistoryFilter(from, to, operation, author)
-            resolveReader(tid, db)
-              .listTableHistory(schema, table, filter, effectiveLimit, before) match
-              case None       => notFound
-              case Some(page) =>
-                if auditReads then
-                  audit.rest(
-                    apiKey,
-                    "control-plane",
-                    AuditActions.CatalogHistoryRead,
-                    "ok",
-                    tenant = Some(tid),
-                    target = Some(db),
-                    detail = Map(
-                      "endpoint" -> "history",
-                      "table"    -> s"$schema.$table",
-                      "commits"  -> page.commits.length.toString
+            SchemaArg
+              .path(schema)
+              .map(path =>
+                path -> resolveReader(tid, db)
+                  .listTableHistory(path, table, filter, effectiveLimit, before)
+              )
+              .flatMap {
+                case (_, None)          => notFound
+                case (path, Some(page)) =>
+                  if auditReads then
+                    audit.rest(
+                      apiKey,
+                      "control-plane",
+                      AuditActions.CatalogHistoryRead,
+                      "ok",
+                      tenant = Some(tid),
+                      target = Some(db),
+                      detail = Map(
+                        "endpoint" -> "history",
+                        "table"    -> s"$path.$table",
+                        "commits"  -> page.commits.length.toString
+                      )
+                    )
+                  Right(
+                    CatalogHistoryResponse(
+                      table = CatalogHistoryTableRef(path, table, page.tableId),
+                      commits = page.commits,
+                      hasMore = page.hasMore
                     )
                   )
-                Right(
-                  CatalogHistoryResponse(
-                    table = CatalogHistoryTableRef(schema, table, page.tableId),
-                    commits = page.commits,
-                    hasMore = page.hasMore
-                  )
-                )
+              }

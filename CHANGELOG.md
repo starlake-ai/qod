@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The catalog browser shows nested schemas** (DuckLake 1.1, #363, thanks @mattgiles). Each schema is
+  listed once, under its whole path, with its own tables, columns, files, comments, history and schema
+  diff. Before, schemas with the same last name (`a.main`, `b.main`) were shown as one. They can be
+  browsed, not queried: nodes still refuse nested schemas, so preview, data diff, restore and undrop
+  answer `400 nested_schema_unsupported`. Only admins see them over MCP.
+
+### Changed
+
+- **The catalog names a schema by its path** in the REST API, the CLI, MCP and the console: `a.main` is
+  `main` inside `a`. A top-level schema whose own name holds a dot or a double quote is now written in
+  double quotes, a quote doubled: `"a.main"`. Every other name is unchanged. This holds for the catalog
+  routes, restore, undrop and the tables of a branch's changes.
+- **`GET .../snapshots?table=` answers `400 invalid_filter` for a value that is not
+  `<schema>.<table>`.** It was ignored, and every snapshot listed. A table name holding a dot is now
+  written in double quotes there.
+
+### Fixed
+
+- **A nested table no longer passes for the flat table of the same last name.** An undrop of a dropped
+  `a.main.t` could restore the live `main.t`, a branch's change to it could be merged into `main.t`, and
+  its small files could start a compaction of `main.t`. Dropped nested tables are no longer listed as
+  recoverable, a branch that changed one is refused at merge, and only the scheduled maintenance of the
+  whole database compacts them.
+- **A schema named `"a.main"` no longer passes for `main` inside `a` when changes are read.** With both
+  in one catalog, the data diff, a restore's dry run and a branch's row counts and row merge asked
+  DuckLake for the nested schema's changes instead.
+- **`qod catalog` takes schema and table names holding `/`, `?`, `#` or `%`.** They asked for another
+  address.
+- **Table history counts the files a compaction removed from a renamed table.** They were missed.
+
+### Upgrading
+
+- A script that names a schema holding a dot or a double quote must quote it, as the listings now do.
+  Unquoted, `a.main` is the nested schema, if there is one.
+
 ## 1.0.0
 
 ### Added

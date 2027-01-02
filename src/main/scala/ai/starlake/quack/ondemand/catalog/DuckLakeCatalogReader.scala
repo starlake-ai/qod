@@ -84,6 +84,14 @@ final case class TableVersion(
   * schema is fixed by DuckLake itself (`ducklake_schema`, `ducklake_table`, `ducklake_column`,
   * `ducklake_data_file`) and lives in the same Postgres DB the catalog is attached to.
   *
+  * How a schema is named. The browser's reads (listings, table detail, snapshots, history, schema
+  * diff, `tableExistsAt`, `currentTableInfo`) take and give a schema's path text ([[SchemaPath]]),
+  * nested schemas included. The reads behind statements, policies, undrop, branches and table
+  * maintenance (`viewEverNamed`, `nameHistoryStable`, `columnNames`, `topLevelColumns`, the dropped
+  * tables, `nameHeldAt`, `smallFileCounts`, `tableVersions`, `droppedSchemasSince`) take and give
+  * the raw name of a top-level schema and never see a nested one: the node refuses nested schemas,
+  * and a nested table read under its leaf name would pass for the flat table of that name.
+  *
   * `meta` is the resolved per-tenant map produced by `PoolSupervisor.metastoreFor(...)` - same
   * shape the rest of the stack uses.
   */
@@ -91,14 +99,16 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     extends LazyLogging
     with ai.starlake.quack.ondemand.branch.ChangeSource:
 
+  import DuckLakeCatalogReader.{PathSchemas, TopLevelSchemas}
+
   /** The catalog's data source, for the split planner's own metadata reads (split.SplitCatalog). */
   def dataSource: javax.sql.DataSource = ds
 
   def listSchemas(): List[CatalogSchemaEntry] =
     val sql =
-      """SELECT s.schema_name,
+      s"""SELECT s.schema_name,
         |       count(t.table_id) AS table_count
-        |  FROM ducklake_schema s
+        |  FROM $PathSchemas s
         |  LEFT JOIN ducklake_table t
         |         ON t.schema_id = s.schema_id
         |        AND t.end_snapshot IS NULL
@@ -145,7 +155,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
         |         WHERE tg.object_id = t.table_id AND tg.key = 'comment'
         |           AND tg.end_snapshot IS NULL
         |         ORDER BY tg.begin_snapshot DESC LIMIT 1) AS comment
-        |  FROM ducklake_schema s
+        |  FROM $PathSchemas s
         |  JOIN ducklake_table   t  ON t.schema_id = s.schema_id
         |  LEFT JOIN ducklake_table_stats ts ON ts.table_id = t.table_id
         |  LEFT JOIN ducklake_data_file   d  ON d.table_id  = t.table_id
@@ -195,9 +205,9 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     */
   def viewEverNamed(schema: String, name: String): Boolean =
     query(
-      """SELECT 1
+      s"""SELECT 1
         |  FROM ducklake_view v
-        |  JOIN ducklake_schema s ON s.schema_id = v.schema_id
+        |  JOIN $TopLevelSchemas s ON s.schema_id = v.schema_id
         | WHERE lower(s.schema_name) = lower(?) AND lower(v.view_name) = lower(?)
         | LIMIT 1""".stripMargin,
       schema,
@@ -222,10 +232,10 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
   def nameHistoryStable(schema: String, name: String): Boolean =
     boundedQuery(
       DuckLakeCatalogReader.HistoryQueryTimeoutSec,
-      """WITH named AS (
+      s"""WITH named AS (
         |  SELECT DISTINCT t.table_id
         |    FROM ducklake_table t
-        |    JOIN ducklake_schema s ON s.schema_id = t.schema_id
+        |    JOIN $TopLevelSchemas s ON s.schema_id = t.schema_id
         |   WHERE lower(s.schema_name) = lower(?) AND lower(t.table_name) = lower(?)
         |), rows AS (
         |  SELECT t.* FROM ducklake_table t WHERE t.table_id IN (SELECT table_id FROM named)
@@ -235,7 +245,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
         |SELECT (SELECT count(*) FROM named) = 1
         |   AND (SELECT count(DISTINCT lower(table_name)) FROM rows) = 1
         |   AND (SELECT count(DISTINCT schema_id) FROM rows) = 1
-        |   AND (SELECT count(DISTINCT lower(s.schema_name)) FROM ducklake_schema s
+        |   AND (SELECT count(DISTINCT lower(s.schema_name)) FROM $TopLevelSchemas s
         |         WHERE s.schema_id IN (SELECT schema_id FROM rows)) = 1
         |   AND EXISTS (SELECT 1 FROM rows WHERE end_snapshot IS NULL)
         |   AND NOT EXISTS (SELECT 1 FROM cols GROUP BY column_id
@@ -245,7 +255,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
         |   AND NOT EXISTS (SELECT 1 FROM cols GROUP BY lower(column_name), parent_column
         |                   HAVING count(DISTINCT column_id) > 1)
         |   AND NOT EXISTS (SELECT 1 FROM ducklake_view v
-        |                     JOIN ducklake_schema s ON s.schema_id = v.schema_id
+        |                     JOIN $TopLevelSchemas s ON s.schema_id = v.schema_id
         |                    WHERE lower(s.schema_name) = lower(?)
         |                      AND lower(v.view_name) = lower(?))""".stripMargin,
       schema,
@@ -265,7 +275,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     * dropped schema still list.
     */
   private val droppedTablesSelect =
-    """SELECT s.schema_name,
+    s"""SELECT s.schema_name,
       |       t.table_name,
       |       t.table_id,
       |       t.end_snapshot AS dropped_at_snapshot,
@@ -273,7 +283,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
       |       EXISTS(SELECT 1 FROM ducklake_snapshot e
       |               WHERE e.snapshot_id = t.end_snapshot - 1) AS recoverable
       |  FROM ducklake_table t
-      |  JOIN ducklake_schema s ON s.schema_id = t.schema_id
+      |  JOIN $TopLevelSchemas s ON s.schema_id = t.schema_id
       |  LEFT JOIN ducklake_snapshot sn ON sn.snapshot_id = t.end_snapshot
       | WHERE t.end_snapshot IS NOT NULL
       |   AND NOT EXISTS (SELECT 1 FROM ducklake_table l
@@ -299,13 +309,13 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     * undrop with asName can still recover an occupied name.
     */
   private val nameNotLiveAgain =
-    """   AND NOT EXISTS (SELECT 1 FROM ducklake_table l
-      |                    JOIN ducklake_schema ls ON ls.schema_id = l.schema_id
+    s"""   AND NOT EXISTS (SELECT 1 FROM ducklake_table l
+      |                    JOIN $TopLevelSchemas ls ON ls.schema_id = l.schema_id
       |                   WHERE translate(ls.schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = translate(s.schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
       |                     AND translate(l.table_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')  = translate(t.table_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
       |                     AND l.end_snapshot IS NULL)
       |   AND NOT EXISTS (SELECT 1 FROM ducklake_view v
-      |                    JOIN ducklake_schema vs ON vs.schema_id = v.schema_id
+      |                    JOIN $TopLevelSchemas vs ON vs.schema_id = v.schema_id
       |                   WHERE translate(vs.schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = translate(s.schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
       |                     AND translate(v.view_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')   = translate(t.table_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
       |                     AND v.end_snapshot IS NULL)""".stripMargin
@@ -399,10 +409,10 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     */
   def smallFileCounts(maxBytes: Long): Map[(String, String), Int] =
     query(
-      """SELECT s.schema_name, t.table_name, count(*)
+      s"""SELECT s.schema_name, t.table_name, count(*)
         |FROM ducklake_data_file f
         |JOIN ducklake_table t ON t.table_id = f.table_id
-        |JOIN ducklake_schema s ON s.schema_id = t.schema_id
+        |JOIN $TopLevelSchemas s ON s.schema_id = t.schema_id
         |WHERE f.end_snapshot IS NULL AND f.file_size_bytes < ?
         |GROUP BY 1, 2""".stripMargin,
       maxBytes
@@ -487,7 +497,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
          |       (SELECT ${CatalogComments.selected("tg.value")} FROM ducklake_tag tg
          |         WHERE tg.object_id = t.table_id AND tg.key = 'comment' AND $gPred
          |         ORDER BY tg.begin_snapshot DESC LIMIT 1) AS comment
-         |  FROM ducklake_schema s
+         |  FROM $PathSchemas s
          |  JOIN ducklake_table t ON t.schema_id = s.schema_id
          |  LEFT JOIN ducklake_data_file d ON d.table_id = t.table_id AND $dPred
          | WHERE s.schema_name = ? AND t.table_name = ?
@@ -499,7 +509,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
       s"""SELECT coalesce(sum(del.delete_count), 0) AS deleted
          |  FROM ducklake_delete_file del
          |  JOIN ducklake_table t   ON t.table_id  = del.table_id
-         |  JOIN ducklake_schema s  ON s.schema_id = t.schema_id
+         |  JOIN $PathSchemas s  ON s.schema_id = t.schema_id
          | WHERE s.schema_name = ? AND t.table_name = ?
          |   AND $sPred AND $tPred AND $delFilePred""".stripMargin
     val deleted = query(
@@ -524,7 +534,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     * `listColumns` but skips the type / nullable fields.
     */
   def columnNames(schema: String, table: String): List[String] =
-    listColumns(schema, table).map(_.name)
+    listColumns(SchemaPath.top(schema), table).map(_.name)
 
   /** Public, snapshot-pinned form of the as-of column listing (Task 1 / time-travel viewer). Thin
     * wrapper: `listColumns` already accepts `asOf`, this just names the pinned form so callers
@@ -555,7 +565,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
          |         WHERE ct.table_id = t.table_id AND ct.column_id = c.column_id
          |           AND ct.key = 'comment' AND $gPred
          |         ORDER BY ct.begin_snapshot DESC LIMIT 1) AS comment
-         |  FROM ducklake_schema s
+         |  FROM $PathSchemas s
          |  JOIN ducklake_table   t  ON t.schema_id = s.schema_id
          |  JOIN ducklake_column  c  ON c.table_id  = t.table_id
          | WHERE s.schema_name = ?
@@ -588,7 +598,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
          |       d.file_size_bytes,
          |       d.record_count,
          |       d.begin_snapshot
-         |  FROM ducklake_schema s
+         |  FROM $PathSchemas s
          |  JOIN ducklake_table   t  ON t.schema_id = s.schema_id
          |  JOIN ducklake_data_file d ON d.table_id = t.table_id
          | WHERE s.schema_name = ?
@@ -789,13 +799,13 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     // Full (small) table-version history, resolved in memory per snapshot so
     // the listing stays at two round trips instead of one per snapshot.
     val history = query(
-      """SELECT t.table_id,
+      s"""SELECT t.table_id,
         |       sch.schema_name,
         |       t.table_name,
         |       t.begin_snapshot,
         |       t.end_snapshot
         |  FROM ducklake_table t
-        |  JOIN ducklake_schema sch ON sch.schema_id = t.schema_id
+        |  JOIN $PathSchemas sch ON sch.schema_id = t.schema_id
         | ORDER BY t.table_id, t.begin_snapshot""".stripMargin
     ) { rs =>
       TableVersion(
@@ -817,7 +827,9 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
             .filter { v =>
               !underPolicy || stable.getOrElseUpdate(
                 (v.schema, v.name),
-                scala.util.Try(nameHistoryStable(v.schema, v.name)).getOrElse(false)
+                SchemaPath
+                  .topLevelOf(v.schema)
+                  .exists(s => scala.util.Try(nameHistoryStable(s, v.name)).getOrElse(false))
               )
             }
             .map(v => CatalogTableRef(v.schema, v.name))
@@ -848,13 +860,13 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     */
   def tableVersions(): List[TableVersion] =
     query(
-      """SELECT t.table_id,
+      s"""SELECT t.table_id,
         |       sch.schema_name,
         |       t.table_name,
         |       t.begin_snapshot,
         |       t.end_snapshot
         |  FROM ducklake_table t
-        |  JOIN ducklake_schema sch ON sch.schema_id = t.schema_id
+        |  JOIN $TopLevelSchemas sch ON sch.schema_id = t.schema_id
         | ORDER BY t.table_id, t.begin_snapshot""".stripMargin
     ) { rs =>
       TableVersion(
@@ -908,14 +920,16 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     */
   def topLevelColumns(schema: String, table: String): List[CatalogColumnEntry] =
     maxSnapshotId()
-      .flatMap(n => tableIdAt(schema, table, n).map(id => topLevelColumnsOfTableAt(id, n)))
+      .flatMap(n =>
+        tableIdAt(SchemaPath.top(schema), table, n).map(id => topLevelColumnsOfTableAt(id, n))
+      )
       .getOrElse(Nil)
 
   /** Names of the schemas dropped after `fork` (a schema row end-dated past it). A schema dropped
     * and created again under the same name is listed too: its tables went with the first one.
     */
   def droppedSchemasSince(fork: Long): Set[String] =
-    query("SELECT schema_name FROM ducklake_schema WHERE end_snapshot > ?", fork)(
+    query(s"SELECT s.schema_name FROM $TopLevelSchemas s WHERE s.end_snapshot > ?", fork)(
       _.getString("schema_name")
     ).toSet
 
@@ -1009,8 +1023,8 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     */
   private def currentTableId(schema: String, table: String): Option[Long] =
     query(
-      """SELECT t.table_id
-        |  FROM ducklake_schema s
+      s"""SELECT t.table_id
+        |  FROM $PathSchemas s
         |  JOIN ducklake_table t ON t.schema_id = s.schema_id
         | WHERE s.schema_name = ? AND t.table_name = ?
         |   AND s.end_snapshot IS NULL AND t.end_snapshot IS NULL""".stripMargin,
@@ -1027,8 +1041,8 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     */
   def currentTableInfo(schema: String, table: String): Option[(Long, Long)] =
     query(
-      """SELECT t.table_id, t.begin_snapshot
-        |  FROM ducklake_schema s
+      s"""SELECT t.table_id, t.begin_snapshot
+        |  FROM $PathSchemas s
         |  JOIN ducklake_table t ON t.schema_id = s.schema_id
         | WHERE s.schema_name = ? AND t.table_name = ?
         |   AND s.end_snapshot IS NULL AND t.end_snapshot IS NULL""".stripMargin,
@@ -1046,6 +1060,21 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
   private def likeEscape(s: String): String =
     s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
+  /** What the stored path of a file of table `tableId` starts with: its schema's folder and its
+    * own. A nested schema's folder, and that of a schema whose name is no plain file name, is its
+    * uuid, and a rename moves neither folder. The names stand in when the catalog records no
+    * folder.
+    */
+  private def storagePrefix(tableId: Long, schema: String, table: String): String =
+    query(
+      """SELECT CASE WHEN t.path_is_relative THEN s.path || t.path ELSE t.path END AS prefix
+        |  FROM ducklake_table t
+        |  JOIN ducklake_schema s ON s.schema_id = t.schema_id
+        | WHERE t.table_id = ? AND t.end_snapshot IS NULL""".stripMargin,
+      tableId
+    )(rs => Option(rs.getString("prefix")).filter(_.nonEmpty)).flatten.headOption
+      .getOrElse(s"$schema/$table/")
+
   /** POSIX regex matching one `verb:payload` entry of `changes_made` that references this table, in
     * either payload form DuckLake emits (numeric table id on older versions, quoted qualified name
     * on newer ones - the same duality `affectedTables` parses in Scala).
@@ -1056,7 +1085,8 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
       schema: String,
       table: String
   ): String =
-    val quotedName = regexEscape(s"\"$schema\".\"$table\"")
+    val segments   = SchemaPath.parse(schema).fold(List(schema))(_.segments) :+ table
+    val quotedName = regexEscape(segments.map(SchemaPath.quoted).mkString("."))
     s"(^|,)(${verbs.mkString("|")}):($tableId|$quotedName)(,|$$)"
 
   /** Per-table commit history, newest first (EPIC Spec 01). One aggregated SQL query per page:
@@ -1072,23 +1102,23 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     * (already used unscoped by `filesScheduledForDeletion`), which carries no `table_id` or
     * `snapshot_id` column. `sched` finds each row's triggering snapshot through
     * [[DuckLakeCatalogReader.ScheduledSnapshotSql]] (the snapshot written by the same Postgres
-    * transaction) and scopes to this table via a `path LIKE 'schema/table/%'` prefix. That prefix
-    * scoping UNDERCOUNTS in two known cases: a renamed table (rows scheduled under the old name no
-    * longer match the current `schema/table/%` prefix) and files stored with
-    * `path_is_relative = false` (absolute paths never match the relative prefix); both make
-    * `filesRemoved` read low, never high. `sched` deliberately does NOT participate in the
-    * membership WHERE below - the mapping carries no snapshot_id/table_id on the DuckLake side, and
-    * on a cloned catalog (a branch) it falls back to time order for the rows copied before the
-    * fork, so it could admit a foreign snapshot into this table's timeline; compaction snapshots
-    * are already members via `tf` (the merged output file's `ducklake_data_file` row has
-    * `begin_snapshot` = the compaction snapshot). `tr.files_removed + sched.n` is a plain sum, not
-    * `greatest(...)`: verified against a live catalog that the two never populate for the same
-    * `snapshot_id` - DuckLake rejects a transaction that both writes data and compacts
-    * ("Transactions can either make changes OR perform compaction - not both"), and separate DML
-    * vs. compaction transactions land on different snapshot_ids, so `tr` (keyed by a DML snapshot's
-    * end_snapshot) and `sched` (keyed by a compaction snapshot's own snapshot_id) are structurally
-    * disjoint keys; re-verify this invariant on a DuckLake pin bump. Row/file deltas are computed
-    * from this live metadata, so they decay once maintenance has run: `filesRemoved` reads
+    * transaction) and scopes to this table by the folder its files sit in ([[storagePrefix]]). A
+    * table dropped and created again under the same name has the same folder, so a compaction of
+    * the first is not told apart from one of the second by its path alone; a file stored by an
+    * absolute path outside the table's folder is not counted. `sched` deliberately does NOT
+    * participate in the membership WHERE below - the mapping carries no snapshot_id/table_id on the
+    * DuckLake side, and on a cloned catalog (a branch) it falls back to time order for the rows
+    * copied before the fork, so it could admit a foreign snapshot into this table's timeline;
+    * compaction snapshots are already members via `tf` (the merged output file's
+    * `ducklake_data_file` row has `begin_snapshot` = the compaction snapshot).
+    * `tr.files_removed + sched.n` is a plain sum, not `greatest(...)`: verified against a live
+    * catalog that the two never populate for the same `snapshot_id` - DuckLake rejects a
+    * transaction that both writes data and compacts ("Transactions can either make changes OR
+    * perform compaction - not both"), and separate DML vs. compaction transactions land on
+    * different snapshot_ids, so `tr` (keyed by a DML snapshot's end_snapshot) and `sched` (keyed by
+    * a compaction snapshot's own snapshot_id) are structurally disjoint keys; re-verify this
+    * invariant on a DuckLake pin bump. Row/file deltas are computed from this live metadata, so
+    * they decay once maintenance has run: `filesRemoved` reads
     * `ducklake_files_scheduled_for_deletion`, whose rows are consumed by
     * `ducklake_cleanup_old_files` (part of the shipped Spec 09 maintenance chain), so a commit's
     * `filesRemoved` reverts to 0 after cleanup runs; and `merge_adjacent` hard-deletes the
@@ -1118,7 +1148,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
         changeRefPattern(List("deleted_from_table", "inlined_delete"), tid, schema, table)
       val compRef  = changeRefPattern(List("merge_adjacent"), tid, schema, table)
       val anyRef   = changeRefPattern(allVerbs, tid, schema, table)
-      val pathLike = s"${likeEscape(schema)}/${likeEscape(table)}/%"
+      val pathLike = s"${likeEscape(storagePrefix(tid, schema, table))}%"
 
       val beforePred = if before.isDefined then "\n     AND s.snapshot_id < ?" else ""
       val fromPred   = if filter.from.isDefined then "\n     AND s.snapshot_time >= ?" else ""
@@ -1255,7 +1285,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     val (tPred, tArgs) = visible("t", Some(n))
     query(
       s"""SELECT t.table_id
-         |  FROM ducklake_schema s
+         |  FROM $PathSchemas s
          |  JOIN ducklake_table  t ON t.schema_id = s.schema_id
          | WHERE s.schema_name = ? AND t.table_name = ?
          |   AND $sPred AND $tPred""".stripMargin,
@@ -1280,12 +1310,12 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     val (tPred, tArgs) = visible("t", Some(snapshotId))
     val (vPred, vArgs) = visible("v", Some(snapshotId))
     query(
-      s"""SELECT 1 FROM ducklake_schema s
+      s"""SELECT 1 FROM $TopLevelSchemas s
          |  JOIN ducklake_table t ON t.schema_id = s.schema_id
          | WHERE translate(s.schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = translate(?, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') AND translate(t.table_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = translate(?, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
          |   AND $sPred AND $tPred
          | UNION ALL
-         |SELECT 1 FROM ducklake_schema s
+         |SELECT 1 FROM $TopLevelSchemas s
          |  JOIN ducklake_view v ON v.schema_id = s.schema_id
          | WHERE translate(s.schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = translate(?, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') AND translate(v.view_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = translate(?, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
          |   AND $sPred AND $vPred""".stripMargin,
@@ -1406,6 +1436,36 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
 
 object DuckLakeCatalogReader:
 
+  /** `ducklake_schema`'s parent column, read through JSON: a DuckLake 1.0 catalog has none, which
+    * reads as NULL (top level) where naming the column would fail the query.
+    */
+  private val ParentId = "(to_jsonb(r) ->> 'parent_schema_id')::bigint"
+
+  /** `ducklake_schema` with the schema's path text ([[SchemaPath]]) as `schema_name`, for a FROM
+    * clause. The parents are followed by id whatever snapshot is read: a schema's name and parent
+    * never change, and a schema dropped and created again is another id.
+    */
+  private val PathSchemas: String =
+    s"""(WITH RECURSIVE seg AS (
+       |   SELECT r.*, $ParentId AS parent_id,
+       |          (CASE WHEN r.schema_name ~ '[."]' OR r.schema_name = ''
+       |                THEN '"' || replace(r.schema_name, '"', '""') || '"'
+       |                ELSE r.schema_name END)::text AS segment
+       |     FROM ducklake_schema r
+       | ), walk AS (
+       |   SELECT schema_id, segment AS path_text FROM seg WHERE parent_id IS NULL
+       |   UNION ALL
+       |   SELECT c.schema_id, w.path_text || '.' || c.segment
+       |     FROM seg c JOIN walk w ON c.parent_id = w.schema_id
+       | )
+       | SELECT seg.schema_id, walk.path_text AS schema_name, seg.begin_snapshot, seg.end_snapshot,
+       |        seg.path, seg.path_is_relative
+       |   FROM seg JOIN walk ON walk.schema_id = seg.schema_id)""".stripMargin
+
+  /** The top-level rows of `ducklake_schema`, under their raw names, for a FROM clause. */
+  private val TopLevelSchemas: String =
+    s"(SELECT r.* FROM ducklake_schema r WHERE $ParentId IS NULL)"
+
   /** A query on a catalog's data source, cut off after `timeoutSec` seconds (0: no bound). The
     * statement timeout has the server cancel the query; a cancel needs a server that answers, so
     * the connection's network timeout, a little longer, gives the read up when none does. Either
@@ -1505,26 +1565,16 @@ object DuckLakeCatalogReader:
     if open then None
     else Some((parts :+ last.toString).map(_.trim).filter(_.nonEmpty))
 
-  /** `"schema"."table"` as its two names, `""` read as one `"`; None for anything else. */
+  /** A quoted qualified name (`"schema"."table"`, `"a"."main"."t"` in a nested schema) as the
+    * schema's path text and the table's raw name; None for anything else.
+    */
   private[catalog] def parseQualified(payload: String): Option[(String, String)] =
-    // Reads one quoted identifier from `i`: its text and the index after its closing quote.
-    def ident(i: Int): Option[(String, Int)] =
-      if i >= payload.length || payload.charAt(i) != '"' then None
-      else
-        @scala.annotation.tailrec
-        def go(j: Int, acc: StringBuilder): Option[(String, Int)] =
-          if j >= payload.length then None
-          else if payload.charAt(j) != '"' then go(j + 1, acc.append(payload.charAt(j)))
-          else if j + 1 < payload.length && payload.charAt(j + 1) == '"' then
-            go(j + 2, acc.append('"'))
-          else Some((acc.toString, j + 1))
-        go(i + 1, new StringBuilder)
-    for
-      (schema, afterSchema) <- ident(0)
-      if afterSchema < payload.length && payload.charAt(afterSchema) == '.'
-      (table, end) <- ident(afterSchema + 1)
-      if end == payload.length
-    yield (schema, table)
+    SchemaPath.parse(payload).collect {
+      // Every segment quoted, as DuckLake writes them: a bare one is another kind of payload.
+      case SchemaPath(segments)
+          if segments.size > 1 && segments.map(SchemaPath.quoted).mkString(".") == payload =>
+        (SchemaPath(segments.init).render, segments.last)
+    }
 
   /** Verbs that name no table and write no data file. */
   val SchemaOnlyVerbs: Set[String] = Set("created_schema")

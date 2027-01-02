@@ -6,7 +6,7 @@ import ai.starlake.quack.edge.RouterFailure
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.branch.MergeDecision
-import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
+import ai.starlake.quack.ondemand.catalog.{DuckLakeCatalogReader, SchemaPath}
 import ai.starlake.quack.ondemand.state.ControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
@@ -142,134 +142,157 @@ final class CatalogRestoreHandlers(
         audit.rest(apiKey, "control-plane", AuditActions.CatalogRestore, "denied")
         IO.pure(Left(e))
       case Right((tid, db)) =>
-        val dryRun = req.dryRun.getOrElse(false)
-        val target = Some(s"$db/${req.schema}.${req.table}")
-        def denied(
-            sc: StatusCode,
-            code: String,
-            msg: String
-        ): Either[(StatusCode, ErrorResponse), RestoreResponse] =
-          audit.rest(
-            apiKey,
-            "control-plane",
-            AuditActions.CatalogRestore,
-            "denied",
-            tenant = Some(tid),
-            target = target,
-            detail = Map("code" -> code)
-          )
-          err(sc, code, msg)
-        def okAudit(detail: Map[String, String]): Unit =
-          audit.rest(
-            apiKey,
-            "control-plane",
-            AuditActions.CatalogRestore,
-            "ok",
-            tenant = Some(tid),
-            target = target,
-            detail = detail
-          )
+        SchemaArg.topLevel(req.schema) match
+          case Left(e) =>
+            audit.rest(
+              apiKey,
+              "control-plane",
+              AuditActions.CatalogRestore,
+              "denied",
+              tenant = Some(tid),
+              target = Some(s"$db/${req.schema}.${req.table}"),
+              detail = Map("code" -> e._2.error)
+            )
+            IO.pure(Left(e))
+          case Right(name) => restoreIn(tid, db, req.copy(schema = name), apiKey)
 
-        if List(req.schema, req.table).exists(v => v.isEmpty || hasUnsafeChars(v)) then
-          IO.pure(
-            denied(
-              StatusCode.BadRequest,
-              "invalid_name",
-              "schema and table must be non-empty and free of quotes, separators, and whitespace"
-            )
-          )
-        else if req.expectedCurrentSnapshot.exists(_ <= 0) then
-          IO.pure(
-            denied(
-              StatusCode.BadRequest,
-              "invalid_snapshot_ref",
-              "expectedCurrentSnapshot must be a positive snapshot id"
-            )
-          )
-        else
-          val reader = resolveReader(tid, db)
-          resolveTo(req.to, reader, tid, db) match
-            case Left((sc, code, msg)) => IO.pure(denied(sc, code, msg))
-            case Right(toSnapshot)     =>
-              reader.currentTableInfo(req.schema, req.table) match
-                case None =>
+  /** [[restore]] past its gate. `req.schema` is the raw name of a top-level schema from here on:
+    * what the statements name. The catalog's reads and the answer take its path text.
+    */
+  private def restoreIn(
+      tid: String,
+      db: String,
+      req: RestoreRequest,
+      apiKey: Option[String]
+  ): Out[RestoreResponse] =
+    val dryRun = req.dryRun.getOrElse(false)
+    val target = Some(s"$db/${req.schema}.${req.table}")
+    def denied(
+        sc: StatusCode,
+        code: String,
+        msg: String
+    ): Either[(StatusCode, ErrorResponse), RestoreResponse] =
+      audit.rest(
+        apiKey,
+        "control-plane",
+        AuditActions.CatalogRestore,
+        "denied",
+        tenant = Some(tid),
+        target = target,
+        detail = Map("code" -> code)
+      )
+      err(sc, code, msg)
+    def okAudit(detail: Map[String, String]): Unit =
+      audit.rest(
+        apiKey,
+        "control-plane",
+        AuditActions.CatalogRestore,
+        "ok",
+        tenant = Some(tid),
+        target = target,
+        detail = detail
+      )
+
+    if List(req.schema, req.table).exists(v => v.isEmpty || hasUnsafeChars(v)) then
+      IO.pure(
+        denied(
+          StatusCode.BadRequest,
+          "invalid_name",
+          "schema and table must be non-empty and free of quotes, separators, and whitespace"
+        )
+      )
+    else if req.expectedCurrentSnapshot.exists(_ <= 0) then
+      IO.pure(
+        denied(
+          StatusCode.BadRequest,
+          "invalid_snapshot_ref",
+          "expectedCurrentSnapshot must be a positive snapshot id"
+        )
+      )
+    else
+      val reader = resolveReader(tid, db)
+      resolveTo(req.to, reader, tid, db) match
+        case Left((sc, code, msg)) => IO.pure(denied(sc, code, msg))
+        case Right(toSnapshot)     =>
+          reader.currentTableInfo(SchemaPath.top(req.schema), req.table) match
+            case None =>
+              IO.pure(
+                denied(
+                  StatusCode.NotFound,
+                  "not_found",
+                  s"table '${req.schema}.${req.table}' is not live at the current snapshot; " +
+                    "for dropped tables use undrop"
+                )
+              )
+            case Some((preTableId, _)) =>
+              if !reader.tableExistsAt(SchemaPath.top(req.schema), req.table, toSnapshot) then
+                IO.pure(
+                  denied(
+                    StatusCode.UnprocessableEntity,
+                    "invalid_snapshot",
+                    s"table '${req.schema}.${req.table}' does not resolve at snapshot " +
+                      s"$toSnapshot"
+                  )
+                )
+              else
+                val currentSnapshot = reader
+                  .latestTableSnapshot(SchemaPath.top(req.schema), req.table)
+                  .orElse(reader.maxSnapshotId())
+                  .getOrElse(0L)
+                if req.expectedCurrentSnapshot.exists(_ != currentSnapshot) then
                   IO.pure(
                     denied(
-                      StatusCode.NotFound,
-                      "not_found",
-                      s"table '${req.schema}.${req.table}' is not live at the current snapshot; " +
-                        "for dropped tables use undrop"
+                      StatusCode.Conflict,
+                      "concurrent_write",
+                      s"table has advanced to snapshot $currentSnapshot (expected " +
+                        s"${req.expectedCurrentSnapshot.get}); re-run the dry run and " +
+                        "confirm against the fresh state"
                     )
                   )
-                case Some((preTableId, _)) =>
-                  if !reader.tableExistsAt(req.schema, req.table, toSnapshot) then
-                    IO.pure(
-                      denied(
-                        StatusCode.UnprocessableEntity,
-                        "invalid_snapshot",
-                        s"table '${req.schema}.${req.table}' does not resolve at snapshot " +
-                          s"$toSnapshot"
+                else
+                  // Resolved before either leg: an unresolvable token is a 401, and both the
+                  // dry run and the execute run as this caller.
+                  callerOf(s"restore-$tid-$db", apiKey).flatMap(caller =>
+                    // A token's every axis (review N5): the execute replaces the table.
+                    // On the pool the leg runs on (review 5 R5): a branch-only token's
+                    // restore of a branch database writes on its branch pool.
+                    TokenScope
+                      .refusal(
+                        sup,
+                        tid,
+                        caller,
+                        db,
+                        if dryRun then PoolPicks.readPoolKey(sup, tid, db)
+                        else PoolPicks.writePoolKey(sup, tid, db),
+                        writes = !dryRun
                       )
-                    )
-                  else
-                    val currentSnapshot = reader
-                      .latestTableSnapshot(req.schema, req.table)
-                      .orElse(reader.maxSnapshotId())
-                      .getOrElse(0L)
-                    if req.expectedCurrentSnapshot.exists(_ != currentSnapshot) then
-                      IO.pure(
-                        denied(
-                          StatusCode.Conflict,
-                          "concurrent_write",
-                          s"table has advanced to snapshot $currentSnapshot (expected " +
-                            s"${req.expectedCurrentSnapshot.get}); re-run the dry run and " +
-                            "confirm against the fresh state"
+                      .toLeft(caller)
+                  ) match
+                    case Left((code, e)) => IO.pure(denied(code, e.error, e.message))
+                    case Right(caller)   =>
+                      if dryRun then
+                        runDryRun(
+                          tid,
+                          db,
+                          req,
+                          toSnapshot,
+                          currentSnapshot,
+                          caller,
+                          denied,
+                          okAudit
                         )
-                      )
-                    else
-                      // Resolved before either leg: an unresolvable token is a 401, and both the
-                      // dry run and the execute run as this caller.
-                      callerOf(s"restore-$tid-$db", apiKey).flatMap(caller =>
-                        // A token's every axis (review N5): the execute replaces the table.
-                        // On the pool the leg runs on (review 5 R5): a branch-only token's
-                        // restore of a branch database writes on its branch pool.
-                        TokenScope
-                          .refusal(
-                            sup,
-                            tid,
-                            caller,
-                            db,
-                            if dryRun then PoolPicks.readPoolKey(sup, tid, db)
-                            else PoolPicks.writePoolKey(sup, tid, db),
-                            writes = !dryRun
-                          )
-                          .toLeft(caller)
-                      ) match
-                        case Left((code, e)) => IO.pure(denied(code, e.error, e.message))
-                        case Right(caller)   =>
-                          if dryRun then
-                            runDryRun(
-                              tid,
-                              db,
-                              req,
-                              toSnapshot,
-                              currentSnapshot,
-                              caller,
-                              denied,
-                              okAudit
-                            )
-                          else
-                            runExecute(
-                              tid,
-                              db,
-                              req,
-                              toSnapshot,
-                              currentSnapshot,
-                              preTableId,
-                              caller,
-                              denied,
-                              okAudit
-                            )
+                      else
+                        runExecute(
+                          tid,
+                          db,
+                          req,
+                          toSnapshot,
+                          currentSnapshot,
+                          preTableId,
+                          caller,
+                          denied,
+                          okAudit
+                        )
 
   /** An answer, and whether it leaves the commit fence row armed ([[runExecute]]). */
   private final case class Answered(
@@ -298,7 +321,7 @@ final class CatalogRestoreHandlers(
       )
       Right(
         RestoreResponse(
-          req.schema,
+          SchemaPath.top(req.schema),
           req.table,
           toSnapshot,
           currentSnapshot,
@@ -403,7 +426,7 @@ final class CatalogRestoreHandlers(
           )
           Right(
             RestoreResponse(
-              req.schema,
+              SchemaPath.top(req.schema),
               req.table,
               toSnapshot,
               currentSnapshot,

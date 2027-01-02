@@ -26,7 +26,12 @@ trait PostgresFixture:
   protected var currentDbName: Option[String] = None
   protected var currentDataPath: Option[Path] = None
 
-  def withCatalog[A](catalogPrefix: String, extraSql: String = "")(
+  /** `duckLakeVersion`: the catalog version to create in place of the extension's own. */
+  def withCatalog[A](
+      catalogPrefix: String,
+      extraSql: String = "",
+      duckLakeVersion: Option[String] = None
+  )(
       test: (DuckLakeCatalogReader, Path) => A
   ): A =
     TestPostgres.ensureReachable()
@@ -35,7 +40,7 @@ trait PostgresFixture:
     try
       createDatabase(dbName)
       try
-        seedCatalog(dbName, dataPath, extraSql)
+        seedCatalog(dbName, dataPath, extraSql, duckLakeVersion)
         currentDbName = Some(dbName)
         currentDataPath = Some(dataPath)
         val meta = Map(
@@ -106,12 +111,18 @@ trait PostgresFixture:
   private def dropDatabase(dbName: String): Unit =
     runPsql("postgres", s"""DROP DATABASE IF EXISTS "$dbName" WITH (FORCE)""")
 
-  private def seedCatalog(dbName: String, dataPath: Path, extraSql: String): Unit =
-    val sql =
+  private def seedCatalog(
+      dbName: String,
+      dataPath: Path,
+      extraSql: String,
+      duckLakeVersion: Option[String]
+  ): Unit =
+    val version = duckLakeVersion.fold("")(v => s", DUCKLAKE_VERSION '$v'")
+    val sql     =
       s"""INSTALL ducklake; LOAD ducklake;
          |INSTALL postgres; LOAD postgres;
          |ATTACH 'ducklake:postgres:host=$pgHost port=$pgPort dbname=$dbName user=$pgUser password=$pgPass' AS lake
-         |  (DATA_PATH '${dataPath.toString}');
+         |  (DATA_PATH '${dataPath.toString}'$version);
          |CREATE SCHEMA IF NOT EXISTS lake.tpch1;
          |-- DuckLake (as of v0.3 in DuckDB 1.5.x) does NOT support PRIMARY KEY /
          |-- UNIQUE constraints - the catalog rejects CREATE TABLE with them. We

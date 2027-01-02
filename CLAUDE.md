@@ -21,6 +21,7 @@ This file holds what every task needs. Each subsystem's contract (its invariants
 - **Control plane**
   - `control-plane-store.md`: `qodstate_*` tables, built-in RBAC, what a database row may reach, `metadataSchema`, what tenants are shown, the rules for a new Liquibase changeset.
   - `ducklake-and-storage.md`: boot problems, DuckLake init and migration, managed object storage, encryption at rest.
+  - `catalog-browser.md`: how the catalog names schemas (paths, nested schemas), which reads see them.
   - `branches.md`, `exports.md`, `pool-lifecycle.md` (suspend, hibernation, autoscale).
   - `ha.md`, `kubernetes.md`, `fleet.md`: runtimes, leaders, node ownership across releases.
   - `qod-serve-and-demo.md`, `native-build.md` (natives, the DuckDB pin, JVM flags, platform jars), `ui.md`.

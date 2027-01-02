@@ -1007,6 +1007,41 @@ class CatalogPreviewHandlersSpec extends AnyFlatSpec with Matchers:
       Some((StatusCode.Unauthorized, "unauthorized"))
     seenCallers shouldBe Nil
 
+  // ---------- Nested schemas: browsed, never queried (#363) ----------
+
+  "a nested schema" should "be refused by the preview and the data diff before any statement" in new Stubs:
+    val h = handlers(executorOverride = queuedExecutor)
+    List(preview(h, schema = "a.main"), dataDiff(h, schema = "a.main")).foreach { out =>
+      val (code, e) = out.left.toOption.get
+      code shouldBe StatusCode.BadRequest
+      e.error shouldBe "nested_schema_unsupported"
+      e.message should include("nested schemas can be browsed but not queried")
+      telemetryStore.events.last.outcome shouldBe "denied"
+    }
+    preview(h, schema = "a..b").left.toOption.get._2.error shouldBe "invalid_schema"
+    seenSqls shouldBe Nil
+
+  it should "have a schema diff, which reads the catalog alone" in new Stubs:
+    val known = handlers(readerOverride = stubReader(knownTables = Set(("a.main", "t"))))
+    schemaDiff(known, schema = "a.main", table = "t") shouldBe a[Right[?, ?]]
+    // Any spelling of the path is the one path.
+    schemaDiff(known, schema = "\"a\".main", table = "t") shouldBe a[Right[?, ?]]
+    schemaDiff(known, schema = "\"a.main\"", table = "t").left.toOption.get._1 shouldBe
+      StatusCode.NotFound
+    schemaDiff(known, schema = "a..main", table = "t").left.toOption.get._2.error shouldBe
+      "invalid_schema"
+
+  "a flat schema with a dot in its name" should "be queried by its raw name" in new Stubs:
+    val h = handlers()
+    preview(h, schema = "\"a.main\"") shouldBe a[Right[?, ?]]
+    seenSql shouldBe Some("""SELECT * FROM "a.main"."region" LIMIT 101""")
+    val d = handlers(executorOverride = queuedExecutor)
+    queueDiffResults(Nil, Nil)
+    dataDiff(d, schema = "\"a.main\"").map(_.schema) shouldBe Right("\"a.main\"")
+    // Its change functions read a path: the raw name would be the nested schema's.
+    seenSqls should have size 2
+    seenSqls.foreach(_ should include("'\"a.main\"'"))
+
 /** Credentials shared by the executor-identity cases of the catalog handler specs: a superuser's
   * session (`root`, the default credential of those specs), a session for `alice`, and a PAT owned
   * by `alice` carrying a non-trivial restriction.

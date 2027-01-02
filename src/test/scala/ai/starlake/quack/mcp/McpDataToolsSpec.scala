@@ -108,7 +108,8 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
   private val stubReader: DuckLakeCatalogReader =
     new DuckLakeCatalogReader(null):
       override def getTable(schema: String, table: String, asOf: Option[Long] = None) =
-        if schema == "tpch1" && table == "region" then Some(stubDetail) else None
+        if Set("tpch1", "a.main", "\"a.main\"")(schema) && table == "region" then Some(stubDetail)
+        else None
       override def maxSnapshotId(): Option[Long] = Some(5L)
 
   /** Executor answering every statement with a fresh N-row TestArrow reader. */
@@ -1096,6 +1097,27 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     cols.flatMap(_.hcursor.get[String]("name").toOption) should contain("r_regionkey")
     json.hcursor.downField("sample").downField("rows").as[List[Json]].toOption.get should
       have size 2
+  }
+
+  it should "sample a flat schema by its raw name, and give a nested one no sample (#363)" in {
+    val sqls                                              = ListBuffer.empty[String]
+    val recording: CatalogPreviewHandlers.PreviewExecutor = (c, k, sql) =>
+      sqls += sql
+      rangeExecutor(1)(c, k, sql)
+    def describe(schema: String) =
+      call(
+        fixture(recording),
+        "describe_table",
+        McpSuperuserPat.principal,
+        "database" -> Json.fromString(TenantDb),
+        "schema"   -> Json.fromString(schema),
+        "table"    -> Json.fromString("region"),
+        "tenant"   -> Json.fromString(Tenant)
+      ).toOption.getOrElse(fail(s"no answer for $schema")).hcursor.keys.toList.flatten
+    describe("a.main") shouldBe List("table")
+    sqls shouldBe empty
+    describe("\"a.main\"") should contain("sample")
+    sqls.toList shouldBe List("""SELECT * FROM "a.main"."region" LIMIT 6""")
   }
 
   // ------------------------------------------------------------------

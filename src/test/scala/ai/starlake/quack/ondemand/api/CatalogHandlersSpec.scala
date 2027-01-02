@@ -160,19 +160,24 @@ class CatalogHandlersSpec extends AnyFlatSpec with Matchers:
     )
     seenTable shouldBe Some(("tpch1", "region"))
 
-  "listSnapshots" should "ignore dotless table filter" in new Stubs:
-    handlers.listSnapshots("acme", "acme_default", None, None, Some("nodot"), NoKey)(SuperuserScope)
-    seenTable shouldBe None
+  "listSnapshots" should "read a nested and a quoted schema in the table filter" in new Stubs:
+    def filtered(table: String) =
+      handlers.listSnapshots("acme", "acme_default", None, None, Some(table), NoKey)(SuperuserScope)
+      seenTable
+    filtered("a.main.t") shouldBe Some(("a.main", "t"))
+    filtered("\"a.main\".t") shouldBe Some(("\"a.main\"", "t"))
+    filtered("main.\"t.1\"") shouldBe Some(("main", "t.1"))
 
-  "listSnapshots" should "ignore table filter with empty parts" in new Stubs:
-    handlers.listSnapshots("acme", "acme_default", None, None, Some(".suffix"), NoKey)(
-      SuperuserScope
-    )
-    seenTable shouldBe None
-    handlers.listSnapshots("acme", "acme_default", None, None, Some("prefix."), NoKey)(
-      SuperuserScope
-    )
-    seenTable shouldBe None
+  "listSnapshots" should "400 a table filter that names no schema and table" in new Stubs:
+    List("nodot", ".suffix", "prefix.", "a..t", "\"a.t", "").foreach { bad =>
+      withClue(s"[$bad] ") {
+        val out = handlers
+          .listSnapshots("acme", "acme_default", None, None, Some(bad), NoKey)(SuperuserScope)
+        out.left.toOption.map(e => (e._1, e._2.error)) shouldBe
+          Some((StatusCode.BadRequest, "invalid_filter"))
+      }
+    }
+    seenLimit shouldBe None
 
   /** Records which node-catalog reads the handler delegated; `failWith` makes every read fail. */
   trait NodeStubs extends Stubs:
@@ -315,3 +320,66 @@ class CatalogHandlersSpec extends AnyFlatSpec with Matchers:
       .toOption
       .get
       .dataFiles shouldBe List(file)
+
+  // ---------- Schema paths (#363) ----------
+
+  "a schema path" should "reach the reader in its one spelling, and 400 when it is none" in new Stubs:
+    var asked: List[String]                    = Nil
+    override val reader: DuckLakeCatalogReader = new DuckLakeCatalogReader(null):
+      override def listTables(schema: String): List[CatalogTableEntry] =
+        asked = asked :+ schema
+        Nil
+      override def getTable(schema: String, table: String, asOf: Option[Long] = None) =
+        asked = asked :+ schema
+        None
+    override val handlers      = new CatalogHandlers((_, _) => reader, sup, store)
+    def tables(schema: String) =
+      handlers.listTables("acme", "acme_default", schema, NoKey)(SuperuserScope)
+    def detail(schema: String) =
+      handlers.getTable("acme", "acme_default", schema, "t", None, None, None, NoKey)(
+        SuperuserScope
+      )
+    tables("a.main")
+    tables("\"a\".main")
+    detail("\"a.main\"")
+    asked shouldBe List("a.main", "a.main", "\"a.main\"")
+    List("a..main", "\"a", "").foreach { bad =>
+      tables(bad).left.toOption.map(_._1) shouldBe Some(StatusCode.BadRequest)
+      detail(bad).left.toOption.map(_._2.error) shouldBe Some("invalid_schema")
+    }
+    asked should have size 3
+
+  it should "be quoted on a node-held catalog too, which has no nested schema to read" in new Stubs:
+    var asked: List[String] = Nil
+    val dotted              = CatalogTableEntry("a.main", "t", 1L, 0, None)
+    val node: NodeCatalog   = new NodeCatalog:
+      def listSchemas(t: String, d: String) = Right(List(CatalogSchemaEntry("a.main", 1)))
+      def listTables(t: String, d: String, schema: String) =
+        asked = asked :+ schema
+        Right(List(dotted))
+      def getTable(t: String, d: String, schema: String, table: String) =
+        asked = asked :+ schema
+        Right(Some(CatalogTableDetailResponse(dotted, Nil, Nil)))
+    val held = new CatalogHandlers(
+      (_, _) => reader,
+      sup,
+      store,
+      (_, _) => Some(TenantDbKind.DuckDbFile),
+      nodeCatalog = Some(node)
+    )
+    held
+      .listSchemas("acme", "acme_default", NoKey)(SuperuserScope)
+      .map(_.map(_.name)) shouldBe Right(List("\"a.main\""))
+    held
+      .listTables("acme", "acme_default", "\"a.main\"", NoKey)(SuperuserScope)
+      .map(_.map(_.schema)) shouldBe Right(List("\"a.main\""))
+    held
+      .getTable("acme", "acme_default", "\"a.main\"", "t", None, None, None, NoKey)(SuperuserScope)
+      .map(_.table.schema) shouldBe Right("\"a.main\"")
+    asked shouldBe List("a.main", "a.main")
+    held
+      .listTables("acme", "acme_default", "a.main", NoKey)(SuperuserScope)
+      .left
+      .toOption
+      .map(_._2.error) shouldBe Some("nested_schema_unsupported")
+    asked should have size 2

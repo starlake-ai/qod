@@ -189,6 +189,21 @@ class BranchHandlersSpec extends AnyFlatSpec with Matchers:
     BranchHandlers.adminOf(SessionScope.NoAccess, "acme") shouldBe false
   }
 
+  "BranchHandlers.seenByPath" should "see no nested schema, even on a wildcard grant (#363)" in {
+    val eff = EffectiveSet(
+      RbacUser("u1", Some("acme"), "ana", kind = "user"),
+      Nil,
+      Nil,
+      List(RolePermission("p", "r", "*", "*", "*", "RO")),
+      Nil
+    )
+    val sees = BranchHandlers.seenByPath(eff, "cat")
+    sees("main", "t") shouldBe true
+    sees("\"a.main\"", "t") shouldBe true
+    sees("a.main", "t") shouldBe false
+    sees("a..b", "t") shouldBe false
+  }
+
   "BranchHandlers.seenBy" should "see a table on a read-covering grant alone, as filtered metadata lists it" in {
     def set(grants: RolePermission*) =
       EffectiveSet(RbacUser("u", Some("acme"), "bob", "user"), Nil, Nil, grants.toList, Nil)

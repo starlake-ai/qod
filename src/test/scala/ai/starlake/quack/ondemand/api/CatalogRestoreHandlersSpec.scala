@@ -810,3 +810,22 @@ class CatalogRestoreHandlersSpec extends AnyFlatSpec with Matchers:
     }
     readCallers shouldBe Nil
     writeCallers shouldBe Nil
+
+  "a restore in a nested schema" should "be refused before anything is read or written" in new Stubs:
+    val h   = handlers(readerOverride = stubReader(live = Map(("a.main", "orders") -> (7L, 40L))))
+    val out = restore(h, schema = "a.main")
+    out.left.toOption.get._1 shouldBe StatusCode.BadRequest
+    out.left.toOption.get._2.error shouldBe "nested_schema_unsupported"
+    restore(h, schema = "a.main", dryRun = Some(true)).left.toOption.get._2.error shouldBe
+      "nested_schema_unsupported"
+    (readSql, writeSql) shouldBe (None, None)
+
+  "a restore in a flat schema with a dot in its name" should "read its path and write its raw name" in new Stubs:
+    val h = handlers(readerOverride =
+      stubReader(live = Map(("\"a.main\"", "orders") -> (7L, 40L)), ownCommit = commits.get)
+    )
+    restore(h, schema = "\"a.main\"") shouldBe a[Right[?, ?]]
+    writeSql.get should include("\"a.main\".\"orders\"")
+    // The dry run's change functions read a path: the raw name would be the nested schema's.
+    restore(h, schema = "\"a.main\"", dryRun = Some(true)) shouldBe a[Right[?, ?]]
+    readSql.get should include("'\"a.main\"', 'orders'")

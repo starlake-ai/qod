@@ -2,6 +2,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.McpConfig
 import ai.starlake.quack.edge.RouterFailure
+import ai.starlake.quack.ondemand.catalog.SchemaPath
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   ArrowRowsDecoder,
@@ -308,7 +309,9 @@ final class McpDataTools(
   private val listTablesTool = McpToolDef(
     name = "list_tables",
     description =
-      "List schemas and tables of a database. Pass 'schema' to restrict to one schema. Unless " +
+      "List schemas and tables of a database. Pass 'schema' to restrict to one schema, spelled as " +
+        "listed: a.b is schema b nested in a, and a name holding a dot is in double quotes. Only " +
+        "admins see nested schemas, and no SQL can read them yet. Unless " +
         "you are an admin, only the tables you hold a read grant on are listed, and under a row " +
         "policy every rowCount and dataFileCount is -1 (withheld). A table's 'comment' is its " +
         "COMMENT ON text, at most 4096 characters ('commentTruncated' true when cut), written by " +
@@ -427,14 +430,16 @@ final class McpDataTools(
               ).flatMap {
                 case Left(err)     => IO.pure(Left(err))
                 case Right(detail) =>
-                  poolKey0 match
-                    case None =>
-                      // No routable pool: the schema alone is still an answer.
+                  (poolKey0, SchemaPath.topLevelOf(schema)) match
+                    case (None, _) | (_, None) =>
+                      // No routable pool, or a nested schema, which no statement can read: the
+                      // schema alone is still an answer.
                       IO.pure(Right(Json.obj("table" -> detail.asJson)))
-                    case Some(poolKey) =>
+                    case (Some(poolKey), Some(name)) =>
                       // LIMIT one past the sample cap so `truncated` marks that more rows exist.
                       val sampleSql =
-                        s"""SELECT * FROM "$schema"."$table" LIMIT ${SampleRows + 1}"""
+                        s"SELECT * FROM ${SchemaPath.quoted(name)}.${SchemaPath.quoted(table)} " +
+                          s"LIMIT ${SampleRows + 1}"
                       val caller = callerFor(principal)
                       // The token's maxRows must lower this preview too, not just run_sql: the
                       // invariant is "a token can lower the cap and never raise it", stated

@@ -13,6 +13,7 @@ import { catalogTablePath } from '../nav/links';
 import CatalogComment from './CatalogComment';
 import PreviewTable from './PreviewTable';
 import Tabs from './Tabs';
+import { NESTED_SCHEMA_NOTE, isNestedSchema } from '../nav/schemaPath';
 
 /** Schema/table explorer for one (tenant, tenantDb): a tree of schemas and
   * their tables on the left, the selected table's columns and a row preview
@@ -305,7 +306,9 @@ function TableDetail({
           {
             id: 'preview',
             label: 'Preview',
-            body: <PreviewPane tenant={tenant} tenantDb={tenantDb} schema={entry.schema} table={entry.name} />,
+            body: isNestedSchema(entry.schema)
+              ? <div className="subtle">{NESTED_SCHEMA_NOTE}.</div>
+              : <PreviewPane tenant={tenant} tenantDb={tenantDb} schema={entry.schema} table={entry.name} />,
           },
         ]}
       />

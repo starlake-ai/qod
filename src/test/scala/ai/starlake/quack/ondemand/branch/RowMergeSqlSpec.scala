@@ -326,6 +326,19 @@ class RowMergeSqlSpec extends AnyFlatSpec with Matchers:
     RowMergeSql.topUp("p\"q", odd, 10L) should include(""""p""q"."s'x"."t""y"""")
   }
 
+  "the change functions" should "take a dotted schema name quoted, never as a nested path" in {
+    val dotted = t.copy(schema = "a.main", keyColumns = List("id"))
+    val all    = RowMergeSql.branchSide("qod_branch", "lake", dotted, 10L) ++
+      RowMergeSql.mainSide("lake", dotted) ++
+      RowMergeSql.values("lake", dotted, 10L, 1L, None)
+    val sql = all.mkString("\n")
+    sql should include("('qod_branch', '\"a.main\"', 't', 11, 12)")
+    sql should include("('lake', '\"a.main\"', 't', 11, 11)")
+    sql should not include "'a.main'"
+    // The table itself is named by its raw name.
+    sql should include(""""lake"."a.main"."t"""")
+  }
+
   private final class Fake(changes: List[(Long, String)], cols: List[String] = List("id", "note"))
       extends ChangeSource:
     def maxSnapshotId(): Option[Long]                                 = changes.lastOption.map(_._1)
