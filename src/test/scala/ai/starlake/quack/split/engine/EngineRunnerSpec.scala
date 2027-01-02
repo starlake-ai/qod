@@ -62,7 +62,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     SplitDecision.Split,
     SplitDecision.WouldSplit,
     Some("default_rate"),
-    Some(4L << 30),
+    Some(BytesRead(4L << 30, 4L << 30)),
     None,
     pipelineBreaker = true
   )
@@ -255,7 +255,7 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
             Some("USE lake.main"),
             shape,
             Sql,
-            Decision.copy(bytesRead = bytesRead),
+            Decision.copy(bytesRead = bytesRead.map(b => BytesRead(b, b))),
             EnginePlanned(
               facts,
               EnginePlan(
@@ -307,9 +307,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
           Thread.sleep(20)
     if !ok then throw last
 
-  // q07: stage 0 (5 tasks, root op 11 run whole) -> broadcast e0 -> stage 1 -> gather e1 -> final.
-  private val Q07      = ScheduleSpec.golden("q07")
-  private val Q07Facts = TpchStageGraphsSpec.facts("q07")
+  // q19: stage 0 (4 tasks, root op 3 run whole) -> broadcast e0 -> stage 1 -> gather e1 -> final.
+  private val Q19      = ScheduleSpec.golden("q19")
+  private val Q19Facts = TpchStageGraphsSpec.facts("q19")
 
   /** The WARN lines the runner logs while `body` runs. */
   private def warnings(body: => Unit): List[String] =
@@ -453,9 +453,9 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
 
   it should "rerun on one node when the second attempt overruns too, re-planning at most once" in {
     val writes  = new java.util.concurrent.atomic.AtomicInteger(0)
-    val replans = new Replans(replanned(Q07, Q07Facts))
+    val replans = new Replans(replanned(Q19, Q19Facts))
     val h       = new Harness(
-      writer = writerThen(writes, Q07),
+      writer = writerThen(writes, Q19),
       task = overrunIn(writes, Set(1, 2)),
       graph = Partials,
       facts = PartialsFacts,
@@ -483,15 +483,15 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
 
   it should "cool the shape when the second attempt overruns on an operator its plan priced from a learned correction" in {
     val writes = new java.util.concurrent.atomic.AtomicInteger(0)
-    // The re-plan's plan priced the root feeding Q07's overrun exchange from a learned correction.
-    val root  = Q07.stage(0).root
-    val sizes = Sizes(Q07Facts, corrections = Map(root -> Correction(rows = Some(2.0))))
+    // The re-plan's plan priced the root feeding Q19's overrun exchange from a learned correction.
+    val root  = Q19.stage(0).root
+    val sizes = Sizes(Q19Facts, corrections = Map(root -> Correction(rows = Some(2.0))))
     val again = Replanned.Planned(
-      EnginePlanned(Q07Facts, EnginePlan(Q07, 1.0, Map.empty, 4L << 30, Some(sizes)), Some(7L), 3)
+      EnginePlanned(Q19Facts, EnginePlan(Q19, 1.0, Map.empty, 4L << 30, Some(sizes)), Some(7L), 3)
     )
     val replans = new Replans(again)
     val h       = new Harness(
-      writer = writerThen(writes, Q07),
+      writer = writerThen(writes, Q19),
       task = overrunIn(writes, Set(1, 2)),
       graph = Partials,
       facts = PartialsFacts,

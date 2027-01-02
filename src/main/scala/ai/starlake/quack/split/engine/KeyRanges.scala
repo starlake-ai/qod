@@ -109,7 +109,7 @@ object KeyRanges:
         .sortBy(a =>
           (
             !facts.inStatement(a.fact),
-            -leaves.byOp(a.fact).bytes,
+            -leaves.byOp(a.fact).columnBytes,
             a.fact,
             a.factColumn.id,
             a.key.op,
@@ -190,7 +190,7 @@ object KeyRanges:
       d <- facts.column(dimCol).source
       if facts.column(factCol).typeName == facts.column(dimCol).typeName
       fact <- leaves.byOp.get(f.op)
-      if fact.bytes > settings.smallTableBytes && !masked(facts, f)
+      if fact.fileBytes > settings.smallTableBytes && !masked(facts, f)
       column    <- fact.columns.find(c => IdentifierFold.same(c.name, f.column))
       splitType <- SplitType.of(column.ducklakeType)
       if CutKinds(splitType.kind)
@@ -199,7 +199,8 @@ object KeyRanges:
         factStep(facts.op(op).body, slot)
       )
       dim <- leaves.byOp.get(d.op)
-      if !rowFiltered(facts, d.op) && !masked(facts, d) && dim.bytes <= settings.dimensionMaxBytes
+      if !rowFiltered(facts, d.op) && !masked(facts, d) &&
+        dim.fileBytes <= settings.dimensionMaxBytes
       (subtree, root) = climb(facts, leaves, settings, parents, d.op, r.id)
       dimWay <- wayUp(root, r.id, parents)
       if dimWay._2 == 1 - factSlot && dimWay._1.forall((op, _) => dimStep(facts.op(op).body))
@@ -285,7 +286,7 @@ object KeyRanges:
   ): (Set[Int], Int) =
     var ops   = Set(d)
     var root  = d
-    var bytes = leaves.byOp(d).bytes
+    var bytes = leaves.byOp(d).fileBytes
     var going = true
     while going do
       parents.get(root) match
@@ -296,7 +297,7 @@ object KeyRanges:
               root = parent
             case j: OpBody.Join if innerEquality(facts, j) =>
               val other = below(facts, facts.op(parent).children(1 - slot))
-              val more  = other.toList.flatMap(leaves.byOp.get).map(_.bytes).sum
+              val more  = other.toList.flatMap(leaves.byOp.get).map(_.fileBytes).sum
               if other.forall(o =>
                   repeatable(facts, o)
                 ) && bytes + more <= settings.dimensionMaxBytes
@@ -379,6 +380,8 @@ object KeyRanges:
       .distinct
 
   /** Whether the fact's key cuts its files (after its own filters) well: else a range prunes none.
+    * Judged on the files' own sizes, as how a key cuts the files is a property of their layout,
+    * whatever columns a statement reads of them.
     */
   private def cutsWell(
       leaf: Leaf,
@@ -389,7 +392,7 @@ object KeyRanges:
       settings: EngineSettings
   ): Boolean =
     val stats = catalog.columnStats(leaf.tableId, List(column.id), leaf.kept)
-    val spans = FileSpan.of(leaf.kept, stats.getOrElse(column.id, Nil), splitType)
+    val spans = FileSpan.of(leaf.kept, stats.getOrElse(column.id, Nil), splitType, _.sizeBytes)
     ColumnChoice
       .choose(
         List(Candidate(column, splitType, spans, false, false, false)),

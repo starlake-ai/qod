@@ -132,10 +132,12 @@ class CuttingSpec extends AnyFlatSpec with Matchers:
       FileStat(1, Some("0"), Some("9"), exact = true, nullCount = Some(0)),
       FileStat(2, Some("10"), Some("19"), exact = false, nullCount = Some(0))
     )
-    val out = FileSpan.of(files, stats, t)
+    val out = FileSpan.of(files, stats, t, _.sizeBytes)
     out.map(_.known) shouldBe List(true, false, false)
     out.head.lo shouldBe Some(Bound(BigDecimal(0), "0"))
     out.map(_.sizeBytes) shouldBe List(10L, 20L, 30L)
+    // Each sized at what a read of it reads.
+    FileSpan.of(files, stats, t, f => f.sizeBytes / 10).map(_.sizeBytes) shouldBe List(1L, 2L, 3L)
   }
 
   it should "say a file may hold NULLs unless its statistics count none" in {
@@ -148,5 +150,6 @@ class CuttingSpec extends AnyFlatSpec with Matchers:
       FileStat(5, Some("0"), Some("9"), exact = true, nullCount = None)
     )
     // File 3 has no statistics row.
-    FileSpan.of(files, stats, t).map(_.mayHoldNulls) shouldBe List(false, false, true, true, true)
+    FileSpan.of(files, stats, t, _.sizeBytes).map(_.mayHoldNulls) shouldBe
+      List(false, false, true, true, true)
   }

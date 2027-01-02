@@ -125,21 +125,22 @@ class SharingSpec extends AnyFlatSpec with Matchers:
     val p          = prepared(facts)
     val coverGets  = facts.gets.collect { case g if !facts.inStatement(g.id) => g.id }
     coverGets.size shouldBe 1
-    val cover    = p.leaves.byOp(coverGets.head).bytes
+    val cover    = p.leaves.byOp(coverGets.head).fileBytes
     val planning = plan(facts)
     val chosen   = planning.outcome.fold(r => fail(r), identity)
     chosen.graph.shared shouldBe List(0)
     chosen.readBytes shouldBe cover
     // One node reads the statement's own gets, eight reads of the same table (D11).
-    p.leaves.statementBytes(facts) shouldBe 8 * cover
-    planning.bytesRead shouldBe Some(p.leaves.statementBytes(facts))
+    p.leaves.statementFileBytes(facts) shouldBe 8 * cover
+    planning.bytesRead shouldBe
+      Some(BytesRead(p.leaves.statementFileBytes(facts), p.leaves.statementBytes(facts)))
 
   it should "read a statement's own gets when its facts offer no share" in:
     val b     = new FactsBuilder
     val big   = b.get("big", BigCols, BigRows)
     val facts = b.build(summed(b, b.filter(big, BigRows / 2), big.cols(2)))
     plan(facts).outcome.fold(r => fail(r), _.readBytes) shouldBe
-      prepared(facts).leaves.statementBytes(facts)
+      prepared(facts).leaves.statementFileBytes(facts)
 
   it should "hold a shared plan's gathers to the bytes it reads, not the statement's" in:
     val (facts, _) = sums("big", 8)
@@ -159,7 +160,7 @@ class SharingSpec extends AnyFlatSpec with Matchers:
       EngineSettings.Default.broadcastMaxBytes
     )
     guard(chosen.readBytes) should not be None
-    guard(planning.bytesRead.get) shouldBe None
+    guard(planning.bytesRead.get.files) shouldBe None
 
   it should "judge the plan with no share when the shared plan is refused" in:
     // The share is chosen by cost, and its cover's stage makes three stages where the plan with no

@@ -18,6 +18,7 @@ import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry.{EventJournal, StatementEvent, StatementQuery}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.split.{ShapeFingerprint, SplitDecision, SplitDecisions, SplitRequest}
+import ai.starlake.quack.split.engine.BytesRead
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -150,7 +151,12 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         IO.pure(
           Some(
             SplitDecision
-              .oneNode("not_worth_it", Some("default_rate"), Some(4096L), pipelineBreaker = true)
+              .oneNode(
+                "not_worth_it",
+                Some("default_rate"),
+                Some(BytesRead(4096L, 1024L)),
+                pipelineBreaker = true
+              )
           )
         )
       )
@@ -163,6 +169,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
       e.status shouldBe "ok"
       e.splitReason shouldBe Some("not_worth_it")
       e.bytesRead shouldBe Some(4096L)
+      e.columnBytes shouldBe Some(1024L)
       e.runMode shouldBe "one_node"
       e.fragments shouldBe None
       e.pipelineBreaker shouldBe true
@@ -189,7 +196,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
           SplitDecision.oneNode(
             "not_worth_it",
             Some("default_rate"),
-            Some(4096L),
+            Some(BytesRead(4096L, 1024L)),
             pipelineBreaker = true
           )
         )
@@ -222,12 +229,14 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
         val e = onlyRow(journal, store)
         e.splitReason shouldBe Some("not_worth_it")
         e.bytesRead shouldBe bytes
+        e.columnBytes shouldBe bytes.map(_ => 1024L)
       }
     }
   }
 
   it should "tell the decision how the statement ended, for its shape to learn" in {
-    val decision          = SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(4096L))
+    val decision =
+      SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(BytesRead(4096L, 1024L)))
     val decisions         = new StubDecisions(IO.pure(Some(decision)))
     val (router, _, _, _) = setup(decisions)
     router
@@ -274,7 +283,7 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
             SplitDecision.Split,
             SplitDecision.WouldSplit,
             Some("default_rate"),
-            Some(8L << 30),
+            Some(BytesRead(8L << 30, 8L << 30)),
             None
           )
         )
@@ -309,8 +318,9 @@ class FlightSqlRouterSplitSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "answer the statement's rows when learn throws, and still record it" in {
-    val decision  = SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(4096L))
-    val decisions = new StubDecisions(IO.pure(Some(decision)), learnThrows = true)
+    val decision =
+      SplitDecision.oneNode("not_worth_it", Some("default_rate"), Some(BytesRead(4096L, 1024L)))
+    val decisions                   = new StubDecisions(IO.pure(Some(decision)), learnThrows = true)
     val (router, journal, store, _) = setup(decisions)
     router
       .execute("split-8", "alice", poolKey, Sql, recordAs = None)

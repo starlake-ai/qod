@@ -31,6 +31,7 @@ import ai.starlake.quack.edge.authz.{
 }
 import ai.starlake.quack.split.*
 import ai.starlake.quack.split.engine.{
+  BytesRead,
   EnginePlan,
   EnginePlanned,
   EngineReasons,
@@ -85,7 +86,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     SplitDecision.Split,
     SplitDecision.WouldSplit,
     Some("default_rate"),
-    Some(2L << 30),
+    Some(BytesRead(2L << 30, 1L << 30)),
     Some(Plan),
     pipelineBreaker = true
   )
@@ -264,6 +265,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       e.computeMs shouldBe Some(100L)
       e.splitReason shouldBe None
       e.bytesRead shouldBe Some(2L << 30)
+      e.columnBytes shouldBe Some(1L << 30)
       e.nodeId shouldBe routed.toOption.get.nodeId
       decisions.learned shouldBe empty
     }
@@ -945,6 +947,7 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
         e.fragments shouldBe None
         e.tasks shouldBe Nil
         e.bytesRead shouldBe None
+        e.columnBytes shouldBe None
         e.computeMs.getOrElse(0L) should be >= taskMs
       }
     }
@@ -959,7 +962,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     runner.requests.asScala.toList.map(_.shapeShown) shouldBe List(true)
     val e = onlyRow(s)
     e.fragments shouldBe Some(2)
-    e.bytesRead shouldBe Decision.bytesRead
+    e.bytesRead shouldBe Decision.bytesRead.map(_.files)
+    e.columnBytes shouldBe Decision.bytesRead.map(_.columns)
   }
 
   // One registry entry from the decision to the call that answers (decision 11): a kill between

@@ -54,7 +54,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
       List(Share(0, 0, cover.op, List(ShareConsumer(count.op, replacement.op, from))))
     )
     val coverGet                   = facts.op(cover.op).children.head
-    def leaf(op: Int, bytes: Long) = Leaf(op, 1L, Nil, Nil, 0L, bytes, Nil, Nil)
+    def leaf(op: Int, bytes: Long) = Leaf(op, 1L, Nil, Nil, Map.empty, 0L, bytes, bytes, Nil, Nil)
     val leaves                     =
       Leaves(Map(own.op -> leaf(own.op, 100L), coverGet -> leaf(coverGet, 1000L)), Map.empty)
     leaves.statementBytes(facts) shouldBe 100L
@@ -156,7 +156,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     )
     val leaf = measure(b.build(b.projection(t, t.cols))).toOption.get.byOp(0)
     leaf.kept.size shouldBe 2
-    leaf.bytes shouldBe 2L * 256 * 1024 * 1024
+    leaf.columnBytes shouldBe 2L * 256 * 1024 * 1024
 
   it should "form no family between join columns of different types" in:
     // facts types differ, the catalog's agree. qod-node casts the INTEGER side to the comparison's
@@ -235,6 +235,119 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
     chained.head.map(_._1).toSet shouldBe Set(0, 1, 2)
     chained.head.map(_._2.bounds).distinct.size shouldBe 1
 
+  /** A table of 4 files of 1000 bytes and 250 rows each, sorted on k, whose files store k in 100
+    * bytes, a in 50, b in 300, c in 400 and d in 5000 (past the file's own size), and no size for
+    * e, each file's footer taking 20 bytes (`footer`).
+    */
+  private def priced(footer: Long = 20L): FakeCatalog = new FakeCatalog(
+    List(
+      FakeCatalog.Table(
+        "t",
+        1000L,
+        4,
+        1000L,
+        List(
+          "k" -> "int64",
+          "a" -> "int64",
+          "b" -> "varchar",
+          "c" -> "varchar",
+          "d" -> "varchar",
+          "e" -> "varchar"
+        ),
+        Some("k"),
+        1000L,
+        columnBytes = Map("k" -> 100L, "a" -> 50L, "b" -> 300L, "c" -> 400L, "d" -> 5000L),
+        footerBytes = footer
+      )
+    )
+  )
+
+  /** The leaf of a get of t outputting `columns` (all BIGINT) under `estimate` rows. */
+  private def pricedLeaf(
+      columns: List[String],
+      estimate: Long = 1000L,
+      filters: List[GetFilter] = Nil,
+      masked: List[String] = Nil,
+      rowFiltered: Boolean = false,
+      catalog: FakeCatalog = priced()
+  ): Leaf =
+    val b = new FactsBuilder
+    val t = b.get(
+      "t",
+      columns.map(_ -> "BIGINT"),
+      estimate,
+      masked = masked,
+      filters = filters,
+      rowFiltered = rowFiltered
+    )
+    measure(b.build(b.projection(t, t.cols)), catalog).toOption.get.byOp(0)
+
+  "A get" should "be priced at the bytes of the columns it outputs, and its footer, in each file" in:
+    val leaf = pricedLeaf(List("k", "a"))
+    leaf.columnBytes shouldBe 4L * (20 + 100 + 50)
+    leaf.fileBytes shouldBe 4L * 1000
+    leaf.reads.values.toSet shouldBe Set(170L)
+
+  it should "add the columns it filters on, which it need not output" in:
+    val leaf =
+      pricedLeaf(List("a"), filters = List(GetFilter("b", "=", "VARCHAR", List("'x'"))))
+    leaf.kept should have size 4
+    leaf.columnBytes shouldBe 4L * (20 + 50 + 300)
+
+  it should "count a file whole when it stored no size for a column read" in:
+    pricedLeaf(List("a", "e")).columnBytes shouldBe 4L * 1000
+
+  it should "never price a file above its size, nor under one byte" in:
+    pricedLeaf(List("d")).columnBytes shouldBe 4L * 1000
+    // Nothing read but the footer, here of no byte.
+    pricedLeaf(Nil, catalog = priced(footer = 0L)).columnBytes shouldBe 4L
+    pricedLeaf(Nil).columnBytes shouldBe 4L * 20
+
+  it should "count its files whole when a row policy or a mask covers it" in:
+    pricedLeaf(List("a"), rowFiltered = true).columnBytes shouldBe 4L * 1000
+    pricedLeaf(List("a"), masked = List("a")).columnBytes shouldBe 4L * 1000
+    pricedLeaf(List("a"), masked = List("c")).columnBytes shouldBe 4L * 1000
+
+  it should "count its files whole when its estimate shows a filter the facts do not report" in:
+    pricedLeaf(List("a"), estimate = 200L).columnBytes shouldBe 4L * 1000
+    // A reported filter explains a lower estimate.
+    pricedLeaf(
+      List("a"),
+      estimate = 200L,
+      filters = List(GetFilter("b", "=", "VARCHAR", List("'x'")))
+    ).columnBytes shouldBe 4L * (20 + 50 + 300)
+
+  it should "cut its ranges on the bytes it reads of each file" in:
+    val b      = new FactsBuilder
+    val t      = b.get("t", List("k" -> "BIGINT", "a" -> "BIGINT"), 1000L)
+    val facts  = b.build(b.projection(t, t.cols))
+    val leaves = measure(facts, priced()).toOption.get
+    val cut    = leaves.cuts(0).find(_.column.name == "k").get
+    cut.tasks shouldBe 4
+    cut.rangeBytes shouldBe Vector.fill(4)(170L)
+    leaves.statementBytes(facts) shouldBe 4L * 170
+    leaves.statementFileBytes(facts) shouldBe 4L * 1000
+
+  it should "keep its price per file when a key range narrows it" in:
+    val b      = new FactsBuilder
+    val t      = b.get("t", List("k" -> "BIGINT", "a" -> "BIGINT"), 1000L)
+    val facts  = b.build(b.projection(t, t.cols))
+    val leaves = measure(facts, priced()).toOption.get
+    val k      = CatalogColumn(100, "k", "int64")
+    // The fake's files hold k from 1 to 250, 251 to 500, ...: this range keeps two.
+    val range    = KeyRange.Within(Bound(BigDecimal(300), "300"), Bound(BigDecimal(600), "600"))
+    val narrowed = Leaves.narrowed(
+      facts,
+      leaves,
+      Map(0 -> List(ColumnRange(k, SplitType.of("int64").get, range))),
+      priced(),
+      8,
+      EngineSettings.Default
+    )
+    narrowed.byOp(0).kept should have size 2
+    narrowed.byOp(0).columnBytes shouldBe 2L * 170
+    narrowed.byOp(0).fileBytes shouldBe 2L * 1000
+
   "FactsBuilder" should "give a projection's and a group key's column copy the source of the original" in:
     val b = new FactsBuilder
     val t = b.get("lineitem", List("l_orderkey" -> "BIGINT", "l_quantity" -> "DECIMAL(15,2)"), 10)
@@ -295,7 +408,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
       Settings
     )
     narrowed.byOp(0).kept.map(_.id) shouldBe List(10010L, 10011L, 10012L, 10013L)
-    narrowed.byOp(0).bytes shouldBe 4L * 256 * 1024 * 1024
+    narrowed.byOp(0).columnBytes shouldBe 4L * 256 * 1024 * 1024
     narrowed.byOp(1) shouldBe leaves.byOp(1)
     val cut = narrowed.cuts(0).find(_.column.name == "s_day").get
     cut.tasks shouldBe 4
@@ -323,7 +436,7 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
       Settings
     )
     narrowed.byOp(0).kept shouldBe Nil
-    narrowed.byOp(0).bytes shouldBe 0L
+    narrowed.byOp(0).columnBytes shouldBe 0L
     narrowed.cuts.get(0).toList.flatten.exists(_.column.name == "s_day") shouldBe false
 
   it should "answer the very same leaves when no fact has a range" in:
@@ -350,6 +463,12 @@ class LeavesSpec extends AnyFlatSpec with Matchers:
           columnIds: List[Long],
           files: List[DataFileInfo]
       ): Map[Long, List[FileStat]] = c.columnStats(tableId, columnIds, files)
+      def readBytes(
+          tableId: Long,
+          columnIds: List[Long],
+          files: List[DataFileInfo],
+          snapshot: Long
+      ): Map[Long, FileRead] = c.readBytes(tableId, columnIds, files, snapshot)
       def partitionColumns(tableId: Long, snapshot: Long): List[Long] =
         partitions.incrementAndGet()
         c.partitionColumns(tableId, snapshot)

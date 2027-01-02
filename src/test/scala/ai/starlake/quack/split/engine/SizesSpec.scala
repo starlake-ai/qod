@@ -449,8 +449,12 @@ class SizesSpec extends AnyFlatSpec with Matchers:
   }
 
   "a kept share" should "be what a key range keeps of a get's files, for the gets it narrowed only" in {
+    // Its files' bytes, whatever the get reads of them.
     def leaves(bytes: Map[Int, Long]): Leaves =
-      Leaves(bytes.map((op, b) => op -> Leaf(op, 1L, Nil, Nil, 0L, b, Nil, Nil)), Map.empty)
+      Leaves(
+        bytes.map((op, b) => op -> Leaf(op, 1L, Nil, Nil, Map.empty, 0L, b / 3, b, Nil, Nil)),
+        Map.empty
+      )
     Sizes.keptShares(
       leaves(Map(0 -> 800L, 1 -> 100L, 2 -> 0L)),
       leaves(Map(0 -> 200L, 1 -> 100L, 2 -> 0L))

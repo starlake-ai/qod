@@ -237,9 +237,9 @@ final class PostgresTelemetryStore(
           "INSERT INTO qodstate_stmt_history" +
             " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id," +
             " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker, tasks, compute_ms," +
-            " run_profile, access_decision)" +
+            " run_profile, access_decision, column_bytes)" +
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?," +
-            " CAST(? AS jsonb), CAST(? AS jsonb))"
+            " CAST(? AS jsonb), CAST(? AS jsonb), ?)"
         )
         try
           events.foreach { e =>
@@ -281,6 +281,11 @@ final class PostgresTelemetryStore(
             )
             ps.setString(21, e.runProfile.orNull)
             ps.setString(22, e.accessDecision.orNull)
+            ps.setObject(
+              23,
+              e.columnBytes.map(java.lang.Long.valueOf).orNull,
+              java.sql.Types.BIGINT
+            )
             ps.addBatch()
           }
           ps.executeBatch()
@@ -383,7 +388,7 @@ final class PostgresTelemetryStore(
     "id, ts, username, tenant, pool, node_id, sql," +
       " status, duration_ms, prepare_ms, error, pat_id," +
       " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker," +
-      " tasks::text AS tasks, compute_ms"
+      " tasks::text AS tasks, compute_ms, column_bytes"
 
   private def statementRowOf(
       rs: java.sql.ResultSet,
@@ -416,6 +421,7 @@ final class PostgresTelemetryStore(
         runMode = rs.getString("run_mode"),
         fragments = fragments,
         bytesRead = long("bytes_read"),
+        columnBytes = long("column_bytes"),
         splitReason = Option(rs.getString("split_reason")),
         pipelineBreaker = rs.getBoolean("pipeline_breaker"),
         tasks = StatementTask.fromJson(Option(rs.getString("tasks"))),
@@ -427,15 +433,18 @@ final class PostgresTelemetryStore(
 
   override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
     withConn { c =>
-      // The partial index idx_qodstate_stmt_history_measured (0065) holds exactly these rows. The
-      // window runs over all of them before the LIMIT (bounded by history retention); the timeout
-      // keeps a slow control plane from holding the boot, whose caller then starts empty.
+      // The partial index idx_qodstate_stmt_history_measured (0065) holds these rows and the ones
+      // written before column_bytes (0081), which the filter on it drops: their bytes count whole
+      // files, which a rate is no longer priced over. The window runs over all of them before the
+      // LIMIT (bounded by history retention); the timeout keeps a slow control plane from holding
+      // the boot, whose caller then starts empty.
       val ps = c.prepareStatement(
-        "SELECT tenant, tenant_db, pool, shape, duration_ms, bytes_read FROM (" +
-          "SELECT tenant, tenant_db, pool, shape, duration_ms, bytes_read, ts, id, row_number() OVER" +
+        "SELECT tenant, tenant_db, pool, shape, duration_ms, column_bytes FROM (" +
+          "SELECT tenant, tenant_db, pool, shape, duration_ms, column_bytes, ts, id, row_number() OVER" +
           " (PARTITION BY tenant, tenant_db, pool, shape ORDER BY ts DESC, id DESC) AS n" +
           " FROM qodstate_stmt_history WHERE bytes_read > 0 AND run_mode = 'one_node'" +
-          " AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL AND pipeline_breaker) r" +
+          " AND status = 'ok' AND shape IS NOT NULL AND tenant_db IS NOT NULL AND pipeline_breaker" +
+          " AND column_bytes > 0) r" +
           " WHERE n <= ? ORDER BY ts DESC, id DESC LIMIT ?"
       )
       try

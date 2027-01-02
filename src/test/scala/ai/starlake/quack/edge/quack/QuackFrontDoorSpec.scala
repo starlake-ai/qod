@@ -23,6 +23,7 @@ import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
 import ai.starlake.quack.security.InMemoryAuthService
 import ai.starlake.quack.split.*
 import ai.starlake.quack.split.engine.{
+  BytesRead,
   EnginePlan,
   EnginePlanned,
   EngineRunRequest,
@@ -4198,7 +4199,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
           SplitDecision.Split,
           SplitDecision.WouldSplit,
           Some("default_rate"),
-          Some(2L << 30),
+          Some(BytesRead(2L << 30, 2L << 30)),
           Some(plan),
           pipelineBreaker = true
         )

@@ -25,73 +25,13 @@
       "kind" : "hash",
       "partitions" : 8,
       "readers" : [
-        3
-      ]
-    },
-    {
-      "cut" : {
-        "ranges" : [
-          {
-            "hi" : "1500001",
-            "lo" : null,
-            "nulls" : true
-          },
-          {
-            "hi" : "3187501",
-            "lo" : "1500001",
-            "nulls" : false
-          },
-          {
-            "hi" : "4687501",
-            "lo" : "3187501",
-            "nulls" : false
-          },
-          {
-            "hi" : "6187501",
-            "lo" : "4687501",
-            "nulls" : false
-          },
-          {
-            "hi" : "7687501",
-            "lo" : "6187501",
-            "nulls" : false
-          },
-          {
-            "hi" : "9000001",
-            "lo" : "7687501",
-            "nulls" : false
-          },
-          {
-            "hi" : "10500001",
-            "lo" : "9000001",
-            "nulls" : false
-          },
-          {
-            "hi" : null,
-            "lo" : "10500001",
-            "nulls" : false
-          }
-        ],
-        "type" : "BIGINT"
-      },
-      "from" : 1,
-      "id" : 1,
-      "keys" : [
-        {
-          "col" : 26,
-          "type" : "BIGINT"
-        }
-      ],
-      "kind" : "range",
-      "partitions" : 8,
-      "readers" : [
         2
       ]
     },
     {
       "cut" : null,
-      "from" : 2,
-      "id" : 2,
+      "from" : 1,
+      "id" : 1,
       "keys" : [
         {
           "col" : 35,
@@ -113,13 +53,13 @@
       "kind" : "hash",
       "partitions" : 8,
       "readers" : [
-        3
+        2
       ]
     },
     {
       "cut" : null,
-      "from" : 3,
-      "id" : 3,
+      "from" : 2,
+      "id" : 2,
       "keys" : [
         {
           "col" : 52,
@@ -129,23 +69,23 @@
       "kind" : "hash",
       "partitions" : 8,
       "readers" : [
-        4
+        3
       ]
     },
     {
       "cut" : null,
-      "from" : 4,
-      "id" : 4,
+      "from" : 3,
+      "id" : 3,
       "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        5
+        4
       ]
     }
   ],
-  "final" : 5,
+  "final" : 4,
   "shared" : [
   ],
   "stages" : [
@@ -197,13 +137,13 @@
                 "nulls" : true
               },
               {
-                "hi" : "60450588",
+                "hi" : "60000001",
                 "lo" : "30000001",
                 "nulls" : false
               },
               {
                 "hi" : "90450573",
-                "lo" : "60450588",
+                "lo" : "60000001",
                 "nulls" : false
               },
               {
@@ -274,6 +214,18 @@
         {
           "mode" : "whole",
           "op" : 13
+        },
+        {
+          "mode" : "whole",
+          "op" : 14
+        },
+        {
+          "mode" : "whole",
+          "op" : 15
+        },
+        {
+          "mode" : "partial",
+          "op" : 16
         }
       ],
       "outputs" : [
@@ -336,85 +288,9 @@
           "keep" : [
           ],
           "op" : 11
-        }
-      ],
-      "root" : 13,
-      "tasks" : 8
-    },
-    {
-      "id" : 2,
-      "inputs" : [
-        {
-          "exchange" : 1,
-          "op" : 15,
-          "slot" : 0
-        }
-      ],
-      "ops" : [
-        {
-          "mode" : "whole",
-          "op" : 14
         },
         {
-          "mode" : "whole",
-          "op" : 15
-        },
-        {
-          "mode" : "partial",
-          "op" : 16
-        }
-      ],
-      "outputs" : [
-        2
-      ],
-      "reads" : [
-        {
-          "cut" : {
-            "column" : "c_customer_sk",
-            "ranges" : [
-              {
-                "hi" : "1500001",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "3187501",
-                "lo" : "1500001",
-                "nulls" : false
-              },
-              {
-                "hi" : "4687501",
-                "lo" : "3187501",
-                "nulls" : false
-              },
-              {
-                "hi" : "6187501",
-                "lo" : "4687501",
-                "nulls" : false
-              },
-              {
-                "hi" : "7687501",
-                "lo" : "6187501",
-                "nulls" : false
-              },
-              {
-                "hi" : "9000001",
-                "lo" : "7687501",
-                "nulls" : false
-              },
-              {
-                "hi" : "10500001",
-                "lo" : "9000001",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "10500001",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
+          "cut" : null,
           "keep" : [
           ],
           "op" : 14
@@ -424,7 +300,7 @@
       "tasks" : 8
     },
     {
-      "id" : 3,
+      "id" : 2,
       "inputs" : [
         {
           "exchange" : 0,
@@ -432,7 +308,7 @@
           "slot" : 0
         },
         {
-          "exchange" : 2,
+          "exchange" : 1,
           "op" : 16,
           "slot" : 0
         }
@@ -476,7 +352,7 @@
         }
       ],
       "outputs" : [
-        3
+        2
       ],
       "reads" : [
       ],
@@ -484,25 +360,25 @@
       "tasks" : 8
     },
     {
-      "id" : 4,
+      "id" : 3,
       "inputs" : [
         {
-          "exchange" : 3,
+          "exchange" : 2,
           "op" : 21,
           "slot" : 0
         },
         {
-          "exchange" : 3,
+          "exchange" : 2,
           "op" : 23,
           "slot" : 0
         },
         {
-          "exchange" : 3,
+          "exchange" : 2,
           "op" : 25,
           "slot" : 0
         },
         {
-          "exchange" : 3,
+          "exchange" : 2,
           "op" : 27,
           "slot" : 0
         }
@@ -562,7 +438,7 @@
         }
       ],
       "outputs" : [
-        4
+        3
       ],
       "reads" : [
       ],
@@ -570,10 +446,10 @@
       "tasks" : 8
     },
     {
-      "id" : 5,
+      "id" : 4,
       "inputs" : [
         {
-          "exchange" : 4,
+          "exchange" : 3,
           "op" : 33,
           "slot" : 0
         }

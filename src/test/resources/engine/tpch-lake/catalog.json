@@ -1913,111 +1913,193 @@
       "files" : [
         {
           "id" : 0,
-          "pathHash" : -4707509565493816750,
+          "pathHash" : 6731295776283616973,
           "recordCount" : 374749,
           "sizeBytes" : 12876251
         },
         {
           "id" : 1,
-          "pathHash" : 2222572608471222883,
+          "pathHash" : 4438865637369280435,
           "recordCount" : 375859,
-          "sizeBytes" : 12917731
+          "sizeBytes" : 12917470
         },
         {
           "id" : 2,
-          "pathHash" : -8432048042539670085,
+          "pathHash" : 5972268887855490183,
           "recordCount" : 374308,
           "sizeBytes" : 12853719
         },
         {
           "id" : 3,
-          "pathHash" : -1342656117298118661,
+          "pathHash" : -1680435481483546375,
           "recordCount" : 374663,
-          "sizeBytes" : 12867890
+          "sizeBytes" : 12867897
         },
         {
           "id" : 4,
-          "pathHash" : 3737216161842079161,
+          "pathHash" : -6479825821915278634,
           "recordCount" : 375880,
-          "sizeBytes" : 12911912
+          "sizeBytes" : 12911717
         },
         {
           "id" : 5,
-          "pathHash" : 2241767215647284598,
+          "pathHash" : 3460899647659906383,
           "recordCount" : 374577,
           "sizeBytes" : 12862547
         },
         {
           "id" : 6,
-          "pathHash" : 3979588024559914599,
+          "pathHash" : 6083299336341216916,
           "recordCount" : 374480,
-          "sizeBytes" : 12864205
+          "sizeBytes" : 12864206
         },
         {
           "id" : 7,
-          "pathHash" : 6047624430558794013,
+          "pathHash" : 6363152677713277058,
           "recordCount" : 375155,
-          "sizeBytes" : 12889898
+          "sizeBytes" : 12889697
         },
         {
           "id" : 8,
-          "pathHash" : 1544281142187336301,
+          "pathHash" : -3935883830977882923,
           "recordCount" : 375453,
           "sizeBytes" : 12895434
         },
         {
           "id" : 9,
-          "pathHash" : 5018127811326436774,
+          "pathHash" : -8144848283192191023,
           "recordCount" : 375684,
           "sizeBytes" : 12904410
         },
         {
           "id" : 10,
-          "pathHash" : 8307180516233450684,
+          "pathHash" : 6613870125633389363,
           "recordCount" : 374732,
           "sizeBytes" : 12871943
         },
         {
           "id" : 11,
-          "pathHash" : 9220058169966431736,
+          "pathHash" : 5453494347189229167,
           "recordCount" : 375043,
-          "sizeBytes" : 12882276
+          "sizeBytes" : 12882661
         },
         {
           "id" : 12,
-          "pathHash" : 3892175433212807506,
+          "pathHash" : -7037097386286894453,
           "recordCount" : 375388,
-          "sizeBytes" : 12900451
+          "sizeBytes" : 12900926
         },
         {
           "id" : 13,
-          "pathHash" : 2515936546863266035,
+          "pathHash" : -3673575306288726695,
           "recordCount" : 374518,
           "sizeBytes" : 12862579
         },
         {
           "id" : 14,
-          "pathHash" : -6554441437273344483,
+          "pathHash" : 8723256091655280578,
           "recordCount" : 374623,
           "sizeBytes" : 12869915
         },
         {
           "id" : 15,
-          "pathHash" : -7884221619550236652,
+          "pathHash" : -4848090168135938666,
           "recordCount" : 376103,
-          "sizeBytes" : 12925059
+          "sizeBytes" : 12924840
         }
       ],
       "id" : 1,
       "name" : "lineitem",
       "partitionColumns" : [
       ],
+      "reads" : [
+        {
+          "columnBytes" : "584594 1759546 789829 91878 283707 1933532 189278 189249 88123 49595 603975 603056 603711 95655 142446 4772581",
+          "fileId" : 0,
+          "footerBytes" : 7637
+        },
+        {
+          "columnBytes" : "584541 1764302 793772 92056 284669 1939342 189920 189890 88309 50621 606881 605834 607893 96014 142936 4784848",
+          "fileId" : 1,
+          "footerBytes" : 7783
+        },
+        {
+          "columnBytes" : "583458 1756866 788273 91368 283511 1931435 189150 189116 88062 49631 602726 601982 602931 95626 142348 4761632",
+          "fileId" : 2,
+          "footerBytes" : 7745
+        },
+        {
+          "columnBytes" : "584019 1758891 789608 91709 283706 1933100 189273 189240 87957 50347 603502 603107 603875 95673 142442 4765896",
+          "fileId" : 3,
+          "footerBytes" : 7693
+        },
+        {
+          "columnBytes" : "585209 1764368 793803 91829 284671 1939191 189923 189900 88295 50668 607334 605992 607072 96000 142930 4779030",
+          "fileId" : 4,
+          "footerBytes" : 7643
+        },
+        {
+          "columnBytes" : "584386 1758565 789171 91757 283704 1932677 189271 189240 87950 50534 603319 602242 603283 95681 142450 4762797",
+          "fileId" : 5,
+          "footerBytes" : 7661
+        },
+        {
+          "columnBytes" : "584546 1757781 788819 91177 283511 1932328 189146 189108 87943 50429 603035 601848 603136 95604 142353 4767988",
+          "fileId" : 6,
+          "footerBytes" : 7595
+        },
+        {
+          "columnBytes" : "584936 1761217 791294 91341 284090 1935556 189536 189511 88226 49742 605963 604592 608300 95797 142643 4771437",
+          "fileId" : 7,
+          "footerBytes" : 7657
+        },
+        {
+          "columnBytes" : "584351 1762485 792330 91283 284285 1937321 189662 189633 88070 50229 605742 604872 606118 95882 142738 4775013",
+          "fileId" : 8,
+          "footerBytes" : 7561
+        },
+        {
+          "columnBytes" : "584744 1763226 793192 91538 284482 1938035 189793 189761 88205 50467 606390 607324 607735 95945 142833 4775210",
+          "fileId" : 9,
+          "footerBytes" : 7671
+        },
+        {
+          "columnBytes" : "584455 1759266 789839 91631 283706 1933618 189280 189248 87795 49217 607587 602713 603811 95671 142452 4766172",
+          "fileId" : 10,
+          "footerBytes" : 7623
+        },
+        {
+          "columnBytes" : "584940 1760582 790856 91481 284092 1935172 189533 189501 88245 50501 604758 603518 604841 95805 142651 4770531",
+          "fileId" : 11,
+          "footerBytes" : 7795
+        },
+        {
+          "columnBytes" : "584648 1761288 792072 91729 284286 1937071 189661 189628 88475 50980 605297 611210 605625 95876 142735 4774743",
+          "fileId" : 12,
+          "footerBytes" : 7743
+        },
+        {
+          "columnBytes" : "583960 1757881 789005 91560 283511 1932216 189146 189106 88201 50307 602940 601980 603241 95626 142351 4765972",
+          "fileId" : 13,
+          "footerBytes" : 7717
+        },
+        {
+          "columnBytes" : "584043 1758618 789310 91614 283705 1932981 189283 189250 87956 50592 604315 602390 603652 95691 142447 4768614",
+          "fileId" : 14,
+          "footerBytes" : 7595
+        },
+        {
+          "columnBytes" : "585587 1765796 794592 91527 284861 1940663 190045 190011 88392 50111 607486 606716 608865 96067 143028 4785599",
+          "fileId" : 15,
+          "footerBytes" : 7635
+        }
+      ],
       "schema" : "main",
       "sortExpressions" : [
         "l_orderkey"
       ],
       "stats" : {
-        "fileSizeBytes" : 206156220,
+        "fileSizeBytes" : 206156212,
         "recordCount" : 6001215
       }
     },
@@ -3100,97 +3182,97 @@
       "files" : [
         {
           "id" : 16,
-          "pathHash" : 7623663163634875158,
+          "pathHash" : -403034972836392654,
           "recordCount" : 93751,
           "sizeBytes" : 3511953
         },
         {
           "id" : 17,
-          "pathHash" : -5628455737681873795,
+          "pathHash" : -3344069043892773801,
           "recordCount" : 93752,
           "sizeBytes" : 3512479
         },
         {
           "id" : 18,
-          "pathHash" : 1959911518246410312,
+          "pathHash" : 5550453668331403023,
           "recordCount" : 93752,
           "sizeBytes" : 3511557
         },
         {
           "id" : 19,
-          "pathHash" : 5460907242494548810,
+          "pathHash" : 648205648277492809,
           "recordCount" : 93745,
           "sizeBytes" : 3511687
         },
         {
           "id" : 20,
-          "pathHash" : 5612069749128293102,
+          "pathHash" : -8723797436584997506,
           "recordCount" : 93751,
           "sizeBytes" : 3514662
         },
         {
           "id" : 21,
-          "pathHash" : -2988100921118701732,
+          "pathHash" : 251830390221014836,
           "recordCount" : 93752,
           "sizeBytes" : 3512560
         },
         {
           "id" : 22,
-          "pathHash" : -2915342704395445098,
+          "pathHash" : -1337770756647185011,
           "recordCount" : 93752,
           "sizeBytes" : 3511348
         },
         {
           "id" : 23,
-          "pathHash" : 395882629242254882,
+          "pathHash" : -2906253269303585476,
           "recordCount" : 93745,
           "sizeBytes" : 3512027
         },
         {
           "id" : 24,
-          "pathHash" : 7448236695204458195,
+          "pathHash" : 3672869025280894504,
           "recordCount" : 93751,
           "sizeBytes" : 3511856
         },
         {
           "id" : 25,
-          "pathHash" : 618618896414852080,
+          "pathHash" : -1135659510672646038,
           "recordCount" : 93752,
           "sizeBytes" : 3509229
         },
         {
           "id" : 26,
-          "pathHash" : 4725100292170380062,
+          "pathHash" : -5151868974830357189,
           "recordCount" : 93752,
           "sizeBytes" : 3511410
         },
         {
           "id" : 27,
-          "pathHash" : -7489184864963488565,
+          "pathHash" : 4662436656909820885,
           "recordCount" : 93745,
           "sizeBytes" : 3510852
         },
         {
           "id" : 28,
-          "pathHash" : 3715244177257372461,
+          "pathHash" : 4831754784214175568,
           "recordCount" : 93751,
           "sizeBytes" : 3511760
         },
         {
           "id" : 29,
-          "pathHash" : 1896723521199601184,
+          "pathHash" : -7581827739811953199,
           "recordCount" : 93752,
           "sizeBytes" : 3509286
         },
         {
           "id" : 30,
-          "pathHash" : -3108172194159079734,
+          "pathHash" : -8255111012569617114,
           "recordCount" : 93752,
           "sizeBytes" : 3511948
         },
         {
           "id" : 31,
-          "pathHash" : 413876766766078542,
+          "pathHash" : -6126664014044041012,
           "recordCount" : 93745,
           "sizeBytes" : 3510364
         }
@@ -3198,6 +3280,88 @@
       "id" : 3,
       "name" : "orders",
       "partitionColumns" : [
+      ],
+      "reads" : [
+        {
+          "columnBytes" : "373974 430778 23963 524629 150986 35722 122805 53 1841309",
+          "fileId" : 16,
+          "footerBytes" : 1405
+        },
+        {
+          "columnBytes" : "373813 430749 23938 524542 150986 35728 122814 53 1842100",
+          "fileId" : 17,
+          "footerBytes" : 1427
+        },
+        {
+          "columnBytes" : "373811 430496 23958 524580 150986 35717 122751 53 1841459",
+          "fileId" : 18,
+          "footerBytes" : 1417
+        },
+        {
+          "columnBytes" : "373775 430775 23938 524384 150986 35721 122787 53 1841426",
+          "fileId" : 19,
+          "footerBytes" : 1513
+        },
+        {
+          "columnBytes" : "373802 430759 23954 524531 150986 35720 122797 53 1844268",
+          "fileId" : 20,
+          "footerBytes" : 1463
+        },
+        {
+          "columnBytes" : "373802 430920 23952 524710 150986 35725 122759 53 1841889",
+          "fileId" : 21,
+          "footerBytes" : 1435
+        },
+        {
+          "columnBytes" : "373946 430589 23972 524238 150986 35721 122805 53 1841294",
+          "fileId" : 22,
+          "footerBytes" : 1415
+        },
+        {
+          "columnBytes" : "373754 430660 23938 524374 150985 35717 122796 53 1841926",
+          "fileId" : 23,
+          "footerBytes" : 1495
+        },
+        {
+          "columnBytes" : "373819 430765 23918 524474 150986 35720 122812 53 1841495",
+          "fileId" : 24,
+          "footerBytes" : 1485
+        },
+        {
+          "columnBytes" : "373786 430517 23968 524627 150987 35722 122825 53 1838988",
+          "fileId" : 25,
+          "footerBytes" : 1427
+        },
+        {
+          "columnBytes" : "373800 430830 23940 524735 150986 35721 122804 53 1840809",
+          "fileId" : 26,
+          "footerBytes" : 1403
+        },
+        {
+          "columnBytes" : "373793 430409 23954 524629 150986 35722 122818 53 1840764",
+          "fileId" : 27,
+          "footerBytes" : 1395
+        },
+        {
+          "columnBytes" : "373794 430747 23948 524305 150986 35724 122843 53 1841570",
+          "fileId" : 28,
+          "footerBytes" : 1461
+        },
+        {
+          "columnBytes" : "373798 430662 23956 524463 150986 35717 122823 53 1839078",
+          "fileId" : 29,
+          "footerBytes" : 1421
+        },
+        {
+          "columnBytes" : "373811 430732 23950 524723 150986 35719 122797 53 1841453",
+          "fileId" : 30,
+          "footerBytes" : 1395
+        },
+        {
+          "columnBytes" : "373779 430608 23962 524516 150986 35719 122798 53 1840237",
+          "fileId" : 31,
+          "footerBytes" : 1377
+        }
       ],
       "schema" : "main",
       "sortExpressions" : [
@@ -3531,49 +3695,49 @@
       "files" : [
         {
           "id" : 32,
-          "pathHash" : 613713430162835120,
+          "pathHash" : 135370012130468689,
           "recordCount" : 100000,
           "sizeBytes" : 5308810
         },
         {
           "id" : 33,
-          "pathHash" : 7551787404362558027,
+          "pathHash" : 6083056032518530613,
           "recordCount" : 100000,
           "sizeBytes" : 5310113
         },
         {
           "id" : 34,
-          "pathHash" : -5662647661263724077,
+          "pathHash" : -1515216424842494112,
           "recordCount" : 100000,
           "sizeBytes" : 5311679
         },
         {
           "id" : 35,
-          "pathHash" : -9090099019958125156,
+          "pathHash" : -3655618034718058236,
           "recordCount" : 100000,
           "sizeBytes" : 5313322
         },
         {
           "id" : 36,
-          "pathHash" : 6940844267170433725,
+          "pathHash" : 1366378275168690201,
           "recordCount" : 100000,
           "sizeBytes" : 5310937
         },
         {
           "id" : 37,
-          "pathHash" : -5282344917582086057,
+          "pathHash" : -1174093521511020398,
           "recordCount" : 100000,
           "sizeBytes" : 5312573
         },
         {
           "id" : 38,
-          "pathHash" : 8206278349478685455,
+          "pathHash" : -3711289137288019072,
           "recordCount" : 100000,
           "sizeBytes" : 5316290
         },
         {
           "id" : 39,
-          "pathHash" : 8549119066873241144,
+          "pathHash" : 542376734395312289,
           "recordCount" : 100000,
           "sizeBytes" : 5310502
         }
@@ -3581,6 +3745,48 @@
       "id" : 5,
       "name" : "partsupp",
       "partitionColumns" : [
+      ],
+      "reads" : [
+        {
+          "columnBytes" : "176142 215654 215655 448098 4219362",
+          "fileId" : 32,
+          "footerBytes" : 1085
+        },
+        {
+          "columnBytes" : "175296 215674 215683 448206 4221221",
+          "fileId" : 33,
+          "footerBytes" : 1219
+        },
+        {
+          "columnBytes" : "175291 215657 215675 447870 4223057",
+          "fileId" : 34,
+          "footerBytes" : 1315
+        },
+        {
+          "columnBytes" : "175292 215692 215676 447765 4224864",
+          "fileId" : 35,
+          "footerBytes" : 1219
+        },
+        {
+          "columnBytes" : "175305 215657 215659 447846 4222319",
+          "fileId" : 36,
+          "footerBytes" : 1337
+        },
+        {
+          "columnBytes" : "175302 215694 215695 448012 4223775",
+          "fileId" : 37,
+          "footerBytes" : 1281
+        },
+        {
+          "columnBytes" : "175287 215656 215676 447935 4227529",
+          "fileId" : 38,
+          "footerBytes" : 1393
+        },
+        {
+          "columnBytes" : "175311 215705 215664 448166 4221651",
+          "fileId" : 39,
+          "footerBytes" : 1191
+        }
       ],
       "schema" : "main",
       "sortExpressions" : [
@@ -4166,49 +4372,49 @@
       "files" : [
         {
           "id" : 40,
-          "pathHash" : 4313353334975554775,
+          "pathHash" : 3322396316845482844,
           "recordCount" : 25000,
           "sizeBytes" : 797163
         },
         {
           "id" : 41,
-          "pathHash" : -1032744820001040150,
+          "pathHash" : 1534425553992771637,
           "recordCount" : 25000,
           "sizeBytes" : 795698
         },
         {
           "id" : 42,
-          "pathHash" : 7551240452256254841,
+          "pathHash" : -6908741577607319532,
           "recordCount" : 25000,
           "sizeBytes" : 796096
         },
         {
           "id" : 43,
-          "pathHash" : 3650902410653838084,
+          "pathHash" : 1432978502517777710,
           "recordCount" : 25000,
           "sizeBytes" : 795396
         },
         {
           "id" : 44,
-          "pathHash" : -6468183647306499539,
+          "pathHash" : 8818741035267495278,
           "recordCount" : 25000,
           "sizeBytes" : 795602
         },
         {
           "id" : 45,
-          "pathHash" : 1562745060753391051,
+          "pathHash" : -8881738162142477932,
           "recordCount" : 25000,
           "sizeBytes" : 797035
         },
         {
           "id" : 46,
-          "pathHash" : 3541437450773542324,
+          "pathHash" : 7818893641625261315,
           "recordCount" : 25000,
           "sizeBytes" : 796091
         },
         {
           "id" : 47,
-          "pathHash" : -2926265182226709972,
+          "pathHash" : -7397978605377847543,
           "recordCount" : 25000,
           "sizeBytes" : 796205
         }
@@ -4216,6 +4422,48 @@
       "id" : 7,
       "name" : "part",
       "partitionColumns" : [
+      ],
+      "reads" : [
+        {
+          "columnBytes" : "100846 331990 9601 15950 26386 19171 19232 52779 211007",
+          "fileId" : 40,
+          "footerBytes" : 1454
+        },
+        {
+          "columnBytes" : "100100 331926 9599 15952 26410 19171 19227 52776 210346",
+          "fileId" : 41,
+          "footerBytes" : 1444
+        },
+        {
+          "columnBytes" : "100095 332255 9597 15951 26399 19171 19238 52777 210412",
+          "fileId" : 42,
+          "footerBytes" : 1454
+        },
+        {
+          "columnBytes" : "100095 332257 9599 15949 26391 19171 19237 52785 209679",
+          "fileId" : 43,
+          "footerBytes" : 1486
+        },
+        {
+          "columnBytes" : "100096 331881 9597 15947 26387 19171 19245 52783 210296",
+          "fileId" : 44,
+          "footerBytes" : 1452
+        },
+        {
+          "columnBytes" : "100095 332271 9597 15952 26393 19171 19237 52784 211340",
+          "fileId" : 45,
+          "footerBytes" : 1448
+        },
+        {
+          "columnBytes" : "100092 331675 9599 15948 26375 19171 19232 52785 211017",
+          "fileId" : 46,
+          "footerBytes" : 1450
+        },
+        {
+          "columnBytes" : "100104 331803 9597 15952 26406 19171 19230 52789 210916",
+          "fileId" : 47,
+          "footerBytes" : 1490
+        }
       ],
       "schema" : "main",
       "sortExpressions" : [
@@ -4738,49 +4986,49 @@
       "files" : [
         {
           "id" : 48,
-          "pathHash" : -6819160911195498942,
+          "pathHash" : -1475871083461949698,
           "recordCount" : 18750,
           "sizeBytes" : 1548478
         },
         {
           "id" : 49,
-          "pathHash" : 8499288940174265269,
+          "pathHash" : 9215530426749780908,
           "recordCount" : 18750,
           "sizeBytes" : 1546731
         },
         {
           "id" : 50,
-          "pathHash" : 6321416118505440631,
+          "pathHash" : -6263759894727817934,
           "recordCount" : 18750,
           "sizeBytes" : 1540817
         },
         {
           "id" : 51,
-          "pathHash" : -6267900338222094591,
+          "pathHash" : 3473423357645597684,
           "recordCount" : 18750,
           "sizeBytes" : 1542760
         },
         {
           "id" : 52,
-          "pathHash" : -2616967816294291974,
+          "pathHash" : -3592128679519199486,
           "recordCount" : 18750,
           "sizeBytes" : 1543632
         },
         {
           "id" : 53,
-          "pathHash" : -8618766599848034761,
+          "pathHash" : -5693866593032454456,
           "recordCount" : 18750,
           "sizeBytes" : 1543042
         },
         {
           "id" : 54,
-          "pathHash" : 8460979554043872091,
+          "pathHash" : -1355579880374100915,
           "recordCount" : 18750,
           "sizeBytes" : 1542197
         },
         {
           "id" : 55,
-          "pathHash" : -2459959449766297429,
+          "pathHash" : 6684087642789841694,
           "recordCount" : 18750,
           "sizeBytes" : 1547618
         }
@@ -4788,6 +5036,48 @@
       "id" : 9,
       "name" : "customer",
       "partitionColumns" : [
+      ],
+      "reads" : [
+        {
+          "columnBytes" : "75833 92844 540179 12067 220172 92639 7296 505985",
+          "fileId" : 48,
+          "footerBytes" : 1357
+        },
+        {
+          "columnBytes" : "75082 92395 538553 12068 219885 92706 7294 507189",
+          "fileId" : 49,
+          "footerBytes" : 1453
+        },
+        {
+          "columnBytes" : "75078 93211 534997 12069 220181 92662 7298 503712",
+          "fileId" : 50,
+          "footerBytes" : 1503
+        },
+        {
+          "columnBytes" : "75082 92045 537529 12066 219746 92702 7294 504717",
+          "fileId" : 51,
+          "footerBytes" : 1473
+        },
+        {
+          "columnBytes" : "75081 93142 537146 12066 219779 92655 7294 504902",
+          "fileId" : 52,
+          "footerBytes" : 1461
+        },
+        {
+          "columnBytes" : "75079 92564 537274 12066 219957 92645 7296 504606",
+          "fileId" : 53,
+          "footerBytes" : 1449
+        },
+        {
+          "columnBytes" : "75082 93003 534539 12066 219683 92665 7296 506158",
+          "fileId" : 54,
+          "footerBytes" : 1599
+        },
+        {
+          "columnBytes" : "75077 94234 539321 12066 220024 92694 7298 505279",
+          "fileId" : 55,
+          "footerBytes" : 1519
+        }
       ],
       "schema" : "main",
       "sortExpressions" : [
@@ -5051,25 +5341,25 @@
       "files" : [
         {
           "id" : 56,
-          "pathHash" : 4358687979714071798,
+          "pathHash" : 8913220737227063709,
           "recordCount" : 2500,
           "sizeBytes" : 201087
         },
         {
           "id" : 57,
-          "pathHash" : -9033716061234349310,
+          "pathHash" : -1772516413247078837,
           "recordCount" : 2500,
           "sizeBytes" : 199534
         },
         {
           "id" : 58,
-          "pathHash" : -5949763513809963503,
+          "pathHash" : -1663111018991455810,
           "recordCount" : 2500,
           "sizeBytes" : 199052
         },
         {
           "id" : 59,
-          "pathHash" : -4074088692850566795,
+          "pathHash" : 618044723986281881,
           "recordCount" : 2500,
           "sizeBytes" : 198648
         }
@@ -5077,6 +5367,28 @@
       "id" : 11,
       "name" : "supplier",
       "partitionColumns" : [
+      ],
+      "reads" : [
+        {
+          "columnBytes" : "10793 12574 72627 1761 29678 12397 59976",
+          "fileId" : 56,
+          "footerBytes" : 1222
+        },
+        {
+          "columnBytes" : "10045 12618 71098 1761 29701 12403 60593",
+          "fileId" : 57,
+          "footerBytes" : 1256
+        },
+        {
+          "columnBytes" : "10045 12595 70955 1758 29734 12444 60182",
+          "fileId" : 58,
+          "footerBytes" : 1280
+        },
+        {
+          "columnBytes" : "10047 12679 70597 1758 29718 12428 60086",
+          "fileId" : 59,
+          "footerBytes" : 1276
+        }
       ],
       "schema" : "main",
       "sortExpressions" : [
@@ -5151,7 +5463,7 @@
       "files" : [
         {
           "id" : 60,
-          "pathHash" : 8758809536885054392,
+          "pathHash" : 2936529066834672817,
           "recordCount" : 25,
           "sizeBytes" : 2489
         }
@@ -5159,6 +5471,13 @@
       "id" : 13,
       "name" : "nation",
       "partitionColumns" : [
+      ],
+      "reads" : [
+        {
+          "columnBytes" : "125 273 80 1142",
+          "fileId" : 60,
+          "footerBytes" : 810
+        }
       ],
       "schema" : "main",
       "sortExpressions" : [
@@ -5200,6 +5519,8 @@
       "id" : 15,
       "name" : "region",
       "partitionColumns" : [
+      ],
+      "reads" : [
       ],
       "schema" : "main",
       "sortExpressions" : [

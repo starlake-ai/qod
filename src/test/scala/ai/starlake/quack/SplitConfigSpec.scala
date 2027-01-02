@@ -14,7 +14,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.split.enabled shouldBe true
     cfg.split.minBytes shouldBe 2147483648L
     cfg.split.minSeconds shouldBe 5.0
-    cfg.split.defaultSecPerGib shouldBe 2.5
+    cfg.split.defaultSecPerGib shouldBe 2.0
     cfg.split.maxOverlap shouldBe 1.5
     cfg.split.minGain shouldBe 1.5
     cfg.split.cooldownMin shouldBe 60

@@ -1442,9 +1442,11 @@ final case class SplitConfig(
     minSeconds: Double = 5.0,
     @field @ConfigField(
       envVar = "QOD_SPLIT_DEFAULT_SEC_PER_GIB",
-      description = "Rate of a pool none of whose shapes has a rate yet, in seconds per GiB."
+      description =
+        "Rate of a pool none of whose shapes has a rate yet, in seconds per GiB of the columns " +
+          "a query reads."
     )
-    defaultSecPerGib: Double = 2.5,
+    defaultSecPerGib: Double = 2.0,
     @field @ConfigField(
       envVar = "QOD_SPLIT_MAX_OVERLAP",
       description = "How many times the files one node would open the fragments may open together."

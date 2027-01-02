@@ -7,6 +7,7 @@ import ai.starlake.quack.model.{PoolKey, Role, RunningNode, SplitSettings, State
 import ai.starlake.quack.observability.metrics.SplitInstruments
 import ai.starlake.quack.route.{NodeLoad, PoolSnapshot}
 import ai.starlake.quack.split.engine.{
+  BytesRead,
   Correction,
   CostModel,
   EnginePlan,
@@ -54,9 +55,12 @@ import SplitDecision.oneNode
 
 class SplitDeciderSpec extends AnyFlatSpec with Matchers:
 
-  private val Gib   = 1L << 30
-  private val Key   = PoolKey("acme", "acme_lake", "bi")
-  private val Sql   = "SELECT k, sum(v) AS s FROM t GROUP BY k"
+  private val Gib = 1L << 30
+
+  /** A statement's bytes read, as many of its files as of its columns. */
+  private def read(bytes: Long): BytesRead = BytesRead(bytes, bytes)
+  private val Key                          = PoolKey("acme", "acme_lake", "bi")
+  private val Sql                          = "SELECT k, sum(v) AS s FROM t GROUP BY k"
   private val Alice = NodePrincipal("u-1", "alice", Some("acme"), superuser = false, system = false)
 
   private def node(i: Int, role: Role = Role.Dual): RunningNode =
@@ -119,6 +123,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         columnIds: List[Long],
         files: List[DataFileInfo]
     ): Map[Long, List[FileStat]] = Map.empty
+    def readBytes(
+        tableId: Long,
+        columnIds: List[Long],
+        files: List[DataFileInfo],
+        snapshot: Long
+    ): Map[Long, FileRead] = Map.empty
     def partitionColumns(tableId: Long, snapshot: Long): List[Long]  = Nil
     def sortExpressions(tableId: Long, snapshot: Long): List[String] = Nil
 
@@ -208,7 +218,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         if plannerThrows then throw new IllegalStateException("secret_planner_text")
         if plannerOverflows then throw new StackOverflowError()
         val planning = planned.getOrElse(
-          EnginePlanning(bytes.map(_ / ShapeStats.Gib * cost.secPerGib), outcome, bytes)
+          EnginePlanning(bytes.map(_ / ShapeStats.Gib * cost.secPerGib), outcome, bytes.map(read))
         )
         if measured then
           EngineStep.Measured(
@@ -219,7 +229,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
               // them, which the decider reads before the key range read.
               Leaves(
                 bytes.fold(Map.empty[Int, Leaf])(b =>
-                  Map(0 -> Leaf(0, 1L, Nil, Nil, 0L, b, Nil, Nil))
+                  Map(0 -> Leaf(0, 1L, Nil, Nil, Map.empty, 0L, b, b, Nil, Nil))
                 ),
                 Map.empty
               ),
@@ -248,7 +258,11 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
           .filter(_ => p.corrections.nonEmpty)
           .orElse(planned)
           .getOrElse(
-            EnginePlanning(bytes.map(_ / ShapeStats.Gib * p.cost.secPerGib), outcome, bytes)
+            EnginePlanning(
+              bytes.map(_ / ShapeStats.Gib * p.cost.secPerGib),
+              outcome,
+              bytes.map(read)
+            )
           )
       },
       rangeLog = rangeLog,
@@ -399,7 +413,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         "split",
         "would_split",
         Some("default_rate"),
-        Some(3 * Gib),
+        Some(read(3 * Gib)),
         Some(EnginePlanned(Facts, Plan, Some(7L), 2)),
         pipelineBreaker = true
       )
@@ -412,7 +426,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         7L,
         2,
         EngineSettings.of(EngineConfig(), SplitConfig()),
-        CostModel(2.5)
+        CostModel(2.0)
       )
     )
     h.noFallbackCounted shouldBe true
@@ -423,7 +437,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val h = new Harness()
     (1 to 3).foreach(_ => h.rates.learn(Key, 128L << 20, 1000L)) // 128 MiB a second
     h.decide().map(_.decision) shouldBe Some("split")
-    h.plannerArgs.map(_._6) shouldBe Some(CostModel(2.5, exchangeBytesPerSec = 128.0 * (1 << 20)))
+    h.plannerArgs.map(_._6) shouldBe Some(CostModel(2.0, exchangeBytesPerSec = 128.0 * (1 << 20)))
   }
 
   it should "run on one node a pool with a node that can read and does not exchange" in {
@@ -440,17 +454,19 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "run on one node what reads too little once pruned" in {
-    val h = new Harness(bytes = Some(Gib)) // 1 GiB x 2.5 s = 2.5 s
+    val h = new Harness(bytes = Some(Gib)) // 1 GiB x 2.0 s = 2.0 s
     h.decide() shouldBe
-      Some(oneNode("not_worth_it", Some("default_rate"), Some(Gib), pipelineBreaker = true))
+      Some(oneNode("not_worth_it", Some("default_rate"), Some(read(Gib)), pipelineBreaker = true))
     h.decisions("one_node", "default_rate") shouldBe 1.0
   }
 
   it should "run on one node a plan predicted under QOD_SPLIT_MIN_GAIN times faster, and remember the shape" in {
-    // 3 GiB x 2.5 s = 7.5 s on one node: 6 s distributed gains 1.25, 4 s gains 1.875
+    // 3 GiB x 2.0 s = 6 s on one node: 6 s distributed gains 1.0, 4 s gains 1.5
     val slow = new Harness(outcome = Right(Plan.copy(predictedSec = 6.0)))
     slow.decide() shouldBe
-      Some(oneNode("not_worth_it", Some("default_rate"), Some(3 * Gib), pipelineBreaker = true))
+      Some(
+        oneNode("not_worth_it", Some("default_rate"), Some(read(3 * Gib)), pipelineBreaker = true)
+      )
     slow.decide() shouldBe Some(oneNode("not_worth_it", Some("remembered")))
     slow.planningCalls.get() shouldBe 1
     new Harness(outcome = Right(Plan.copy(predictedSec = 4.0))).decide().map(_.decision) shouldBe
@@ -473,15 +489,15 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       .noSpaces
     val h = new Harness(answer = IO.pure(PlanningAnswer.Answered(enums)))
     h.decide() shouldBe Some(
-      oneNode("exchange_type", bytesRead = Some(3 * Gib), pipelineBreaker = true)
+      oneNode("exchange_type", bytesRead = Some(read(3 * Gib)), pipelineBreaker = true)
     )
     h.fallbacks("exchange_type") shouldBe 1.0
   }
 
   it should "remember a shape the rule ran on one node, and skip its planning call while it does" in {
-    val h = new Harness(bytes = Some(Gib)) // 1 GiB x 2.5 s = 2.5 s
+    val h = new Harness(bytes = Some(Gib)) // 1 GiB x 2.0 s = 2.0 s
     h.decide() shouldBe
-      Some(oneNode("not_worth_it", Some("default_rate"), Some(Gib), pipelineBreaker = true))
+      Some(oneNode("not_worth_it", Some("default_rate"), Some(read(Gib)), pipelineBreaker = true))
     h.planningCalls.get() shouldBe 1
     h.decide() shouldBe Some(oneNode("not_worth_it", Some("remembered")))
     h.planningCalls.get() shouldBe 1
@@ -517,7 +533,9 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val h     = new Harness(outcome = Left("too_many_stages"))
     h.stats.coolDown(Key, "s1", until)
     h.decide() shouldBe
-      Some(oneNode("cooling_down", Some("cooling_down"), Some(3 * Gib), pipelineBreaker = true))
+      Some(
+        oneNode("cooling_down", Some("cooling_down"), Some(read(3 * Gib)), pipelineBreaker = true)
+      )
     h.planningCalls.get() shouldBe 1
     h.decisions("one_node", "cooling_down") shouldBe 1.0
     h.fallbacks("cooling_down") shouldBe 1.0
@@ -530,13 +548,13 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
 
   it should "keep the planner's reason ahead of not_worth_it, with the bytes it measured when it measured any" in {
     new Harness(outcome = Left("too_many_stages")).decide() shouldBe
-      Some(oneNode("too_many_stages", bytesRead = Some(3 * Gib), pipelineBreaker = true))
+      Some(oneNode("too_many_stages", bytesRead = Some(read(3 * Gib)), pipelineBreaker = true))
     new Harness(bytes = None, outcome = Left("multi_catalog")).decide() shouldBe
       Some(oneNode("multi_catalog", pipelineBreaker = true))
-    // 1 GiB x 2.5 s is under QOD_SPLIT_MIN_SECONDS, but the planner's refusal comes first
+    // 1 GiB x 2.0 s is under QOD_SPLIT_MIN_SECONDS, but the planner's refusal comes first
     val small = new Harness(bytes = Some(Gib), outcome = Left("one_node_cheaper"))
     small.decide() shouldBe
-      Some(oneNode("one_node_cheaper", bytesRead = Some(Gib), pipelineBreaker = true))
+      Some(oneNode("one_node_cheaper", bytesRead = Some(read(Gib)), pipelineBreaker = true))
     small.noDecisionCounted shouldBe true
     small.fallbacks("one_node_cheaper") shouldBe 1.0
   }
@@ -792,7 +810,7 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
 
   it should "learn only from a measured run that ended ok and whose first answer followed its whole run" in {
     val h        = new Harness()
-    val measured = oneNode("not_worth_it", bytesRead = Some(Gib), pipelineBreaker = true)
+    val measured = oneNode("not_worth_it", bytesRead = Some(read(Gib)), pipelineBreaker = true)
     h.decider.learn(Key, Some("a"), "ok", 2000L, measured)
     h.decider.learn(Key, Some("b"), "error", 2000L, measured)
     h.decider.learn(Key, Some("c"), "ok", 2000L, oneNode("not_worth_it", pipelineBreaker = true))
@@ -1039,13 +1057,15 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     )
     h.stats.coolDown(Key, "s1", System.currentTimeMillis() + 60000L)
     h.decide() shouldBe
-      Some(oneNode("cooling_down", Some("cooling_down"), Some(3 * Gib), pipelineBreaker = true))
+      Some(
+        oneNode("cooling_down", Some("cooling_down"), Some(read(3 * Gib)), pipelineBreaker = true)
+      )
     h.keyRangeArgs shouldBe None
     h.finishedWith.asScala.toList shouldBe List(Map.empty)
   }
 
   it should "not read the key ranges when one node reads the facts under QOD_SPLIT_MIN_SECONDS, and answer not_worth_it as it did with them" in {
-    // 1 GiB at 2.5 s a GiB: 2.5 s, under the 5 s minimum, whatever the ranges would narrow.
+    // 1 GiB at 2.0 s a GiB: 2.0 s, under the 5 s minimum, whatever the ranges would narrow.
     val h = new Harness(
       bytes = Some(Gib),
       measured = true,
@@ -1053,12 +1073,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       keyRows = IO.pure(Answered10To20)
     )
     h.decide() shouldBe
-      Some(oneNode("not_worth_it", Some("default_rate"), Some(Gib), pipelineBreaker = true))
+      Some(oneNode("not_worth_it", Some("default_rate"), Some(read(Gib)), pipelineBreaker = true))
     h.keyRangeArgs shouldBe None
     h.finishedWith.asScala.toList shouldBe List(Map.empty)
     // At the minimum, the read runs.
     val at = new Harness(
-      cfg = SplitConfig(minSeconds = 2.5),
+      cfg = SplitConfig(minSeconds = 2.0),
       bytes = Some(Gib),
       measured = true,
       rangeSql = Some(RangeSql),
@@ -1076,7 +1096,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
         rangeSql = Some(RangeSql),
         keyRows = IO.pure(Answered10To20),
         planned = Some(
-          EnginePlanning(Some(3 * 2.5), Right(Plan), Some(3 * Gib), rangedRefusal = Some(refusal))
+          EnginePlanning(
+            Some(3 * 2.5),
+            Right(Plan),
+            Some(read(3 * Gib)),
+            rangedRefusal = Some(refusal)
+          )
         ),
         failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
       )
@@ -1102,7 +1127,12 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       val h          = new Harness(
         measured = true,
         planned = Some(
-          EnginePlanning(Some(3 * 2.5), Right(Plan), Some(3 * Gib), sharedRefusal = Some(refusal))
+          EnginePlanning(
+            Some(3 * 2.5),
+            Right(Plan),
+            Some(read(3 * Gib)),
+            sharedRefusal = Some(refusal)
+          )
         ),
         failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
       )
@@ -1371,13 +1401,13 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
       replanned = Some(p),
       failureLog = new SplitDecider.FailureLog(log, () => System.currentTimeMillis(), 60000L)
     )
-    replannerOf(harness(EnginePlanning(Some(100.0), Left("invalid_graph"), Some(3 * Gib))))
+    replannerOf(harness(EnginePlanning(Some(100.0), Left("invalid_graph"), Some(read(3 * Gib)))))
       .replan(Map(0 -> Correction(rows = Some(2.0))))
       .unsafeRunSync() shouldBe Replanned.OneNode("invalid_graph")
     val fallen = EnginePlanning(
       Some(100.0),
       Right(Plan),
-      Some(3 * Gib),
+      Some(read(3 * Gib)),
       rangedRefusal = Some("invalid_graph"),
       sharedRefusal = Some("invalid_graph")
     )
@@ -1418,22 +1448,23 @@ class SplitDeciderSpec extends AnyFlatSpec with Matchers:
     val h = new Harness(
       answer = IO.pure(PlanningAnswer.Answered(enums)),
       measured = true,
-      replanned = Some(EnginePlanning(Some(100.0), Right(sendsGet), Some(3 * Gib)))
+      replanned = Some(EnginePlanning(Some(100.0), Right(sendsGet), Some(read(3 * Gib))))
     )
     replannerOf(h).replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
       Replanned.OneNode(SplitDecider.ExchangeType)
   }
 
   it should "answer one node for a plan the rule would not split, never quieting the shape" in {
-    val slow = EnginePlanning(Some(100.0), Right(Plan.copy(predictedSec = 90.0)), Some(3 * Gib))
-    val h    = new Harness(measured = true, replanned = Some(slow))
+    val slow =
+      EnginePlanning(Some(100.0), Right(Plan.copy(predictedSec = 90.0)), Some(read(3 * Gib)))
+    val h = new Harness(measured = true, replanned = Some(slow))
     replannerOf(h).replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
       Replanned.OneNode(SplitDecider.NotWorthIt)
     h.stats.quieted(Key, "s1") shouldBe false
   }
 
   it should "answer the planner's refusal" in {
-    val refused = EnginePlanning(Some(100.0), Left("one_node_cheaper"), Some(3 * Gib))
+    val refused = EnginePlanning(Some(100.0), Left("one_node_cheaper"), Some(read(3 * Gib)))
     val h       = new Harness(measured = true, replanned = Some(refused))
     replannerOf(h).replan(Map(0 -> Correction(rows = Some(2.0)))).unsafeRunSync() shouldBe
       Replanned.OneNode("one_node_cheaper")

@@ -11,6 +11,7 @@ import ai.starlake.quack.ondemand.runtime.{LiveQodNode, QodNodeTestBinary, StubD
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.split.{
   DataFileInfo,
+  FileRead,
   ShapeStats,
   SplitCatalog,
   SplitCatalogReads,
@@ -30,13 +31,13 @@ import scala.concurrent.duration.*
 
 /** The planner over DuckLake's own estimates of plan E's group-by shapes (deviation 8 of plan 5):
   * the facts qod-node answers for each statement over a DuckLake catalog and the catalog's files,
-  * scaled to sizes no test writes, planned on three nodes at the default settings and 2.5 s/GiB.
-  * DuckLake keeps no count of a key's distinct values, so DuckDB estimates a group on an expression
-  * at half its input and on a text column at all of it; the planner then reads them as unknown
-  * ([[CostModel.groupsUnknown]]) and prices the partials at their expected rows
-  * ([[CostModel.partialRows]]). An INTEGER column DuckDB counts from its range (`g`, 5 groups) is
-  * the control. Each statement's answer at each scale is pinned. Needs a qod-node build, the test
-  * Postgres and the `ducklake`, `postgres` and `tpch` extensions.
+  * scaled to sizes no test writes, planned on three nodes at the default settings and
+  * [[FakeCatalog.Prices]]. DuckLake keeps no count of a key's distinct values, so DuckDB estimates
+  * a group on an expression at half its input and on a text column at all of it; the planner then
+  * reads them as unknown ([[CostModel.groupsUnknown]]) and prices the partials at their expected
+  * rows ([[CostModel.partialRows]]). An INTEGER column DuckDB counts from its range (`g`, 5 groups)
+  * is the control. Each statement's answer at each scale is pinned. Needs a qod-node build, the
+  * test Postgres and the `ducklake`, `postgres` and `tpch` extensions.
   */
 class GroupEstimatesLiveSpec extends AnyFlatSpec with Matchers:
   import GroupEstimatesLiveSpec.*
@@ -120,10 +121,10 @@ object GroupEstimatesLiveSpec:
 
   val Split = "split"
   val Nodes = 3
-  val Cost  = CostModel(2.5)
+  val Cost  = FakeCatalog.Prices
 
   /** How many times the data the facts and the catalog are scaled to. */
-  val Scales: List[Long] = List(1L, 10L, 100L, 1000L, 10000L, 100000L)
+  val Scales: List[Long] = List(1L, 10L, 100L, 1000L, 10000L, 100000L, 1000000L)
 
   private val Cheaper = "one_node_cheaper"
 
@@ -132,41 +133,41 @@ object GroupEstimatesLiveSpec:
       "GROUP BY g (INTEGER, counted)",
       "SELECT g, count(*), sum(d) FROM facts GROUP BY g",
       unknown = false,
-      List(Cheaper, Cheaper, Cheaper, Split, Split, Split)
+      List(Cheaper, Cheaper, Cheaper, Cheaper, Split, Split, Split)
     ),
     Shape(
       "GROUP BY k % 7",
       "SELECT k % 7 AS m, count(*), sum(d) FROM facts GROUP BY k % 7",
       unknown = true,
-      List(Cheaper, Cheaper, Cheaper, Split, Split, Split)
+      List(Cheaper, Cheaper, Cheaper, Cheaper, Split, Split, Split)
     ),
     Shape(
       "GROUP BY cat (8000 rows)",
       "SELECT cat, sum(amount), count(*) FROM events GROUP BY cat",
       unknown = true,
-      // x10000 now runs on one node: an unknown aggregate's partials are priced at their expected
-      // rows ([[CostModel.partialRows]]), 1,097,000 of its 80,000,000 over three tasks.
-      List(Cheaper, Cheaper, Cheaper, Cheaper, Cheaper, Split)
+      // Two narrow columns: even at x1000000 one node reads little, and its groups, unknown, are
+      // priced at rows that cost more to gather than reading them on one node.
+      List(Cheaper, Cheaper, Cheaper, Cheaper, Cheaper, Cheaper, Cheaper)
     ),
     Shape(
       "GROUP BY label",
       "SELECT label, count(*) FROM facts GROUP BY label",
       unknown = true,
-      List(Cheaper, Cheaper, Cheaper, Split, Split, Split)
+      List(Cheaper, Cheaper, Cheaper, Cheaper, Cheaper, Cheaper, Split)
     ),
     Shape(
       "GROUP BY date_trunc on lineitem",
       "SELECT date_trunc('month', l_shipdate) AS m, count(*), sum(l_extendedprice) FROM lineitem " +
         "GROUP BY date_trunc('month', l_shipdate)",
       unknown = true,
-      List(Cheaper, Cheaper, Cheaper, Split, Split, Split)
+      List(Cheaper, Cheaper, Cheaper, Split, Split, Split, Split)
     ),
     Shape(
       "q01's groups on lineitem",
       "SELECT l_returnflag, l_linestatus, count(*), sum(l_extendedprice) FROM lineitem " +
         "GROUP BY l_returnflag, l_linestatus",
       unknown = true,
-      List(Cheaper, Cheaper, Cheaper, Split, Split, Split)
+      List(Cheaper, Cheaper, Cheaper, Cheaper, Split, Split, Split)
     )
   )
 
@@ -275,6 +276,11 @@ object GroupEstimatesLiveSpec:
       c.columnStats(tableId, columnIds, files)
         .view
         .mapValues(_.map(s => s.copy(nullCount = s.nullCount.map(_ * k))))
+        .toMap
+    def readBytes(tableId: Long, columnIds: List[Long], files: List[DataFileInfo], snapshot: Long) =
+      c.readBytes(tableId, columnIds, files, snapshot)
+        .view
+        .mapValues(r => FileRead(r.footerBytes * k, r.columnBytes.map(_ * k)))
         .toMap
     def partitionColumns(tableId: Long, snapshot: Long) = c.partitionColumns(tableId, snapshot)
     def sortExpressions(tableId: Long, snapshot: Long)  = c.sortExpressions(tableId, snapshot)

@@ -1,6 +1,6 @@
 package ai.starlake.quack.split.engine
 
-import ai.starlake.quack.split.{CatalogColumn, DataFileInfo, FileStat, TableStats}
+import ai.starlake.quack.split.{CatalogColumn, DataFileInfo, FileRead, FileStat, TableStats}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -24,6 +24,10 @@ class RecordedCatalogSpec extends AnyFlatSpec with Matchers:
           ),
           2L -> List(FileStat(11L, None, None, exact = false, nullCount = None))
         ),
+        List(
+          RecordedRead(10L, 100L, List(Some(400L), Some(1900L))),
+          RecordedRead(11L, 80L, List(Some(300L), None))
+        ),
         Nil,
         List("l_orderkey")
       )
@@ -43,4 +47,16 @@ class RecordedCatalogSpec extends AnyFlatSpec with Matchers:
       Map(("main", "lineitem") -> 4000L)
     c.cachedSizes(Set(("main", "lineitem"))) shouldBe Some(Map(("main", "lineitem") -> 4000L))
     c.sortExpressions(3L, 7L) shouldBe List("l_orderkey")
+  }
+
+  it should "answer a read of several columns from each column's recorded bytes" in {
+    val c     = new RecordedCatalog(Record)
+    val files = c.files(3L, 7L)
+    c.readBytes(3L, List(1L), files, 7L) shouldBe
+      Map(10L -> FileRead(100L, Some(400L)), 11L -> FileRead(80L, Some(300L)))
+    c.readBytes(3L, List(1L, 2L), files, 7L) shouldBe
+      Map(10L -> FileRead(100L, Some(2300L)), 11L -> FileRead(80L, None))
+    c.readBytes(3L, Nil, files, 7L) shouldBe
+      Map(10L -> FileRead(100L, Some(0L)), 11L -> FileRead(80L, Some(0L)))
+    c.readBytes(3L, List(1L, 9L), files, 7L) shouldBe Map.empty
   }

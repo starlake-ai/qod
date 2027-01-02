@@ -99,20 +99,20 @@ class TpchLakePlanSpec extends AnyFlatSpec with Matchers:
     }
 
   it should "keep on four nodes by default the TPC-H queries it predicts gain less" in {
-    // On four nodes q09 and q11 gain less than QOD_SPLIT_MIN_GAIN (1.5) in both schemas: the
-    // comparison that set the benchmark at eight. q05 and q08 split in both, on by_date too, where
-    // lineitem is cut by date only and hashed for its joins: it is sent while it is read.
-    val gainLess = List("q09", "q11")
+    // On four nodes these gain less than QOD_SPLIT_MIN_GAIN (1.5): the comparison that set the
+    // benchmark at eight. q05 and q08 split in both schemas, on by_date too, where lineitem is cut
+    // by date only and hashed for its joins: it is sent while it is read.
+    val gainLess = Map("by_key" -> List("q09", "q11"), "by_date" -> List("q11", "q12", "q15"))
     TpchSf1000.Schemas.foreach { s =>
       answers(sf1000(s), s"sf1000 $s n4", "default", TpchLake.Queries)
         .filter(_.contains(" one_node "))
         .map(_.split(' ').toList)
         .collect { case q :: _ :: _ :: _ :: _ :: _ :: reason :: _ => q -> reason }
-        .toMap shouldBe OneNodeAtSf1000(s) ++ gainLess.map(_ -> SplitDecider.NotWorthIt)
+        .toMap shouldBe OneNodeAtSf1000(s) ++ gainLess(s).map(_ -> SplitDecider.NotWorthIt)
     }
   }
 
-  it should "broadcast supplier and keep lineitem in its order key ranges for q05 at scale factor 1000" in {
+  it should "read supplier whole beside lineitem in its order key ranges for q05 at scale factor 1000" in {
     val dir     = TpchSf1000.Dir.resolve("by_key")
     val catalog =
       new RecordedCatalog(RecordedCatalog.read(Files.readString(dir.resolve("catalog.json"))))
@@ -155,10 +155,11 @@ class TpchLakePlanSpec extends AnyFlatSpec with Matchers:
       )
       .mkString("\n")
     withClue(s"q05's exchanges:\n$shown\n") {
-      val broadcasts = g.exchanges.filter(_.kind == ExchangeKind.Broadcast)
-      broadcasts should not be empty
-      all(broadcasts.map(e => g.stage(e.from).reads.map(table))) should contain("supplier")
       g.exchanges.map(_.kind) should contain(ExchangeKind.Range)
+      // The two columns q05 reads of supplier cost each task less to read than to be sent.
+      val supplier = g.stages.filter(_.reads.exists(r => table(r) == "supplier"))
+      supplier should not be empty
+      all(supplier.flatMap(_.reads).filter(r => table(r) == "supplier").map(_.cut)) shouldBe None
       val lineitemStages = g.stages
         .filter(
           _.reads.exists(r => table(r) == "lineitem" && r.cut.exists(_.column == "l_orderkey"))
@@ -166,6 +167,7 @@ class TpchLakePlanSpec extends AnyFlatSpec with Matchers:
         .map(_.id)
         .toSet
       lineitemStages should not be empty
+      supplier.map(_.id).toSet shouldBe lineitemStages
       all(g.exchanges.filter(e => lineitemStages(e.from)).map(_.kind)) shouldBe ExchangeKind.Gather
     }
   }

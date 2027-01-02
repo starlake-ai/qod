@@ -159,9 +159,10 @@ compute time stay, for metering, and the console's line names the mode alone.
 
 **Tests.** `EngineTpchE2ESpec` (workflow `engine e2e`, Linux; `QOD_ENGINE_TPCH_E2E=1` runs it
 elsewhere) loads TPC-H at SF1 into DuckLake (`QOD_ENGINE_TPCH_SF` changes the scale), splits each of
-the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`) and
-compares it with one node's answer, for a user under a row policy and a mask too, then cuts every
-stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
+the 22 queries on four nodes under forcing settings (`EngineTpchWorld.forced`, `learn = false`), but
+q01 and q17, which the planner prices cheaper on one node at that scale
+(`TpchLakePlans.OneNodeForcedAtSf1`), and compares it with one node's answer, for a user under a row
+policy and a mask too, then cuts every stream (a relay in front of each node's exchange port, `ExchangeRelays`), freezes a worker past the
 run's time and kills one mid-stage: each ends in `engine_rerun` with the right answer, and the
 nodes' `exchange_runs` and `exchange_partitions` return to 0. A client that cancels its stream
 while a frozen worker holds the run ends it as a kill, recorded `cancelled`, with the same return to
@@ -190,8 +191,11 @@ against the `pg_dump` file `QOD_SF1000_DUMP` names, restored into a fresh databa
 moved to a missing folder, so no byte of data is read; the recording holds no path). On eight nodes
 at SF1000 the product's settings distribute every TPC-H query but q14 in `by_date`
 (`one_node_cheaper`: its month lies in 12 date-sorted files, so one node reads little, and a cut by
-date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q09
-and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
+date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep on one
+node (`not_worth_it`) q09 and q11 in `by_key`, and q11, q12 and q15 in `by_date`. These and the TPC-DS
+plans (`TpcdsLakePlanSpec`, `TpcdsKeyRangesSpec`) follow the default prices; the hand-built cases, the
+TPC-H shapes and qod-node's golden stage graphs are planned at `FakeCatalog.Prices`, written out, so a
+default can move without reshaping them. `scripts/dev/engine-benchmark.sh` runs the benchmark
 (`EngineBenchmark`, opt-in), one CSV line per measured run: both times (one node's empty when not
 compared), run mode and reason, stages, tasks, bytes read, and over the statement's runs the decision
 time and the streams between nodes with their mean rate, read from `/metrics` before and after

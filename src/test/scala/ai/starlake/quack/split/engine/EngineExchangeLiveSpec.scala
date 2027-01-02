@@ -200,7 +200,7 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       case Right(FactsAnswer.Described(f)) => f
       case other                           => fail(s"facts: $other")
     val graph = EnginePlanner
-      .plan(asDuckLake(text), Catalog, "memory", 1L, 2, EngineSettings.Default, CostModel(2.5))
+      .plan(asDuckLake(text), Catalog, "memory", 1L, 2, EngineSettings.Default, FakeCatalog.Prices)
       .outcome
       .fold(r => fail(s"no plan: $r"), _.graph)
     val run   = SplitRun.newRunId()

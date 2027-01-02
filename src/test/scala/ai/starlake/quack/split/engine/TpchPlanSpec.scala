@@ -4,7 +4,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 /** The 22 TPC-H plans at SF100 on eight nodes ([[FakeCatalog.TpchSf100]], the goldens' estimates
-  * times 10000), at the default settings and a rate of 2.5 s/GiB: every query plans into a graph
+  * times 10000), at the default settings and [[FakeCatalog.Prices]]: every query plans into a graph
   * keeping the format's rules, faster than one node, and in the shape pinned here. A change of
   * shape is not wrong by itself: read the new plan, then update the pin.
   */
@@ -22,7 +22,7 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
       1L,
       8,
       settings,
-      CostModel(2.5)
+      FakeCatalog.Prices
     )
     (facts, p)
 
@@ -42,16 +42,16 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
     "q05" -> ("8,5,8,8,1", "range,range,hash,gather"),
     "q06" -> ("8,1", "gather"),
     "q07" -> ("5,8,1", "broadcast,gather"),
-    "q08" -> ("5,4,8,1", "broadcast,broadcast,gather"),
+    "q08" -> ("5,8,4,1", "broadcast,range,gather"),
     "q09" -> ("4,8,8,1", "range,broadcast,gather"),
     "q10" -> ("8,5,8,8,1", "range,range,hash,gather"),
     "q11" -> ("8,8,1", "gather,gather"),
     "q12" -> ("8,1", "gather"),
-    "q13" -> ("8,5,8,1", "hash,hash,gather"),
-    "q14" -> ("8,4,8,1", "hash,hash,gather"),
+    "q13" -> ("8,5,1", "range,gather"),
+    "q14" -> ("8,4,1", "range,gather"),
     "q15" -> ("8,8,1", "hash,gather"),
     "q16" -> ("4,8,1", "range,gather"),
-    "q17" -> ("4,8,8,8,8,1", "broadcast,hash,broadcast,hash,gather"),
+    "q17" -> ("4,8,8,8,1", "broadcast,hash,hash,gather"),
     "q18" -> ("8,5,8,1", "range,range,gather"),
     "q19" -> ("4,8,1", "broadcast,gather"),
     "q20" -> ("4,8,8,1,8,1", "broadcast,hash,hash,hash,gather"),
@@ -103,12 +103,13 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
       }
     }
 
-  it should "run Q17's CTE once, read through one exchange by two stages" in:
+  it should "run Q17's CTE once, both its references reading one exchange" in:
     val (facts, g) = graphOf("q17")
     val refs       = facts.operators.filter(_.body.isInstanceOf[OpBody.CteRef]).map(_.id).toSet
-    val reads = g.stages.flatMap(s => s.inputs.filter(i => refs(i.op)).map(i => i.exchange -> s.id))
+    refs.size shouldBe 2
+    val reads = g.stages.flatMap(s => s.inputs.filter(i => refs(i.op)).map(i => i.exchange -> i.op))
     reads.map(_._1).distinct.size shouldBe 1
-    reads.map(_._2).distinct.size shouldBe 2
+    reads.map(_._2).toSet shouldBe refs
 
   it should "read one exchange at both of Q20's CTE references in one stage when nothing broadcasts" in:
     // With broadcasts allowed, q20 broadcasts part.

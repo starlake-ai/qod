@@ -14,23 +14,23 @@
             "nulls" : false
           },
           {
-            "hi" : "62500001",
+            "hi" : "60000003",
             "lo" : "42500002",
             "nulls" : false
           },
           {
-            "hi" : "82500004",
-            "lo" : "62500001",
+            "hi" : "80000001",
+            "lo" : "60000003",
             "nulls" : false
           },
           {
-            "hi" : "102500004",
-            "lo" : "82500004",
+            "hi" : "100000002",
+            "lo" : "80000001",
             "nulls" : false
           },
           {
             "hi" : "122500001",
-            "lo" : "102500004",
+            "lo" : "100000002",
             "nulls" : false
           },
           {
@@ -66,6 +66,54 @@
       "id" : 1,
       "keys" : [
         {
+          "col" : 0,
+          "type" : "BIGINT"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        4
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 2,
+      "id" : 2,
+      "keys" : [
+        {
+          "col" : 15,
+          "type" : "BIGINT"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        4
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 3,
+      "id" : 3,
+      "keys" : [
+        {
+          "col" : 26,
+          "type" : "BIGINT"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        4
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 4,
+      "id" : 4,
+      "keys" : [
+        {
           "col" : 28,
           "type" : "VARCHAR"
         },
@@ -81,23 +129,23 @@
       "kind" : "hash",
       "partitions" : 8,
       "readers" : [
-        2
+        5
       ]
     },
     {
       "cut" : null,
-      "from" : 2,
-      "id" : 2,
+      "from" : 5,
+      "id" : 5,
       "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        3
+        6
       ]
     }
   ],
-  "final" : 3,
+  "final" : 6,
   "shared" : [
   ],
   "stages" : [
@@ -249,7 +297,72 @@
         {
           "mode" : "whole",
           "op" : 10
-        },
+        }
+      ],
+      "outputs" : [
+        1
+      ],
+      "reads" : [
+        {
+          "cut" : {
+            "column" : "cr_order_number",
+            "ranges" : [
+              {
+                "hi" : "20000004",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "42500002",
+                "lo" : "20000004",
+                "nulls" : false
+              },
+              {
+                "hi" : "60000003",
+                "lo" : "42500002",
+                "nulls" : false
+              },
+              {
+                "hi" : "80000001",
+                "lo" : "60000003",
+                "nulls" : false
+              },
+              {
+                "hi" : "100000002",
+                "lo" : "80000001",
+                "nulls" : false
+              },
+              {
+                "hi" : "122500001",
+                "lo" : "100000002",
+                "nulls" : false
+              },
+              {
+                "hi" : "142500001",
+                "lo" : "122500001",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "142500001",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+          ],
+          "op" : 9
+        }
+      ],
+      "root" : 10,
+      "tasks" : 8
+    },
+    {
+      "id" : 2,
+      "inputs" : [
+      ],
+      "ops" : [
         {
           "mode" : "whole",
           "op" : 11
@@ -277,81 +390,59 @@
         {
           "mode" : "whole",
           "op" : 17
-        },
-        {
-          "mode" : "whole",
-          "op" : 18
-        },
-        {
-          "mode" : "whole",
-          "op" : 19
-        },
-        {
-          "mode" : "whole",
-          "op" : 20
-        },
-        {
-          "mode" : "partial",
-          "op" : 21
         }
       ],
       "outputs" : [
-        1
+        2
       ],
       "reads" : [
         {
           "cut" : {
-            "column" : "cr_order_number",
+            "column" : "inv_date_sk",
             "ranges" : [
               {
-                "hi" : "20000004",
+                "hi" : "2451214",
                 "lo" : null,
                 "nulls" : true
               },
               {
-                "hi" : "42500002",
-                "lo" : "20000004",
+                "hi" : "2451270",
+                "lo" : "2451214",
                 "nulls" : false
               },
               {
-                "hi" : "62500001",
-                "lo" : "42500002",
+                "hi" : "2451326",
+                "lo" : "2451270",
                 "nulls" : false
               },
               {
-                "hi" : "82500004",
-                "lo" : "62500001",
+                "hi" : "2451354",
+                "lo" : "2451326",
                 "nulls" : false
               },
               {
-                "hi" : "102500004",
-                "lo" : "82500004",
+                "hi" : "2451410",
+                "lo" : "2451354",
                 "nulls" : false
               },
               {
-                "hi" : "122500001",
-                "lo" : "102500004",
+                "hi" : "2451466",
+                "lo" : "2451410",
                 "nulls" : false
               },
               {
-                "hi" : "142500001",
-                "lo" : "122500001",
+                "hi" : "2451522",
+                "lo" : "2451466",
                 "nulls" : false
               },
               {
                 "hi" : null,
-                "lo" : "142500001",
+                "lo" : "2451522",
                 "nulls" : false
               }
             ],
             "type" : "BIGINT"
           },
-          "keep" : [
-          ],
-          "op" : 9
-        },
-        {
-          "cut" : null,
           "keep" : [
             {
               "column" : "inv_date_sk",
@@ -379,7 +470,25 @@
           "keep" : [
           ],
           "op" : 16
-        },
+        }
+      ],
+      "root" : 17,
+      "tasks" : 8
+    },
+    {
+      "id" : 3,
+      "inputs" : [
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 18
+        }
+      ],
+      "outputs" : [
+        3
+      ],
+      "reads" : [
         {
           "cut" : null,
           "keep" : [
@@ -387,14 +496,55 @@
           "op" : 18
         }
       ],
+      "root" : 18,
+      "tasks" : 1
+    },
+    {
+      "id" : 4,
+      "inputs" : [
+        {
+          "exchange" : 1,
+          "op" : 20,
+          "slot" : 0
+        },
+        {
+          "exchange" : 2,
+          "op" : 19,
+          "slot" : 0
+        },
+        {
+          "exchange" : 3,
+          "op" : 19,
+          "slot" : 1
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 19
+        },
+        {
+          "mode" : "whole",
+          "op" : 20
+        },
+        {
+          "mode" : "partial",
+          "op" : 21
+        }
+      ],
+      "outputs" : [
+        4
+      ],
+      "reads" : [
+      ],
       "root" : 21,
       "tasks" : 8
     },
     {
-      "id" : 2,
+      "id" : 5,
       "inputs" : [
         {
-          "exchange" : 1,
+          "exchange" : 4,
           "op" : 21,
           "slot" : 0
         }
@@ -414,7 +564,7 @@
         }
       ],
       "outputs" : [
-        2
+        5
       ],
       "reads" : [
       ],
@@ -422,10 +572,10 @@
       "tasks" : 8
     },
     {
-      "id" : 3,
+      "id" : 6,
       "inputs" : [
         {
-          "exchange" : 2,
+          "exchange" : 5,
           "op" : 23,
           "slot" : 0
         }

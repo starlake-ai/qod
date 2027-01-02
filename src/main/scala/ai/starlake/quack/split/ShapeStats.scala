@@ -40,10 +40,11 @@ final class ShapeStats(
   private def statsOf(pool: PoolKey): PoolStats =
     pools.computeIfAbsent(pool, _ => new PoolStats(maxShapesPerPool))
 
-  /** A run of `shape` that read `bytesRead` bytes after pruning in `durationMs`. A run that read
-    * less than [[ShapeStats.LearnFloorBytes]] teaches nothing (plan E, decision 26): its time is
-    * mostly fixed costs, and a rate made of them would lift the pool's median for every shape with
-    * none of its own.
+  /** A run of `shape` that read `bytesRead` bytes after pruning in `durationMs`, those of the
+    * columns it read ([[engine.BytesRead.columns]]), the bytes a rate is priced over. A run that
+    * read less than [[ShapeStats.LearnFloorBytes]] teaches nothing (plan E, decision 26): its time
+    * is mostly fixed costs, and a rate made of them would lift the pool's median for every shape
+    * with none of its own.
     */
   def learn(pool: PoolKey, shape: String, durationMs: Long, bytesRead: Long): Unit =
     if learning && bytesRead >= LearnFloorBytes && durationMs >= 0 then
@@ -80,7 +81,7 @@ final class ShapeStats(
 
   /** Statement history's measured runs, oldest first ([[TelemetryStore.recentMeasuredRuns]]). */
   def load(runs: List[MeasuredRun]): Unit =
-    runs.foreach(r => learn(r.poolKey, r.shape, r.durationMs, r.bytesRead))
+    runs.foreach(r => learn(r.poolKey, r.shape, r.durationMs, r.columnBytes))
 
 object ShapeStats:
 

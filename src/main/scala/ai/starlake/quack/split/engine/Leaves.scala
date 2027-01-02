@@ -3,21 +3,32 @@ package ai.starlake.quack.split.engine
 import ai.starlake.quack.split.*
 import ai.starlake.sql.IdentifierFold
 
-/** A get measured at the snapshot: its table, columns, the files its filters leave, the bytes of
-  * its rows inlined in the catalog, the bytes it reads (the files left and the inlined rows), and
-  * its table's partition columns (by id) and sort expressions, read once with the rest so that
-  * finding its cuts again ([[Leaves.narrowed]]) reads no catalog row twice.
+/** A get measured at the snapshot: its table, columns, the files its filters leave, the bytes it
+  * reads of each of them by file id (`reads`, [[Leaves.measure]]), the bytes of its rows inlined in
+  * the catalog, `columnBytes`, the bytes it reads (of the files left, and the inlined rows), which
+  * the cost model prices, `fileBytes`, the bytes of the files left and the inlined rows, which the
+  * size limits judge, and its table's partition columns (by id) and sort expressions, read once
+  * with the rest so that finding its cuts again ([[Leaves.narrowed]]) reads no catalog row twice.
   */
 final case class Leaf(
     op: Int,
     tableId: Long,
     columns: List[CatalogColumn],
     kept: List[DataFileInfo],
+    reads: Map[Long, Long],
     inlinedBytes: Long,
-    bytes: Long,
+    columnBytes: Long,
+    fileBytes: Long,
     partitionColumns: List[Long],
     sortExpressions: List[String]
-)
+):
+
+  /** The bytes the get reads of `file`: the whole file when it was not measured. */
+  def readOf(file: DataFileInfo): Long = reads.getOrElse(file.id, file.sizeBytes)
+
+  /** The files it keeps seen through one column, each sized at what the get reads of it. */
+  def spans(stats: List[FileStat], splitType: SplitType): List[FileSpan] =
+    FileSpan.of(kept, stats, splitType, readOf)
 
 /** One way to cut a get by range: the cut column, its type, the bounds (shared by every get of the
   * family), the bytes each range reads and the column of the get's output holding the cut value
@@ -44,20 +55,30 @@ final case class LeafCut(
 /** Every get measured, and the cuts each may be read by. */
 final case class Leaves(byOp: Map[Int, Leaf], cuts: Map[Int, List[LeafCut]]):
 
-  /** The bytes of the gets the statement's own plan reads: a share's cover is a way to run the
-    * statement, not part of what one node reads.
+  /** The bytes the gets of the statement's own plan read ([[Leaf.columnBytes]]), what one node is
+    * priced at: a share's cover is a way to run the statement, not part of what one node reads.
     */
   def statementBytes(facts: PlanFacts): Long =
-    byOp.collect { case (op, leaf) if facts.inStatement(op) => leaf.bytes }.sum
+    byOp.collect { case (op, leaf) if facts.inStatement(op) => leaf.columnBytes }.sum
+
+  /** The bytes of the files those gets keep, and their inlined rows ([[Leaf.fileBytes]]). */
+  def statementFileBytes(facts: PlanFacts): Long =
+    byOp.collect { case (op, leaf) if facts.inStatement(op) => leaf.fileBytes }.sum
 
 object Leaves:
 
   /** Measures every get of `facts` (each must be a DuckLake table of the catalog `catalogAlias`
     * names, else `unknown_size`; gets in several catalogs are `multi_catalog`) and finds its cuts
     * for `nodes` nodes: the co-cut families first (one set of bounds for every get whose column an
-    * equality join pairs with another's, cut from the family's largest get), then each get's own
-    * best cut, as plan B chooses it. A failure of the catalog is not one of those answers: it
-    * throws, for the caller to map.
+    * equality join pairs with another's, cut from the family's get that reads the most), then each
+    * get's own best cut, as plan B chooses it. A get reads, of each file it keeps, the file's
+    * footer and the bytes the file stores for the columns the get outputs or filters on
+    * ([[SplitCatalogReads.readBytes]]), at least one byte and at most the file: a file that stored
+    * no size for one of those columns is read whole, and every file is when the facts may not show
+    * every column the get reads (a row policy or a mask covering it, whose own columns they do not
+    * name; a column the table does not hold; or an estimate under the table's rows with no filter
+    * shown, the sign of a filter the facts do not report, on a column the get need not output). A
+    * failure of the catalog is not one of those answers: it throws, for the caller to map.
     */
   def measure(
       facts: PlanFacts,
@@ -79,7 +100,7 @@ object Leaves:
           acc.flatMap { done =>
             catalog
               .tableId(get.schema, get.table, snapshot)
-              .map(id => measureOne(op, get, id, catalog, snapshot))
+              .map(id => measureOne(facts, op, get, id, catalog, snapshot))
               .toRight("unknown_size")
               .map(_ :: done)
           }
@@ -112,7 +133,7 @@ object Leaves:
 
   private def narrow(leaf: Leaf, ranges: List[ColumnRange], catalog: SplitCatalogReads): Leaf =
     if ranges.exists(_.range == KeyRange.NoKeys) then
-      leaf.copy(kept = Nil, inlinedBytes = 0L, bytes = 0L)
+      leaf.copy(kept = Nil, reads = Map.empty, inlinedBytes = 0L, columnBytes = 0L, fileBytes = 0L)
     else
       val within = ranges.collect { case ColumnRange(column, splitType, KeyRange.Within(lo, hi)) =>
         (column, splitType, lo, hi)
@@ -120,14 +141,17 @@ object Leaves:
       val stats   = catalog.columnStats(leaf.tableId, within.map(_._1.id), leaf.kept)
       val filters = within.flatMap { (column, splitType, lo, hi) =>
         val spans =
-          FileSpan
-            .of(leaf.kept, stats.getOrElse(column.id, Nil), splitType)
-            .map(s => s.fileId -> s)
-            .toMap
+          leaf.spans(stats.getOrElse(column.id, Nil), splitType).map(s => s.fileId -> s).toMap
         List(spans -> KeyFilter(">=", List(lo.key)), spans -> KeyFilter("<=", List(hi.key)))
       }
       val kept = Pruning.prune(leaf.kept, filters)
-      leaf.copy(kept = kept, bytes = kept.map(_.sizeBytes).sum + leaf.inlinedBytes)
+      val ids  = kept.map(_.id).toSet
+      leaf.copy(
+        kept = kept,
+        reads = leaf.reads.filter((id, _) => ids(id)),
+        columnBytes = kept.map(leaf.readOf).sum + leaf.inlinedBytes,
+        fileBytes = kept.map(_.sizeBytes).sum + leaf.inlinedBytes
+      )
 
   /** The most tasks a cut of `leaf` may have on `nodes` nodes: no more than its files, nor than a
     * stage may hold.
@@ -137,6 +161,7 @@ object Leaves:
   private def getOf(o: FactOp): OpBody.Get = o.body.asInstanceOf[OpBody.Get]
 
   private def measureOne(
+      facts: PlanFacts,
       op: Int,
       get: OpBody.Get,
       tableId: Long,
@@ -157,21 +182,58 @@ object Leaves:
     }
     val stats   = catalog.columnStats(tableId, keyed.map(_._1.id), files)
     val filters = keyed.map { (column, splitType, key) =>
-      val spans = FileSpan.of(files, stats.getOrElse(column.id, Nil), splitType)
+      val spans = FileSpan.of(files, stats.getOrElse(column.id, Nil), splitType, _.sizeBytes)
       (spans.map(s => s.fileId -> s).toMap, key)
     }
-    val kept    = Pruning.prune(files, filters)
-    val inlined = Pruning.inlinedBytes(files, catalog.tableStats(tableId), columns.size)
+    val kept       = Pruning.prune(files, filters)
+    val tableStats = catalog.tableStats(tableId)
+    val inlined    = Pruning.inlinedBytes(files, tableStats, columns.size)
+    val reads      =
+      readsOf(facts, op, get, tableId, columns, files, kept, tableStats, catalog, snapshot)
     Leaf(
       op,
       tableId,
       columns,
       kept,
+      reads,
       inlined,
+      kept.map(f => reads.getOrElse(f.id, f.sizeBytes)).sum + inlined,
       kept.map(_.sizeBytes).sum + inlined,
       catalog.partitionColumns(tableId, snapshot),
       catalog.sortExpressions(tableId, snapshot)
     )
+
+  /** The bytes `get` reads of each file it keeps, by file id ([[measure]]): the file's footer and
+    * the bytes it stores for the columns the get outputs (a struct field's whole column) or filters
+    * on, at least one byte and at most the file; the whole file when it stored no size for one of
+    * them, and every file when the facts may not show every column the get reads.
+    */
+  private def readsOf(
+      facts: PlanFacts,
+      op: Int,
+      get: OpBody.Get,
+      tableId: Long,
+      columns: List[CatalogColumn],
+      files: List[DataFileInfo],
+      kept: List[DataFileInfo],
+      tableStats: Option[TableStats],
+      catalog: SplitCatalogReads,
+      snapshot: Long
+  ): Map[Long, Long] =
+    val o     = facts.op(op)
+    val names = o.output.map(facts.column).filterNot(_.virtual).flatMap(_.name) ++
+      get.filters.map(_.column)
+    val read     = names.map(n => columns.find(c => IdentifierFold.same(c.name, n)))
+    val rows     = tableStats.map(_.recordCount).getOrElse(files.map(_.recordCount).sum)
+    val unshown  = get.filters.isEmpty && o.estimate < rows
+    val whole    = get.rowFiltered || get.masked.nonEmpty || read.exists(_.isEmpty) || unshown
+    val answered =
+      if whole || kept.isEmpty then Map.empty[Long, FileRead]
+      else catalog.readBytes(tableId, read.flatten.map(_.id).distinct, kept, snapshot)
+    kept.map { f =>
+      val bytes = answered.get(f.id).flatMap(r => r.columnBytes.map(_ + r.footerBytes))
+      f.id -> bytes.fold(f.sizeBytes)(b => math.min(math.max(b, 1L), f.sizeBytes))
+    }.toMap
 
   /** A get's column, by the name the facts give it. */
   private final case class Member(op: Int, name: String)
@@ -199,7 +261,7 @@ object Leaves:
         splitType <- SplitType.of(column.ducklakeType)
       yield
         val stats = catalog.columnStats(leaf.tableId, List(column.id), leaf.kept)
-        (column, splitType, FileSpan.of(leaf.kept, stats.getOrElse(column.id, Nil), splitType))
+        (column, splitType, leaf.spans(stats.getOrElse(column.id, Nil), splitType))
     def outputOf(op: Int, name: String): Option[Int] =
       facts.op(op).output.find { c =>
         val col = facts.column(c)
@@ -227,7 +289,8 @@ object Leaves:
       val types    = measured.map(_._2._2.duckdb).distinct
       if measured.size < 2 || types.size != 1 then Nil
       else
-        val (anchor, (column, splitType, spans)) = measured.maxBy(m => leaves(m._1.op).bytes)
+        val (anchor, (column, splitType, spans)) =
+          measured.maxBy(m => leaves(m._1.op).columnBytes)
         val candidate = Candidate(column, splitType, spans, false, false, false)
         ColumnChoice.choose(
           List(candidate),
