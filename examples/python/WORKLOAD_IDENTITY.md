@@ -2,17 +2,20 @@
 
 A workload running under a cloud identity (an AWS IAM role: EKS pod identity or IRSA, an EC2
 instance profile, ECS or Lambda task roles, IAM Identity Center; an Azure managed identity or
-service principal: a VM, Container Apps, AKS workload identity; or a Google Cloud service account:
-Cloud Run, Compute Engine, Cloud Functions, GKE workload identity with a bound service account) can
-open a Flight SQL session with the credentials it already holds, so no QoD password is stored
-anywhere. The client sends a proof of who it is, which expires (an AWS proof at most 60 s after it
-is signed, an Azure access token after up to 24 hours, a Google ID token after one hour); the
-manager has it verified (by AWS STS, or against the signing keys Microsoft Entra or Google
-publishes), finds the tenant user that identity is mapped to, and opens an ordinary session as that
-user: the user's roles, pool grants and policies apply, and the sign-in's audit row names both the
-user and the cloud identity.
+service principal: a VM, Container Apps, AKS workload identity; a Google Cloud service account:
+Cloud Run, Compute Engine, Cloud Functions, GKE workload identity with a bound service account; or
+a Kubernetes service account: EKS, GKE, AKS, OVHcloud MKS, any cluster, through a projected
+service account token) can open a Flight SQL session with the credentials it already holds, so no
+QoD password is stored anywhere. The client sends a proof of who it is, which expires (an AWS proof
+at most 60 s after it is signed, an Azure access token after up to 24 hours, a Google ID token
+after one hour, a Kubernetes projected token after the `expirationSeconds` its pod sets or, by
+default, one hour); the manager has it verified (by AWS STS, against the signing keys Microsoft
+Entra or Google publishes, or against the keys the cluster publishes or the keys the issuer holds),
+finds the tenant user that identity is mapped to, and opens an ordinary session as that user: the
+user's roles, pool grants and policies apply, and the sign-in's audit row names both the user and
+the cloud identity.
 
-ADBC is the supported client. Kubernetes service accounts come in a later release.
+ADBC is the supported client.
 
 ## Configure the manager
 
@@ -22,20 +25,30 @@ admins can still manage issuers and mappings). It needs:
 - **Flight SQL over TLS** (the default) with a certificate the clients trust. A proof is refused on
   a plain-text edge.
 - **An audience unique to this deployment**, usually the Flight SQL host name clients connect to:
-  `QOD_WORKLOAD_AUDIENCE=warehouse.example.com`, the same on every replica. A proof is signed for
-  one audience, so a proof made for another service is useless here. An issuer can carry its own
-  audience instead. While the deployment sets none, creating or updating an issuer without one is
-  refused (`audience_required`); an issuer left with neither (the deployment's audience removed
-  later, or a manifest import) refuses every sign-in, and the manager logs one WARN for it.
+  `QOD_WORKLOAD_AUDIENCE=warehouse.example.com`, the same on every replica. An issuer can carry its
+  own audience instead. A proof must name the audience its issuer takes (the issuer's own, else the
+  deployment's), so a proof made for another service alone is useless here. An AWS proof signs
+  exactly one audience, and Entra and Google issue a token for one audience, but a token of an oidc
+  issuer (Kubernetes, or any OpenID Connect issuer) may list several: one that lists another
+  audience besides this one is refused (`wrong_audience`), since each service it lists holds a
+  token that would sign in here (see the Kubernetes section). While the deployment sets
+  none, creating or updating an issuer without one is refused (`audience_required`); an issuer left
+  with neither (the deployment's audience removed later, or a manifest import) refuses every
+  sign-in, and the manager logs one WARN for it.
 - **Outbound HTTPS from every manager replica to STS** in the regions the tenants trust
   (`https://sts.<region>.amazonaws.com/`, `amazonaws.com.cn` in China, `amazonaws.eu` in the
-  European Sovereign Cloud), to `https://login.microsoftonline.com/` for Azure issuers, and to
-  `https://www.googleapis.com/` for Google Cloud issuers.
+  European Sovereign Cloud), to `https://login.microsoftonline.com/` for Azure issuers, to
+  `https://www.googleapis.com/` for Google Cloud issuers, and, for an oidc issuer that reads its
+  keys from its discovery document, to the issuer URL's host and to the host of the `jwks_uri` that
+  document names. A tenant admin chooses those two, so the manager asks them only when they resolve
+  to public addresses, redirects included, or are listed in `QOD_AUTH_PRIVATE_ISSUER_HOSTS`
+  (comma-separated host names, the setting a tenant's SSO issuer follows too).
 
 `QOD_WORKLOAD_AWS_REGIONS` (comma-separated) pre-fills the regions of a new issuer in the console,
 and `quack-flightsql.workloadIdentity.presets` (a list of `{ name, kind, config, audience }` in a
 configuration file, `config` being `{ regions = [...] }` for aws, `{ entraTenantId = "..." }` for
-azure and `{}` for gcp) offers ready-made issuers there; neither registers anything.
+azure, `{}` for gcp and `{ issuerUrl = "https://..." }` for oidc) offers ready-made issuers there;
+neither registers anything.
 The manager refuses to start when `QOD_WORKLOAD_AUDIENCE`, `QOD_WORKLOAD_AWS_REGIONS` or a preset
 is not one an issuer could take.
 
@@ -190,6 +203,138 @@ Connect Identity Token Creator role, `roles/iam.serviceAccountOpenIdTokenCreator
 the file that variable names, never gcloud's default file on its own. The mapping names that
 service account's unique id.
 
+## Trust a Kubernetes cluster and map its service accounts
+
+A pod signs in with a projected service account token: kubelet writes it to a file in the pod,
+signed by the cluster for the audience the pod spec names, and renews it before it expires. An
+oidc issuer trusts one cluster, named by its service account issuer URL, which the cluster's
+tokens carry as `iss`: register it exactly as they carry it, a trailing `/` included (AKS writes
+one).
+
+```sh
+kubectl get --raw /.well-known/openid-configuration   # prints the issuer URL as "issuer"
+```
+
+On EKS, GKE and AKS the cluster publishes its keys, and QoD reads them from the issuer's discovery
+document (`<issuer URL>/.well-known/openid-configuration`, one trailing `/` of the URL dropped
+first, then the `jwks_uri` it names), so the manager needs HTTPS egress to that host, and to the
+`jwks_uri`'s when it names another. The document must name the issuer URL exactly as its `issuer`
+and an `https://` `jwks_uri`; a replica keeps that `jwks_uri` a day, and a read that failed 10 s.
+
+```sh
+qod tenant workload issuer add acme prod-eks --kind oidc \
+  --issuer-url https://oidc.eks.eu-west-3.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF
+qod tenant workload mapping add acme prod-eks system:serviceaccount:etl:loader --user loader
+```
+
+| Cluster | Issuer URL | How to read it |
+|---|---|---|
+| Amazon EKS | `https://oidc.eks.<region>.amazonaws.com/id/<id>` | `aws eks describe-cluster --name <cluster> --query cluster.identity.oidc.issuer --output text` |
+| Google GKE | `https://container.googleapis.com/v1/projects/<project>/locations/<location>/clusters/<cluster>` | `kubectl get --raw /.well-known/openid-configuration` |
+| Azure AKS | `https://<region>.oic.prod-aks.azure.com/<tenant id>/<id>/` (turn it on with `az aks update --enable-oidc-issuer`) | `az aks show --name <cluster> --resource-group <group> --query oidcIssuerProfile.issuerUrl -o tsv` |
+
+The console's Add issuer (Tenant > Workload identities) starts from a Kubernetes preset for each,
+and one for another cluster, which say where to read the URL.
+
+A self-managed API server (kubeadm, k3s and the like) answers its discovery endpoints
+(`/.well-known/openid-configuration`, `/openid/v1/jwks`) only to authenticated callers by default:
+the `system:service-account-issuer-discovery` ClusterRole is bound to service accounts alone. The
+manager sends no credential, so such a cluster fails as `keys_unavailable` even when the manager
+reaches it, and the manager log reads `JWKS read failed: HTTP 401` or `HTTP 403`, for the discovery
+read too. That is a WARN line, and the manager logs WARN lines (this guide's others included) only
+with `QOD_LOG_LEVEL=WARN` or a lower level: the default, `ERROR`, shows none. Either the cluster
+admin allows unauthenticated discovery, which is their choice:
+
+```sh
+kubectl create clusterrolebinding qod-oidc-discovery \
+  --clusterrole=system:service-account-issuer-discovery --group=system:unauthenticated
+```
+
+or the issuer holds the cluster's keys, as it must for a cluster whose discovery document the
+manager cannot reach over HTTPS with a certificate it trusts (on premises, a private API server,
+the default issuer `https://kubernetes.default.svc.cluster.local`, which OVHcloud Managed
+Kubernetes keeps). A host that resolves to a private
+address is not asked unless the manager's operator lists it in `QOD_AUTH_PRIVATE_ISSUER_HOSTS` (the
+`jwks_uri`'s host too), which the manager log says at ERROR; an issuer holding its keys needs no
+listing:
+
+```sh
+kubectl get --raw /openid/v1/jwks > prod-jwks.json
+qod tenant workload issuer add acme prod-k8s --kind oidc \
+  --issuer-url https://kubernetes.default.svc.cluster.local --jwks-file prod-jwks.json
+```
+
+Those keys stay as given: when the cluster rotates its service account signing key, tokens signed
+with the new key are refused (`bad_signature`) until you replace them (the issuer's Edit in the
+console's Tenant > Workload identities, or `qod tenant workload issuer update acme prod-k8s
+--issuer-url <url> --jwks-file <file>`; an update replaces the whole config, so name the URL
+again, and `--issuer-url` without `--jwks-file` drops the keys, which are then read from the
+discovery document, as an Edit whose Signing keys field is left empty does). A key they hold also
+keeps verifying after the cluster retires it, until they are replaced (see Security). Only public
+RSA keys of 2048 bits or more and EC keys on P-256, P-384 or P-521 are taken, their `use` `sig` or
+absent, at most 50 KiB in all. A set holding any other key (an `oct` or `OKP` key, an RSA key under
+2048 bits, an EC key on another curve, a private key, a key whose `use` is not `sig`) is refused
+whole, `invalid_config`; only a key of a type the manager does not know at all is dropped, and the
+set must still hold one. The issuer keeps the `keys` alone, and any other member of the file is
+dropped.
+
+A tenant holds one issuer per issuer URL, the host's letter case and one trailing `/` aside (the
+path's case counts), and an update, the console's Edit included, may change only those two
+(`issuer_key_fixed` otherwise): two clusters that share one URL (the default
+`https://kubernetes.default.svc.cluster.local` of kubeadm, k3s and OVHcloud MKS) need distinct
+`--service-account-issuer` values to be trusted by one tenant.
+
+The subject is the token's `sub`, `system:serviceaccount:<namespace>:<service account>`, exactly
+as the cluster writes it. The pod mounts a token for the deployment's audience (or the issuer's
+own, `--audience`):
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: loader
+  namespace: etl
+spec:
+  serviceAccountName: loader
+  containers:
+    - name: loader
+      image: python:3.12-slim
+      env:
+        - name: QOD_WORKLOAD
+          value: oidc
+        - name: QOD_WORKLOAD_TOKEN_FILE
+          value: /var/run/secrets/qod/token
+        - name: QOD_HOST
+          value: warehouse.example.com
+      volumeMounts:
+        - name: qod-token
+          mountPath: /var/run/secrets/qod
+          readOnly: true
+  volumes:
+    - name: qod-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: warehouse.example.com
+              expirationSeconds: 3600
+              path: token
+```
+
+Never use the default service account token (`/var/run/secrets/kubernetes.io/serviceaccount/token`):
+its audience is the Kubernetes API server, and whoever holds it acts as the service account
+against the cluster. Mount a token for this deployment's audience alone, as above: a projected
+`serviceAccountToken` names one `audience`, and a token minted for several (`kubectl create token`
+with `--audience` repeated, or the TokenRequest API) is refused, as each other service it lists
+could sign in here with it. The qod client refuses to send a token whose `aud` is not the audience
+it signs in for, alone.
+
+The oidc kind trusts any OpenID Connect issuer the same way: an `https://` URL with a host and no
+user, query or fragment, at most 2048 characters, which its tokens carry exactly as `iss`, their
+`sub` (1 to 1024 characters) being the subject. A URL on `login.microsoftonline.com`,
+`sts.windows.net` or `accounts.google.com` (one trailing `.` on the host counts as none) is refused
+(`invalid_config: tokens of <host> are verified by the <kind> kind: register an issuer of that
+kind`): an azure or a gcp issuer verifies those tokens.
+
 ## Connect from a client
 
 ```sh
@@ -219,8 +364,22 @@ QOD_HOST=warehouse.example.com qod sql --workload gcp --tenant acme --pool analy
 ```
 
 With `--workload gcp` the audience is `QOD_WORKLOAD_AUDIENCE`, else the Flight SQL host, as for
-AWS. Every kind needs TLS and always verifies the edge certificate; set `QOD_TLS_CA_FILE` for
-a private CA. A profile in `~/.qod/config.toml` keeps it all:
+AWS.
+
+```sh
+pip install qod
+QOD_WORKLOAD_TOKEN_FILE=/var/run/secrets/qod/token QOD_HOST=warehouse.example.com \
+  qod sql --workload oidc --tenant acme --pool analytics 'SELECT 1'
+```
+
+With `--workload oidc` the client reads the token from the file `QOD_WORKLOAD_TOKEN_FILE` names
+(or the profile's `workload_token_file`) at every sign-in, never from an environment variable, and
+the audience is `QOD_WORKLOAD_AUDIENCE`, else the Flight SQL host. It needs no extra, and before it
+sends anything it refuses a file that it cannot read, that holds more than 16384 characters or no
+JWT, or whose token's `aud` lacks the audience.
+
+Every kind needs TLS and always verifies the edge certificate; set `QOD_TLS_CA_FILE` for a
+private CA. A profile in `~/.qod/config.toml` keeps it all:
 
 ```toml
 [profiles.warehouse]
@@ -237,12 +396,14 @@ QOD_WORKLOAD_AUDIENCE=api://warehouse.example.com uv run --project cli --extra a
   examples/python/workload_client.py --profile warehouse --workload azure
 uv run --project cli --extra gcp \
   examples/python/workload_client.py --profile warehouse --workload gcp
+QOD_WORKLOAD_TOKEN_FILE=/var/run/secrets/qod/token uv run --project cli \
+  examples/python/workload_client.py --profile warehouse --workload oidc
 ```
 
 The example script signs with the kind its `--workload` names (`aws` unless told otherwise),
-whatever the profile says. `workload_audience` and `workload_aws_region` set the audience and the
-region in a profile. To sign in with a password on a profile that names a workload, pass
-`--workload ""` or set `QOD_WORKLOAD=` (empty).
+whatever the profile says. `workload_audience`, `workload_aws_region` and `workload_token_file`
+set the audience, the region and the token file in a profile. To sign in with a password on a
+profile that names a workload, pass `--workload ""` or set `QOD_WORKLOAD=` (empty).
 
 From your own Python code, without the profile:
 
@@ -264,7 +425,8 @@ conn = flight_sql.connect(
 ```
 
 For Azure, the header is `authorization("azure", audience="api://warehouse.example.com")`. For
-Google Cloud, `authorization("gcp", audience="warehouse.example.com")`.
+Google Cloud, `authorization("gcp", audience="warehouse.example.com")`. For a Kubernetes pod,
+`authorization("oidc", audience="warehouse.example.com", token_file="/var/run/secrets/qod/token")`.
 
 A proof is checked once, when the connection opens; the manager answers with a session bearer, which
 the driver sends on every later call, and the session then runs until the edge's session lifetime
@@ -282,27 +444,58 @@ exact reason with:
 qod tenant workload check acme --workload aws        # signs here with the local AWS credentials
 qod tenant workload check acme --workload azure --audience api://warehouse.example.com
 qod tenant workload check acme --workload gcp        # the audience defaults to the edge host
+(umask 077; kubectl exec -n etl loader -- cat /var/run/secrets/qod/token > token)
+qod tenant workload check acme --workload oidc --token-file token   # then delete the file
 qod tenant workload check acme < proof.txt            # or reads a proof piped on stdin
 ```
 
-which answers with the issuer, the identity (a role, an object id or a unique id), the mapping and
-the user the proof resolves to, or the reason it fails (an expired proof, a region the issuer does
-not list, no audience, a proof STS refuses (one signed for another audience), an identity no
-mapping names, a disabled user, ...). For an Azure or a Google token it can also answer:
+which answers with the issuer, the identity (a role, an object id, a unique id or a `sub`), the
+mapping and the user the proof resolves to, or the reason it fails (an expired proof, a region the
+issuer does not list, no audience, a proof STS refuses (one signed for another audience), an
+identity no mapping names, a disabled user, ...). For an Azure, a Google or a Kubernetes token it
+can also answer:
 
 - `bad_signature`: the signature does not verify against the issuer's published keys, or the
-  token is signed with an algorithm other than RS256/384/512 or ES256/384/512.
+  token is signed with an algorithm other than RS256/384/512 or ES256/384/512; for an oidc issuer
+  holding its keys, the cluster may have rotated its signing key: replace them.
 - `wrong_audience`, the usual one: the token's `aud` is not the issuer's audience. An Azure v2
   token carries the app registration's client id, a v1 token the App ID URI the workload asked
   for; a Google token the audience the workload asked for (`QOD_WORKLOAD_AUDIENCE`, else the
-  Flight SQL host). Make the issuer's audience (or the deployment's `QOD_WORKLOAD_AUDIENCE` when
-  the issuer names none) and the audience the workload requests the same.
+  Flight SQL host); a Kubernetes token the audience of its projected volume
+  (`serviceAccountToken.audience`). Make the issuer's audience (or the deployment's
+  `QOD_WORKLOAD_AUDIENCE` when the issuer names none) and the audience the workload requests the
+  same. An oidc token must name that audience alone: one that lists another too is refused.
 - `missing_claim`: the token has no expiry (`exp`); for Azure no object id (`oid`) or tenant id
-  (`tid`); for Google no subject (`sub`) of digits, a service account's unique id.
+  (`tid`); for Google no subject (`sub`) of digits, a service account's unique id; for oidc no
+  subject (`sub`) of 1 to 1024 characters with no control character and no surrounding space.
 - `tenant_mismatch`: the token's `tid` is not the issuer's Entra tenant (Azure).
+- `issuer_mismatch`: the token's `iss` is not the oidc issuer's URL exactly (the case of its host,
+  or a trailing `/`). Set the issuer's URL to the `iss` the cluster's tokens carry: the issuer's
+  Edit in the console, which opens with the issuer's keys filled in and so keeps them, or `qod
+  tenant workload issuer update acme <issuer> --issuer-url <iss>`, which replaces the whole config:
+  give `--jwks-file` again when the issuer holds its keys, else they are dropped and read from the
+  discovery document.
 - `keys_unavailable`: the issuer's signing keys could not be fetched (retry): Google's from
   `www.googleapis.com`, or Microsoft's from `login.microsoftonline.com`, where an Entra tenant id
-  Microsoft does not know fails too: check it.
+  Microsoft does not know fails too: check it; an oidc issuer's from its discovery document, which
+  the manager must reach over HTTPS with a certificate it trusts, on public addresses unless
+  `QOD_AUTH_PRIVATE_ISSUER_HOSTS` lists the host, and whose `issuer` must be the
+  issuer URL exactly: otherwise give the issuer its keys (the issuer's Edit in the console, or
+  `--jwks-file`). The manager logs a WARN for a discovery document it refuses, naming the issuer
+  URL and quoting nothing of the document, and for an issuer whose stored keys do not parse
+  (replace them).
+
+For a Kubernetes token, copy the pod's token out as above and check it from your own machine; the
+copy is a bearer credential until its `exp` plus 60 s, so the `umask 077` creates it readable by
+you alone; delete it once checked. The same check also runs in the pod (`--token-file
+/var/run/secrets/qod/token`). Give a token with `--token-file`: a proof piped on stdin, or pasted
+on the console's Check a proof card, is the whole proof, `qod_wi_v1_jwt_<token>` (a leading
+`Bearer ` is dropped), so a bare token pasted or piped there reads `malformed_proof`. Before it
+sends anything, `--workload oidc` refuses a token whose `aud` is not, alone, the audience it checks for:
+`--audience`, else this machine's `QOD_WORKLOAD_AUDIENCE` (or the profile's `workload_audience`),
+else the profile's edge host. From a machine whose settings differ from the workload's, pass
+`--audience <the issuer's effective audience>` (its own, else the deployment's
+`QOD_WORKLOAD_AUDIENCE`).
 
 The check opens no session and does not look at the pool. It sends the proof to the manager's REST
 API, so the CLI sends it only to an `https://` manager URL or a plain `http://` one on the same host
@@ -317,8 +510,10 @@ The other answers:
   signed in) a pool the tenant does not have.
 - `UNAVAILABLE`, `the workload identity proof could not be verified right now; retry`: STS could not
   be reached, answered with a server error or throttled the manager, or the manager already has as
-  many STS calls in flight as it allows; for an Azure or a Google token, the issuer's signing keys
-  could not be fetched. Retry with a fresh proof.
+  many STS calls in flight as it allows; for an Azure, a Google or a Kubernetes token, the issuer's
+  signing keys could not be fetched. Retry with a fresh proof. A discovery document the manager
+  refuses (it names another issuer, or no `https://` `jwks_uri`) answers so too, and a retry does
+  not cure it: a check shows it as `keys_unavailable`, and the manager logs a WARN for it.
 - `UNAUTHORIZED`, `permission denied: ...`: the proof signed in, but the mapped user may not use the
   pool (a disabled user, or no grant on the pool), as for any tenant user.
 
@@ -339,6 +534,21 @@ The other answers:
   60 s: whoever holds one opens sessions as its mapped user until then. A Google account's (a
   person's) ID token carries the same issuer: it signs in only if a mapping names its subject, so
   map service accounts' unique ids only.
+- A Kubernetes projected token is a bearer credential for its audience until its expiry plus 60 s
+  (`expirationSeconds`: an hour by default, 10 minutes at least). Deleting the service account or
+  the pod stops neither it nor open sessions (QoD verifies tokens offline, with no TokenReview);
+  removing the mapping refuses it at once. A token that also lists another audience is refused:
+  whoever runs or breaks into that service could otherwise sign in here as the mapped user.
+- Keys an oidc issuer holds verify tokens until they are replaced, whether or not the cluster
+  still uses them: a service account signing key the cluster retired, or one stolen from it, still
+  signs tokens the manager accepts, for any service account (any `sub`) and with any `exp`, so
+  whoever holds it signs in as every user the issuer's mappings name. On a compromise, replace the
+  issuer's keys at once, which refuses new sign-ins with the old key but ends no open session, or
+  remove the issuer, which also refuses its open sessions at their next statement. An issuer that
+  reads its keys from the discovery document stops accepting a key once the cluster no longer
+  publishes it, within 5 minutes: each replica reads the key set again at the first sign-in after
+  its copy is 5 minutes old (the document, which only names the key set's URL, is kept a day).
+  Removing the issuer refuses the key at once there too.
 - A workload session, opened from one proof, runs until the edge's session lifetime ends:
   `QOD_SESSION_TTL_SEC` (`quack-flightsql.sessionTtlSec`, default 3600 s) after its sign-in.
   Revoking the role's sessions in AWS (an `aws:TokenIssueTime` deny, deleting the role, changing its
@@ -369,6 +579,28 @@ The other answers:
   manager's Flight SQL threads. Open egress from every manager replica to
   `login.microsoftonline.com`, or register no azure issuer on a manager without it. The same holds
   for gcp issuers and `www.googleapis.com`.
+- An oidc issuer's URL, and so the host the manager reads its discovery document from (and the
+  host of the `jwks_uri` that document names), is chosen by a tenant admin. A token naming it,
+  forged or not, makes the manager read that document (at most once a day per replica, or once per
+  10 s after a failure) and the key set it names (at most twice per 30 s), as a tenant's SSO issuer
+  does, from public addresses or hosts `QOD_AUTH_PRIVATE_ISSUER_HOSTS` lists only (each fetch
+  resolves the host first, so a DNS rebinding race between the two remains), and through the exchanges the manager shares with every identity provider: 128 at once, and at
+  most half of them to any one origin (scheme, host and port). An issuer that hangs holds the
+  sign-ins naming it on the manager's Flight SQL threads: the discovery read runs on the sign-in's
+  own thread for up to 5 s, every other sign-in naming that URL waiting on it, as may a first read
+  of another issuer URL that meets it in the discovery cache (the read runs inside the cache's
+  update), then the key set's lock holds them as for Azure above. So forged well-formed tokens
+  naming a hanging issuer can stall Flight SQL for every tenant while they last. A tenant admin may
+  register several issuers, and issuers on several hanging hosts can take every exchange with
+  identity providers: other tenants' SSO sign-ins and azure and gcp key reads are then refused as
+  busy meanwhile. The host is the tenant admin's choice, so opening or closing egress is not the
+  operator's cure here. Removing the hanging issuer (a superuser or the tenant's admins can) stops
+  the reads made for its tenant and touches no other tenant: a token naming an issuer URL its
+  tenant holds no issuer for is refused before anything is fetched (another tenant's issuer for the
+  same URL still reads it). `QOD_WORKLOAD_IDENTITY_ENABLED=false` turns workload sign-in and the
+  check off on the manager for every tenant, before any proof is read. Answer time, or an
+  `UNAVAILABLE` while the document cannot be read, tells an anonymous caller whether a tenant has
+  an issuer for a URL with an audience. An issuer holding its keys reads nothing.
 - A workload session never runs the manager's SQL admin statements (`CREATE USER`, `GRANT`, ...):
   they go to the node as ordinary SQL, as on a personal access token's session.
 - The native Quack front door (port 9494) does not take workload proofs.
@@ -424,3 +656,17 @@ check names `wrong_audience` for another audience and `no_mapping` once the mapp
 with only `roles/iam.serviceAccountOpenIdTokenCreator`; and a gcloud user login is refused, whether
 left at gcloud's default path or named by the variable. Cloud Run, Cloud Functions and GKE workload
 identity have not been tried.
+
+An oidc proof is `qod_wi_v1_jwt_<token>`, the token as its issuer signed it (for Kubernetes, the
+projected token file's content, surrounding whitespace removed), at most 16384 characters with the
+prefix, signed with RS256/384/512 or ES256/384/512 and carrying `iss` (the issuer URL exactly),
+`exp`, `aud` (the issuer's effective audience, alone) and `sub`, sent like an Azure proof.
+
+Checked live against Kubernetes (January 2027), from a pod with a projected token through `qod sql
+--workload oidc`: Amazon EKS 1.37, its keys read from the discovery document, and OVHcloud Managed
+Kubernetes 1.36, whose issuer is the cluster-internal `https://kubernetes.default.svc.cluster.local`,
+so the issuer holds its keys (without them a check reads `keys_unavailable`). On both, a check names
+`bad_signature` with another cluster's keys, `issuer_mismatch` with a trailing `/` added to the URL
+and `wrong_audience` for a token of two audiences; the client refuses the default service account
+token before it sends it; and an open session is refused at its next statement once its mapping is
+removed. GKE and AKS have not been tried.

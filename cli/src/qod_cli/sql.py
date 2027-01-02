@@ -67,6 +67,7 @@ class SqlClient:
                     settings.workload, settings.workload_audience, settings.edge_host
                 ),
                 aws_region=settings.workload_aws_region,
+                token_file=settings.workload_token_file,
             )
         else:
             db_kwargs["username"], db_kwargs["password"] = credentials(settings)

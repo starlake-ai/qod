@@ -81,9 +81,8 @@ class PoolSupervisorWorkloadSpec extends AnyFlatSpec with Matchers:
     val (sup, _) = fixture()
     code(create(sup, name = "1x")) shouldBe "invalid_name"
     code(
-      sup.createWorkloadIssuer("acme", "x", "oidc", Json.obj(), None, Audience).unsafeRunSync()
-    ) shouldBe
-      "unsupported_kind"
+      sup.createWorkloadIssuer("acme", "x", "ldap", Json.obj(), None, Audience).unsafeRunSync()
+    ) shouldBe "invalid_kind"
     code(create(sup, config = regions("us-iso-east-1"))) shouldBe "invalid_config"
     code(create(sup, audience = Some("a b"))) shouldBe "invalid_audience"
     sup
@@ -172,6 +171,50 @@ class PoolSupervisorWorkloadSpec extends AnyFlatSpec with Matchers:
         .createWorkloadMapping("acme", "corp-gcp", "loader@acme.iam.gserviceaccount.com", "alice")
         .unsafeRunSync()
     ) shouldBe "invalid_subject"
+  }
+
+  it should "take an oidc issuer keyed by its URL, its URL and keys changing within that key" in {
+    val (sup, _)                                     = fixture()
+    def oidc(url: String, jwks: Option[Json] = None) =
+      Json.fromFields(("issuerUrl" -> Json.fromString(url)) :: jwks.map("jwks" -> _).toList)
+    val url  = "https://westeurope.oic.prod-aks.azure.com/t/u"
+    val keys = ai.starlake.quack.edge.workload.JwtWorkloadVerifierSpec
+      .jwksJson(ai.starlake.quack.edge.workload.JwtWorkloadVerifierSpec.Key)
+    val i = sup
+      .createWorkloadIssuer("acme", "aks", "oidc", oidc(url), None, Audience)
+      .unsafeRunSync()
+      .toOption
+      .get
+    (i.kind, i.issuerKey, i.oidcIssuerUrl, i.oidcJwks) shouldBe
+      ((WorkloadKind.Oidc, s"oidc:$url", url, None))
+    // The authority's case and one trailing '/' do not move the key (the scheme and the path's
+    // case do: an uppercase scheme is refused, and a path is compared as written).
+    val alike = "https://WestEurope.OIC.Prod-AKS.Azure.com/t/u"
+    code(
+      sup
+        .createWorkloadIssuer("acme", "aks2", "oidc", oidc(alike + "/"), None, Audience)
+        .unsafeRunSync()
+    ) shouldBe "issuer_key_taken"
+    // The URL the tokens carry (a trailing '/') and stored keys change within the same key.
+    val fixed = sup
+      .updateWorkloadIssuer("acme", "aks", Some(oidc(url + "/", Some(keys))), None, Audience)
+      .unsafeRunSync()
+      .toOption
+      .get
+    (fixed.issuerKey, fixed.oidcIssuerUrl, fixed.oidcJwks.isDefined) shouldBe
+      ((s"oidc:$url", url + "/", true))
+    code(
+      sup
+        .updateWorkloadIssuer("acme", "aks", Some(oidc("https://k8s.example.com")), None, Audience)
+        .unsafeRunSync()
+    ) shouldBe "issuer_key_fixed"
+    sup
+      .createWorkloadMapping("acme", "aks", " system:serviceaccount:etl:loader ", "alice")
+      .unsafeRunSync()
+      .toOption
+      .get
+      .mapping
+      .subject shouldBe "system:serviceaccount:etl:loader"
   }
 
   "updateWorkloadIssuer" should "change regions within the partition and the audience" in {

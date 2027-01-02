@@ -1913,7 +1913,9 @@ object Main extends IOApp with LazyLogging:
         workloadCfgResolved,
         ai.starlake.quack.edge.workload.WorkloadDirectory(sup),
         ai.starlake.quack.edge.workload.AwsWorkloadVerifier(),
-        ai.starlake.quack.edge.workload.JwtWorkloadVerifier(),
+        ai.starlake.quack.edge.workload.JwtWorkloadVerifier(
+          new ai.starlake.quack.edge.auth.TenantIssuerGuard(authCfg.privateIssuerHosts)
+        ),
         tlsEnabled = edgeCfg.tlsEnabled,
         audit = ai.starlake.quack.ondemand.telemetry.WorkloadAudit.toJournal(eventJournal)
       )

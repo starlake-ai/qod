@@ -87,7 +87,8 @@ def test_sql_workload_sends_bearer_with_verified_tls(monkeypatch, tmp_path):
         pool="bi",
     )
 
-    def sign(kind, *, audience, aws_region):
+    def sign(kind, *, audience, aws_region, token_file):
+        assert token_file == ""
         assert (kind, audience, aws_region) == ("aws", "warehouse.example.com", "")
         return "Bearer qod_wi_v1_aws_example"
 
@@ -130,7 +131,7 @@ def test_sql_workload_never_skips_tls_verification(monkeypatch):
         (Settings(workload="aws", superuser=True, tenant="acme", pool="bi"), "never a superuser"),
         (Settings(workload="aws", tenant="", pool="bi"), "tenant and a pool"),
         (Settings(workload="aws", tenant="acme", pool=""), "tenant and a pool"),
-        (Settings(workload="oidc", tenant="acme", pool="bi"), "unsupported workload kind"),
+        (Settings(workload="kerberos", tenant="acme", pool="bi"), "unsupported workload kind"),
     ],
 )
 def test_sql_workload_rejects_incompatible_connection(settings, message):

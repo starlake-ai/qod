@@ -231,7 +231,7 @@ final class WorkloadIdentityHandlers(
       awsRegions = config.awsRegionList,
       presets =
         config.presets.map(p => WorkloadPresetDto(p.name, p.kind, p.configJson, p.audience)),
-      kinds = WorkloadKind.Supported.map(_.wire).toList.sorted
+      kinds = WorkloadKind.values.map(_.wire).toList.sorted
     )
 
   /** Named apart from the companion's `toDto`, which a class member of that name would shadow. */

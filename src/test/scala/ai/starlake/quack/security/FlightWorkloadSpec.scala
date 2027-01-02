@@ -95,6 +95,13 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
   private def gcpBearer(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.gcpClaims(aud = List(Audience))) =
     s"Bearer ${Jwt.proof(c)}"
 
+  // No audience of its own: a projected token names the deployment's (Audience).
+  private val OidcTrust = Trust(Jwt.oidcIssuer(IssuerId, TenantId), Jwt.K8sSubject)
+  private val OidcDocs  = Map(Jwt.K8sDiscovery -> Jwt.discovery())
+
+  private def oidcBearer(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.k8sClaims(aud = List(Audience))) =
+    s"Bearer ${Jwt.proof(c)}"
+
   private def withEdge(
       mapTo: Option[String] = Some(AliceUsername),
       mapRoot: Boolean = false,
@@ -104,7 +111,8 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       wire: FlightEdgeHarness.RouterWiring => FlightEdgeHarness.RouterWiring = w => w,
       stsAnswer: () => Either[String, (Int, String)] = () => Right(200 -> identity()),
       trust: Trust = AwsTrust,
-      keysUp: Boolean = true
+      keysUp: Boolean = true,
+      documents: Map[String, String] = Map.empty
   )(check: World => Unit): Unit =
     val fix = freshStore()
     addGlobexTenant(fix.store)
@@ -119,7 +127,7 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
     userId.foreach(id =>
       fix.store.insertWorkloadMapping(WorkloadMapping("2" * 32, IssuerId, id, trust.subject, 0L))
     )
-    val keys = new Jwt.Keys()
+    val keys = new Jwt.Keys(documents = documents)
     keys.up = keysUp
     val exchanges = new AtomicInteger()
     val clock     = new MutableClock(Instant.parse("2026-01-02T03:04:30Z"))
@@ -461,4 +469,90 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       val e = refusal(selectOne(w))
       e.status().code() shouldBe FlightStatusCode.UNAUTHORIZED
       e.getMessage should include("no longer mapped")
+    }
+
+  "a Kubernetes workload" should "sign in with its projected token and keep its session past its expiry" in
+    withEdge(trust = OidcTrust, documents = OidcDocs) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = oidcBearer())) should not be null
+      selectOne(w)
+      w.clock.at = w.clock.at.plusSeconds(2 * 3600)
+      selectOne(w)
+      w.keys.urls.asScala.toList shouldBe List(Jwt.K8sDiscovery, Jwt.K8sKeysUrl)
+      w.exchanges.get() shouldBe 0
+    }
+
+  it should "write one auth.login row naming the issuer and the service account" in
+    withEdge(trust = OidcTrust, documents = OidcDocs) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = oidcBearer()))
+      w.events.size shouldBe 1
+      val e = w.events.peek()
+      (e.action, e.actor, e.outcome, e.origin, e.target) shouldBe
+        (("auth.login", AliceUsername, "ok", "flightsql", Some(PoolName)))
+      (e.detail("issuer"), e.detail("subject"), e.detail("caller")) shouldBe
+        (("corp-k8s", Jwt.K8sSubject, Jwt.K8sSubject))
+    }
+
+  it should "sign in with the keys its issuer holds, fetching none" in
+    withEdge(
+      trust = Trust(
+        Jwt.oidcIssuer(IssuerId, TenantId, jwks = Some(Jwt.jwksJson(Jwt.Key))),
+        Jwt.K8sSubject
+      )
+    ) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = oidcBearer())) should not be null
+      selectOne(w)
+      w.keys.fetches.get() shouldBe 0
+    }
+
+  it should "refuse the cluster's default token, whose audience is the API server, generically" in
+    withEdge(trust = OidcTrust, documents = OidcDocs) { w =>
+      val e = refusal(
+        w.client.getInfo(
+          sqlInfo,
+          headers(authorization =
+            oidcBearer(Jwt.k8sClaims(aud = List("https://kubernetes.default.svc.cluster.local")))
+          )
+        )
+      )
+      (e.status().code(), e.getMessage) shouldBe
+        ((FlightStatusCode.UNAUTHENTICATED, WorkloadSignIn.Refused))
+      w.events.size shouldBe 0
+    }
+
+  it should "lose its session's next statement once its mapping is removed" in
+    withEdge(trust = OidcTrust, documents = OidcDocs) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = oidcBearer()))
+      selectOne(w)
+      w.harness.supervisor
+        .deleteWorkloadMapping(TenantId, "corp-k8s", Jwt.K8sSubject)
+        .unsafeRunSync()
+        .isRight shouldBe true
+      val e = refusal(selectOne(w))
+      e.status().code() shouldBe FlightStatusCode.UNAUTHORIZED
+      e.getMessage should include("no longer mapped")
+    }
+
+  it should "sign in with the same token once its identity is mapped again" in
+    withEdge(trust = OidcTrust, documents = OidcDocs) { w =>
+      // A pod sends the token its file holds on every connection, until kubelet rotates it.
+      val token = headers(authorization = oidcBearer())
+      val sup   = w.harness.supervisor
+      w.client.getInfo(sqlInfo, token)
+      selectOne(w)
+      val first = w.session
+      sup
+        .deleteWorkloadMapping(TenantId, "corp-k8s", Jwt.K8sSubject)
+        .unsafeRunSync()
+        .isRight shouldBe true
+      refusal(w.client.getInfo(sqlInfo, token)).status().code() shouldBe
+        FlightStatusCode.UNAUTHENTICATED
+      sup
+        .createWorkloadMapping(TenantId, "corp-k8s", Jwt.K8sSubject, AliceUsername)
+        .unsafeRunSync()
+        .isRight shouldBe true
+      w.client.getInfo(sqlInfo, token)
+      selectOne(w)
+      // The session of the mapping that was removed stays refused.
+      val sql = new FlightSqlClient(w.client)
+      refusal(sql.execute("SELECT 1", first)).getMessage should include("no longer mapped")
     }

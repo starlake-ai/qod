@@ -13,6 +13,8 @@ object GcpIssuers extends JwtKind:
 
   val kind: WorkloadKind = WorkloadKind.Gcp
 
+  val soleAudience: Boolean = false
+
   /** The `iss` Google writes, and the form without a scheme its documentation says a token may
     * carry. Matched exactly.
     */
@@ -24,7 +26,10 @@ object GcpIssuers extends JwtKind:
   def issuerKeyOf(iss: String): Option[String] =
     Option.when(Issuers(iss))(WorkloadRules.GcpIssuerKey)
 
-  def keysUrl(issuer: WorkloadIssuer): String = KeysUrl
+  /** Both forms Google writes are its issuer. */
+  def issuerMatches(issuer: WorkloadIssuer, iss: String): Boolean = true
+
+  def keysAt(issuer: WorkloadIssuer): KeysAt = KeysAt.Fixed(KeysUrl)
 
   /** The service account's unique id (`sub`, digits) as the subject, never its email; the caller is
     * the email when the token carries one (the metadata server's `format=full`), else the id. The

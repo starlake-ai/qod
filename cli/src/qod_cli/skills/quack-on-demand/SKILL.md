@@ -1807,8 +1807,9 @@ cur.execute("SELECT * FROM sales WHERE region = ? AND id IN ?", ("eu", [1, 2, 3]
 ### Workload identities (cloud identities sign in to Flight SQL with no password)
 
 A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center), an Azure
-managed identity or service principal (a VM, Container Apps, AKS workload identity), or a Google
-Cloud service account (Cloud Run, Compute Engine, Cloud Functions, GKE), signs in with
+managed identity or service principal (a VM, Container Apps, AKS workload identity), a Google
+Cloud service account (Cloud Run, Compute Engine, Cloud Functions, GKE), or a Kubernetes service
+account (a projected token, any cluster), signs in with
 the credentials it already holds, as the tenant user its identity is mapped to. Flight SQL over TLS
 only; the native Quack front door does not take it.
 
@@ -1891,13 +1892,58 @@ signing keys from `www.googleapis.com` only. A Google ID token signs in until 60
 an hour after it is minted, even once the service account is deleted (removing the mapping stops
 it).
 
+Kubernetes (a service account of any cluster, through a projected service account token):
+
+```bash
+# A Kubernetes cluster: its service account issuer URL, exactly as its tokens carry it
+# (kubectl get --raw /.well-known/openid-configuration prints it as "issuer").
+qod tenant workload issuer add acme prod-eks --kind oidc --issuer-url https://oidc.eks.eu-west-3.amazonaws.com/id/ABC
+qod tenant workload mapping add acme prod-eks system:serviceaccount:etl:loader --user loader
+# In the pod (a projected token for the deployment's audience):
+QOD_WORKLOAD_TOKEN_FILE=/var/run/secrets/qod/token qod sql --workload oidc --tenant acme --pool bi 'SELECT 1'
+```
+
+The manager reads the keys from the cluster's discovery document, and only from hosts that resolve
+to public addresses: for a cluster on a private address, list the issuer's host (and its `jwks_uri`'s)
+in `QOD_AUTH_PRIVATE_ISSUER_HOSTS` on every replica, or give the issuer its keys. A refused host is
+logged at ERROR, and the check reads `keys_unavailable`.
+A cluster the manager cannot reach gives the issuer its keys (`--jwks-file`, from `kubectl get --raw
+/openid/v1/jwks`), replaced when the cluster rotates its signing key (`qod tenant workload issuer
+update acme <issuer> --issuer-url <url> --jwks-file <file>`: an update replaces the whole config).
+Stored keys verify until they are replaced, a key the cluster retired included: whoever holds a
+retired or stolen cluster signing key can mint tokens for any service account, with any `exp`, and
+sign in as every user the issuer's mappings name. On a compromise, replace the keys at once (new
+sign-ins are refused, open sessions run on) or remove the issuer (its open sessions are refused at
+their next statement too). An issuer reading its keys from discovery stops accepting a key the
+cluster no longer publishes within 5 minutes (a replica reads the key set again once its copy is 5
+minutes old).
+`issuer_mismatch` means the issuer URL differs from the tokens' `iss` (a trailing `/`, or the case
+of its host): set the URL with the console's Edit, which keeps the stored keys, or `qod tenant
+workload issuer update acme <issuer> --issuer-url <iss>`, with `--jwks-file` again when the issuer
+holds its keys, else they are dropped. The issuer's Edit in the console's Tenant > Workload
+identities changes its keys, and its URL as far as the host's case and one trailing `/`; an empty
+Signing keys field there returns the issuer to its discovery document. The pod
+mounts a projected `serviceAccountToken` volume for the deployment's audience alone, never the
+default service account token, whose audience is the API server: the client refuses a token whose
+`aud` is not that audience alone. The manager refuses one minted for several audiences too
+(`kubectl create token` with `--audience` repeated; a check reads `wrong_audience`), as whoever runs
+another service it lists could sign in here as the mapped user.
+Deleting the service account or the pod does not stop a token already issued (removing the mapping
+does).
+
 Typical failures:
 
 - `invalid, expired or unmapped workload identity proof` (`UNAUTHENTICATED`): the reason is withheld
   from the caller. A tenant admin runs `qod tenant workload check acme --workload aws` where the AWS
   credentials are (`--workload azure --audience <audience>` where the Azure ones are,
-  `--workload gcp` where a service account's credentials are), or pipes a
-  proof on stdin, or pastes a proof in the console's Tenant > Workload identities, and reads it: no
+  `--workload gcp` where a service account's credentials are, `--workload oidc --token-file
+  token` with a pod's token copied out owner-only by `(umask 077; kubectl exec <pod> -- cat
+  /var/run/secrets/qod/token > token)`, a bearer credential until it expires: delete it after;
+  add `--audience <the issuer's effective audience>` when this machine's `QOD_WORKLOAD_AUDIENCE`
+  or edge host is not it, as the CLI refuses before sending a token whose `aud` is not the audience
+  it checks for, alone), or pipes a proof on stdin, or pastes a proof in the console's Tenant > Workload
+  identities (the whole proof, `qod_wi_v1_jwt_<token>` for a token: a bare token reads
+  `malformed_proof`, so give it with `--token-file`), and reads it: no
   mapping for the identity, a region the issuer does not list, an expired proof (check the client's
   clock), no audience, a proof STS refuses (most often one signed for another audience than the
   manager's). The check sends the proof to the manager, so it needs an
@@ -1905,8 +1951,10 @@ Typical failures:
   console open over HTTPS.
 - `the workload identity proof could not be verified right now; retry` (`UNAVAILABLE`): the manager
   cannot reach `sts.<region>.amazonaws.com`, or STS failed or throttled it, or cannot fetch the
-  signing keys from `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress,
-  retry.
+  signing keys from `login.microsoftonline.com` (azure), `www.googleapis.com` (gcp) or an oidc
+  issuer's discovery document; open egress, retry. A discovery document the manager refuses (it
+  names another issuer, or no https `jwks_uri`) answers so too, and a retry does not cure it: fix
+  the issuer URL, or give the issuer its keys (`--jwks-file`).
 - `permission denied: ...` (`UNAUTHORIZED`): the proof signed in, but the mapped user is disabled or
   holds no grant on the pool.
 - `workload identity sign-in needs Flight SQL over TLS`, `... drop the superuser header`, `no
@@ -1923,12 +1971,17 @@ Typical failures:
   version changes, a managed identity keeps handing out the token it holds for up to 24 hours: ask
   by the client id for v2, or wait. For gcp, the token carries the audience the workload asked for
   (`QOD_WORKLOAD_AUDIENCE`, else the Flight SQL host): make the issuer's audience (or the
-  deployment's `QOD_WORKLOAD_AUDIENCE` when the issuer names none) and that value the same.
+  deployment's `QOD_WORKLOAD_AUDIENCE` when the issuer names none) and that value the same. For
+  oidc, a Kubernetes token carries the audience of its projected volume
+  (`serviceAccountToken.audience`): make it the issuer's effective audience, and the only one.
 - `keys_unavailable` (from `check`; sign-in answers `UNAVAILABLE`): the manager cannot reach
-  `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress, retry.
+  `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress, retry. For oidc,
+  the issuer's discovery document must be reachable over HTTPS with a trusted certificate and name
+  the issuer URL exactly as its `issuer`; else give the issuer its keys (`--jwks-file`).
 - `tenant_mismatch` / `missing_claim` (Azure): the token's tenant id is not the issuer's, or it
   lacks `oid` / `tid` / `exp`. For gcp, `missing_claim` is a token with no `sub` of digits (a
-  service account's unique id) or no `exp`.
+  service account's unique id) or no `exp`; for oidc, one with no `exp` or no `sub` of 1 to 1024
+  characters without control characters or surrounding spaces.
 
 ### Recover a dropped table (UNDROP TABLE, self-service)
 

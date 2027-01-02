@@ -118,7 +118,7 @@ class WorkloadIdentityHandlersSpec extends AnyFlatSpec with Matchers:
       audience = Some(Audience),
       awsRegions = List("us-east-1", "eu-west-3"),
       presets = List(WorkloadPresetDto("corp-aws", "aws", Regions, None)),
-      kinds = List("aws", "azure", "gcp")
+      kinds = List("aws", "azure", "gcp", "oidc")
     )
   }
 
@@ -178,11 +178,11 @@ class WorkloadIdentityHandlersSpec extends AnyFlatSpec with Matchers:
     error(f.createIssuer(Su, tenant = "nope")) shouldBe Left((StatusCode.NotFound, "not_found"))
     error(
       f.h
-        .createIssuer(WorkloadIssuerCreateRequest("acme", "oi", "oidc", Json.obj(), None), None)(
+        .createIssuer(WorkloadIssuerCreateRequest("acme", "oi", "ldap", Json.obj(), None), None)(
           Su
         )
         .unsafeRunSync()
-    ) shouldBe Left((StatusCode.BadRequest, "unsupported_kind"))
+    ) shouldBe Left((StatusCode.BadRequest, "invalid_kind"))
     error(
       f.h
         .updateIssuer(

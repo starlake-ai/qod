@@ -79,8 +79,8 @@ final class WorkloadSignIn(
     else if pool.isEmpty then Left(WorkloadRefusal.Request(NoPool, HandshakeAudit.UnknownTarget))
     else
       resolve(tenant.get, proof) match
-        case Right(id)                                  => Right((id, pool.get))
-        case Left(Failure.Unavailable(category, cause)) =>
+        case Right(id)                                     => Right((id, pool.get))
+        case Left(Failure.Unavailable(category, cause, _)) =>
           logUnavailable(category, "workload identity", cause)
           Left(WorkloadRefusal.Unavailable(UnavailableMessage))
         case Left(Failure.Refused(category, issuer, _, _)) =>
@@ -99,9 +99,9 @@ final class WorkloadSignIn(
       resolve(tenant.trim, bare) match
         case Left(Failure.Refused(category, issuer, subject, caller)) =>
           WorkloadCheck(Some(category), issuer, subject, caller, None, None)
-        case Left(Failure.Unavailable(category, cause)) =>
+        case Left(Failure.Unavailable(category, cause, issuer)) =>
           logUnavailable(category, "workload identity check", cause)
-          WorkloadCheck(Some(category), None, None, None, None, None)
+          WorkloadCheck(Some(category), Some(issuer), None, None, None, None)
         case Right(id) =>
           WorkloadCheck(
             Option.when(!id.user.enabled)(WorkloadCategory.UserDisabled),
@@ -186,7 +186,7 @@ final class WorkloadSignIn(
       caller <- aws.verify(p, audience).left.map {
         case AwsFailure.Refused(category)  => refused(category, Some(issuer))
         case AwsFailure.Unavailable(cause) =>
-          Failure.Unavailable(WorkloadCategory.StsUnavailable, cause)
+          Failure.Unavailable(WorkloadCategory.StsUnavailable, cause, issuer.name)
       }
       id <- mapped(tid, issuer, caller.subject, caller.callerArn)
     yield id
@@ -207,7 +207,7 @@ final class WorkloadSignIn(
       caller <- jwt.verify(p, issuer, audience).left.map {
         case JwtFailure.Refused(category)  => refused(category, Some(issuer))
         case JwtFailure.Unavailable(cause) =>
-          Failure.Unavailable(WorkloadCategory.KeysUnavailable, cause)
+          Failure.Unavailable(WorkloadCategory.KeysUnavailable, cause, issuer.name)
       }
       id <- mapped(tid, issuer, caller.subject, caller.caller)
     yield id
@@ -249,8 +249,10 @@ object WorkloadSignIn:
         caller: Option[String]
     )
 
-    /** The cloud did not answer; `category` is `sts_unavailable` or `keys_unavailable`. */
-    case Unavailable(category: String, cause: String)
+    /** The cloud did not answer; `category` is `sts_unavailable` or `keys_unavailable`, and
+      * `issuer` the name of the issuer found before the cloud was asked.
+      */
+    case Unavailable(category: String, cause: String, issuer: String)
 
   /** The most characters of a client's header a log line quotes. */
   private val MaxShownChars = 256

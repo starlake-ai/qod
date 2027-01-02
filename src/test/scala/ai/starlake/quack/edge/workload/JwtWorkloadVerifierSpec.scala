@@ -1,7 +1,9 @@
 package ai.starlake.quack.edge.workload
 
-import ai.starlake.quack.edge.auth.OidcBearerAuthenticator
-import ai.starlake.quack.model.{WorkloadIssuer, WorkloadKind}
+import ai.starlake.quack.edge.auth.{OidcBearerAuthenticator, TenantIssuerGuard}
+import ai.starlake.quack.model.{WorkloadIssuer, WorkloadKind, WorkloadRules}
+import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
+import ch.qos.logback.classic.Level
 import com.nimbusds.jose.crypto.{ECDSASigner, MACSigner, RSASSASigner}
 import com.nimbusds.jose.jwk.gen.{ECKeyGenerator, RSAKeyGenerator}
 import com.nimbusds.jose.jwk.{Curve, ECKey, JWK, JWKSet, RSAKey}
@@ -72,20 +74,31 @@ class JwtWorkloadVerifierSpec extends AnyFlatSpec with Matchers:
       v.readProof(exact + "A") shouldBe Left(MalformedProof)
     }
 
-  it should "refuse an issuer that names no Entra tenant exactly as Microsoft writes it" in {
-    val v = verifier()
+  it should "refuse as azure an issuer that names no Entra tenant exactly as Microsoft writes it" in {
+    val keys = new Keys()
+    val v    = verifier(keys)
     List(
       s"https://login.microsoftonline.com/${Tid.toUpperCase}/v2.0",
       s"https://sts.windows.net/$Tid",
       s"https://login.microsoftonline.com/$Tid/",
-      "https://login.microsoftonline.com/common/v2.0",
-      s"https://evil.example/$Tid/v2.0",
-      s"https://login.microsoftonline.com.evil.example/$Tid/v2.0"
+      "https://login.microsoftonline.com/common/v2.0"
     ).foreach(iss =>
       withClue(iss)(v.readProof(proof(claims(iss = iss))) shouldBe Left(UnknownIssuer))
     )
+    // On another host an https iss names the oidc issuer at that very URL, never the azure kind's.
+    List(
+      s"https://evil.example/$Tid/v2.0",
+      s"https://login.microsoftonline.com.evil.example/$Tid/v2.0"
+    ).foreach { iss =>
+      withClue(iss) {
+        val read = v.readProof(proof(claims(iss = iss)))
+        read.map(p => (p.kind, p.issuerKey)) shouldBe Right((OidcIssuers, s"oidc:$iss"))
+        v.verify(read.toOption.get, Issuer, Audience) shouldBe refused(UnknownIssuer)
+      }
+    }
     v.readProof(proof(new JWTClaimsSet.Builder().claim("oid", Oid).build())) shouldBe
       Left(UnknownIssuer)
+    keys.fetches.get() shouldBe 0
   }
 
   "verify" should "accept RS256 and ES256 tokens of both versions, reading the keys once from " +
@@ -258,13 +271,22 @@ class JwtWorkloadVerifierSpec extends AnyFlatSpec with Matchers:
     List(
       "https://accounts.google.com/",
       "http://accounts.google.com",
-      "https://ACCOUNTS.google.com",
-      "https://accounts.google.com.evil.example",
-      "https://evil.example/accounts.google.com",
-      "https://securetoken.google.com/acme-prod"
+      "https://ACCOUNTS.google.com"
     ).foreach(iss =>
       withClue(iss)(v.readProof(proof(gcpClaims(iss = iss))) shouldBe Left(UnknownIssuer))
     )
+    // On another host an https iss names the oidc issuer at that very URL, never the gcp kind's.
+    List(
+      "https://accounts.google.com.evil.example",
+      "https://evil.example/accounts.google.com",
+      "https://securetoken.google.com/acme-prod"
+    ).foreach { iss =>
+      withClue(iss) {
+        val read = v.readProof(proof(gcpClaims(iss = iss)))
+        read.map(p => (p.kind, p.issuerKey)) shouldBe Right((OidcIssuers, s"oidc:$iss"))
+        v.verify(read.toOption.get, gcpIssuer(), GcpAudience) shouldBe refused(UnknownIssuer)
+      }
+    }
     keys.fetches.get() shouldBe 0
   }
 
@@ -321,6 +343,199 @@ class JwtWorkloadVerifierSpec extends AnyFlatSpec with Matchers:
     keys.urls.asScala.toSet shouldBe Set(GcpKeysUrl)
   }
 
+  private val K8s = oidcIssuer()
+
+  private def k8sProof(c: JWTClaimsSet = k8sClaims()) = JwtWorkloadVerifier.Prefix + signed(c)
+
+  "an oidc issuer" should "verify a Kubernetes token with the keys its discovery document names" in {
+    val keys = new Keys(documents = Map(K8sDiscovery -> discovery()))
+    val v    = verifier(keys)
+    through(v, k8sProof(), K8s, K8sAudience) shouldBe Right(JwtCaller(K8sSubject, K8sSubject))
+    through(v, k8sProof(), K8s, K8sAudience).isRight shouldBe true
+    keys.urls.asScala.toList shouldBe List(K8sDiscovery, K8sKeysUrl)
+  }
+
+  it should "fetch what a tenant admin chose through the tenant retriever, and only that" in {
+    val fixed  = new Keys()
+    val chosen = new Keys(documents = Map(K8sDiscovery -> discovery()))
+    val v      =
+      new JwtWorkloadVerifier(Now, fixed.retriever, chosen.retriever, JwtWorkloadVerifier.Kinds)
+    through(v, k8sProof(), K8s, K8sAudience).isRight shouldBe true
+    fixed.fetches.get() shouldBe 0
+    chosen.urls.asScala.toList shouldBe List(K8sDiscovery, K8sKeysUrl)
+    through(v, proof(), Issuer).isRight shouldBe true
+    gcp(v).isRight shouldBe true
+    fixed.fetches.get() shouldBe 2
+    chosen.fetches.get() shouldBe 2
+  }
+
+  it should "not be asked in production when its host resolves to a private address" in {
+    val looked = new ConcurrentLinkedQueue[String]()
+    val guard  = new TenantIssuerGuard(
+      "",
+      host => { looked.add(host); Some(List(java.net.InetAddress.getByName("10.0.0.1"))) }
+    )
+    val (answer, events) = LogCapture.logged(classOf[TenantIssuerGuard].getName)(
+      through(JwtWorkloadVerifier(guard), k8sProof(), K8s, K8sAudience)
+    )
+    answer shouldBe Left(JwtFailure.Unavailable(OidcBearerAuthenticator.JwksUnavailable))
+    looked.asScala.toList shouldBe List("oidc.eks.eu-west-3.amazonaws.com")
+    events.map(_.getFormattedMessage).mkString should include("QOD_AUTH_PRIVATE_ISSUER_HOSTS")
+  }
+
+  it should "refuse a token that names another audience besides the issuer's" in {
+    val v                    = verifier(new Keys(documents = Map(K8sDiscovery -> discovery())))
+    def naming(aud: String*) = through(v, k8sProof(k8sClaims(aud = aud.toList)), K8s, K8sAudience)
+    naming(K8sAudience, "other.example.com") shouldBe refused(WrongAudience)
+    naming("other.example.com", K8sAudience) shouldBe refused(WrongAudience)
+    naming("other.example.com") shouldBe refused(WrongAudience)
+    naming() shouldBe refused(WrongAudience)
+    naming(K8sAudience, K8sAudience).isRight shouldBe true
+  }
+
+  it should "verify with the keys the issuer holds, fetching nothing" in {
+    val keys   = new Keys()
+    val v      = verifier(keys)
+    val holder = oidcIssuer(jwks = Some(jwksJson(Key, EcKey)))
+    through(v, k8sProof(), holder, K8sAudience) shouldBe Right(JwtCaller(K8sSubject, K8sSubject))
+    through(
+      v,
+      JwtWorkloadVerifier.Prefix + signed(k8sClaims(), EcKey, JWSAlgorithm.ES256),
+      holder,
+      K8sAudience
+    ).isRight shouldBe true
+    // Another cluster's key under the same key id, then replaced keys, which apply at once.
+    through(
+      v,
+      JwtWorkloadVerifier.Prefix + signed(k8sClaims(), Other),
+      holder,
+      K8sAudience
+    ) shouldBe
+      refused(BadSignature)
+    through(
+      v,
+      JwtWorkloadVerifier.Prefix + signed(k8sClaims(), Other),
+      holder.copy(config = oidcIssuer(jwks = Some(jwksJson(Other))).config),
+      K8sAudience
+    ).isRight shouldBe true
+    keys.fetches.get() shouldBe 0
+  }
+
+  it should "refuse HS256 keyed with the RSA public key, from discovered and held keys alike, " +
+    "reading no key set" in {
+      val keys   = new Keys(documents = Map(K8sDiscovery -> discovery()))
+      val v      = verifier(keys)
+      val holder = oidcIssuer(id = "8" * 32, jwks = Some(jwksJson(Key, EcKey)))
+      val forged = JwtWorkloadVerifier.Prefix + hmacWithPublicKey(k8sClaims())
+      List(K8s, holder).map(through(v, forged, _, K8sAudience)) shouldBe
+        List(refused(BadSignature), refused(BadSignature))
+      // The algorithm is refused before any key is asked for: only the discovery document is read.
+      keys.urls.asScala.toList shouldBe List(K8sDiscovery)
+      // The same keys verify the token signed as the cluster signs it.
+      through(v, k8sProof(), K8s, K8sAudience) shouldBe Right(JwtCaller(K8sSubject, K8sSubject))
+      through(v, k8sProof(), holder, K8sAudience) shouldBe Right(JwtCaller(K8sSubject, K8sSubject))
+    }
+
+  it should "refuse an unsigned token (alg none), from discovered and held keys alike, when read " +
+    "and when verified" in {
+      val keys     = new Keys(documents = Map(K8sDiscovery -> discovery()))
+      val v        = verifier(keys)
+      val holder   = oidcIssuer(id = "8" * 32, jwks = Some(jwksJson(Key, EcKey)))
+      val unsigned = new PlainJWT(k8sClaims()).serialize()
+      List("no signature" -> unsigned, "a signature" -> (unsigned + "c2ln")).foreach {
+        (what, token) =>
+          withClue(what) {
+            val read =
+              List(K8s, holder).map(through(v, JwtWorkloadVerifier.Prefix + token, _, K8sAudience))
+            // Past readProof too, with each key source in hand.
+            val verified = List(K8s, holder).map(issuer =>
+              v.verify(
+                JwtProof(token, K8sIssuer, OidcIssuers, issuer.issuerKey),
+                issuer,
+                K8sAudience
+              )
+            )
+            read ++ verified shouldBe List.fill(4)(refused(MalformedProof))
+          }
+      }
+      keys.urls.asScala.toList.filterNot(_ == K8sDiscovery) shouldBe Nil
+      through(v, k8sProof(), K8s, K8sAudience) shouldBe Right(JwtCaller(K8sSubject, K8sSubject))
+      through(v, k8sProof(), holder, K8sAudience) shouldBe Right(JwtCaller(K8sSubject, K8sSubject))
+    }
+
+  it should "refuse a token whose iss is not the issuer URL exactly, before any key is fetched" in {
+    val keys = new Keys(documents = Map(K8sDiscovery -> discovery()))
+    val v    = verifier(keys)
+    through(v, k8sProof(k8sClaims(iss = K8sIssuer + "/")), K8s, K8sAudience) shouldBe
+      refused(IssuerMismatch)
+    through(
+      v,
+      k8sProof(k8sClaims(iss = K8sIssuer.replace("oidc.eks", "OIDC.eks"))),
+      K8s,
+      K8sAudience
+    ) shouldBe refused(IssuerMismatch)
+    keys.fetches.get() shouldBe 0
+  }
+
+  it should "name the issuer key of an https iss with no network call, and no key of another" in {
+    val keys = new Keys()
+    val v    = verifier(keys)
+    v.readProof(k8sProof()).map(p => (p.kind.kind, p.issuerKey)) shouldBe
+      Right((WorkloadKind.Oidc, s"oidc:$K8sIssuer"))
+    v.readProof(k8sProof(k8sClaims(iss = "https://kubernetes.default.svc.cluster.local")))
+      .map(_.issuerKey) shouldBe Right("oidc:https://kubernetes.default.svc.cluster.local")
+    v.readProof(k8sProof(k8sClaims(iss = "http://k8s.example.com"))) shouldBe Left(UnknownIssuer)
+    // A Microsoft host the azure kind does not read (no tenant GUID) is no oidc issuer either.
+    v.readProof(k8sProof(k8sClaims(iss = "https://login.microsoftonline.com/common/v2.0"))) shouldBe
+      Left(UnknownIssuer)
+    v.readProof(proof()).map(_.kind.kind) shouldBe Right(WorkloadKind.Azure)
+    keys.fetches.get() shouldBe 0
+  }
+
+  it should "refuse a token with no sub, or a sub that is not one" in {
+    val v = verifier(new Keys(documents = Map(K8sDiscovery -> discovery())))
+    through(v, k8sProof(k8sClaims(sub = None)), K8s, K8sAudience) shouldBe refused(MissingClaim)
+    through(v, k8sProof(k8sClaims(sub = Some("a\nb"))), K8s, K8sAudience) shouldBe
+      refused(MissingClaim)
+    through(v, k8sProof(k8sClaims(sub = Some(Integer.valueOf(7)))), K8s, K8sAudience) shouldBe
+      refused(MissingClaim)
+  }
+
+  it should "answer unavailable when its discovery document cannot be read" in {
+    val keys = new Keys()
+    keys.up = false
+    through(verifier(keys), k8sProof(), K8s, K8sAudience) shouldBe
+      Left(JwtFailure.Unavailable(OidcBearerAuthenticator.JwksUnavailable))
+  }
+
+  it should "answer unavailable, fetching nothing, when its stored keys do not parse, naming the " +
+    "issuer and not the keys" in {
+      // Written past every writer's validation: an RSA key with no exponent, which Nimbus refuses.
+      val marker = "c2VjcmV0LWxvb2tpbmcta2V5LXRleHQ"
+      val broken = K8s.copy(config =
+        Json.obj(
+          "issuerUrl" -> Json.fromString(K8sIssuer),
+          "jwks"      -> Json.obj(
+            "keys" -> Json.arr(
+              Json.obj("kty" -> Json.fromString("RSA"), "n" -> Json.fromString(marker))
+            )
+          )
+        )
+      )
+      val keys             = new Keys(documents = Map(K8sDiscovery -> discovery()))
+      val v                = verifier(keys)
+      val (answer, events) = LogCapture.logged(classOf[JwtWorkloadVerifier].getName)(
+        through(v, k8sProof(), broken, K8sAudience)
+      )
+      answer shouldBe Left(JwtFailure.Unavailable(OidcBearerAuthenticator.JwksUnavailable))
+      keys.fetches.get() shouldBe 0
+      events.map(_.getLevel) shouldBe List(Level.WARN)
+      val text = events.map(_.getFormattedMessage).mkString
+      text should include("corp-k8s")
+      text should include("acme")
+      text should not include marker
+    }
+
 object JwtWorkloadVerifierSpec:
   val Tid      = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
   val Oid      = "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9"
@@ -344,6 +559,9 @@ object JwtWorkloadVerifierSpec:
   lazy val Other: RSAKey = new RSAKeyGenerator(2048).keyID("rsa-1").generate()
 
   def jwks(keys: JWK*): String = new JWKSet(keys.map(_.toPublicJWK).toList.asJava).toString
+
+  /** The key set as JSON, as an oidc issuer's config stores it. */
+  def jwksJson(keys: JWK*): Json = io.circe.parser.parse(jwks(keys*)).toOption.get
 
   def claims(
       iss: String = V2Issuer,
@@ -382,27 +600,30 @@ object JwtWorkloadVerifierSpec:
 
   def proof(c: JWTClaimsSet = claims()): String = JwtWorkloadVerifier.Prefix + signed(c)
 
-  /** A key host serving `body()`, counting fetches and recording their URLs; down, it fails as the
-    * production retriever does.
+  /** A key host serving `documents` by URL and `body()` for any other URL, counting fetches and
+    * recording their URLs; down, it fails as the production retriever does.
     */
-  final class Keys(body: () => String = () => jwks(Key, EcKey)):
+  final class Keys(
+      body: () => String = () => jwks(Key, EcKey),
+      documents: Map[String, String] = Map.empty
+  ):
     val fetches                      = new AtomicInteger()
     val urls                         = new ConcurrentLinkedQueue[String]()
     @volatile var up                 = true
     val retriever: ResourceRetriever = url =>
       fetches.incrementAndGet()
       urls.add(url.toString)
-      if up then new Resource(body(), "application/json")
+      if up then new Resource(documents.getOrElse(url.toString, body()), "application/json")
       else throw new IOException(OidcBearerAuthenticator.JwksUnavailable)
 
   def verifier(keys: Keys = new Keys(), clock: Clock = Now): JwtWorkloadVerifier =
-    new JwtWorkloadVerifier(clock, keys.retriever, JwtWorkloadVerifier.Kinds)
+    new JwtWorkloadVerifier(clock, keys.retriever, keys.retriever, JwtWorkloadVerifier.Kinds)
 
   /** For specs that verify no JWT: any key fetch fails. */
   def noKeys(clock: Clock = Clock.systemUTC()): JwtWorkloadVerifier =
     val keys = new Keys()
     keys.up = false
-    new JwtWorkloadVerifier(clock, keys.retriever, JwtWorkloadVerifier.Kinds)
+    new JwtWorkloadVerifier(clock, keys.retriever, keys.retriever, JwtWorkloadVerifier.Kinds)
 
   def azureIssuer(
       id: String = "3" * 32,
@@ -446,3 +667,48 @@ object JwtWorkloadVerifierSpec:
       audience: Option[String] = None
   ): WorkloadIssuer =
     WorkloadIssuer(id, tenant, "corp-gcp", WorkloadKind.Gcp, Json.obj(), "gcp", audience, 0L, 0L)
+
+  val K8sIssuer    = "https://oidc.eks.eu-west-3.amazonaws.com/id/ABC123"
+  val K8sDiscovery = K8sIssuer + "/.well-known/openid-configuration"
+  val K8sKeysUrl   = K8sIssuer + "/keys"
+  val K8sSubject   = "system:serviceaccount:etl:loader"
+  val K8sAudience  = "warehouse.example.com"
+
+  /** A Kubernetes API server's discovery document: an issuer and its key URL, nothing else. */
+  def discovery(issuer: String = K8sIssuer, jwksUri: String = K8sKeysUrl): String =
+    Json.obj("issuer" -> Json.fromString(issuer), "jwks_uri" -> Json.fromString(jwksUri)).noSpaces
+
+  /** A projected service account token as kubelet writes it. */
+  def k8sClaims(
+      iss: String = K8sIssuer,
+      aud: List[String] = List(K8sAudience),
+      exp: Option[Instant] = Some(Start.plusSeconds(3600)),
+      sub: Option[AnyRef] = Some(K8sSubject)
+  ): JWTClaimsSet =
+    claims(
+      iss = iss,
+      aud = aud,
+      exp = exp,
+      extra = Map[String, AnyRef](
+        "kubernetes.io" -> java.util.Map.of("namespace", "etl")
+      ) ++ sub.map("sub" -> _)
+    )
+
+  def oidcIssuer(
+      id: String = "9" * 32,
+      tenant: String = "acme",
+      url: String = K8sIssuer,
+      jwks: Option[Json] = None,
+      audience: Option[String] = None
+  ): WorkloadIssuer =
+    WorkloadIssuer(
+      id,
+      tenant,
+      "corp-k8s",
+      WorkloadKind.Oidc,
+      Json.fromFields(("issuerUrl" -> Json.fromString(url)) :: jwks.map("jwks" -> _).toList),
+      WorkloadRules.oidcIssuerKey(url).toOption.get,
+      audience,
+      0L,
+      0L
+    )
