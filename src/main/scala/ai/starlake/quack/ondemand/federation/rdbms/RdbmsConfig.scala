@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.federation.rdbms
 
 import ai.starlake.quack.model.{FederatedSourceType, Names}
+import ai.starlake.quack.ondemand.federation.SourceConfigJson
 import io.circe.Codec
 import io.circe.derivation.{Configuration, ConfiguredCodec}
 import io.circe.syntax.*
@@ -209,7 +210,7 @@ object RdbmsConfig:
   given Codec[RdbmsConfig] = ConfiguredCodec.derived
 
   def fromJson(s: String): Either[String, RdbmsConfig] =
-    io.circe.parser.decode[RdbmsConfig](s).left.map(_.getMessage)
+    SourceConfigJson.decode[RdbmsConfig](s)
 
   /** Normalize the alias (Names rule) and the config, validate the normalized forms, then render
     * and check the RENDERED text too: the only `{{` it may carry is the password placeholder, which

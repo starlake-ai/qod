@@ -493,7 +493,12 @@ final case class FleetAssignmentDto(
 final case class FleetHeartbeatResponse(
     heartbeatSec: Int,
     assignment: Option[FleetAssignmentDto],
-    approval: String
+    approval: String,
+    // The answering manager's node protocol. A manager that names one answers "no assignment" to a
+    // server of another protocol only when the shared store holds no claim for it (with a claim it
+    // answers 409), so a server acts on that answer whatever the number. A manager that names none
+    // (0.20.0 or earlier) also withholds an assignment it holds, and is not believed.
+    nodeProtocol: Option[Int] = None
 )
 
 /** One fleet server (GET /api/fleet/servers). `liveness` is reachable | unreachable | dead;
@@ -898,7 +903,7 @@ final case class ExportStartRequest(
     spreadsheet: Boolean = false
 )
 
-/** One export, by its id (`POST /api/export/{get,cancel,link}`). */
+/** One export, by its id (`POST /api/export/{get,cancel,link,open}`). */
 final case class ExportIdRequest(id: String)
 
 /** `POST /api/export/list`: the caller's own exports, or with `tenant` (its id) every export of a
@@ -942,18 +947,28 @@ final case class ExportJobResponse(job: ExportJobDto)
 /** `enabled`: whether this manager starts exports at all. */
 final case class ExportListResponse(enabled: Boolean, exports: List[ExportJobDto])
 
-/** A download link: anyone holding it downloads the file until `expiresAt`, so `toString` never
+/** A link to an export's file. Without `signIn` it is the store's own, and anyone holding it
+  * downloads the file until `expiresAt`; with it, it leads to the console, where the export's owner
+  * alone downloads the file, until `expiresAt`, when the export leaves the lists. `toString` never
   * prints it.
   */
-final case class ExportLinkResponse(url: String, expiresAt: java.time.Instant):
-  override def toString: String = s"ExportLinkResponse(<url>, expiresAt=$expiresAt)"
+final case class ExportLinkResponse(url: String, expiresAt: java.time.Instant, signIn: Boolean):
+  override def toString: String =
+    s"ExportLinkResponse(<url>, expiresAt=$expiresAt, signIn=$signIn)"
+
+/** The store's own link to an export's file, for its owner to download it now: anyone holding it
+  * downloads the file until `expiresAt`, so `toString` never prints it.
+  */
+final case class ExportOpenResponse(url: String, expiresAt: java.time.Instant):
+  override def toString: String = s"ExportOpenResponse(<url>, expiresAt=$expiresAt)"
 
 /** A tenant's export destination: a folder of a bucket, `s3://<bucket>/<folder>/`. Never the
   * secret: `secretSet` is always true (one without a secret is never stored). `endpoint` as stored
   * (`host[:port]` TLS, `http://host[:port]` plain), None for AWS's own. `maxBytes`: the largest
   * file, None for the manager's own limit. `linkSeconds`: how long a download link lives, 0 for a
-  * destination that gives none. Both as stored for the tenant's admins, and as they apply now, the
-  * manager's limits counted, for its users.
+  * destination that gives none or one with `signedInLinks`, whose links lead to the console and
+  * open for the export's owner alone. Both as stored for the tenant's admins, and as they apply
+  * now, the manager's limits counted, for its users.
   */
 final case class ExportDestinationDto(
     tenant: String,
@@ -964,6 +979,7 @@ final case class ExportDestinationDto(
     urlStyle: Option[String],
     maxBytes: Option[Long],
     linkSeconds: Int,
+    signedInLinks: Boolean,
     /** Shown on the tenant's own destination routes only, never to a tenant user. */
     accessKeyId: Option[String],
     secretSet: Boolean,
@@ -989,14 +1005,15 @@ final case class TenantExportDestinationAddRequest(
     endpoint: Option[String] = None,
     urlStyle: Option[String] = None,
     maxBytes: Option[Long] = None,
-    linkSeconds: Option[Int] = None
+    linkSeconds: Option[Int] = None,
+    signedInLinks: Option[Boolean] = None
 ):
   override def toString: String =
     s"TenantExportDestinationAddRequest(tenant=$tenant,name=$name,location=$location," +
       s"accessKeyId=$accessKeyId," +
       s"secretAccessKey=${ai.starlake.quack.model.FederatedSecret.RedactedMarker}," +
       s"region=$region,endpoint=$endpoint,urlStyle=$urlStyle,maxBytes=$maxBytes," +
-      s"linkSeconds=$linkSeconds)"
+      s"linkSeconds=$linkSeconds,signedInLinks=$signedInLinks)"
 
 /** A change of the destination `name`: a field left out stays as it is. An empty `region`,
   * `endpoint` or `urlStyle` clears it, and so does a `maxBytes` of 0.
@@ -1011,7 +1028,8 @@ final case class TenantExportDestinationUpdateRequest(
     endpoint: Option[String] = None,
     urlStyle: Option[String] = None,
     maxBytes: Option[Long] = None,
-    linkSeconds: Option[Int] = None
+    linkSeconds: Option[Int] = None,
+    signedInLinks: Option[Boolean] = None
 ):
   override def toString: String =
     s"TenantExportDestinationUpdateRequest(tenant=$tenant,name=$name,location=$location," +
@@ -1020,7 +1038,7 @@ final case class TenantExportDestinationUpdateRequest(
           ai.starlake.quack.model.FederatedSecret.RedactedMarker
         )}," +
       s"region=$region,endpoint=$endpoint,urlStyle=$urlStyle,maxBytes=$maxBytes," +
-      s"linkSeconds=$linkSeconds)"
+      s"linkSeconds=$linkSeconds,signedInLinks=$signedInLinks)"
 
 final case class TenantExportDestinationRemoveRequest(tenant: String, name: String)
 
@@ -2597,6 +2615,7 @@ object Dtos:
   given Codec[ExportJobResponse]                    = deriveCodec
   given Codec[ExportListResponse]                   = deriveCodec
   given Codec[ExportLinkResponse]                   = deriveCodec
+  given Codec[ExportOpenResponse]                   = deriveCodec
   given Codec[ExportDestinationDto]                 = deriveCodec
   given Codec[ExportDestinationListResponse]        = deriveCodec
   given Codec[TenantExportDestinationListRequest]   = deriveCodec

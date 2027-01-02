@@ -7,7 +7,7 @@ import { DestinationEditor, DestinationsBody, DestinationsTable } from './Export
 
 const dest: ExportDestination = {
   tenant: 'acme', name: 'finance', location: 's3://b/f/', endpoint: 'http://minio.local:9000', region: 'eu-west-1',
-  urlStyle: 'path', maxBytes: 3 * 1024 * 1024, linkSeconds: 900, accessKeyId: 'AKIA', secretSet: true,
+  urlStyle: 'path', maxBytes: 3 * 1024 * 1024, linkSeconds: 900, signedInLinks: false, accessKeyId: 'AKIA', secretSet: true,
   createdAt: '', updatedAt: '', createdBy: 'carol',
 };
 const noop = () => {};
@@ -28,6 +28,11 @@ describe('DestinationsTable', () => {
     expect(text).toContain('AWS');
     expect(text).toContain("the manager's");
     expect(text).toContain('no links');
+  });
+  it('says who may use links that need a sign-in', () => {
+    const text = seen(table([{ ...dest, linkSeconds: 0, signedInLinks: true }]));
+    expect(text).toContain('who ran the export, signed in');
+    expect(text).not.toContain('no links');
   });
   it("says that the manager's own limits apply too", () => {
     const said = "The manager's own limits apply on top of the ones shown: the lower counts.";
@@ -127,16 +132,32 @@ describe('DestinationEditor', () => {
   it('offers both limits and says where their defaults come from', () => {
     const text = seen(editor(null, EMPTY_DESTINATION_FORM));
     expect(text).toContain("The manager's own limit by default (QOD_EXPORT_MAX_BYTES).");
-    expect(text).toContain("By default 900, or the manager's maximum when lower (QOD_EXPORT_MAX_LINK_SEC). 0 for no links.");
+    expect(text).toContain("By default 900, or the manager's maximum when lower (QOD_EXPORT_MAX_LINK_SEC).");
     expect(editor(null, EMPTY_DESTINATION_FORM)).not.toContain('value="900"');
     // The life of an edit's links is the one it shows, whatever the default.
     expect(seen(editor(dest, destinationForm(dest)))).not.toContain('By default 900');
-    expect(seen(editor(dest, destinationForm(dest)))).toContain('0 for no links.');
-    for (const before of [null, dest]) {
-      expect(seen(editor(before, EMPTY_DESTINATION_FORM)))
-        .toContain("until it expires. Set 0 when your users' browsers cannot reach the endpoint.");
-    }
     expect(seen(editor(null, { ...EMPTY_DESTINATION_FORM, maxBytes: '3145728' }))).toContain('3.0 MiB');
+  });
+  it('offers one kind of links, says what it means, and asks for a life only where one counts', () => {
+    const shown = (links: string) => editor(dest, { ...destinationForm(dest), links });
+    expect(shown('anyone')).toContain('<option value="anyone" selected="">');
+    expect(seen(shown('anyone'))).toContain("Choose none when your users' browsers cannot reach the endpoint.");
+    expect(seen(shown('anyone'))).toContain('Life of a download link, in seconds');
+    expect(seen(shown('none'))).toContain('Users read their files in the bucket');
+    const owner = seen(shown('owner'));
+    expect(owner).toContain('for 30 days after the export ended');
+    // The store sends the file to the browser with this choice too.
+    expect(owner).toContain("Choose none when your users' browsers cannot reach the endpoint.");
+    expect(owner).toContain('QOD_PUBLIC_BASE_URL');
+    expect(owner).toContain('move it to qod export download first');
+    for (const links of ['none', 'owner']) expect(seen(shown(links))).not.toContain('Life of a download link');
+  });
+  it('says what is missing when links are turned on without a life', () => {
+    const none = { ...dest, linkSeconds: 0 };
+    const html = editor(none, { ...destinationForm(none), links: 'anyone' });
+    expect(canSave(html)).toBe(false);
+    expect(seen(html)).toContain('Say how long a download link lives to save this.');
+    expect(seen(html)).not.toContain('there is nothing to save');
   });
   it('is off while a save runs, and shows its error', () => {
     const typed = { ...EMPTY_DESTINATION_FORM, name: 'f', location: 's3://b/f/', accessKeyId: 'a', secretAccessKey: 's' };

@@ -11,7 +11,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.slf4j.LoggerFactory
 
-import java.net.ServerSocket
+import java.net.{InetSocketAddress, ServerSocket}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.net.URI
 import java.security.cert.X509Certificate
@@ -19,6 +19,7 @@ import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 import javax.net.ssl.{SSLContext, TrustManager, X509TrustManager}
 
 /** The HTTP shell around the dispatcher: framing, limits, the node-compatible GET and CORS answers,
@@ -516,6 +517,27 @@ class QuackFrontDoorServerSpec extends AnyFlatSpec with Matchers:
       resp.statusCode() shouldBe 204
       resp.headers().firstValue("access-control-allow-origin").orElse("") shouldBe "*"
     }
+
+  // One slot, held by the first connection: the others wait in the listen queue, as those of a DuckDB
+  // client do when it opens them faster than they are accepted. Fewer than the 128 macOS caps it at.
+  private def queueConnections(c: QuackNativeConfig, count: Int): Int =
+    withServer(c) { base =>
+      val uri     = URI.create(base)
+      val sockets = List.fill(count)(new java.net.Socket())
+      try
+        sockets.takeWhile { s =>
+          Try(s.connect(new InetSocketAddress(uri.getHost, uri.getPort), 2000)).isSuccess
+        }.size
+      finally sockets.foreach(_.close())
+    }
+
+  "the listen queue" should "hold more connections than Java's default of 50 (#615)" in:
+    queueConnections(cfg(freePort(), maxConnections = 1), 100) shouldBe 100
+
+  it should "do so with TLS on too" in:
+    val (dir, _) = tlsFixture()
+    queueConnections(cfg(freePort(), tls = true, certDir = dir, maxConnections = 1), 100) shouldBe
+      100
 
   /** A directory holding the PEM pair the TLS listener serves, and a client that trusts it. */
   private def tlsFixture(): (String, HttpClient) =

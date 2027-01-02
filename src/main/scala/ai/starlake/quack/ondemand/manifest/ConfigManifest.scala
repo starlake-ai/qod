@@ -324,6 +324,25 @@ final case class ManifestGroup(
   */
 final case class ManifestPoolGrant(pool: Option[String], tenant: Option[String] = None)
 
+/** A personal access token of a user, by the SHA-256 hash of its value (`qod manifest token` makes
+  * both). The other fields are the scope a token takes on `/api/auth/pat/create`: one left out does
+  * not restrict, an empty list allows nothing.
+  */
+final case class ManifestToken(
+    name: String,
+    tokenHash: String,
+    expiresAt: Instant,
+    roles: Option[List[String]] = None,
+    databases: Option[List[String]] = None,
+    pools: Option[List[String]] = None,
+    tools: Option[List[String]] = None,
+    verbCeiling: Option[String] = None,
+    dropAdmin: Boolean = false,
+    stmtTimeoutMs: Option[Int] = None,
+    maxRows: Option[Int] = None,
+    branchOnly: Boolean = false
+)
+
 final case class ManifestUser(
     tenant: Option[String], // None = superuser
     username: String,
@@ -355,7 +374,10 @@ final case class ManifestUser(
     platformRoles: List[String] = Nil,
     // The user's maximum personal access token lifetime, as the tenant's; never on a tenant-less
     // user (0 there is the export's "none" and accepted).
-    patMaxTtlSec: Option[Long] = None
+    patMaxTtlSec: Option[Long] = None,
+    // Tokens to add. One the control plane already holds is left as it is, and one it holds that is
+    // not listed keeps working until it is revoked or expires. Exported only on request.
+    tokens: Option[List[ManifestToken]] = None
 )
 
 /** A platform role (issue #274): a named bundle of permission names manager modules declare. Names
@@ -415,6 +437,25 @@ object ConfigManifest:
   given Codec[ManifestRole]             = ConfiguredCodec.derived
   given Codec[ManifestGroup]            = ConfiguredCodec.derived
   given Codec[ManifestPlatformRole]     = ConfiguredCodec.derived
+  // An unknown key is refused: `withDefaults` would ignore a misspelt scope field, and the token
+  // would reach more than its author wrote.
+  given Codec[ManifestToken] =
+    val derived: Codec.AsObject[ManifestToken] = ConfiguredCodec.derived
+    val known = derived.encodeObject(ManifestToken("", "", Instant.EPOCH)).keys.toSet
+    Codec.from(
+      Decoder.instance { c =>
+        c.keys.toList.flatten.filterNot(known) match
+          case Nil     => derived(c)
+          case unknown =>
+            Left(
+              DecodingFailure(
+                s"users[].tokens[]: unknown field(s) ${unknown.sorted.mkString(", ")}",
+                c.history
+              )
+            )
+      },
+      derived
+    )
   // The `role` user key was renamed to `kind`. Without this guard `withDefaults` would decode an
   // old `role: admin` entry as `kind: user`, silently demoting the account.
   given Codec[ManifestUser] =

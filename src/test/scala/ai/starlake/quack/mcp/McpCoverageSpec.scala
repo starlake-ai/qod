@@ -156,6 +156,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     "POST /api/internal/",   // node-to-manager calls (CredentialsRoute, DecideRoute), never REST
     "POST /api/platform/",   // platform staff roles: REST, CLI and the console only (issue #274)
     "POST /api/export/link", // get_export carries the owner's link; a separate tool adds nothing
+    "POST /api/export/open", // a URL that works by itself for a minute: a person's or a script's
     "POST /api/tenant/export-destination/", // a destination's keys never pass through an agent
     "POST /api/profile/s3/add",             // a secret must not pass through an agent (decision 23)
     "POST /api/user/s3/",      // an admin's view of a user's S3 credentials: REST, CLI and UI
@@ -308,6 +309,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     val statements = new ActiveStatementHandlers(
       registry,
       new ai.starlake.quack.edge.StatementHistoryStore(),
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       store,
       haEnabled = false
     )

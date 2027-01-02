@@ -14,7 +14,7 @@ import ai.starlake.quack.ondemand.api.{
   SnapshotSelector
 }
 import ai.starlake.quack.ondemand.auth.PatPrincipal
-import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
+import ai.starlake.quack.ondemand.catalog.{CatalogComments, DuckLakeCatalogReader}
 import ai.starlake.quack.ondemand.rbac.HandshakeDenial
 import cats.data.EitherT
 import cats.effect.{IO, Outcome}
@@ -23,6 +23,7 @@ import io.circe.Json
 import org.apache.arrow.vector.ipc.ArrowReader
 import sttp.model.{Header, StatusCode}
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration.*
@@ -40,6 +41,41 @@ object RestEdgeHandlers:
   val UnstableHistoryMessage: String =
     "this table was renamed, recreated or lost a column in its history, and your column or row " +
       "policies do not allow reading it with time travel; read it without asOf, asOfTag or asOfTs"
+
+  /** How long a table detail waits for room in the page budget before it answers without the column
+    * comments.
+    */
+  private val CommentsWait: FiniteDuration = 1.second
+
+  /** The comments of a table's columns, by column name, and the bytes they take in the answer;
+    * `cut` when some were left out.
+    */
+  private final case class ColumnComments(byColumn: Map[String, String], bytes: Long, cut: Boolean)
+
+  private object ColumnComments:
+    val None: ColumnComments = ColumnComments(Map.empty, 0L, cut = false)
+
+    /** `(column, comment)` rows, read until the comments pass `maxBytes` in all, counted as the
+      * JSON they are written as: an escaped character takes up to six bytes.
+      */
+    def read(reader: ArrowReader, maxBytes: Long): ColumnComments =
+      val out   = Map.newBuilder[String, String]
+      var bytes = 0L
+      var cut   = false
+      while !cut && reader.loadNextBatch() do
+        val root     = reader.getVectorSchemaRoot
+        val names    = root.getVector(0)
+        val comments = root.getVector(1)
+        var i        = 0
+        while i < root.getRowCount && !cut do
+          val text = comments.getObject(i).toString
+          val size = Json.fromString(text).noSpaces.getBytes(UTF_8).length
+          if bytes + size > maxBytes then cut = true
+          else
+            bytes += size
+            out += names.getObject(i).toString -> text
+          i += 1
+      ColumnComments(out.result(), bytes, cut)
 
   /** The four routes: their template (for access logs, never the concrete path) and the parameters
     * each admits. `None` admits the whole `/rows` vocabulary; the listings and the detail refuse
@@ -78,11 +114,11 @@ object RestEdgeHandlers:
   * so the validator and the rewriters see an ordinary SELECT.
   *
   * Two executors, both the routed executor: `executor` records its statements (history, metering,
-  * audit) and runs every statement but one; `probeExecutor` does not record and runs only the
-  * schema probe, which is plumbing rather than the caller's statement, as FlightSQL's prepare-time
-  * probe is. A probe the router refuses is recorded once all the same (`recordRefusedProbe`, as
-  * FlightSQL does since #211): history and a `data-denial` audit event, while the client sees the
-  * same 404 as for a missing table.
+  * audit) and runs every statement but two; `probeExecutor` does not record and runs the `SELECT 1`
+  * that wakes a cold pool for the tables listing, and the schema probe, which is plumbing rather
+  * than the caller's statement, as FlightSQL's prepare-time probe is. A probe the router refuses is
+  * recorded once all the same (`recordRefusedProbe`, as FlightSQL does since #211): history and a
+  * `data-denial` audit event, while the client sees the same 404 as for a missing table.
   *
   * Nothing about an object is answered before the caller has seen it: a table or detail request
   * first probes the object at the current state, and only then looks at the view history, the kind
@@ -120,8 +156,8 @@ final class RestEdgeHandlers(
       * the unrecording executor, so nothing else would.
       */
     recordRefusedProbe: (ExecCaller, PoolKey, String, RouterFailure) => Unit = (_, _, _, _) => (),
-    /** The heap `/rows` pages may hold at once; [[RestEdgeRoutes]] gives a page's share back once
-      * its response is written.
+    /** The heap the edge's pages may hold at once; [[RestEdgeRoutes]] gives a page's share back
+      * once its response is written.
       */
     pageBudget: RestPageBudget = RestPageBudget.Unbounded
 ) extends LazyLogging:
@@ -183,16 +219,29 @@ final class RestEdgeHandlers(
         t   <- resolveTarget(p, tenant, tenantDb, q.pool)
         cap = listingCap(t)
         sql = RestSql.listTables(t.catalog, sch, cap)
-        found <- execute(t, sql, hiddenFailure(req.requestId), req)(
-          reading(r => readStrings(r.rows, cap))
-        )
-        // Nothing visible in the schema is indistinguishable from no schema.
-        _ <- if found._1.isEmpty then fail(RestError.NotFound) else lift(Right(()))
-      yield listing(
-        fmt,
-        List("name", "type"),
-        found._1.map(r => List(Json.fromString(r(0)), Json.fromString(objectType(r(1))))),
-        found._2
+        // A cold pool is woken before the page is reserved, as the probe of `/rows` does: the wait
+        // would otherwise hold a page's worst case, and other tenants' pages wait for it.
+        _ <-
+          if t.cold then unrecorded(t, "SELECT 1", hiddenFailure, req)(_ => ())
+          else lift(Right(()))
+        // Comments make a listing as large as a page of rows: encoded and budgeted as one.
+        room <- io(pageBudget.reserve(req.requestId, timeoutFor(t.caller)))
+        _    <- if room then lift(Right(())) else fail(RestError.Busy)
+        enc  <- holdingPage(req.requestId) {
+          for
+            deadline <- io(IO(Deadline.now + timeoutFor(t.caller)))
+            page     <- execute(t, sql, hiddenFailure(req.requestId), req)(
+              encoding(req.requestId, fmt, cap, deadline)
+            )
+            // Nothing visible in the schema is indistinguishable from no schema.
+            _ <- if page.rows == 0 && !page.cut then fail(RestError.NotFound) else lift(Right(()))
+            _ <- io(pageBudget.settle(req.requestId, page.bytes.capacity.toLong))
+          yield page
+        }
+      yield RestOk(
+        baseHeaders(fmt, pinned = false) ++
+          Option.when(enc.more || enc.cut)(Header("X-QoD-Truncated", "true")),
+        enc.bytes
       )
     }
 
@@ -209,27 +258,59 @@ final class RestEdgeHandlers(
         loc    <- locate(tenant, t, sch, tbl, q, req)
         after  <- io(latestSnapshot(tenant, t.td, req.requestId))
         _      <- if loc.columns.isEmpty then fail(RestError.NotFound) else lift(Right(()))
-        kind   <- io(objectTypeOf(t, sch, tbl, req))
-      yield
-        val snap = shownSnapshot(loc, before, after)
-        val cols =
-          loc.columns.map(c => List(Json.fromString(c.name), Json.fromString(c.kind.sqlType)))
-        val body = fmt match
-          case RestFormat.Json =>
-            Json
-              .obj(
-                "name"    -> Json.fromString(tbl),
-                "type"    -> kind.fold(Json.Null)(Json.fromString),
-                "columns" -> Json.arr(cols.map(c => Json.obj("name" -> c(0), "type" -> c(1)))*)
-              )
-              .noSpaces
-          case RestFormat.Csv => csv(List("name", "type"), cols)
-        RestOk(
-          baseHeaders(fmt, pinned(t, q, loc)) ++
-            snap.map(id => Header("X-QoD-Snapshot", id.toString)),
-          BodyBytes.of(body)
-        )
+        // Read at the current state, so a read at another snapshot carries no comment.
+        entry <- io(entryOf(t, sch, tbl, req))
+        // The column comments hold a page of the budget, until the answer is written.
+        page <- holdingPage(req.requestId) {
+          for
+            comments <-
+              if q.timeTravel then lift(Right(ColumnComments.None))
+              else io(columnCommentsOf(t, sch, tbl, req))
+            body = detail(fmt, tbl, loc.columns, entry, comments, withOwn = !q.timeTravel)
+            _ <- io(pageBudget.settle(req.requestId, body.capacity.toLong))
+          yield (body, comments.cut)
+        }
+      yield RestOk(
+        // An unknown type (not read, or not listed for this caller) is not kept by the client's cache.
+        baseHeaders(fmt, pinned(t, q, loc) && entry.isDefined) ++
+          shownSnapshot(loc, before, after).map(id => Header("X-QoD-Snapshot", id.toString)) ++
+          Option.when(page._2)(Header("X-QoD-Truncated", "true")),
+        page._1
+      )
     }
+
+  /** The table detail's body, written column by column into one buffer sized for the comments, so
+    * they are held twice at most, as the page budget counts. `withOwn`: whether it shows the
+    * table's own comment.
+    */
+  private def detail(
+      fmt: RestFormat,
+      name: String,
+      columns: Vector[ProbedColumn],
+      entry: Option[(String, String)],
+      comments: ColumnComments,
+      withOwn: Boolean
+  ): BodyBytes =
+    val out = new RestResultEncoder.Utf8Buffer((comments.bytes + 256L * (columns.size + 32)).toInt)
+    val fields = List("name", "type") ++ CommentFields
+    val cols   = columns.iterator.map(c =>
+      List(Json.fromString(c.name), Json.fromString(c.kind.sqlType)) ++
+        commentCells(comments.byColumn.getOrElse(c.name, ""))
+    )
+    fmt match
+      case RestFormat.Json =>
+        val own  = commentCells(entry.filter(_ => withOwn).fold("")(_._2))
+        val tpe  = entry.fold(Json.Null)(e => Json.fromString(e._1))
+        val head = Json.fromFields(fields.zip(Json.fromString(name) :: tpe :: own)).noSpaces
+        out.append(head.stripSuffix("}") + ",\"columns\":[")
+        cols.zipWithIndex.foreach { (c, i) =>
+          out.append((if i > 0 then "," else "") + Json.fromFields(fields.zip(c)).noSpaces)
+        }
+        out.append("]}")
+      case RestFormat.Csv =>
+        out.append(csv(fields, Vector.empty))
+        cols.foreach(c => out.append(c.map(RestResultEncoder.csvCell).mkString("", ",", "\r\n")))
+    out.toBodyBytes
 
   def rows(tenant: String, tenantDb: String, schema: String, name: String, req: RestRequest): Out =
     respond(Route.Rows, req, tenant) { p =>
@@ -258,7 +339,7 @@ final class RestEdgeHandlers(
             enc      <- execute(
               t.copy(caller = pinnedCaller),
               sql,
-              dataFailure(req.requestId, filtered = rq.filters.nonEmpty),
+              dataFailure(req.requestId, unchecked = rq.filters.exists(valueCheckedByNode)),
               req
             )(encoding(req.requestId, f, limit, deadline))
             _     <- io(pageBudget.settle(req.requestId, enc.bytes.capacity.toLong))
@@ -541,25 +622,76 @@ final class RestEdgeHandlers(
       req: RestRequest,
       answer: String => RouterFailure => RestError = hiddenFailure
   ): Step[(Vector[ProbedColumn], String)] =
-    val sql                                  = RestSql.probe(at)
+    unrecorded(t, RestSql.probe(at), answer, req)(r =>
+      (ProbedColumn.fromArrow(r.rows.getVectorSchemaRoot.getSchema), r.nodeId)
+    )
+
+  /** One statement on the unrecording executor, read with `f`; a refusal is recorded once. */
+  private def unrecorded[A](
+      t: Target,
+      sql: String,
+      answer: String => RouterFailure => RestError,
+      req: RestRequest
+  )(f: QueryResult => A): Step[A] =
     def refused(f: RouterFailure): RestError =
       try recordRefusedProbe(t.caller, t.poolKey, sql, f)
       catch
         case e: Exception =>
           logger.warn(s"rest [${req.requestId}] recording a refused probe failed: ${e.getClass}")
       answer(req.requestId)(f)
-    execute(t, sql, refused, req, probeExecutor)(
-      reading(r => (ProbedColumn.fromArrow(r.rows.getVectorSchemaRoot.getSchema), r.nodeId))
-    )
+    execute(t, sql, refused, req, probeExecutor)(reading(f))
 
   /** The table-or-view answer of the detail endpoint, from `information_schema.tables`. The probe
     * cannot tell the two apart; when that lookup is denied (filtered metadata off, no grant on
     * `information_schema`), the type is unknown rather than guessed.
     */
-  private def objectTypeOf(t: Target, schema: String, name: String, req: RestRequest) =
-    execute(t, RestSql.tableType(t.catalog, schema, name), hiddenFailure(req.requestId), req)(
-      reading(r => readStrings(r.rows, 1)._1.headOption.map(r => objectType(r(0))))
-    ).value.map(_.toOption.flatten)
+  private def entryOf(t: Target, schema: String, name: String, req: RestRequest) =
+    orWithout(req, "type and comment", Option.empty[(String, String)])(
+      execute(t, RestSql.tableEntry(t.catalog, schema, name), hiddenFailure(req.requestId), req)(
+        reading(r => readStrings(r.rows, 1)._1.headOption.map(r => (objectType(r(0)), r(1))))
+      )
+    )
+
+  /** The comment of each column that has one the caller may read, at most `maxResponseBytes` of
+    * them (`cut` past it); none when the lookup failed, or when the page budget has no room for
+    * them: the detail answers without, so it waits for room only [[CommentsWait]].
+    */
+  private def columnCommentsOf(
+      t: Target,
+      schema: String,
+      name: String,
+      req: RestRequest
+  ): IO[ColumnComments] =
+    val sql = RestSql.columnComments(t.catalog, schema, name)
+    pageBudget.reserve(req.requestId, timeoutFor(t.caller) min CommentsWait).flatMap {
+      case false =>
+        logger.warn(s"rest [${req.requestId}] column comments not read: no room for them")
+        IO.pure(ColumnComments.None)
+      case true =>
+        orWithout(req, "column comments", ColumnComments.None)(
+          execute(t, sql, hiddenFailure(req.requestId), req)(
+            reading(r => ColumnComments.read(r.rows, cfg.maxResponseBytes))
+          )
+        )
+    }
+
+  /** A lookup the detail can do without: `none`, and a line in the log, when it is refused, times
+    * out or breaks while its rows are read.
+    */
+  private def orWithout[A](req: RestRequest, what: String, none: A)(lookup: Step[A]): IO[A] =
+    def without(why: String): A =
+      logger.warn(s"rest [${req.requestId}] $what not read: $why")
+      none
+    lookup.value
+      .map(_.fold(e => without(e.code), identity))
+      .handleError(e => without(e.getClass.getName))
+
+  private val CommentFields = List("comment", "commentTruncated")
+
+  /** The two [[CommentFields]] of `raw`, cut as the catalog routes cut a comment. */
+  private def commentCells(raw: String): List[Json] =
+    val (text, truncated) = CatalogComments.cut(Option(raw).filter(_.nonEmpty))
+    List(text.fold(Json.Null)(Json.fromString), Json.fromBoolean(truncated))
 
   private def objectType(tableType: String): String =
     if tableType == "VIEW" then "view" else "table"
@@ -701,22 +833,37 @@ final class RestEdgeHandlers(
     case other => common(rid, other)
 
   /** The data statement, after a probe that saw the object: a denial is an `acl_denied` whose
-    * reason (it may name columns or tables) is logged, not returned. A statement the node refuses
-    * as invalid (`BadRequest`: a conversion error) while it carries filters is a filter value the
-    * column's real type rejects, which the probe's Arrow type could not show (a UUID or JSON column
-    * arrives as VARCHAR): a 400, not an upstream failure.
+    * reason (it may name columns or tables) is logged, not returned. A conversion error while the
+    * statement carries a filter value the edge could not check (`unchecked`,
+    * [[valueCheckedByNode]]) is a value the column's real type rejects: a 400, not an upstream
+    * failure. With no such value it comes from the data, such as a view that casts a column. The
+    * router answers `BadRequest` for any other node error too, such as out of memory: that one is
+    * not the filter's fault.
     */
-  private def dataFailure(rid: String, filtered: Boolean)(f: RouterFailure): RestError = f match
+  private def dataFailure(rid: String, unchecked: Boolean)(f: RouterFailure): RestError = f match
     case RouterFailure.AccessDenied(reason, _) =>
       logger.info(s"rest [$rid] data statement denied")
       logger.debug(s"rest [$rid] data statement denied: $reason")
       RestError.AclDenied("access denied")
-    case RouterFailure.NotFound(_)               => RestError.NotFound
-    case RouterFailure.BadRequest(r) if filtered =>
+    case RouterFailure.NotFound(_) => RestError.NotFound
+    case RouterFailure.BadRequest(r) if unchecked && r.contains("Conversion Error: ") =>
       logger.info(s"rest [$rid] data statement refused by the node as invalid")
       logger.debug(s"rest [$rid] data statement refused by the node: $r")
       RestError.InvalidFilter("a filter value does not convert to its column's type")
     case other => common(rid, other)
+
+  /** Whether a bad value of `f` shows only on the node, past [[RestResolver.checkValue]]: a text
+    * column may be a UUID or JSON (the probe's Arrow type is VARCHAR for each), which `eq`, `neq`
+    * and `in` compare bare, and TIMESTAMP_NS holds the years 1677 to 2262 only. DuckDB converts
+    * every value the edge lets through for the other types.
+    */
+  private def valueCheckedByNode(f: ResolvedFilter): Boolean =
+    val nanos = f.column.kind == ColumnKind.Timestamp("TIMESTAMP_NS")
+    f.predicate match
+      case Predicate.Compare(Comparison.Eq | Comparison.Neq, _) | Predicate.Items(_) =>
+        nanos || f.column.kind == ColumnKind.Text
+      case Predicate.Compare(_, _) => nanos
+      case _                       => false
 
   private def common(rid: String, f: RouterFailure): RestError = f match
     // The router's hibernation hold expired, the same test MCP applies.

@@ -94,11 +94,15 @@ def health(ctx: typer.Context):
 
 @app.command()
 @covers("GET", "/ready")
-def ready(ctx: typer.Context):
+@covers("GET", "/ready/nodes")
+def ready(
+    ctx: typer.Context,
+    nodes: bool = typer.Option(False, "--nodes", help="Also 503 while no pool can take a query."),
+):
     """Readiness probe: 503 until Postgres is reachable, 200 once it is (open endpoint)."""
     from .commands._run import call
 
-    call(ctx, "GET", "/ready")
+    call(ctx, "GET", "/ready/nodes" if nodes else "/ready")
 
 
 from .commands import config_cmd  # noqa: E402

@@ -12,7 +12,7 @@ import java.time.Instant
 
 /** Query exports over REST and MCP (issue 495).
   *
-  *   - The caller's own exports ([[start]], [[get]], [[list]], [[cancel]], [[link]],
+  *   - The caller's own exports ([[start]], [[get]], [[list]], [[cancel]], [[link]], [[open]],
   *     [[destinations]]): who is asking comes from the credential only, never from a request field.
   *   - The tenant's destinations ([[tenantList]], [[tenantAdd]], [[tenantUpdate]],
   *     [[tenantRemove]]): superusers and the tenant's admins only.
@@ -90,7 +90,24 @@ final class ExportHandlers(
       scopeOf: SessionScope.Resolver
   ): Out[ExportLinkResponse] =
     after(viewer(token, scopeOf)) { (v, _) =>
-      service.link(v, req.id).map(answered(_)(l => ExportLinkResponse(l.url, l.expiresAt)))
+      service
+        .link(v, req.id)
+        .map(answered(_)(l => ExportLinkResponse(l.url, l.expiresAt, l.signIn)))
+    }
+
+  /** The file itself, for its owner: recorded under the token that asked, not the one that started
+    * the export.
+    */
+  def open(req: ExportIdRequest, token: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[ExportOpenResponse] =
+    def asked =
+      for
+        principal <- principalOf(token)
+        (v, _)    <- viewerOf(principal, token, scopeOf)
+      yield (v, tokenIdOf(principal))
+    after(asked) { (v, patId) =>
+      service.open(v, req.id, patId).map(answered(_)(l => ExportOpenResponse(l.url, l.expiresAt)))
     }
 
   /** The destinations of the caller's own tenant, with their limits as they apply now and without
@@ -134,7 +151,8 @@ final class ExportHandlers(
               endpoint = req.endpoint,
               urlStyle = req.urlStyle,
               maxBytes = req.maxBytes,
-              linkSeconds = req.linkSeconds
+              linkSeconds = req.linkSeconds,
+              signedInLinks = req.signedInLinks.getOrElse(false)
             )
           )
           .map(answered(_)(destinationDto(_, admin = true)))
@@ -158,7 +176,8 @@ final class ExportHandlers(
               endpoint = req.endpoint,
               urlStyle = req.urlStyle,
               maxBytes = req.maxBytes,
-              linkSeconds = req.linkSeconds
+              linkSeconds = req.linkSeconds,
+              signedInLinks = req.signedInLinks
             )
           )
           .map(answered(_)(destinationDto(_, admin = true)))
@@ -206,16 +225,23 @@ final class ExportHandlers(
         ExportRequester(user, ExportCredential.ofTokenId(p.patId), p.restriction, Some(p.patId))
 
   /** Who reads exports, with the scope it was read from. A caller whose session names no row, as an
-    * administrator who signed in through an identity provider under another name, owns no export
-    * and still reads those it administers; anyone else needs a row.
+    * administrator of tenants who signed in to none of them, owns no export and still reads those
+    * it administers; anyone else needs a row.
     */
   private def viewer(
       token: Option[String],
       scopeOf: SessionScope.Resolver
   ): Either[Refused, (ExportViewer, SessionScope)] =
+    principalOf(token).flatMap(viewerOf(_, token, scopeOf))
+
+  /** [[viewer]], for a `token` already resolved to `principal`. */
+  private def viewerOf(
+      principal: RestCaller.Principal,
+      token: Option[String],
+      scopeOf: SessionScope.Resolver
+  ): Either[Refused, (ExportViewer, SessionScope)] =
     for
-      principal <- principalOf(token)
-      row       <- ProfileCaller.rowOf(sup, principal)
+      row <- ProfileCaller.rowOf(sup, principal)
       scope = scopeOf(token)
       _ <- Either.cond(
         row.isDefined || scope.superuser || scope.manageableTenants.nonEmpty,
@@ -227,6 +253,11 @@ final class ExportHandlers(
         case RestCaller.Principal.Session(_) => None
         case RestCaller.Principal.Pat(p)     => ExportViewer.onlyTokenOf(p.restriction, p.patId)
       (ExportViewer(row.map(_.id), scope.superuser, scope.manages, onlyToken), scope)
+
+  /** The token that makes the request, None for a sign-in. */
+  private def tokenIdOf(principal: RestCaller.Principal): Option[String] = principal match
+    case RestCaller.Principal.Session(_) => None
+    case RestCaller.Principal.Pat(p)     => Some(p.patId)
 
   /** The id of the tenant `raw` names, for a caller who administers it: the scope is checked before
     * the name is looked up, so a refusal never says whether the tenant exists.
@@ -320,7 +351,8 @@ object ExportHandlers:
     )
 
   /** A destination as an answer carries it: never the secret, and only for `admin` the key id and
-    * who created it, an admin's login name.
+    * who created it, an admin's login name. Links that need a sign-in have no life of their own,
+    * whatever an older manager stored beside them.
     */
   def destinationDto(d: ExportDestination, admin: Boolean): ExportDestinationDto =
     ExportDestinationDto(
@@ -331,7 +363,8 @@ object ExportHandlers:
       region = d.region,
       urlStyle = d.urlStyle,
       maxBytes = d.maxBytes,
-      linkSeconds = d.linkSeconds,
+      linkSeconds = if d.signedInLinks then 0 else d.linkSeconds,
+      signedInLinks = d.signedInLinks,
       accessKeyId = Option.when(admin)(d.accessKeyId),
       secretSet = true,
       createdAt = at(d.createdAt),

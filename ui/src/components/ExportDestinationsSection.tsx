@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../api/client';
 import {
   EMPTY_DESTINATION_FORM, addDestinationRequest, destinationForm, destinationReady, destinationUpdate,
-  editAfterFailedSave, leavesFiles, movesKeys, oneCall, probesKeys, removalWarning, writeError,
+  editAfterFailedSave, lacksLinkLife, leavesFiles, linksOf, movesKeys, oneCall, probesKeys, removalWarning, writeError,
   type DestinationEdit, type DestinationForm,
 } from '../api/exports';
 import { describeEndpoint } from '../api/s3Credentials';
@@ -17,8 +17,28 @@ const LOST = 'The change may have been made: look at the list before you try aga
 const FIELD_NAMES: Record<keyof DestinationForm, string> = {
   name: 'name', location: 'folder', accessKeyId: 'access key id', secretAccessKey: 'secret access key',
   region: 'region', endpoint: 'endpoint', urlStyle: 'URL style', maxBytes: 'largest file',
-  linkSeconds: 'life of a download link',
+  links: 'download links', linkSeconds: 'life of a download link',
 };
+
+/** The download links of `d`, as the list says them. */
+function linksWords(d: ExportDestination): string {
+  const links = linksOf(d);
+  return links === 'none' ? 'no links' : links === 'owner' ? 'who ran the export, signed in' : `${d.linkSeconds} s`;
+}
+
+/** Said of both kinds of links, as the store sends the file to the browser with either. */
+const UNREACHABLE = "Choose none when your users' browsers cannot reach the endpoint.";
+
+/** What each choice of the form means. */
+function linksHelp(links: string): string {
+  if (links === 'none') return 'Users read their files in the bucket, with tools and keys of their own.';
+  if (links === 'owner') {
+    return 'A link opens in the console, for 30 days after the export ended. The manager must know its public ' +
+      'address (QOD_PUBLIC_BASE_URL). A script that fetches the URL of qod export link stops working: move it to ' +
+      `qod export download first. The file itself still comes from the endpoint. ${UNREACHABLE}`;
+  }
+  return `Anyone holding a link downloads the file until it expires. ${UNREACHABLE}`;
+}
 
 /** The destinations, without state (the tests render it). */
 export function DestinationsTable({ rows, busy, onEdit, onRemove }: {
@@ -56,7 +76,7 @@ export function DestinationsTable({ rows, busy, onEdit, onRemove }: {
                 <td className="subtle">{describeEndpoint(d.endpoint)}</td>
                 <td className="subtle">{d.region ?? '-'}</td>
                 <td className="subtle">{d.maxBytes === null ? "the manager's limit" : fmtBytes(d.maxBytes)}</td>
-                <td className="subtle">{d.linkSeconds === 0 ? 'no links' : `${d.linkSeconds} s`}</td>
+                <td className="subtle">{linksWords(d)}</td>
                 <td>{d.createdBy ?? <span className="subtle">-</span>}</td>
                 <td>
                   <div className="cred-actions">
@@ -163,14 +183,25 @@ export function DestinationEditor({ edit, busy, error, onChange, onSubmit, onClo
             </span>
           </label>
           <label className="cred-wide">
-            Life of a download link, in seconds{before ? '' : ' (optional)'}
-            <input type="number" min={0} required={before !== null} {...field('linkSeconds')} />
-            <span className="subtle">
-              {!before && "By default 900, or the manager's maximum when lower (QOD_EXPORT_MAX_LINK_SEC). "}
-              0 for no links. Anyone holding a link downloads the file until it expires.
-              Set 0 when your users' browsers cannot reach the endpoint.
-            </span>
+            Download links
+            <select {...field('links')}>
+              <option value="none">none</option>
+              <option value="anyone">anyone who has the link</option>
+              <option value="owner">only the user who ran the export, signed in</option>
+            </select>
+            <span className="subtle">{linksHelp(form.links)}</span>
           </label>
+          {form.links === 'anyone' && (
+            <label className="cred-wide">
+              Life of a download link, in seconds{before ? '' : ' (optional)'}
+              <input type="number" min={1} required={before !== null} {...field('linkSeconds')} />
+              <span className="subtle">
+                {before
+                  ? "At most the manager's maximum (QOD_EXPORT_MAX_LINK_SEC)."
+                  : "By default 900, or the manager's maximum when lower (QOD_EXPORT_MAX_LINK_SEC)."}
+              </span>
+            </label>
+          )}
         </div>
         {!gone && probesKeys(before, form) && (
           <p className="subtle">The manager checks the keys by uploading one byte in an upload it then aborts.</p>
@@ -197,7 +228,9 @@ export function DestinationEditor({ edit, busy, error, onChange, onSubmit, onClo
               {gone
                 ? `${before.name} was removed meanwhile, so there is nothing to save.`
                 : 'After any change, exports running there publish nothing, unless already completing.'}
-              {!gone && destinationUpdate(before, form) === null && ' This is what is stored: there is nothing to save.'}
+              {!gone && (lacksLinkLife(before, form)
+                ? ' Say how long a download link lives to save this.'
+                : destinationUpdate(before, form) === null && ' This is what is stored: there is nothing to save.')}
             </span>
           )}
         </div>

@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.edge.sql.RefusedForms
@@ -55,7 +56,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          25000 + n.size,
+          TestPorts.ofSlot(25000, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -156,11 +157,14 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
   }
 
   /** The node's answer to the SUMMARIZE's column listing: `id INTEGER`, `v VARCHAR`. */
-  private val columns: String => QuackResponse = sql =>
+  private val columns: String => QuackResponse = columnsNamed("id")
+
+  /** The same, its first column under another name. */
+  private def columnsNamed(first: String): String => QuackResponse = sql =>
     if sql.contains("information_schema.columns") then
       QuackResponse.Ok(
         TestArrow.readerFor(
-          "SELECT * FROM (VALUES ('id', 'INTEGER', 'NO', NULL, NULL, NULL), " +
+          s"SELECT * FROM (VALUES ('$first', 'INTEGER', 'NO', NULL, NULL, NULL), " +
             "('v', 'VARCHAR', 'YES', NULL, NULL, NULL)) AS c(column_name, column_type, \"null\", " +
             "\"key\", \"default\", extra)"
         ),
@@ -217,6 +221,71 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     out.foreach(_.close())
     sent().last should endWith("SUMMARIZE t")
+  }
+
+  /** The schema request of `sql`, as the FlightSQL edge sends it before the statement runs. */
+  private def schemaOf(router: FlightSqlRouter, sql: String, eff: EffectiveSet) =
+    router
+      .execute(
+        "c-1",
+        eff.user.username,
+        poolKey,
+        sql,
+        Some(eff),
+        recordExecution = false,
+        recordAs = None,
+        schemaOnly = true
+      )
+      .unsafeRunSync()
+      .map(_.close())
+
+  "a SUMMARIZE asked for its columns alone" should "put LIMIT 0 around a tenant's summary" in {
+    val (router, sent) = setup(columns)
+    schemaOf(router, "SUMMARIZE t;", tenantUser).isRight shouldBe true
+    val summary = RefusedForms.summarizeSql(
+      RefusedForms.Target("memory", "main", "t"),
+      List(("id", "INTEGER"), ("v", "VARCHAR"))
+    )
+    sent().last should endWith(s"SELECT * FROM ($summary) AS _qod_probe LIMIT 0")
+    sent().size shouldBe 2
+    router.history.snapshot(5) shouldBe Nil
+  }
+
+  it should "keep the line breaks of a column's name" in {
+    val name           = "a\r\n\r\nb"
+    val (router, sent) = setup(columnsNamed(name))
+    schemaOf(router, "SUMMARIZE t", tenantUser).isRight shouldBe true
+    val summary = RefusedForms.summarizeSql(
+      RefusedForms.Target("memory", "main", "t"),
+      List((name, "INTEGER"), ("v", "VARCHAR"))
+    )
+    sent().last should endWith(s"SELECT * FROM ($summary) AS _qod_probe LIMIT 0")
+  }
+
+  it should "put LIMIT 0 around a superuser's statement as written" in {
+    val (router, sent) = setup()
+    schemaOf(router, "SUMMARIZE t;", superuser).isRight shouldBe true
+    sent().last should endWith("; SELECT * FROM (SUMMARIZE t) AS _qod_probe LIMIT 0")
+    schemaOf(router, "SUMMARIZE (SELECT 1 AS a)", superuser).isRight shouldBe true
+    sent().last should endWith("SELECT * FROM (SUMMARIZE (SELECT 1 AS a)) AS _qod_probe LIMIT 0")
+  }
+
+  it should "send a tenant's SUMMARIZE of a query as written, for the node to refuse" in {
+    val (router, sent) = setup()
+    schemaOf(router, "SUMMARIZE (SELECT 1 AS a)", tenantUser).isRight shouldBe true
+    sent().last should endWith("; SUMMARIZE (SELECT 1 AS a)")
+  }
+
+  it should "answer the listing's refusal, as the statement does" in {
+    val (router, sent) = setup(_ =>
+      QuackResponse.Failed(
+        QuackError.Permanent("Permission Error: QoD: user:u-1 lacks grants on memory.main.t:read")
+      )
+    )
+    schemaOf(router, "SUMMARIZE t", tenantUser) match
+      case Left(f) => f.reason should include("lacks grants on memory.main.t:read")
+      case other   => fail(s"expected the listing's refusal, got $other")
+    sent().size shouldBe 1
   }
 
   "the session path" should "be the router's USE prelude target" in {

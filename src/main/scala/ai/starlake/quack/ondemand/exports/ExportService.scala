@@ -13,6 +13,7 @@ import cats.syntax.all.*
 import org.slf4j.LoggerFactory
 
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.{ConcurrentHashMap, Semaphore}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -108,8 +109,9 @@ final case class ExportRequest(
     spreadsheet: Boolean
 )
 
-/** A destination's change: every field left None stays as stored. An empty endpoint, region or URL
-  * style clears it, and so does a `maxBytes` of 0.
+/** A destination's change: every field left None stays as stored, but for `linkSeconds`, stored as
+  * 0 once `signedInLinks` is on. An empty endpoint, region or URL style clears it, and so does a
+  * `maxBytes` of 0.
   */
 final case class ExportDestinationPatch(
     location: Option[String] = None,
@@ -119,13 +121,14 @@ final case class ExportDestinationPatch(
     endpoint: Option[String] = None,
     urlStyle: Option[String] = None,
     maxBytes: Option[Long] = None,
-    linkSeconds: Option[Int] = None
+    linkSeconds: Option[Int] = None,
+    signedInLinks: Option[Boolean] = None
 ):
   override def toString: String =
     s"ExportDestinationPatch(location=$location,accessKeyId=$accessKeyId," +
       s"secretAccessKey=${secretAccessKey.map(_ => FederatedSecret.RedactedMarker)}," +
       s"region=$region,endpoint=$endpoint,urlStyle=$urlStyle,maxBytes=$maxBytes," +
-      s"linkSeconds=$linkSeconds)"
+      s"linkSeconds=$linkSeconds,signedInLinks=$signedInLinks)"
 
 /** Query exports (issue 495): what REST, the CLI, the console and MCP call. A job runs on the
   * replica that took it, as a fiber of its own that no request's end reaches; this replica's slots
@@ -401,48 +404,115 @@ final class ExportService(
       forbidden("owner_only", "only the user who ran an export may do this")
     )
 
-  /** A download link to a published export, for its owner alone. The keys that sign it are the
-    * destination's as they are now, so a rotated key keeps links working, and a destination that
-    * was removed, or that no longer holds the file's folder, signs none.
-    *
-    * The same keys look at the file first: a link to a file that is gone, or that they cannot read,
-    * would open the store's error page wherever it is followed.
+  /** A link to the file of a published export, for its owner alone: the store's own, which anyone
+    * holding it may use until it expires, or, when the destination's links need a sign-in, the
+    * console's page of the export. That one signs nothing and works for as long as the export is
+    * listed.
     */
   def link(v: ExportViewer, id: String): IO[Either[ExportError, Link]] =
     guarded("link")(IO.blocking {
       for
-        j <- visible(v, id).flatMap(ownedBy(v))
-        _ <- Either.cond(
-          j.status == ExportStatus.Succeeded,
-          (),
-          conflict("export_not_published", "only an export that succeeded has a file")
-        )
-        d <- j.destinationId
-          .flatMap(store.destinationById)
-          .filter(d => j.location.startsWith(d.location))
-          .toRight(
-            conflict(
-              "destination_changed",
-              "the export's destination was removed or moved, so its file cannot be linked"
-            )
-          )
-        _ <- allowedNow(d)
-        seconds = ExportDestinationRules.linkSecondsNow(d, deps.limits)
-        _ <- Either.cond(
-          seconds > 0,
-          (),
-          conflict("links_off", "the destination gives no download links")
-        )
-        link <- withStoreOf(d)(os =>
-          readable(os, j.key).map { _ =>
-            // Read before the signature, whose own clock starts the link's life: never told too
-            // late.
-            val expiresAt = deps.now().plusSeconds(seconds.toLong)
-            Link(os.link(j.key, seconds), expiresAt)
-          }
-        ).flatten
+        (j, d) <- published(v, id)
+        link   <-
+          if d.signedInLinks then toConsole(j, d)
+          else signed(j, d, ExportDestinationRules.linkSecondsNow(d, deps.limits))
       yield link
     })
+
+  /** The store's own link to the file of a published export, for its owner to download it now: a
+    * minute at most, and recorded, `patId` being the token that asked. Never cut by its request's
+    * end, so a link that was made is always recorded.
+    */
+  def open(
+      v: ExportViewer,
+      id: String,
+      patId: Option[String]
+  ): IO[Either[ExportError, Link]] =
+    IO.uncancelable { _ =>
+      guarded("open") {
+        IO.blocking {
+          for
+            (j, d) <- published(v, id)
+            _      <- Either.cond(
+              !d.signedInLinks || deps.limits.maxLinkSec > 0,
+              (),
+              conflict(SignedInUnavailable, ExportDestinationRules.NoSignedUrl)
+            )
+            link <- signed(j, d, ExportDestinationRules.openSecondsNow(d, deps.limits))
+          yield (j, link)
+        }.flatMap {
+          case Right((j, link)) => audit(deps.audit.opened(j, patId)).as(Right(link))
+          case Left(e)          => IO.pure(Left(e))
+        }
+      }
+    }
+
+  /** The viewer's own published export and its destination as it is now: a rotated key keeps links
+    * working, and a destination that was removed, or that no longer holds the file's folder, gives
+    * none.
+    */
+  private def published(
+      v: ExportViewer,
+      id: String
+  ): Either[ExportError, (ExportJob, ExportDestination)] =
+    for
+      j <- visible(v, id).flatMap(ownedBy(v))
+      _ <- Either.cond(
+        j.status == ExportStatus.Succeeded,
+        (),
+        conflict("export_not_published", "only an export that succeeded has a file")
+      )
+      d <- j.destinationId
+        .flatMap(store.destinationById)
+        .filter(d => j.location.startsWith(d.location))
+        .toRight(
+          conflict(
+            "destination_changed",
+            "the export's destination was removed or moved, so its file cannot be linked"
+          )
+        )
+      _ <- allowedNow(d)
+    yield (j, d)
+
+  /** The store's own link, for `seconds`. The destination's keys look at the file first: a link to
+    * a file that is gone, or that they cannot read, would open the store's error page wherever it
+    * is followed.
+    */
+  private def signed(
+      j: ExportJob,
+      d: ExportDestination,
+      seconds: Int
+  ): Either[ExportError, Link] =
+    for
+      _ <- Either.cond(
+        seconds > 0,
+        (),
+        conflict("links_off", "the destination gives no download links")
+      )
+      link <- withStoreOf(d)(os =>
+        readable(os, j.key).map { _ =>
+          // Read before the signature, whose own clock starts the link's life: never told too late.
+          val expiresAt = deps.now().plusSeconds(seconds.toLong)
+          Link(os.link(j.key, seconds), expiresAt, signIn = false)
+        }
+      ).flatten
+    yield link
+
+  /** The console's page of `j`, until the sweep stops listing the export. */
+  private def toConsole(j: ExportJob, d: ExportDestination): Either[ExportError, Link] =
+    for
+      address <- ExportDestinationRules
+        .signedInAddress(deps.limits)
+        .left
+        .map(conflict(SignedInUnavailable, _))
+      _ <- withStoreOf(d)(readable(_, j.key)).flatten
+    yield Link(
+      ExportDestinationRules.consoleLink(address, j.id, j.tenantId),
+      Instant
+        .ofEpochMilli(j.finishedAt.getOrElse(j.createdAt))
+        .plus(ExportSweep.KeepDays.toLong, ChronoUnit.DAYS),
+      signIn = true
+    )
 
   /** Whether the destination's keys can read the object now; if not, why no link to it is made. */
   private def readable(os: ExportObjectStore, key: String): Either[ExportError, Unit] =
@@ -491,7 +561,7 @@ final class ExportService(
   ): IO[Either[ExportError, ExportDestination]] =
     written(actor, AuditActions.TenantExportDestinationAdd, tenant, in.name) {
       for
-        a <- accepted(in)
+        a <- accepted(in, signedInBefore = false)
         now = deps.now().toEpochMilli
         d   = ExportDestination(
           id = ExportDestination.newId(),
@@ -505,6 +575,7 @@ final class ExportService(
           secretAccessKey = a.secretAccessKey,
           maxBytes = a.maxBytes,
           linkSeconds = a.linkSeconds,
+          signedInLinks = a.signedInLinks,
           createdAt = now,
           updatedAt = now,
           createdBy = Some(actor.username)
@@ -539,7 +610,11 @@ final class ExportService(
     written(actor, AuditActions.TenantExportDestinationUpdate, tenant, name) {
       for
         old <- named(tenant, name)
-        in = ExportDestinationRules.Input(
+        signedIn = p.signedInLinks.getOrElse(old.signedInLinks)
+        // A stored limit past the manager's own, lowered since, is no fault of this change. Links
+        // that need a sign-in leave no life behind, whatever an older manager wrote beside them.
+        held = if old.signedInLinks then 0 else old.linkSeconds.min(deps.limits.maxLinkSec)
+        in   = ExportDestinationRules.Input(
           name = old.name,
           location = p.location.getOrElse(old.location),
           accessKeyId = p.accessKeyId.getOrElse(old.accessKeyId),
@@ -547,11 +622,11 @@ final class ExportService(
           region = p.region.orElse(old.region),
           endpoint = p.endpoint.orElse(old.endpoint),
           urlStyle = p.urlStyle.orElse(old.urlStyle),
-          // A stored limit past the manager's own, lowered since, is no fault of this change.
           maxBytes = p.maxBytes.fold(old.maxBytes.map(_.min(deps.limits.maxBytes)))(b =>
             Option.when(b != 0)(b)
           ),
-          linkSeconds = Some(p.linkSeconds.getOrElse(old.linkSeconds.min(deps.limits.maxLinkSec)))
+          linkSeconds = p.linkSeconds.orElse(Option.when(!signedIn)(held)),
+          signedInLinks = signedIn
         )
         d <-
           if p.secretAccessKey.isEmpty && ExportDestinationRules.keepsPlace(in, old) then
@@ -573,10 +648,16 @@ final class ExportService(
       in: ExportDestinationRules.Input
   ): Either[ExportError, ExportDestination] =
     ExportDestinationRules
-      .ownLimits(in, deps.limits)
+      .ownLimits(in, deps.limits, signedInBefore = old.signedInLinks)
       .left
       .map((code, message) => bad(code, message))
-      .map(own => old.copy(maxBytes = own.maxBytes, linkSeconds = own.linkSeconds))
+      .map(own =>
+        old.copy(
+          maxBytes = own.maxBytes,
+          linkSeconds = own.linkSeconds,
+          signedInLinks = own.signedInLinks
+        )
+      )
 
   /** `old` with all that `in` holds, its keys tried there. The stored secret goes only where it was
     * saved for: another location, endpoint, region, URL style or key id takes it sent again.
@@ -587,7 +668,7 @@ final class ExportService(
       secretSent: Boolean
   ): Either[ExportError, ExportDestination] =
     for
-      a <- accepted(in)
+      a <- accepted(in, signedInBefore = old.signedInLinks)
       _ <- Either.cond(
         secretSent,
         (),
@@ -604,7 +685,8 @@ final class ExportService(
         accessKeyId = a.accessKeyId,
         secretAccessKey = a.secretAccessKey,
         maxBytes = a.maxBytes,
-        linkSeconds = a.linkSeconds
+        linkSeconds = a.linkSeconds,
+        signedInLinks = a.signedInLinks
       )
       _ <- probe(d)
     yield d
@@ -661,10 +743,11 @@ final class ExportService(
 
   /** `in` as stored, or why it may not be a destination. */
   private def accepted(
-      in: ExportDestinationRules.Input
+      in: ExportDestinationRules.Input,
+      signedInBefore: Boolean
   ): Either[ExportError, ExportDestinationRules.Accepted] =
     ExportDestinationRules
-      .validate(in, deps.limits)
+      .validate(in, deps.limits, signedInBefore)
       .left
       .map((code, message) => bad(code, message))
       .flatMap(a => outsideDataFolders(a.location).as(a))
@@ -781,9 +864,13 @@ object ExportService:
       now: () => Instant = () => Instant.now()
   )
 
-  /** A download link: a bearer until `expiresAt`, so its `toString` never prints it. */
-  final case class Link(url: String, expiresAt: Instant):
-    override def toString: String = s"Link(<url>, expiresAt=$expiresAt)"
+  /** A link to a file. A store's own is a bearer until `expiresAt`, so its `toString` never prints
+    * it; one with `signIn` leads to the console and opens for the export's owner alone.
+    */
+  final case class Link(url: String, expiresAt: Instant, signIn: Boolean):
+    override def toString: String = s"Link(<url>, expiresAt=$expiresAt, signIn=$signIn)"
+
+  private val SignedInUnavailable = "signed_in_links_unavailable"
 
   private val ManagerStopping = ExportError.unavailable(
     "manager_stopping",

@@ -1,7 +1,7 @@
 import { ApiError, errorMessage } from './client';
 import type {
   ExportDestination, ExportDestinationAddRequest, ExportDestinationUpdateRequest, ExportJob,
-  ExportJobResponse, ExportLinkResponse, ExportStartRequest,
+  ExportJobResponse, ExportOpenResponse, ExportStartRequest,
 } from './types';
 
 /** How many exports one list asks for: the most the manager answers. */
@@ -86,8 +86,42 @@ export async function exportAgain(id: string, calls: {
   }
 }
 
-/** The refusals of a link that leave the file at its location, where the user's own tools may read it. */
-const FILE_AT_LOCATION = ['links_off', 'destination_changed', 'destination_not_allowed', 'file_unreadable'];
+/** The refusals of a download that leave the file at its location, where the user's own tools may read it. */
+const FILE_AT_LOCATION = [
+  'links_off', 'signed_in_links_unavailable', 'destination_changed', 'destination_not_allowed', 'file_unreadable',
+];
+
+/** The name of the file of `j`. */
+export function fileName(j: ExportJob): string {
+  return j.location.slice(j.location.lastIndexOf('/') + 1);
+}
+
+/** Whether `e` says that the caller has no such export to read: another user's, one that left the
+  * lists, or, for platform staff, any. */
+function isNoExportOfYours(e: unknown): boolean {
+  return e instanceof ApiError && (e.code === 'export_not_found' || e.code === 'admin_required');
+}
+
+/** What the page of one export knows. */
+export interface ExportPage {
+  /** The export, once read. */
+  job: ExportJob | null;
+  /** The caller has no such export to read: the manager does not say whether there is one. */
+  notYours: boolean;
+  /** Why the last call failed. */
+  error: string | null;
+}
+
+/** The page of `job` as just read, or null before its first read. */
+export function pageOf(job: ExportJob | null): ExportPage {
+  return { job, notYours: false, error: null };
+}
+
+/** `page` after a read or a download failed with `e`. An export the caller has no longer leaves
+  * nothing of itself there: what the page showed is out of date. */
+export function pageAfterFailure(page: ExportPage, e: unknown): ExportPage {
+  return isNoExportOfYours(e) ? { job: null, notYours: true, error: null } : { ...page, error: errorMessage(e) };
+}
 
 /** Downloads the file of `j` through a link made for this one click. `go` navigates in place, which
   * no popup blocker sees. The page stays, as the store answers an attachment: the manager looked at
@@ -95,16 +129,16 @@ const FILE_AT_LOCATION = ['links_off', 'destination_changed', 'destination_not_a
   * own when it cannot reach the endpoint the manager reached, or the store's when the file or the
   * keys' right to read it went meanwhile. Whoever holds a link can use it, so it goes nowhere else. */
 export async function downloadExport(j: ExportJob, calls: {
-  exportLink: (id: string) => Promise<ExportLinkResponse>;
+  exportOpen: (id: string) => Promise<ExportOpenResponse>;
 }, go: (url: string) => void): Promise<void> {
-  let link: ExportLinkResponse;
+  let opened: ExportOpenResponse;
   try {
-    link = await calls.exportLink(j.id);
+    opened = await calls.exportOpen(j.id);
   } catch (e) {
     const there = e instanceof ApiError && FILE_AT_LOCATION.includes(e.code ?? '');
     throw there ? withMore(e, `The file is at ${j.location}.`) : e;
   }
-  go(link.url);
+  go(opened.url);
 }
 
 /** Runs one call at a time and says which one runs, for buttons to be off meanwhile. A second call
@@ -124,6 +158,14 @@ export function oneCall(onChange: (running: string | null) => void) {
   };
 }
 
+/** Who may use the download links of a destination: nobody, anyone holding one, or only the user who
+  * ran the export, signed in to the console. */
+type Links = 'none' | 'anyone' | 'owner';
+
+export function linksOf(d: ExportDestination): Links {
+  return d.signedInLinks ? 'owner' : d.linkSeconds === 0 ? 'none' : 'anyone';
+}
+
 /** The destination form, as typed. The secret is write-only: never prefilled. */
 export interface DestinationForm {
   name: string;
@@ -134,12 +176,15 @@ export interface DestinationForm {
   endpoint: string;
   urlStyle: string;
   maxBytes: string;
+  /** A [[Links]]. */
+  links: string;
+  /** The life of a link anyone may use; counts with that choice alone. */
   linkSeconds: string;
 }
 
 export const EMPTY_DESTINATION_FORM: DestinationForm = {
   name: '', location: '', accessKeyId: '', secretAccessKey: '', region: '', endpoint: '', urlStyle: '',
-  maxBytes: '', linkSeconds: '',
+  maxBytes: '', links: 'anyone', linkSeconds: '',
 };
 
 /** The form an edit of `d` opens on. */
@@ -153,9 +198,15 @@ export function destinationForm(d: ExportDestination): DestinationForm {
     endpoint: d.endpoint ?? '',
     urlStyle: d.urlStyle ?? '',
     maxBytes: d.maxBytes === null ? '' : String(d.maxBytes),
-    linkSeconds: String(d.linkSeconds),
+    links: linksOf(d),
+    linkSeconds: linksOf(d) === 'anyone' ? String(d.linkSeconds) : '',
   };
 }
+
+/** What turns on links that need a sign-in. A manager of an earlier release ignores `signedInLinks`
+  * and answers 200 all the same: with the 0 it gives no links, where it would go on giving ones that
+  * anyone may use. */
+const SIGN_INS_ON = { signedInLinks: true, linkSeconds: 0 };
 
 /** The add request for `form`: the secret as typed, and a blank optional field left out, so that the
   * manager's own defaults apply (a link lifetime sent from here could pass its maximum). */
@@ -171,7 +222,9 @@ export function addDestinationRequest(tenant: string, form: DestinationForm): Ex
   if (form.endpoint.trim() !== '') req.endpoint = form.endpoint.trim();
   if (form.urlStyle !== '') req.urlStyle = form.urlStyle;
   if (form.maxBytes.trim() !== '') req.maxBytes = Number(form.maxBytes);
-  if (form.linkSeconds.trim() !== '') req.linkSeconds = Number(form.linkSeconds);
+  if (form.links === 'owner') Object.assign(req, SIGN_INS_ON);
+  if (form.links === 'none') req.linkSeconds = 0;
+  if (form.links === 'anyone' && form.linkSeconds.trim() !== '') req.linkSeconds = Number(form.linkSeconds);
   return req;
 }
 
@@ -208,6 +261,26 @@ export function leavesFiles(before: ExportDestination, form: DestinationForm): b
     || host(form.endpoint) !== host(before.endpoint ?? '');
 }
 
+/** What an edit changes of the download links. The two kinds exclude each other; the manager leaves
+  * no life behind when links that need a sign-in are turned off. */
+function changedLinks(
+  before: ExportDestination, form: DestinationForm,
+): Pick<ExportDestinationUpdateRequest, 'signedInLinks' | 'linkSeconds'> {
+  if (form.links === 'owner') return before.signedInLinks ? {} : SIGN_INS_ON;
+  const life = form.links === 'none' ? '0' : form.linkSeconds.trim();
+  const stored = before.signedInLinks ? 0 : before.linkSeconds;
+  return {
+    ...(before.signedInLinks && { signedInLinks: false }),
+    ...(life !== '' && Number(life) !== stored && { linkSeconds: Number(life) }),
+  };
+}
+
+/** Whether an edit chose links anyone may use and does not say yet how long they live: there is no
+  * default for a destination that gave none. */
+export function lacksLinkLife(before: ExportDestination | null, form: DestinationForm): boolean {
+  return before !== null && form.links === 'anyone' && linksOf(before) !== 'anyone' && form.linkSeconds.trim() === '';
+}
+
 /** The update an edit sends: only what it changes, and the secret when one was typed. Null when it
   * changes nothing: a save then would only end the exports running there. */
 export function destinationUpdate(
@@ -215,9 +288,7 @@ export function destinationUpdate(
 ): ExportDestinationUpdateRequest | null {
   const req: ExportDestinationUpdateRequest = { tenant: before.tenant, name: before.name, ...moved(before, form) };
   if (Number(form.maxBytes) !== (before.maxBytes ?? 0)) req.maxBytes = Number(form.maxBytes);
-  if (form.linkSeconds.trim() !== '' && Number(form.linkSeconds) !== before.linkSeconds) {
-    req.linkSeconds = Number(form.linkSeconds);
-  }
+  Object.assign(req, changedLinks(before, form));
   if (form.secretAccessKey !== '') req.secretAccessKey = form.secretAccessKey;
   return Object.keys(req).length > 2 ? req : null;
 }
@@ -226,6 +297,7 @@ export function destinationUpdate(
 export function destinationReady(before: ExportDestination | null, form: DestinationForm): boolean {
   if (form.location.trim() === '' || form.accessKeyId.trim() === '') return false;
   if (before === null) return form.name.trim() !== '' && form.secretAccessKey !== '';
+  if (lacksLinkLife(before, form)) return false;
   return destinationUpdate(before, form) !== null && (!movesKeys(before, form) || form.secretAccessKey !== '');
 }
 

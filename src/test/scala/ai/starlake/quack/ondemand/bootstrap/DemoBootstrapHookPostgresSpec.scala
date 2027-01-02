@@ -46,13 +46,28 @@ class DemoBootstrapHookPostgresSpec extends AnyFlatSpec with Matchers:
       finally store.close()
     finally Try(TestPostgres.dropDatabase(dbName))
 
-  private def bootstrap(store: PostgresControlPlaneStore, lockTimeout: FiniteDuration): Unit =
+  private val UsersOnly =
+    """|apiVersion: quack-on-demand/v1
+       |kind: ConfigManifest
+       |exportedAt: '1970-01-01T00:00:00Z'
+       |exportedFrom: { managerVersion: 'test', hostname: 'spec' }
+       |users:
+       |  - { username: root2, password: pw-root-1, kind: admin }
+       |""".stripMargin
+
+  private def bootstrap(
+      store: PostgresControlPlaneStore,
+      lockTimeout: FiniteDuration = DemoBootstrapHook.LockTimeout,
+      manifest: String = Manifest
+  ): Unit =
     DemoBootstrapHook
       .run(
         env = k => Option.when(k == "QOD_BOOTSTRAP_YAML")("/demo.yaml"),
-        readFile = _ => Success(Manifest),
+        readFile = _ => Success(manifest),
         store = store,
         requireEncryption = false,
+        tenantFilesRoot = None,
+        patCeilingSec = 0L,
         lockTimeout = lockTimeout
       )
       .unsafeRunSync()
@@ -104,6 +119,33 @@ class DemoBootstrapHookPostgresSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "import into a store without tenants" in withStore { (store, _) =>
-    bootstrap(store, DemoBootstrapHook.LockTimeout)
+    bootstrap(store)
     store.listTenants().map(_.id).toSet shouldBe Set("acme", "globex")
+  }
+
+  // Issue 610: such a manifest leaves the store with no tenant, so every start imported it again.
+  it should "import a manifest that holds only users once" in withStore { (store, _) =>
+    bootstrap(store, manifest = UsersOnly)
+    val root2 = store.findUser(None, "root2").getOrElse(fail("root2 was not imported"))
+    store.deleteUser(root2.id)
+    bootstrap(store, manifest = UsersOnly)
+    store.findUser(None, "root2") shouldBe None
+  }
+
+  it should "not import again once every tenant is deleted" in withStore { (store, _) =>
+    bootstrap(store)
+    store.listTenants().foreach(t => store.deleteTenant(t.id))
+    bootstrap(store)
+    store.listTenants() shouldBe empty
+  }
+
+  it should "import the corrected manifest after a refused one, which leaves nothing" in withStore {
+    (store, _) =>
+      val refused = UsersOnly + "  - { username: root3, kind: admin }\n"
+      (the[DemoBootstrapHook.BootstrapFailed] thrownBy
+        bootstrap(store, manifest = refused)).getMessage should include("root3")
+      store.findUser(None, "root2") shouldBe None
+      store.awaitsBootstrap() shouldBe true
+      bootstrap(store, manifest = UsersOnly)
+      store.findUser(None, "root2").isDefined shouldBe true
   }

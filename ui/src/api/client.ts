@@ -27,7 +27,7 @@ import type {
   ExportDestinationListResponse,
   ExportDestinationUpdateRequest,
   ExportJobResponse,
-  ExportLinkResponse,
+  ExportOpenResponse,
   ExportListResponse,
   ExportStartRequest,
   WorkloadCheckResponse,
@@ -389,7 +389,7 @@ export const api = {
   getExport:    (id: string)              => post<ExportJobResponse>('/export/get', { id }),
   startExport:  (req: ExportStartRequest) => post<ExportJobResponse>('/export/start', req),
   cancelExport: (id: string)              => post<ExportJobResponse>('/export/cancel', { id }),
-  exportLink:   (id: string)              => post<ExportLinkResponse>('/export/link', { id }),
+  exportOpen:   (id: string)              => post<ExportOpenResponse>('/export/open', { id }),
 
   listWorkloadIssuers:   (tenant: string) =>
     post<WorkloadIssuerListResponse>('/tenant/workload/issuer/list', { tenant }),

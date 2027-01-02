@@ -67,7 +67,9 @@ class FlightJdbcSpec extends AnyFlatSpec with Matchers:
       rs.next()
       rs.getLong(1)
 
-  private def withEdge(body: Edge => Unit): Unit =
+  private def withEdge(body: Edge => Unit): Unit = withEdge(superuser = false)(body)
+
+  private def withEdge(superuser: Boolean)(body: Edge => Unit): Unit =
     val base = DriverManager
       .getConnection("jdbc:duckdb:", InProcessDuckDb.properties)
       .asInstanceOf[DuckDBConnection]
@@ -116,10 +118,17 @@ class FlightJdbcSpec extends AnyFlatSpec with Matchers:
       try
         Class.forName("org.apache.arrow.driver.jdbc.ArrowFlightJdbcDriver")
         val props = new Properties()
-        props.setProperty("user", SecurityFixtures.AliceUsername)
-        props.setProperty("password", SecurityFixtures.AlicePassword)
+        props.setProperty(
+          "user",
+          if superuser then SecurityFixtures.RootUsername else SecurityFixtures.AliceUsername
+        )
+        props.setProperty(
+          "password",
+          if superuser then SecurityFixtures.RootPassword else SecurityFixtures.AlicePassword
+        )
         val url = s"jdbc:arrow-flight-sql://${h.host}:${h.port}/?useEncryption=false" +
-          s"&tenant=${SecurityFixtures.TenantId}&pool=${SecurityFixtures.PoolName}"
+          s"&tenant=${SecurityFixtures.TenantId}&pool=${SecurityFixtures.PoolName}" +
+          (if superuser then "&superuser=true" else "")
         val client = DriverManager.getConnection(url, props)
         try body(new Edge(client, base, received, commit))
         finally client.close()
@@ -311,6 +320,58 @@ class FlightJdbcSpec extends AnyFlatSpec with Matchers:
           statement(edge.client)(s => rows(s.executeQuery(sql))) should not be empty
           prepared(edge.client, sql)(s => rows(s.executeQuery())) should not be empty
         }
+  }
+
+  // The schema a client asks for before its statement ran the whole SUMMARIZE a first time.
+  for superuser <- List(false, true) do
+    s"a ${if superuser then "superuser" else "tenant user"}'s SUMMARIZE" should
+      "read the table once per execution" in withEdge(superuser) { edge =>
+        // The statements that summarize, by whether they read the table.
+        def summaries(): (Int, Int) =
+          val (probes, runs) = edge
+            .drain()
+            .filter(s => s.contains("SUMMARIZE") || s.contains("approx_count_distinct"))
+            .partition(_.endsWith("AS _qod_probe LIMIT 0"))
+          (probes.size, runs.size)
+        val columns = List(
+          "column_name",
+          "column_type",
+          "min",
+          "max",
+          "approx_unique",
+          "avg",
+          "std",
+          "q25",
+          "q50",
+          "q75",
+          "count",
+          "null_percentage"
+        )
+        def read(rs: ResultSet): Unit =
+          val meta = rs.getMetaData
+          (1 to meta.getColumnCount).map(meta.getColumnName).toList shouldBe columns
+          rows(rs) shouldBe List("id", "email")
+        edge.drain()
+        statement(edge.client)(s => read(s.executeQuery("SUMMARIZE orders")))
+        summaries() match
+          case (probes, runs) =>
+            probes should be >= 1
+            runs shouldBe 1
+        prepared(edge.client, "SUMMARIZE orders") { s =>
+          summaries()._2 shouldBe 0
+          read(s.executeQuery())
+          read(s.executeQuery())
+        }
+        summaries()._2 shouldBe 2
+      }
+
+  // The schema request dropped the empty line, so it named no column of the table.
+  "a column whose name holds an empty line" should "be read and summarized" in withEdge { edge =>
+    val name = "a\r\n\r\nb"
+    statement(edge.client)(_.executeUpdate(s"""CREATE TABLE odd AS SELECT 7 AS "$name""""))
+    statement(edge.client)(s => rows(s.executeQuery(s"""SELECT "$name" FROM odd"""))) shouldBe
+      List("7")
+    statement(edge.client)(s => rows(s.executeQuery("SUMMARIZE odd"))) shouldBe List(name)
   }
 
   "the paths that worked" should "keep working" in withEdge { edge =>

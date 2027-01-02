@@ -69,7 +69,7 @@ final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
         val least = sum(bytes, i)
         sink.admit(least)
         if least > MaxRowBytes then throw ExportLimitExceeded.rowTooLarge(MaxRowMiB)
-        sink.write(line(columns.map((encode, number) => cell(encode(i), number))))
+        sink.write(line(columns.map((encode, number) => cell(encode(i), number(i)))))
         i += 1
       rows += n
     rows
@@ -80,7 +80,7 @@ final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
   private def guard(s: String): String =
     if spreadsheet && s.nonEmpty && Formula(s.charAt(0)) then "'" + s else s
 
-  /** A cell of a `number` column is never guarded, whatever JSON shape the data edge gives it. */
+  /** A `number` cell is never guarded, whatever JSON shape the data edge gives it. */
   private def cell(j: Json, number: Boolean): String =
     j.asString match
       case Some(s) if spreadsheet && !number && s.nonEmpty =>
@@ -104,12 +104,14 @@ object CsvExportEncoder:
 
   /** A DECIMAL column holding its values (no dictionary): the data edge writes DECIMAL(38,0), how
     * DuckDB exports HUGEINT and UHUGEINT, as a JSON string, yet each cell is a number. A dictionary
-    * column (an ENUM) holds indexes into text values, so it is never one.
+    * column (an ENUM) holds indexes into text values, so it is never one. In a UNION column, a cell
+    * is a number when the member it holds is one.
     */
-  private def numeric(v: FieldVector): Boolean =
-    v.getField.getDictionary == null && (v match
-      case _: DecimalVector | _: Decimal256Vector => true
-      case _                                      => false)
+  private def numeric(v: ValueVector): Int => Boolean = v match
+    case _ if v.getField.getDictionary != null  => _ => false
+    case _: DecimalVector | _: Decimal256Vector => _ => true
+    case x: UnionVector                         => RestResultEncoder.byMember(x)(numeric)
+    case _                                      => _ => false
 
   /** A count over the values a row holds, from the vectors' offsets and types, before any value is
     * decoded: `element` for each element of a list, `struct` of its members for each struct,
@@ -146,7 +148,8 @@ object CsvExportEncoder:
               val own     = struct(members)
               val theirs  = members.flatMap(of)
               Some(i => own + sum(theirs, i))
-            case x: UnionVector      => Some(i => of(x.getVector(i)).fold(0L)(_(i)))
+            case x: UnionVector =>
+              Some(RestResultEncoder.byMember(x)(m => of(m).getOrElse(_ => 0L)))
             case x: DenseUnionVector =>
               Some(i => of(x.getVectorByType(x.getTypeId(i))).fold(0L)(_(x.getOffset(i))))
             case _ => None

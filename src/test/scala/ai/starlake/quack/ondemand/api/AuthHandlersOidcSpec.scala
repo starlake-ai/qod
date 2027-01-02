@@ -895,14 +895,28 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     tokens.get(session).map(_.profile.tenant) shouldBe Some(None)
   }
 
-  it should "keep the tenant-scope login admin-only: a regular user row mints no profile-only session" in {
-    // Profile-only sessions are a DB-login feature. The IdP's role claim (admin, from the stub
-    // validator) carries no qodstate authority, so a `kind=user` row on the tenant ends in
-    // admin_required.
-    val (status, location, session, _) = callbackWith(
+  it should "mint a profile-only session on a tenant-scope login for a regular user row, whatever role the IdP claims" in {
+    // The rights are the row's: the IdP's role claim (admin, from the stub validator) makes nobody
+    // an admin, and the session manages no tenant. The page the login started from is kept.
+    val (status, location, session, tokens) = callbackWith(
       OidcScope.Tenant("acme"),
-      "/ui/?tenant=acme",
+      "/ui/connect?tenant=acme",
       "s19",
+      new RecordingDirectory(List(UserGrant(Some("acme"), "user"))).lookup
+    )
+    status shouldBe StatusCode.Found
+    location shouldBe "/ui/connect?tenant=acme"
+    val minted = tokens.get(session)
+    minted.map(_.scope) shouldBe Some(SessionScope(superuser = false, Set.empty))
+    minted.map(s => (s.profile.username, s.profile.role, s.profile.tenant)) shouldBe
+      Some(("alice", "user", Some("acme")))
+  }
+
+  it should "refuse a regular user row on the system-scope login (admin_required)" in {
+    val (status, location, session, _) = callbackWith(
+      OidcScope.System,
+      "/ui/",
+      "s19b",
       new RecordingDirectory(List(UserGrant(Some("acme"), "user"))).lookup
     )
     status shouldBe StatusCode.Found
@@ -1013,6 +1027,28 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     location shouldBe "/ui/?tenant=acme"
     tokens.get(session).map(_.scope) shouldBe
       Some(SessionScope(superuser = false, manageableTenants = Set("acme")))
+  }
+
+  it should "name a regular user's session by the row a verified email matched, not by the token's user name" in {
+    // Every profile route finds the caller's row by (profile.tenant, username): under the token's
+    // name, which no row holds, it would find none.
+    val carol     = "carol@acme.example"
+    val events    = scala.collection.mutable.ListBuffer.empty[ManagerEvent]
+    val directory = new NamedDirectory(
+      Map(carol -> List(UserGrant(Some("acme"), "user", matchedEmail = Some(carol))))
+    )
+    val (_, location, session, tokens) = callbackWith(
+      OidcScope.Tenant("acme"),
+      "/ui/?tenant=acme",
+      "s25b",
+      directory.lookup,
+      e => { events += e; () },
+      identity = mallory(carol, Some("true"))
+    )
+    location shouldBe "/ui/?tenant=acme"
+    tokens.get(session).map(s => (s.profile.username, s.profile.tenant, s.scope)) shouldBe
+      Some((carol, Some("acme"), SessionScope(superuser = false, Set.empty)))
+    events.toList should contain(ManagerEvent.SessionOpened("acme", carol, "oidc"))
   }
 
   // ================================================================

@@ -22,7 +22,7 @@ function formatWords(j: ExportJob): string {
 }
 
 /** The status, and under it why the export did not succeed and whether its file may be there. */
-function ExportStatus({ job, whole, who }: { job: ExportJob; whole: ExportJob | null; who: Who }) {
+export function ExportStatus({ job, whole, who }: { job: ExportJob; whole: ExportJob | null; who: Who }) {
   return (
     <>
       <span className={`badge ${BADGE[job.status] ?? ''}`}>{statusWords(job.status)}</span>

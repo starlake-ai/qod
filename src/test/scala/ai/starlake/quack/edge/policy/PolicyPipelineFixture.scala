@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.policy
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.{FlightSqlRouter, RouterFailure, SessionRegistry}
 import ai.starlake.quack.edge.adapter.{
   NodeLoadTracker,
@@ -114,7 +115,7 @@ object PolicyPipelineFixture:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          26000 + n.size,
+          TestPorts.ofSlot(26000, s.nodeId),
           "tok",
           Some(1L),
           None,

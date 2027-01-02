@@ -30,6 +30,7 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
       secretAccessKey = "s3cr3t",
       maxBytes = None,
       linkSeconds = 900,
+      signedInLinks = false,
       createdAt = 1766700000000L,
       updatedAt = 1766700000000L,
       createdBy = Some("admin")
@@ -118,11 +119,23 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
   "updateDestination" should "replace a destination of its own tenant only" in withStore { s =>
     val d = dest("finance")
     s.insertDestination(d)
-    val moved = d.copy(location = "s3://exports/acme/other/", updatedAt = d.updatedAt + 1)
+    val moved = d.copy(
+      location = "s3://exports/acme/other/",
+      linkSeconds = 0,
+      signedInLinks = true,
+      updatedAt = d.updatedAt + 1
+    )
     s.updateDestination(moved, d.updatedAt) shouldBe ExportStore.Update.Updated(moved)
     s.updateDestination(moved.copy(tenantId = "globex"), moved.updatedAt) shouldBe
       ExportStore.Update.Missing
     s.destination("acme", "finance") shouldBe Some(moved)
+  }
+
+  it should "keep whether links need a sign-in from the insert on" in withStore { s =>
+    val d = dest("finance").copy(linkSeconds = 0, signedInLinks = true)
+    s.insertDestination(d) shouldBe ExportStore.Insert.Inserted
+    s.destinationById(d.id) shouldBe Some(d)
+    s.listDestinations("acme").map(_.signedInLinks) shouldBe List(true)
   }
 
   it should "write nothing over a change that was not read" in withStore { s =>

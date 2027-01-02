@@ -8,15 +8,17 @@ import ai.starlake.quack.edge.config.AuthenticationConfig
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.model.*
 import ai.starlake.quack.ondemand.PoolSupervisor
+import ai.starlake.quack.ondemand.api.ActiveStatementHandlers
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, EffectiveSet}
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser, RoleColumnPolicy}
-import ai.starlake.quack.ondemand.telemetry.EventJournal
+import ai.starlake.quack.ondemand.telemetry.{EventJournal, StatementQuery}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
 import ai.starlake.quack.security.InMemoryAuthService
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -69,6 +71,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
   private val TxAbortedError =
     "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
 
+  /** DuckDB's answer to a statement a CANCEL_REQUEST interrupted. */
+  private val InterruptedError = "INTERRUPT Error: Interrupted!"
+
   /** How [[ScriptedTransport.statementTransportFailures]] fails a statement: a 5xx, after the node
     * received it.
     */
@@ -116,11 +121,17 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var fetchReply: Option[Array[Byte]] = None
     @volatile var dataReply: Option[Array[Byte]]  = None
 
+    /** Takes DISCONNECTs and never answers them, as a server that went away. */
+    @volatile var losesDisconnects: Boolean = false
+
     /** Runs once, while the next FETCH is with the node. */
     @volatile var duringFetch: Option[() => Unit] = None
 
     /** Fails every FETCH in transport. */
-    @volatile var losesFetches: Boolean      = false
+    @volatile var losesFetches: Boolean = false
+
+    /** Fails the statement's FETCHes in transport from this one on, counted from 1. */
+    @volatile var losesFetchesFrom: Int      = Int.MaxValue
     val posted: ArrayBuffer[Frame]           = ArrayBuffer.empty
     val prepared: ArrayBuffer[Prepared]      = ArrayBuffer.empty
     val prepareUris: ArrayBuffer[URI]        = ArrayBuffer.empty
@@ -147,7 +158,69 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var hangWhen: Prepared => Boolean = _ => false
     val hung                                    = new java.util.concurrent.CountDownLatch(1)
 
-    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+    /** The PREPAREs it matches are held as a node holds a statement it runs: the request ends for
+      * no cancel, as the JDK's blocking exchange, but with DuckDB's interrupt once a CANCEL_REQUEST
+      * comes on its connection (never while `deaf`), or with `letGo`'s answer.
+      */
+    @volatile var holdWhen: Prepared => Boolean = _ => false
+    @volatile var deaf: Boolean                 = false
+    private val holding = TrieMap.empty[String, cats.effect.Deferred[IO, Array[Byte]]]
+
+    /** Statements held now. */
+    def held: Int = holding.size
+
+    /** Answers every statement held now. */
+    def letGo(answer: Array[Byte]): Unit =
+      holding.keys.toList.flatMap(holding.remove).foreach(_.complete(answer).unsafeRunSync())
+
+    private def hold(f: Frame, p: Prepared): IO[Array[Byte]] =
+      IO.deferred[Array[Byte]].flatMap { answered =>
+        IO {
+          posted.synchronized { posted += f; prepared += p }
+          holding.put(p.connectionId, answered)
+        } *> IO.uncancelable(_ => answered.get)
+      }
+
+    /** The first of these CANCEL_REQUESTs stop nothing: the very first is answered once the
+      * statement stopped, the others at once, as a node answers them.
+      */
+    @volatile var losesCancels: Int = 0
+    private val stoppedAtLast       = cats.effect.Deferred.unsafe[IO, Unit]
+
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      if losesCancels > 0 && frame(body).exists(_.header.msgType == Type.CancelRequest) then
+        IO(posted.synchronized {
+          posted += frame(body).toOption.get
+          posted.count(_.header.msgType == Type.CancelRequest)
+        }).flatMap { n =>
+          if n > losesCancels then stoppedAtLast.complete(()).void
+          else IO.whenA(n == 1)(stoppedAtLast.get)
+        }.as(success)
+      else taken(uri, body)
+
+    private def taken(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+      val sent = frame(body).toOption
+      val kept = sent
+        .filter(_.header.msgType == Type.PrepareRequest)
+        .flatMap(f =>
+          decodePrepareRequest(f).toOption
+            .map(r => (f, Prepared(r.sql, uri, f.header.connectionId)))
+        )
+        .filter((_, p) => !p.isHandle && holdWhen(p))
+      val interrupted = sent
+        .filter(f => f.header.msgType == Type.CancelRequest && !deaf)
+        .flatMap(f => holding.remove(f.header.connectionId))
+      kept match
+        case Some((f, p)) => hold(f, p)
+        case None         =>
+          val lost = losesDisconnects && sent.exists(_.header.msgType == Type.Disconnect)
+          // Recorded before it takes effect, so `posted` holds it once the statement ended.
+          served(uri, body)
+            .flatTap(_ => interrupted.traverse_(_.complete(encodeError(InterruptedError))))
+            .flatMap(answer => if lost then IO.never else IO.pure(answer))
+    }
+
+    private def served(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
       val hangs = frame(body).toOption
         .filter(_.header.msgType == Type.PrepareRequest)
         .flatMap(f => decodePrepareRequest(f).toOption.map(r => Prepared(r.sql, uri, "")))
@@ -218,7 +291,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
               duringFetch = None
               during.foreach(_())
               fetchesServed += 1
-              if losesFetches then throw QuackWireError.Transient(StatementTransportError)
+              if losesFetches || fetchesServed >= losesFetchesFrom then
+                throw QuackWireError.Transient(StatementTransportError)
               fetchReply.getOrElse(
                 if fetchesServed <= fetchChunksBeforeEnd then fetchResp(true) else fetchResp(false)
               )
@@ -282,18 +356,20 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       private val n          = TrieMap.empty[String, RunningNode]
       private val spawns     = new AtomicInteger(0)
       def start(s: NodeSpec) = IO {
-        val r = RunningNode(
+        // Each spawn is a new process, as on a real backend: a port and a start time of its own,
+        // under the node id it replaces when it is a respawn. The number is taken in one step, as
+        // a pool's nodes start side by side.
+        val spawn = spawns.getAndIncrement()
+        val r     = RunningNode(
           s.nodeId,
           s.poolKey,
           s.role,
           "127.0.0.1",
-          // Each spawn is a new process, as on a real backend: a port and a start time of its own,
-          // under the node id it replaces when it is a respawn.
-          21800 + spawns.get(),
+          21800 + spawn,
           "nodetok",
           Some(1L),
           None,
-          Instant.EPOCH.plusSeconds(spawns.getAndIncrement().toLong),
+          Instant.EPOCH.plusSeconds(spawn.toLong),
           maxConcurrent = s.maxConcurrent
         )
         n.put(s.nodeId, r); r
@@ -392,21 +468,41 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       tracker
     )
 
-  private def hello(token: String) =
-    ConnectionRequest(token, "v2.0.0", "osx_arm64", 3L, 3L, "qod-test", 0L)
+  private def hello(token: String, leaseSec: Long = 0L) =
+    ConnectionRequest(token, "v2.0.0", "osx_arm64", 3L, 3L, "qod-test", leaseSec)
 
-  private def connect(fx: Fixture, token: String = Token): String =
-    val resp = fx.door.handle(encodeConnectionRequest(hello(token), 1L)).unsafeRunSync()
+  /** `leaseSec` is the heartbeat lease the client asks for, none by default. */
+  private def connect(fx: Fixture, token: String = Token, leaseSec: Long = 0L): String =
+    val resp = fx.door.handle(encodeConnectionRequest(hello(token, leaseSec), 1L)).unsafeRunSync()
     messageType(resp) shouldBe Type.ConnectionResponse
     decodeConnectionResponse(resp).toOption.get._1
 
-  private def prepare(fx: Fixture, connId: String, sql: String): Array[Byte] =
+  /** The uuid of every result the scripted node answers, so the one a client's PREPARE gives. */
+  private val ResultUuid = Hugeint(0L, 5L)
+
+  private def prepare(
+      fx: Fixture,
+      connId: String,
+      sql: String,
+      uuid: Hugeint = ResultUuid
+  ): Array[Byte] =
     fx.door
-      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(sql, None, None)))
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(sql, Some(uuid), None)))
       .unsafeRunSync()
 
   private def fetch(fx: Fixture, connId: String): Array[Byte] =
-    fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)).unsafeRunSync()
+    fx.door.handle(encodeFetchRequest(connId, 3L, ResultUuid, 1L)).unsafeRunSync()
+
+  /** A FETCH_REQUEST with these body fields, as a client that writes its own messages sends it. */
+  private def fetchOf(connId: String, fields: Array[Byte]*): Array[Byte] =
+    encodeHeader(Header(Type.FetchRequest, connId, 3L)) ++ fields.flatten ++ Array[Byte](-1, -1)
+
+  /** The fields of a FETCH of batch 1 of [[ResultUuid]]'s result, each as a client writes it. */
+  private val (uuidField, batchField, ackField) =
+    val whole        = frame(encodeFetchRequest("C", 3L, ResultUuid, 1L)).toOption.get
+    val body         = whole.bytes.drop(whole.bodyStart).dropRight(2)
+    val (uuid, rest) = body.splitAt(body.length - 6)
+    (uuid, rest.take(3), rest.drop(3))
 
   private def bare(msgType: Int, connId: String): Array[Byte] =
     encodeHeader(Header(msgType, connId, InvalidIndex)) ++ Array[Byte](-1, -1)
@@ -1118,6 +1214,81 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fetch(fx, connId)
     outcomes(fx) shouldBe List("ok" -> None)
 
+  // ---- a FETCH that asks nothing of the running statement ----
+
+  /** A session with a client transaction whose statement still produces on its node. */
+  private def runningInTransaction(limitSec: Option[Int] = None): (Fixture, String) =
+    val fx = setup()
+    fx.router.supervisor
+      .setPoolStatementTimeout(poolKey, limitSec, bySuperuser = true)
+      .unsafeRunSync()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    (fx, connId)
+
+  "a FETCH that asks nothing of the running statement" should "leave it within reach of a kill" in:
+    val zero  = Array[Byte](2, 0, 0)
+    val cases = List[(String, String => Array[Byte], String)](
+      ("another uuid", encodeFetchRequest(_, 3L, Hugeint(0L, 6L), 1L), "Result has been closed"),
+      ("batch 0", fetchOf(_, uuidField, zero), "missing its batch index"),
+      ("no batch", fetchOf(_, uuidField), "missing its batch index"),
+      ("no uuid", fetchOf(_, batchField), "malformed FETCH_REQUEST"),
+      ("an unknown field", fetchOf(_, uuidField, Array[Byte](9, 0, 1)), "malformed FETCH_REQUEST")
+    )
+    for
+      (what, bad, answer) <- cases
+      inTransaction       <- List(false, true)
+    do
+      withClue(s"$what, in a transaction: $inTransaction: ") {
+        val (fx, connId) = if inTransaction then runningInTransaction() else answering("SELECT 1")
+        val before       = fx.transport.posted.size
+        errorText(fx.door.handle(bad(connId)).unsafeRunSync()) should include(answer)
+        fx.transport.posted should have size before
+        fx.router.registry.list() should have size 1
+        outcomes(fx).last shouldBe ("ok" -> None)
+        fx.router.registry.kill(fx.router.registry.list().head.id) should not be empty
+        fx.transport.types.drop(before) shouldBe List(Type.CancelRequest, Type.Disconnect)
+      }
+
+  it should "leave it within reach of its time limit" in:
+    val (fx, connId) = runningInTransaction(limitSec = Some(60))
+    // What a node answers such a FETCH, were it sent there.
+    fx.transport.fetchReply = Some(encodeError("Result has been closed"))
+    fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 6L), 1L)).unsafeRunSync()
+    fx.router.registry.expire(Instant.now().plusSeconds(86400)) should have size 1
+    fx.transport.types.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+
+  "a late FETCH" should "not end the statement that came after its own" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(true)
+    prepare(fx, connId, "SELECT 2", Hugeint(0L, 6L)) shouldBe prepareResp(true)
+    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+    fx.router.registry.list().map(_.sql) shouldBe List("SELECT 2")
+
+  "a client's FETCH" should "be written again for the node, which reads its fields in one order" in:
+    val (fx, connId) = answering("SELECT * FROM big")
+    val third        = Array[Byte](2, 0, 3)
+    val acked        = Array[Byte](3, 0, 1)
+    fx.door.handle(fetchOf(connId, acked, third, uuidField, uuidField)).unsafeRunSync()
+    val sent = fx.transport.posted.last
+    sent.header.clientQueryId shouldBe 3L
+    decodeFetchRequest(sent) shouldBe Right(FetchRequest(ResultUuid, 3L, 1L))
+    sent.bytes.drop(sent.bodyStart).toList shouldBe
+      (uuidField ++ third ++ acked ++ Array[Byte](-1, -1)).toList
+
+  "a FETCH the node answers with an error" should "have the statement stopped on its node, in a transaction too" in:
+    for inTransaction <- List(false, true) do
+      val (fx, connId) = if inTransaction then runningInTransaction() else answering("SELECT 1")
+      fx.transport.fetchReply = Some(encodeError("Out of Memory Error: could not allocate"))
+      val before = fx.transport.posted.size
+      errorText(fetch(fx, connId)) should include("could not allocate")
+      fx.router.registry.list() shouldBe Nil
+      fx.transport.types.drop(before).take(2) shouldBe List(Type.FetchRequest, Type.CancelRequest)
+
   // ---- author stamping: the DuckLake pools' writes (BEGIN, stamp, statement, COMMIT) ----
 
   private val StampedWrite = "INSERT INTO t VALUES (1)"
@@ -1151,6 +1322,23 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         if more then errorText(fetch(fx, connId)) should include("conflict")
         outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(conflict))
         fx.router.registry.list() shouldBe empty
+      }
+
+  it should "be answered as of unknown outcome when its COMMIT is lost in transport" in:
+    // The COMMIT went out: the rows may be kept, and a client told otherwise loads them twice.
+    for more <- List(false, true) do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = more
+      fx.transport.fetchChunksBeforeEnd = 0
+      fx.transport.onPrepare =
+        p => if p.sql == "COMMIT" then fx.transport.statementTransportFailures = 1
+      val connId = connect(fx)
+      val answer = prepare(fx, connId, StampedWrite)
+      withClue(s"more=$more: ") {
+        errorText(if more then fetch(fx, connId) else answer) shouldBe
+          "the statement's outcome is unknown: its node connection failed after it was sent " +
+          s"($StatementTransportError); it may have run, check the data before retrying"
+        outcomes(fx) shouldBe List("ok" -> None, "transient" -> Some(StatementTransportError))
       }
 
   it should "never go out unstamped when its stamp's handle is refused" in:
@@ -1210,6 +1398,159 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       Type.Disconnect
     )
 
+  // A DuckDB client that feeds a write its rows (SEND_DATA) reads the one row of its result, the
+  // count, and asks for nothing after it: no terminal FETCH ever comes.
+  private val FedWrite = "INSERT INTO t SELECT * FROM scan_data_from_quack_client('s')"
+
+  /** A session whose stamped [[FedWrite]] got its rows and waits for its result to be read, the
+    * node holding `batches` of it.
+    */
+  private def fed(batches: Int = 1, limitSec: Option[Int] = None): (Fixture, String) =
+    val fx = setup(stamping = true)
+    fx.router.supervisor
+      .setPoolStatementTimeout(poolKey, limitSec, bySuperuser = true)
+      .unsafeRunSync()
+    fx.transport.prepareNeedsMore = true
+    fx.transport.fetchChunksBeforeEnd = batches
+    val connId = connect(fx)
+    prepare(fx, connId, FedWrite) shouldBe prepareResp(true)
+    fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync() shouldBe success
+    fx.transport.prepared.map(_.sql) should not contain "COMMIT"
+    (fx, connId)
+
+  private def commits(fx: Fixture): Int = fx.transport.prepared.count(_.sql == "COMMIT")
+
+  "a stamped write the client feeds" should "commit once its count is read" in:
+    val (fx, connId) = fed()
+    val before       = fx.transport.posted.size
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 1
+    // The manager asked the node for the batch after the client's, of the same result.
+    val asked = fx.transport.posted.toList
+      .slice(before, before + 2)
+      .map(decodeFetchRequest(_).toOption.get)
+    asked.map(_.uuid).distinct should have size 1
+    asked.map(_.batchIndex) shouldBe List(asked.head.batchIndex, asked.head.batchIndex + 1)
+    fx.router.registry.list() shouldBe empty
+    // A client that does ask for the end gets it, not that the result is closed.
+    fetch(fx, connId) shouldBe fetchResp(false)
+    fx.door.handle(bare(Type.Disconnect, connId)).unsafeRunSync()
+    commits(fx) shouldBe 1
+    outcomes(fx) shouldBe List("ok" -> None)
+
+  it should "not commit while the node still holds rows of its result" in:
+    val (fx, connId) = fed(batches = 3)
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 0
+    fx.router.registry.list() should have size 1
+
+  it should "answer the count with the error of a refused COMMIT" in:
+    val conflict     = "Transaction conflict: catalog was modified by a concurrent transaction"
+    val (fx, connId) = fed()
+    fx.transport.onPrepare =
+      p => if p.sql == "COMMIT" then fx.transport.prepareError = Some(conflict)
+    errorText(fetch(fx, connId)) should include("conflict")
+    outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(conflict))
+    fx.router.registry.list() shouldBe empty
+
+  it should "not commit, nor read as written, when the end of its result is lost" in:
+    val (fx, connId) = fed()
+    // The count reaches the manager; what follows it does not.
+    fx.transport.duringFetch = Some(() => fx.transport.losesFetchesFrom = 2)
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    commits(fx) shouldBe 0
+    outcomes(fx) shouldBe List("ok" -> None, "transient" -> Some(StatementTransportError))
+
+  it should "answer an error, not a count of rows that are not kept, to a FETCH it cannot read" in:
+    val (fx, connId) = fed()
+    // A field this manager does not know, ahead of the message's terminator.
+    val unknown = fetchOf(connId, uuidField, batchField, ackField, Array[Byte](9, 0, 1))
+    errorText(fx.door.handle(unknown).unsafeRunSync()) should include("malformed FETCH_REQUEST")
+    commits(fx) shouldBe 0
+    // The write waits as it did, for a FETCH that reads its count or for the client to go.
+    fx.router.registry.list() should have size 1
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 1
+
+  it should "leave its COMMIT to the client inside a transaction" in:
+    val fx     = setup(stamping = true)
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, FedWrite) shouldBe prepareResp(true)
+    fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync() shouldBe success
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 0
+    fx.transport.types.count(_ == Type.FetchRequest) shouldBe 1
+
+  it should "not commit, nor read as written, once a kill took it" in:
+    for whenRead <- List("while the kill stops it", "after the kill") do
+      val (fx, connId) = fed()
+      var answer       = ""
+      val id           = fx.router.registry.list().head.id
+      def read(): Unit = answer = errorText(fetch(fx, connId))
+      withClue(s"$whenRead: ") {
+        // The kill is on record before its handle runs: the client can read its answer in between.
+        fx.router.registry.kill(
+          id,
+          stop => { if whenRead.startsWith("while") then read(); stop() }
+        ) should not be empty
+        if answer.isEmpty then read()
+        answer shouldBe QuackFrontDoor.StoppedWriteMessage
+        commits(fx) shouldBe 0
+        // Whichever ends the statement, the read or the kill's handle, has the node stop it.
+        fx.transport.types.count(_ == Type.CancelRequest) shouldBe 1
+        outcomes(fx) shouldBe List("ok" -> None)
+        fx.router.registry.list() shouldBe empty
+      }
+
+  it should "be recorded timed out alone, and not kept, when its time limit takes it" in:
+    val (fx, connId) = fed(limitSec = Some(60))
+    var answer       = ""
+    val handlers     = new ActiveStatementHandlers(
+      fx.router.registry,
+      fx.router.history,
+      fx.journal,
+      new InMemoryControlPlaneStore(),
+      haEnabled = false
+    )
+    val late = Instant.now().plusSeconds(100000)
+    // The sweep records every statement past its limit before it stops any.
+    handlers.expireOverdue(
+      late,
+      stop => { answer = errorText(fetch(fx, connId)); stop() }
+    ) shouldBe 1
+    answer shouldBe QuackFrontDoor.StoppedWriteMessage
+    commits(fx) shouldBe 0
+    fx.router.history.snapshot(10).map(_.status) shouldBe List("timeout", "ok")
+    // The stored history, which the console's filter reads, has both rows too (#630).
+    outcomes(fx) shouldBe List("ok" -> None, "timeout" -> None)
+    fx.store.searchStatements(StatementQuery()).map(_.event.tenantDb).distinct shouldBe
+      List(Some(poolKey.tenantDb))
+
+  "a kill during a stamped write's COMMIT" should "leave the write to finish, and not take it" in:
+    for how <- List("fed by its client", "served in full", "fetched") do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = how != "served in full"
+      fx.transport.fetchChunksBeforeEnd = if how == "fed by its client" then 1 else 0
+      val connId                                           = connect(fx)
+      @volatile var taken: Option[Option[ActiveStatement]] = None
+      fx.transport.onPrepare = p =>
+        if p.sql == "COMMIT" then
+          taken = Some(fx.router.registry.kill(fx.router.registry.list().head.id))
+      withClue(s"$how: ") {
+        val prepared =
+          prepare(fx, connId, if how == "fed by its client" then FedWrite else StampedWrite)
+        if how == "fed by its client" then
+          fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync() shouldBe success
+        val answer = if how == "served in full" then prepared else fetch(fx, connId)
+        messageType(answer) should not be Type.ErrorResponse
+        taken shouldBe Some(None)
+        commits(fx) shouldBe 1
+        outcomes(fx) shouldBe List("ok" -> None)
+        fx.router.registry.list() shouldBe empty
+      }
+
   "SEND_DATA_REQUEST" should "answer like a node when no statement is streaming" in:
     val fx     = setup()
     val connId = connect(fx)
@@ -1251,6 +1592,59 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.door.handle(bare(Type.CancelRequest, connId)).unsafeRunSync() shouldBe success
     fx.door.handle(bare(Type.Acknowledgement, connId)).unsafeRunSync() shouldBe success
     fx.transport.typesSinceHandshake shouldBe Nil
+
+  "a client's CANCEL_REQUEST" should "be asked again until the node stopped, though the client gives up" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    val cancel = fx.door
+      .handle(bare(Type.CancelRequest, connId))
+      .timeoutTo(50.millis, IO.pure(success))
+    scala.concurrent.Await.result(cancel.unsafeToFuture(), 5.seconds)
+    fx.transport.types.count(_ == Type.CancelRequest) shouldBe 3
+
+  it should "keep the node connection until the node stopped, though a FETCH ended the statement" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    fx.transport.fetchReply = Some(encodeError("INTERRUPT Error: Interrupted: query was cancelled"))
+    val cancel = fx.door.handle(bare(Type.CancelRequest, connId)).unsafeToFuture()
+    IO(fx.transport.types.count(_ == Type.CancelRequest))
+      .delayBy(10.millis)
+      .iterateUntil(_ > 0)
+      .timeout(3.seconds)
+      .unsafeRunSync()
+    messageType(fetch(fx, connId)) shouldBe Type.ErrorResponse
+    scala.concurrent.Await.result(cancel, 5.seconds)
+    fx.transport.typesSinceHandshake
+      .filter(Set(Type.CancelRequest, Type.Disconnect)) shouldBe
+      List(Type.CancelRequest, Type.CancelRequest, Type.CancelRequest, Type.Disconnect)
+
+  it should "hold back the next statement of its transaction until the node stopped" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "BEGIN; COMMIT; SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    fx.transport.fetchReply = Some(encodeError("INTERRUPT Error: Interrupted: query was cancelled"))
+    val cancel = fx.door.handle(bare(Type.CancelRequest, connId)).unsafeToFuture()
+    IO(fx.transport.types.count(_ == Type.CancelRequest))
+      .delayBy(10.millis)
+      .iterateUntil(_ > 0)
+      .timeout(3.seconds)
+      .unsafeRunSync()
+    messageType(fetch(fx, connId)) shouldBe Type.ErrorResponse
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(false)
+    scala.concurrent.Await.result(cancel, 5.seconds)
+    fx.transport.typesSinceHandshake
+      .dropWhile(_ != Type.CancelRequest)
+      .filter(Set(Type.CancelRequest, Type.PrepareRequest)) shouldBe
+      List.fill(3)(Type.CancelRequest) :+ Type.PrepareRequest
 
   "DISCONNECT_MESSAGE" should "release the statement, unbind, and refuse a second disconnect" in:
     val fx = setup()
@@ -1372,17 +1766,41 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.transport.typesSinceHandshake.drop(before).take(2) shouldBe
       List(Type.CancelRequest, Type.Disconnect)
 
-  it should "leave a client transaction's statement to the node, never interrupting it" in:
-    val fx     = setup()
-    val connId = connect(fx)
-    prepare(fx, connId, "BEGIN")
-    fx.transport.prepareNeedsMore = true
-    prepare(fx, connId, "SELECT 1")
+  it should "interrupt a client transaction's statement on the connection they share" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
     fx.transport.prepareNeedsMore = false
     prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
-    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.transport.typesSinceHandshake.drop(before) shouldBe
+      List(Type.CancelRequest, Type.PrepareRequest)
     fx.sessions.get(connId).get.txLink.get().isDefined shouldBe true
     fx.sessions.get(connId).get.txAborted.get() shouldBe None
+
+  it should "wait, in a client transaction, until the node stopped the one it replaces" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
+    fx.transport.losesCancels = 2
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+    fx.transport.typesSinceHandshake.drop(before) shouldBe
+      List.fill(3)(Type.CancelRequest) :+ Type.PrepareRequest
+
+  it should "end the client transaction when the node never confirms it stopped the one it replaces" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
+    fx.transport.losesCancels = Int.MaxValue
+    fx.transport.prepareNeedsMore = false
+    val answer = prepare(fx, connId, "SELECT 2")
+    messageType(answer) shouldBe Type.ErrorResponse
+    fx.transport.typesSinceHandshake.drop(before) should not contain Type.PrepareRequest
+    fx.sessions.get(connId).get.txAborted.get() should not be empty
+
+  it should "have the one it replaces stopped, though it never reaches the node itself" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
+    errorText(prepare(fx, connId, "UNDROP TABLE t")) should include("inside a transaction")
+    fx.transport.typesSinceHandshake.drop(before) shouldBe List(Type.CancelRequest)
+    fx.router.registry.list() shouldBe Nil
 
   "a statement served in full" should "leave the registry, so a kill or a time limit ends no transaction" in:
     val fx     = setup()
@@ -1440,6 +1858,642 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.router.sessions.get(connId).get.txOpen shouldBe true
     prepare(fx, connId, "COMMIT") shouldBe prepareResp(false)
     fx.sessions.get(connId).get.txLink.get() shouldBe None
+
+  // ---- sends of several statements: the last transaction statement decides ----
+
+  private val NoTransactionError =
+    "TransactionContext Error: cannot rollback - no transaction is active"
+  private val Boom = "Invalid Input Error: boom"
+
+  /** The front door and the router hold a transaction for the session, on the node connection
+    * answered.
+    */
+  private def shouldHoldTransaction(fx: Fixture, connId: String): String =
+    val session = fx.sessions.get(connId).get
+    val link    = session.txLink.get()
+    withClue("the front door's transaction link: ")(link.map(_._1) should not be empty)
+    session.txAborted.get() shouldBe None
+    val routed = fx.router.sessions.get(connId).get
+    withClue("the router's txOpen: ")(routed.txOpen shouldBe true)
+    withClue("the router's pin: ")(routed.pinnedNodeId shouldBe link.map(_._1))
+    link.get._2.nodeConnectionId
+
+  private def shouldHoldNone(fx: Fixture, connId: String): Unit =
+    val session = fx.sessions.get(connId).get
+    withClue("the front door's transaction link: ")(
+      session.txLink.get().map(_._1) shouldBe None
+    )
+    withClue("the front door's fence: ")(session.txAborted.get() shouldBe None)
+    val routed = fx.router.sessions.get(connId).get
+    withClue("the router's txOpen: ")(routed.txOpen shouldBe false)
+    withClue("the router's pin: ")(routed.pinnedNodeId shouldBe None)
+
+  /** A session inside a transaction, and the node connection that holds it. */
+  private def begun(fx: Fixture): (String, String) =
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    (connId, shouldHoldTransaction(fx, connId))
+
+  /** `sql`'s PREPARE, whose answer leaves rows to FETCH; the statements after it leave none. */
+  private def prepareLong(fx: Fixture, connId: String, sql: String): Unit =
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, sql) shouldBe prepareResp(true)
+    fx.transport.prepareNeedsMore = false
+
+  /** The node refuses each PREPARE `errors` answers for, a session handle's CALL included. */
+  private def refusing(fx: Fixture)(errors: Prepared => Option[String]): Unit =
+    fx.transport.onPrepare = p =>
+      val error = errors(p)
+      fx.transport.prepareError = error.filterNot(_ => p.isHandle)
+      fx.transport.preludeError = error.filter(_ => p.isHandle)
+
+  /** `p`'s SQL without the router's USE, which goes after the ROLLBACK or COMMIT that leads it. */
+  private def clientText(p: Prepared): String =
+    p.sql.replaceAll("USE \\w+\\.main; ", "")
+
+  private def killRunning(fx: Fixture): Unit =
+    fx.router.registry.list().foreach(st => fx.router.registry.kill(st.id))
+
+  /** The node connections that received `sql`, once per PREPARE. */
+  private def sentOn(fx: Fixture, sql: String): List[String] =
+    fx.transport.prepared.toList.filter(clientText(_) == sql).map(_.connectionId)
+
+  "a send whose last transaction statement is BEGIN" should "open the client's transaction, whatever comes first in it" in:
+    List(
+      "SELECT 1; BEGIN",
+      "INSERT INTO t VALUES (1); START TRANSACTION",
+      "BEGIN; INSERT INTO t VALUES (1); COMMIT; BEGIN",
+      "SELECT 1; BEGIN TRANSACTION; SELECT 2"
+    ).foreach { sql =>
+      val fx     = setup()
+      val connId = connect(fx)
+      prepare(fx, connId, sql) shouldBe prepareResp(false)
+      withClue(s"$sql: ") {
+        val conn = shouldHoldTransaction(fx, connId)
+        prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+        prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+        sentOn(fx, "INSERT INTO t VALUES (2)") shouldBe List(conn)
+        sentOn(fx, "ROLLBACK") shouldBe List(conn)
+        onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
+        shouldHoldNone(fx, connId)
+      }
+    }
+
+  it should "leave the next transaction open on the connection of the one it ended" in:
+    List(
+      "ROLLBACK; BEGIN",
+      "COMMIT; BEGIN",
+      "END; START TRANSACTION",
+      "INSERT INTO t VALUES (1); COMMIT; BEGIN"
+    ).foreach { sql =>
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      prepare(fx, connId, sql) shouldBe prepareResp(false)
+      withClue(s"$sql: ") {
+        shouldHoldTransaction(fx, connId) shouldBe conn
+        prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+        prepare(fx, connId, "COMMIT") shouldBe prepareResp(false)
+        sentOn(fx, "INSERT INTO t VALUES (2)") shouldBe List(conn)
+        shouldHoldNone(fx, connId)
+      }
+    }
+
+  it should "lift the fence and open a transaction when a ROLLBACK leads it" in:
+    val fx     = setup()
+    val connId = killedInTx(fx)
+    prepare(fx, connId, "ROLLBACK; BEGIN") shouldBe prepareResp(false)
+    val conn = shouldHoldTransaction(fx, connId)
+    sentOn(fx, "ROLLBACK; BEGIN") shouldBe List(conn)
+    prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+    sentOn(fx, "INSERT INTO t VALUES (2)") shouldBe List(conn)
+
+  it should "open one after a transaction the node aborted" in:
+    val fx     = setup()
+    val connId = failedInTx(fx)
+    // The aborted transaction refuses the send's handle, so the send runs on a fresh connection.
+    prepare(fx, connId, "ROLLBACK; BEGIN") shouldBe prepareResp(false)
+    shouldHoldTransaction(fx, connId) shouldBe "NODE3"
+    sentOn(fx, "ROLLBACK; BEGIN") shouldBe List("NODE3")
+
+  it should "hold its node connection from its PREPARE's answer to the client's ROLLBACK" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepareLong(fx, connId, "SELECT * FROM big; BEGIN")
+    val conn = shouldHoldTransaction(fx, connId)
+    fetch(fx, connId) shouldBe fetchResp(true)
+    fetch(fx, connId) shouldBe fetchResp(false)
+    shouldHoldTransaction(fx, connId) shouldBe conn
+    // Past the grace a drained statement is released after, which spares a transaction's link.
+    fx.door.sweep(Instant.now().plusSeconds(10)).unsafeRunSync()
+    shouldHoldTransaction(fx, connId) shouldBe conn
+    prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+    sentOn(fx, "ROLLBACK") shouldBe List(conn)
+    shouldHoldNone(fx, connId)
+
+  it should "fence the session when an admin kills it" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepareLong(fx, connId, "SELECT * FROM big; BEGIN")
+    fx.router.registry.kill(fx.router.registry.list().head.id)
+    val answer = prepare(fx, connId, "INSERT INTO t VALUES (1)")
+    sentOn(fx, "INSERT INTO t VALUES (1)") shouldBe Nil
+    errorText(answer) should include("killed by an administrator")
+    prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+    shouldHoldNone(fx, connId)
+
+  // The node aborts it all the same once the next statement arrives, which may never reach it.
+  it should "be interrupted when superseded, sent inside a transaction or not" in:
+    for (inside, sql) <- List(
+        false -> "SELECT * FROM big; BEGIN",
+        true  -> "SELECT * FROM big; COMMIT; BEGIN"
+      )
+    do
+      val fx     = setup()
+      val connId = if inside then begun(fx)._1 else connect(fx)
+      prepareLong(fx, connId, sql)
+      prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+      withClue(s"$sql: ") {
+        fx.transport.typesSinceHandshake should contain(Type.CancelRequest)
+        sentOn(fx, "SELECT 2") shouldBe List(shouldHoldTransaction(fx, connId))
+      }
+
+  "a send whose last transaction statement ends one" should "leave the session outside when it opened that one itself" in:
+    List("COMMIT", "END", "ROLLBACK", "ABORT", "COMMIT; SELECT 1").foreach { end =>
+      val fx     = setup()
+      val connId = connect(fx)
+      prepare(fx, connId, s"BEGIN; INSERT INTO t VALUES (1); $end") shouldBe prepareResp(false)
+      withClue(s"$end: ") {
+        shouldHoldNone(fx, connId)
+        fx.transport.typesSinceHandshake.count(_ == Type.Disconnect) shouldBe 1
+      }
+    }
+
+  it should "release the connection of the client's transaction" in:
+    List("COMMIT", "END", "ROLLBACK", "ABORT").foreach { end =>
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      prepare(fx, connId, s"INSERT INTO t VALUES (1); $end") shouldBe prepareResp(false)
+      withClue(s"$end: ") {
+        shouldHoldNone(fx, connId)
+        onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
+        prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+        sentOn(fx, "INSERT INTO t VALUES (2)") should not contain conn
+      }
+    }
+
+  for own <- List(false, true) do
+    val opener = if own then "the same send" else "an earlier one"
+    it should s"release it once the answer is read to its end, not before, opened by $opener" in:
+      val fx     = setup()
+      val connId = if own then connect(fx) else begun(fx)._1
+      prepareLong(fx, connId, (if own then "BEGIN; " else "") + "SELECT * FROM big; COMMIT")
+      withClue(s"own transaction=$own: ") {
+        val conn = shouldHoldTransaction(fx, connId)
+        fetch(fx, connId) shouldBe fetchResp(true)
+        shouldHoldTransaction(fx, connId) shouldBe conn
+        fetch(fx, connId) shouldBe fetchResp(false)
+        shouldHoldNone(fx, connId)
+        fx.door.sweep(Instant.now().plusSeconds(10)).unsafeRunSync()
+        onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
+      }
+
+  it should "keep the connection when it is superseded, as its COMMIT may not have run" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    prepareLong(fx, connId, "SELECT * FROM big; COMMIT")
+    prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+    shouldHoldTransaction(fx, connId) shouldBe conn
+    sentOn(fx, "SELECT 2") shouldBe List(conn)
+
+  it should "leave the node to say whether a failure in a FETCH aborted the transaction" in:
+    for aborted <- List(false, true) do
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      prepareLong(fx, connId, "SELECT * FROM big; COMMIT")
+      fx.transport.fetchReply = Some(encodeError(Boom))
+      errorText(fetch(fx, connId)) shouldBe Boom
+      withClue(s"aborted=$aborted: ") {
+        shouldHoldTransaction(fx, connId) shouldBe conn
+        if aborted then
+          refusing(fx)(p => Option.when(p.isHandle && p.connectionId == conn)(TxAbortedError))
+          errorText(prepare(fx, connId, "INSERT INTO t VALUES (2)")) shouldBe TxAbortedError
+          sentOn(fx, "INSERT INTO t VALUES (2)") shouldBe Nil
+          prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+          shouldHoldNone(fx, connId)
+        else
+          prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+          sentOn(fx, "SELECT 2") shouldBe List(conn)
+      }
+
+  it should "release it whatever the client read when the COMMIT or ROLLBACK leads" in:
+    List("COMMIT", "ROLLBACK").foreach { end =>
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      prepareLong(fx, connId, s"$end; SELECT * FROM big")
+      prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+      withClue(s"$end: ") {
+        shouldHoldNone(fx, connId)
+        sentOn(fx, "SELECT 2") should not contain conn
+        onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
+      }
+    }
+
+  "a transaction verb in a literal or a comment" should "neither open nor end the client's transaction" in:
+    val outside = setup()
+    val alone   = connect(outside)
+    prepare(outside, alone, "SELECT '; BEGIN' -- ; BEGIN") shouldBe prepareResp(false)
+    shouldHoldNone(outside, alone)
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    prepare(fx, connId, "SELECT '; COMMIT' /* ; COMMIT */") shouldBe prepareResp(false)
+    shouldHoldTransaction(fx, connId) shouldBe conn
+
+  /** What the node says of the transaction of a send that failed, asked with a ROLLBACK on the
+    * send's connection.
+    */
+  private enum Asked(val error: Prepared => Option[String]):
+    case Aborted extends Asked(p => Option.when(p.isHandle)(TxAbortedError))
+    case Ended   extends Asked(_ => None)
+    case Unclear extends Asked(p => Option.unless(p.isHandle)("IO Error: disk full"))
+    // Without the error's type, as a link reads the node's answer to the manager's own statement.
+    case NeverWas
+        extends Asked(p => Option.unless(p.isHandle)("cannot rollback - no transaction is active"))
+
+  /** The node fails `sql` with [[Boom]], at its PREPARE or in its first FETCH, then answers `asked`
+    * on that connection. What the client read, and the connection.
+    */
+  private def failing(
+      fx: Fixture,
+      connId: String,
+      sql: String,
+      asked: Asked,
+      inFetch: Boolean
+  ): (String, String) =
+    @volatile var failedOn = Option.empty[String]
+    refusing(fx) { p =>
+      if clientText(p) == sql && failedOn.isEmpty then
+        failedOn = Some(p.connectionId)
+        Option.unless(inFetch)(Boom)
+      else if failedOn.contains(p.connectionId) then asked.error(p)
+      else None
+    }
+    val answer =
+      if inFetch then
+        prepareLong(fx, connId, sql)
+        fx.transport.fetchReply = Some(encodeError(Boom))
+        errorText(fetch(fx, connId))
+      else
+        val resp = prepare(fx, connId, sql)
+        withClue(s"after ${fx.transport.shape.mkString(" | ")}, $sql was not answered its error: ")(
+          errorText(resp)
+        )
+    fx.transport.fetchReply = None
+    (answer, failedOn.getOrElse(fail(s"$sql never reached the node")))
+
+  /** What a client reads of a lone statement that fails with [[Boom]] at its PREPARE. */
+  private def loneFailure: String =
+    val fx = setup()
+    fx.transport.prepareError = Some(Boom)
+    errorText(prepare(fx, connect(fx), "SELECT error('boom')"))
+
+  "a send that fails before the client's transaction is known to be open" should "fence the session when the node had opened it" in:
+    for asked <- List(Asked.Aborted, Asked.Ended, Asked.Unclear) do
+      val fx             = setup()
+      val connId         = connect(fx)
+      val sql            = "BEGIN; SELECT error('boom')"
+      val (answer, conn) = failing(fx, connId, sql, asked, inFetch = false)
+      withClue(s"$asked: ") {
+        answer shouldBe loneFailure
+        fx.sessions.get(connId).get.txAborted.get() should not be empty
+        fx.sessions.get(connId).get.txLink.get().map(_._1) shouldBe None
+        fx.router.sessions.get(connId).get.txOpen shouldBe false
+        fx.router.sessions.get(connId).get.pinnedNodeId shouldBe None
+        onConnection(fx, conn).last shouldBe Type.Disconnect
+        errorText(prepare(fx, connId, "INSERT INTO t VALUES (2)")) should include("ROLLBACK")
+        sentOn(fx, "INSERT INTO t VALUES (2)") shouldBe Nil
+        sentOn(fx, sql) shouldBe List(conn)
+        prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+        shouldHoldNone(fx, connId)
+        prepare(fx, connId, "INSERT INTO t VALUES (3)") shouldBe prepareResp(false)
+      }
+
+  it should "leave the session outside when the node had not" in:
+    for sql <- List("SELECT error('boom'); BEGIN", "ROLLBACK; BEGIN") do
+      val fx             = setup()
+      val connId         = connect(fx)
+      val (answer, conn) = failing(fx, connId, sql, Asked.NeverWas, inFetch = false)
+      withClue(s"$sql: ") {
+        answer shouldBe loneFailure
+        shouldHoldNone(fx, connId)
+        // Asked on the send's own connection, then closed.
+        fx.transport.prepared.toList.filter(_.connectionId == conn).last.sql shouldBe "ROLLBACK"
+        onConnection(fx, conn).last shouldBe Type.Disconnect
+        sentOn(fx, sql) shouldBe List(conn)
+        prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+        sentOn(fx, "INSERT INTO t VALUES (2)") should not contain conn
+      }
+
+  it should "refuse the next statement when it had, and it failed in a FETCH" in:
+    val fx             = setup()
+    val connId         = connect(fx)
+    val sql            = "BEGIN; SELECT error('boom')"
+    val (answer, conn) = failing(fx, connId, sql, Asked.Aborted, inFetch = true)
+    answer shouldBe Boom
+    errorText(prepare(fx, connId, "INSERT INTO t VALUES (2)")) should include("ROLLBACK")
+    sentOn(fx, "INSERT INTO t VALUES (2)") shouldBe Nil
+    sentOn(fx, sql) shouldBe List(conn)
+    prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+    shouldHoldNone(fx, connId)
+
+  it should "run the next statement outside when it had not, and it failed in a FETCH" in:
+    val fx             = setup()
+    val connId         = connect(fx)
+    val sql            = "SELECT error('boom'); BEGIN"
+    val (answer, conn) = failing(fx, connId, sql, Asked.NeverWas, inFetch = true)
+    answer shouldBe Boom
+    sentOn(fx, sql) shouldBe List(conn)
+    refusing(fx)(_ => None)
+    prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+    shouldHoldNone(fx, connId)
+
+  it should "be sent once, and keep a fenced session fenced when the node had opened it" in:
+    val fx             = setup()
+    val connId         = killedInTx(fx)
+    val sql            = "ROLLBACK; BEGIN; SELECT error('boom')"
+    val (answer, conn) = failing(fx, connId, sql, Asked.Aborted, inFetch = false)
+    answer shouldBe loneFailure
+    sentOn(fx, sql) shouldBe List(conn)
+    errorText(prepare(fx, connId, "INSERT INTO t VALUES (2)")) should include("ROLLBACK")
+    sentOn(fx, "INSERT INTO t VALUES (2)") shouldBe Nil
+    prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+    shouldHoldNone(fx, connId)
+
+  it should "be sent once, and lift the fence when its ROLLBACK ran and its BEGIN did not" in:
+    val fx             = setup()
+    val connId         = killedInTx(fx)
+    val sql            = "ROLLBACK; SELECT error('boom'); BEGIN"
+    val (answer, conn) = failing(fx, connId, sql, Asked.NeverWas, inFetch = false)
+    answer shouldBe loneFailure
+    sentOn(fx, sql) shouldBe List(conn)
+    shouldHoldNone(fx, connId)
+
+  "a whole transaction that fails at its PREPARE" should "leave the session outside, asking the node nothing" in:
+    val fx        = setup()
+    val connId    = connect(fx)
+    val sql       = "BEGIN; SELECT error('boom'); COMMIT"
+    val (_, conn) = failing(fx, connId, sql, Asked.Aborted, inFetch = false)
+    shouldHoldNone(fx, connId)
+    clientText(fx.transport.prepared.last) shouldBe sql
+    onConnection(fx, conn).last shouldBe Type.Disconnect
+    prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+
+  private def unknownOutcome(cause: String): String =
+    "the statement's outcome is unknown: its node connection failed after it was sent " +
+      s"($cause); it may have run, check the data before retrying"
+
+  "a send whose COMMIT follows other statements" should "be answered as of unknown outcome when lost in transport" in:
+    List(
+      "INSERT INTO t VALUES (2); COMMIT",
+      "INSERT INTO t VALUES (2); END",
+      "INSERT INTO t VALUES (2); COMMIT; SELECT 1"
+    ).foreach { sql =>
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      fx.transport.statementTransportFailures = 1
+      val answer = errorText(prepare(fx, connId, sql))
+      withClue(s"$sql: ") {
+        answer shouldBe unknownOutcome(StatementTransportError)
+        outcomes(fx).last._2 shouldBe Some(answer)
+        sentOn(fx, sql) shouldBe List(conn)
+        shouldHoldNone(fx, connId)
+        prepare(fx, connId, "SELECT 3") shouldBe prepareResp(false)
+      }
+    }
+
+  it should "keep the aborted answer when what is lost holds a ROLLBACK and no COMMIT" in:
+    val fx          = setup()
+    val (connId, _) = begun(fx)
+    fx.transport.statementTransportFailures = 1
+    errorText(prepare(fx, connId, "INSERT INTO t VALUES (2); ROLLBACK")) shouldBe
+      StatementLostAnswer
+    outcomes(fx).last._2 shouldBe Some(StatementLostAnswer)
+
+  it should "be answered so though a kill came once it was sent" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    val sql            = "INSERT INTO t VALUES (2); COMMIT"
+    fx.transport.statementTransportFailures = 1
+    fx.transport.onPrepare = p => if clientText(p) == sql then killRunning(fx)
+    errorText(prepare(fx, connId, sql)) shouldBe unknownOutcome(StatementTransportError)
+    sentOn(fx, sql) shouldBe List(conn)
+    shouldHoldNone(fx, connId)
+
+  it should "keep the session fenced when it was never sent" in:
+    val sql = "INSERT INTO t VALUES (2); COMMIT"
+    val how = List[(String, Fixture => Unit)](
+      "its handle is refused" -> (fx => refusing(fx)(p => Option.when(p.isHandle)(TxAbortedError))),
+      "it is killed during its handle" -> (fx =>
+        fx.transport.onPrepare = p => if p.isHandle then killRunning(fx)
+      )
+    )
+    for (name, stop) <- how do
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      stop(fx)
+      val answer = errorText(prepare(fx, connId, sql))
+      refusing(fx)(_ => None)
+      withClue(s"$name: ") {
+        answer should not include "unknown"
+        sentOn(fx, sql) shouldBe Nil
+        errorText(prepare(fx, connId, "INSERT INTO t VALUES (3)")) should include("ROLLBACK")
+        sentOn(fx, "INSERT INTO t VALUES (3)") shouldBe Nil
+        prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+        shouldHoldNone(fx, connId)
+        onConnection(fx, conn).last shouldBe Type.Disconnect
+      }
+
+  it should "be answered so when a FETCH of it is lost, and leave the session where the send was to" in:
+    for (sql, fenced) <- List(
+        "SELECT * FROM big; COMMIT"        -> false,
+        "COMMIT; SELECT * FROM big; BEGIN" -> true
+      )
+    do
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      prepareLong(fx, connId, sql)
+      fx.transport.losesFetches = true
+      withClue(s"$sql: ") {
+        val answer = errorText(fetch(fx, connId))
+        answer shouldBe
+          unknownOutcome(StatementTransportError) + (if fenced then "; ROLLBACK to continue"
+                                                     else "")
+        outcomes(fx).last shouldBe ("permanent" -> Some(answer))
+        onConnection(fx, conn).takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+        fx.router.registry.list() shouldBe empty
+        if fenced then
+          errorText(prepare(fx, connId, "SELECT 1")) shouldBe QuackFrontDoor.TxAbortedMessage
+          prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+        shouldHoldNone(fx, connId)
+      }
+
+  it should "leave the client's transaction alone when it was replaced before its FETCH is lost" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    prepareLong(fx, connId, "COMMIT; BEGIN; SELECT * FROM big")
+    fx.transport.duringFetch = Some { () =>
+      prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+      fx.transport.losesFetches = true
+    }
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    shouldHoldTransaction(fx, connId) shouldBe conn
+
+  it should "not wait for the statement that replaced it when its FETCH is lost" in:
+    val fx          = setup()
+    val (connId, _) = begun(fx)
+    prepareLong(fx, connId, "COMMIT; BEGIN; SELECT * FROM big")
+    val next = "INSERT INTO t VALUES (2)"
+    fx.transport.holdWhen = clientText(_) == next
+    @volatile var running = Option.empty[cats.effect.FiberIO[Array[Byte]]]
+    fx.transport.duringFetch = Some { () =>
+      running = Some(IO(prepare(fx, connId, next)).start.unsafeRunSync())
+      val until = System.nanoTime() + 5.seconds.toNanos
+      while fx.transport.held == 0 && System.nanoTime() < until do Thread.sleep(10)
+      fx.transport.losesFetches = true
+    }
+    try
+      val lost = fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L))
+      errorText(lost.timeout(5.seconds).unsafeRunSync()) shouldBe StatementTransportError
+      fx.transport.held shouldBe 1
+    finally fx.transport.letGo(prepareResp(false))
+    running.get.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe prepareResp(false)
+
+  it should "be answered so when a kill stops it while its FETCH is lost" in:
+    val fx          = setup()
+    val (connId, _) = begun(fx)
+    prepareLong(fx, connId, "INSERT INTO t VALUES (2); COMMIT; SELECT * FROM big")
+    fx.transport.duringFetch = Some { () =>
+      killRunning(fx)
+      fx.transport.losesFetches = true
+    }
+    errorText(fetch(fx, connId)) shouldBe
+      unknownOutcome(StatementTransportError) + "; ROLLBACK to continue"
+    errorText(prepare(fx, connId, "SELECT 1")) shouldBe QuackFrontDoor.TxKilledMessage
+
+  it should "say nothing of a transaction the client has ended when its FETCH is lost" in:
+    val fx          = setup()
+    val (connId, _) = begun(fx)
+    prepareLong(fx, connId, "COMMIT; BEGIN; SELECT * FROM big")
+    fx.transport.duringFetch = Some { () =>
+      prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+      fx.transport.losesFetches = true
+    }
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    shouldHoldNone(fx, connId)
+
+  "a send led by a ROLLBACK and lost in transport" should "never be sent again" in:
+    for (sql, fenced) <- List(
+        "ROLLBACK; INSERT INTO t VALUES (5)"                       -> false,
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (5); COMMIT"        -> false,
+        "ROLLBACK; INSERT INTO t VALUES (5); BEGIN"                -> true,
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (5); COMMIT; BEGIN" -> true,
+        "INSERT INTO t VALUES (5); COMMIT; BEGIN"                  -> true
+      )
+    do
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      fx.transport.statementTransportFailures = 1
+      withClue(s"$sql: ") {
+        errorText(prepare(fx, connId, sql)) shouldBe
+          unknownOutcome(StatementTransportError) + (if fenced then "; ROLLBACK to continue"
+                                                     else "")
+        sentOn(fx, sql) shouldBe List(conn)
+        if fenced then
+          errorText(prepare(fx, connId, "SELECT 1")) shouldBe QuackFrontDoor.TxAbortedMessage
+          prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+        shouldHoldNone(fx, connId)
+        sentOn(fx, sql) shouldBe List(conn)
+      }
+
+  "a FETCH of a replaced send" should "leave the client's transaction alone when it fails" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    prepareLong(fx, connId, "COMMIT; BEGIN; SELECT * FROM big")
+    fx.transport.duringFetch = Some { () =>
+      prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+      fx.transport.fetchReply = Some(encodeError("Invalid Input Error: Result has been closed"))
+    }
+    errorText(fetch(fx, connId)) should include("Result has been closed")
+    sentOn(fx, "ROLLBACK") shouldBe Nil
+    shouldHoldTransaction(fx, connId) shouldBe conn
+    prepare(fx, connId, "COMMIT") shouldBe prepareResp(false)
+    sentOn(fx, "COMMIT") shouldBe List(conn)
+
+  "the router" should "go on holding the transaction the front door holds" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    prepareLong(fx, connId, "ROLLBACK; SELECT * FROM big; ROLLBACK")
+    shouldHoldTransaction(fx, connId) shouldBe conn
+
+  "a session" should "hold no transaction once the node says there is none" in:
+    for end <- List("ROLLBACK", "COMMIT") do
+      val fx     = setup()
+      val connId = connect(fx)
+      prepareLong(fx, connId, "SELECT * FROM big; BEGIN")
+      val conn = shouldHoldTransaction(fx, connId)
+      // Replaced before its BEGIN ran.
+      prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+      refusing(fx)(p => Option.when(clientText(p) == end)(NoTransactionError))
+      withClue(s"$end: ") {
+        errorText(prepare(fx, connId, end)) should include(NoTransactionError)
+        shouldHoldNone(fx, connId)
+        onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
+      }
+
+  it should "keep its transaction when an error only quotes those words" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    val sql            = "SELECT CAST(m AS INTEGER) FROM log; COMMIT"
+    val quoting        = "Conversion Error: Could not convert string " +
+      s"'$NoTransactionError' to INT32"
+    refusing(fx)(p => Option.when(clientText(p) == sql)(quoting))
+    errorText(prepare(fx, connId, sql)) should include(quoting)
+    refusing(fx)(_ => None)
+    shouldHoldTransaction(fx, connId) shouldBe conn
+
+  "a fenced session" should "be outside a transaction once a ROLLBACK that leads a failed send ran" in:
+    val fx        = setup()
+    val connId    = killedInTx(fx)
+    val sql       = "ROLLBACK; SELECT error('boom')"
+    val (_, conn) = failing(fx, connId, sql, Asked.NeverWas, inFetch = false)
+    sentOn(fx, sql) shouldBe List(conn)
+    shouldHoldNone(fx, connId)
+
+  "a write that shares its send with a transaction statement" should "never be stamped" in:
+    List("COMMIT", "ROLLBACK", "BEGIN", "BEGIN; INSERT INTO t VALUES (2); COMMIT").foreach { rest =>
+      val fx     = setup(stamping = true)
+      val connId = connect(fx)
+      val sql    = s"$StampedWrite; $rest"
+      prepare(fx, connId, sql) shouldBe prepareResp(false)
+      // The send alone: no stamp ahead of it and no COMMIT of the manager's after it.
+      withClue(s"$sql: ") {
+        fx.transport.prepared.toList.filterNot(_.isHandle).map(clientText) shouldBe List(sql)
+      }
+    }
+
+  "a write after a whole transaction in one send" should "be stamped, as outside a transaction" in:
+    List(false, true).foreach { inside =>
+      val fx     = setup(stamping = true)
+      val connId = if inside then begun(fx)._1 else connect(fx)
+      val sql    = (if inside then "" else "BEGIN; ") + "INSERT INTO t VALUES (7); COMMIT"
+      prepare(fx, connId, sql) shouldBe prepareResp(false)
+      prepare(fx, connId, StampedWrite) shouldBe prepareResp(false)
+      withClue(s"$sql: ") {
+        val sent = fx.transport.prepared.toList.filterNot(_.isHandle).map(_.sql).takeRight(3)
+        sent.head should startWith(StampPrefix)
+        sent(1) should endWith(StampedWrite)
+        sent(2) shouldBe "COMMIT"
+      }
+    }
 
   "an admin statement" should "keep its rendering link open while the result needs FETCH" in:
     val fx = setup(superuser = true, withAdmin = true)
@@ -1739,8 +2793,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     withClue(what)(cond shouldBe true)
 
   /** Whether `fiber` is still running after `wait`. */
-  private def stillRunning(fiber: cats.effect.FiberIO[Unit], wait: FiniteDuration): Boolean =
-    IO.race(fiber.joinWithNever, IO.sleep(wait)).unsafeRunSync().isRight
+  private def stillRunning(fiber: cats.effect.FiberIO[?], wait: FiniteDuration): Boolean =
+    IO.race(fiber.join.void, IO.sleep(wait)).unsafeRunSync().isRight
 
   "a non-force teardown" should "wait for a front-door statement whose result the client still reads" in:
     val fx = setup()
@@ -1877,6 +2931,11 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     held(fx) shouldBe 0
     fx.transport.types.last shouldBe Type.Disconnect
 
+  /** A write, which runs on its request's own fiber (a lone read has one of its own), so a cancel
+    * of the request is the statement's at once.
+    */
+  private val HandedOff = "INSERT INTO t VALUES (1)"
+
   "a statement cancelled between its node's answer and its hand-off to the session" should "release its link" in:
     val armed   = new java.util.concurrent.atomic.AtomicBoolean(false)
     val entered = new java.util.concurrent.CountDownLatch(1)
@@ -1892,7 +2951,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val connId = connect(fx)
     armed.set(true)
     val f = fx.door
-      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 1", None, None)))
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(HandedOff, None, None)))
       .start
       .unsafeRunSync()
     // The node answered (its result needs FETCH, so the link must outlive the PREPARE) and the
@@ -1922,7 +2981,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val connId = connect(fx)
     armed.set(true)
     val f = fx.door
-      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 1", None, None)))
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(HandedOff, None, None)))
       .start
       .unsafeRunSync()
     entered.await(3, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
@@ -1941,6 +3000,184 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.router.registry.list() shouldBe empty
     held(fx) shouldBe 0
     fx.sessions.get(connId).get.current.get() shouldBe None
+
+  /** Sends `sql` and returns once its node runs it, held there ([[ScriptedTransport.holdWhen]]). */
+  private def running(fx: Fixture, connId: String, sql: String): cats.effect.FiberIO[Array[Byte]] =
+    val before = fx.transport.held
+    fx.transport.holdWhen = _.sql.contains(sql)
+    val f = fx.door
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(sql, None, None)))
+      .start
+      .unsafeRunSync()
+    awaitTrue(s"the node runs $sql")(fx.transport.held == before + 1)
+    f
+
+  private def ended(f: cats.effect.FiberIO[Array[Byte]]): Array[Byte] =
+    f.joinWithNever.timeout(3.seconds).unsafeRunSync()
+
+  /** Past the lease of a client that asked for 10 s, within any session's TTL. */
+  private def leaseLapsed: Instant = Instant.now().plusSeconds(60)
+
+  /** The messages each node connection received, in order. */
+  private def onConnection(fx: Fixture, node: String): List[Int] =
+    fx.transport.posted.toList.filter(_.header.connectionId == node).map(_.header.msgType)
+
+  "a client gone while its read runs" should "have the read interrupted, then its session closed" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    val read   = running(fx, connId, "SELECT 42")
+    held(fx) shouldBe 1
+    fx.door.sweep(leaseLapsed).timeout(3.seconds).unsafeRunSync()
+    messageType(ended(read)) shouldBe Type.ErrorResponse
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+    fx.sessions.get(connId) shouldBe None
+    fx.router.registry.list() shouldBe Nil
+    held(fx) shouldBe 0
+    fx.router.history.snapshot(10).map(_.status) shouldBe List(FlightSqlRouter.CancelledStatus)
+
+  it should "end its transaction uncommitted, as an idle one's" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    val read = running(fx, connId, "SELECT 42")
+    fx.door.sweep(leaseLapsed).timeout(3.seconds).unsafeRunSync()
+    ended(read)
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+    fx.transport.prepared.map(_.verb) should not contain "COMMIT"
+    fx.sessions.get(connId) shouldBe None
+
+  it should "get the answer to its next message without waiting for the read" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 1)
+    val read   = running(fx, connId, "SELECT 42")
+    awaitTrue("the lease lapsed")(fx.sessions.get(connId).get.leaseExpired(Instant.now()))
+    val answer = fx.door.handle(bare(Type.HeartbeatRequest, connId)).timeout(3.seconds)
+    errorText(answer.unsafeRunSync()) shouldBe "Connection heartbeat lease expired"
+    ended(read)
+    fx.transport.types.last shouldBe Type.Disconnect
+
+  it should "leave nothing open when its node had just answered" in:
+    val armed   = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val entered = new java.util.concurrent.CountDownLatch(1)
+    val gate    = new java.util.concurrent.CountDownLatch(1)
+    val fx      = setup(onEvent = {
+      case _: ManagerEvent.StatementExecuted if armed.get() =>
+        entered.countDown()
+        gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        ()
+      case _ => ()
+    })
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx, leaseSec = 10)
+    armed.set(true)
+    val read = fx.door
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 42", None, None)))
+      .start
+      .unsafeRunSync()
+    // The session does not hold the statement yet.
+    entered.await(3, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    val sweep = fx.door.sweep(leaseLapsed).start.unsafeRunSync()
+    awaitTrue("the pass closes the session")(fx.sessions.get(connId).get.releasing.get())
+    armed.set(false)
+    gate.countDown()
+    sweep.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    errorText(ended(read)) shouldBe "Connection heartbeat lease expired"
+    fx.transport.types.last shouldBe Type.Disconnect
+    fx.router.registry.list() shouldBe Nil
+    held(fx) shouldBe 0
+    fx.sessions.get(connId) shouldBe None
+
+  "a client gone while its write runs" should "have the write run to its end, then its session closed" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    val write  = running(fx, connId, "INSERT INTO t VALUES (1)")
+    val sweep  = fx.door.sweep(leaseLapsed).start.unsafeRunSync()
+    stillRunning(write, 300.millis) shouldBe true
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.transport.letGo(prepareResp(false))
+    ended(write) shouldBe prepareResp(false)
+    sweep.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    fx.router.history.snapshot(10).map(_.status) shouldBe List("ok")
+    fx.sessions.get(connId) shouldBe None
+
+  "a live client's read that outlasts the session's TTL" should "reach the client, then its session is closed" in:
+    val fx     = setup(ttlSec = 30)
+    val connId = connect(fx, leaseSec = 3600)
+    val read   = running(fx, connId, "SELECT 42")
+    val sweep  = fx.door.sweep(Instant.now().plusSeconds(60)).start.unsafeRunSync()
+    awaitTrue("the pass closes the session")(fx.sessions.get(connId).get.releasing.get())
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.transport.letGo(prepareResp(false))
+    ended(read) shouldBe prepareResp(false)
+    sweep.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    fx.sessions.get(connId) shouldBe None
+
+  "a session whose node does not answer" should "hold back no other session's end nor a finished statement's" in:
+    val fx = setup()
+    fx.transport.deaf = true
+    val stuck = connect(fx, leaseSec = 10)
+    val read  = running(fx, stuck, "SELECT 42")
+    // A second client gone, inside a transaction.
+    val idle = connect(fx, leaseSec = 10)
+    prepare(fx, idle, "BEGIN") shouldBe prepareResp(false)
+    val txNode = fx.sessions.get(idle).get.txLink.get().get._2.nodeConnectionId
+    // A live client whose statement was read to its end.
+    val live = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, live, "SELECT 7") shouldBe prepareResp(true)
+    fetch(fx, live) shouldBe fetchResp(true)
+    fetch(fx, live) shouldBe fetchResp(false)
+    val liveNode = fx.sessions.get(live).get.current.get().get.link.nodeConnectionId
+
+    val sweep = fx.door.sweep(leaseLapsed).start.unsafeRunSync()
+    awaitTrue("the second client's transaction ended")(
+      onConnection(fx, txNode).lastOption.contains(Type.Disconnect)
+    )
+    awaitTrue("the finished statement gave its node connection back")(
+      onConnection(fx, liveNode).lastOption.contains(Type.Disconnect)
+    )
+    awaitTrue("the second client's session is closed")(fx.sessions.get(idle).isEmpty)
+    fx.sessions.get(live).isDefined shouldBe true
+    // The pass ends without the stuck one, and a next pass leaves it alone.
+    sweep.joinWithNever.timeout(10.seconds).unsafeRunSync()
+    fx.sessions.get(stuck).isDefined shouldBe true
+    fx.door.sweep(leaseLapsed).timeout(1.second).unsafeRunSync()
+    // Once its node answers, it is closed with no pass of its own.
+    fx.transport.letGo(encodeError(InterruptedError))
+    ended(read)
+    awaitTrue("the stuck session is closed")(fx.sessions.get(stuck).isEmpty)
+    held(fx) shouldBe 0
+
+  "a node that never answers a DISCONNECT" should "not hold the sweep" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    fx.transport.losesDisconnects = true
+    fx.door.sweep(leaseLapsed).timeout(10.seconds).unsafeRunSync()
+    awaitTrue("the session is closed")(fx.sessions.get(connId).isEmpty)
+
+  "closeAll" should "interrupt the reads that run, all at once" in:
+    val fx    = setup()
+    val reads = List.fill(3)(connect(fx)).map(c => running(fx, c, "SELECT 42"))
+    fx.door.closeAll().timeout(3.seconds).unsafeRunSync()
+    reads.foreach(r => errorText(ended(r)) shouldBe "the manager is stopping; reconnect")
+    fx.sessions.size shouldBe 0
+    held(fx) shouldBe 0
+
+  it should "wait for a write that runs, and close the other sessions meanwhile" in:
+    val fx     = setup()
+    val writer = connect(fx)
+    val write  = running(fx, writer, "INSERT INTO t VALUES (1)")
+    val idle   = connect(fx)
+    prepare(fx, idle, "BEGIN") shouldBe prepareResp(false)
+    val closing = fx.door.closeAll().start.unsafeRunSync()
+    awaitTrue("the idle session is closed")(fx.sessions.get(idle).isEmpty)
+    stillRunning(closing, 200.millis) shouldBe true
+    fx.transport.letGo(prepareResp(false))
+    ended(write) shouldBe prepareResp(false)
+    closing.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.sessions.size shouldBe 0
 
   "the evaluation of a value on a fresh link" should "be refused Transient by a draining node, sending nothing" in:
     val fx     = setup()

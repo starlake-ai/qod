@@ -20,6 +20,7 @@ object ReadOnlyCeilingRoutes:
     List("api", "export", "get"),
     List("api", "export", "link"),
     List("api", "export", "list"),
+    List("api", "export", "open"),
     List("api", "export", "start"),
     // A user's OAuth grants of MCP (issue #496): the lists only; a revoke writes.
     List("api", "profile", "apps", "list"),

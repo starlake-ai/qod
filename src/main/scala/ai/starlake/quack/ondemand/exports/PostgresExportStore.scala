@@ -95,7 +95,7 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
     else
       val ps = c.prepareStatement(
         s"INSERT INTO qodstate_export_destination ($DestinationColumns) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
       )
       try
         bindDestination(ps, d.copy(name = ExportDestination.storedName(d.name)))
@@ -110,7 +110,7 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
       val ps = c.prepareStatement(
         s"""UPDATE qodstate_export_destination SET location = ?, endpoint = ?, region = ?,
          |  url_style = ?, access_key_id = ?, secret_access_key = ?, max_bytes = ?,
-         |  link_seconds = ?, updated_at = ?
+         |  link_seconds = ?, signed_in_links = ?, updated_at = ?
          |WHERE tenant_id = ? AND id = ? AND date_trunc('milliseconds', updated_at) = ?
          |RETURNING $DestinationColumns""".stripMargin
       )
@@ -123,10 +123,11 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
         ps.setString(6, d.secretAccessKey)
         nullableLong(ps, 7, d.maxBytes)
         ps.setInt(8, d.linkSeconds)
-        ps.setTimestamp(9, new Timestamp(d.updatedAt))
-        ps.setString(10, d.tenantId)
-        ps.setString(11, d.id)
-        ps.setTimestamp(12, new Timestamp(readAt))
+        ps.setBoolean(9, d.signedInLinks)
+        ps.setTimestamp(10, new Timestamp(d.updatedAt))
+        ps.setString(11, d.tenantId)
+        ps.setString(12, d.id)
+        ps.setTimestamp(13, new Timestamp(readAt))
         one(ps)(readDestination) match
           case Some(row)          => ExportStore.Update.Updated(row)
           case None if held(c, d) => ExportStore.Update.Changed
@@ -355,7 +356,8 @@ object PostgresExportStore:
 
   private val DestinationColumns =
     "id, tenant_id, name, location, endpoint, region, url_style, access_key_id, " +
-      "secret_access_key, max_bytes, link_seconds, created_at, updated_at, created_by"
+      "secret_access_key, max_bytes, link_seconds, signed_in_links, created_at, updated_at, " +
+      "created_by"
 
   private val JobColumns = jobColumns("sql")
 
@@ -381,9 +383,10 @@ object PostgresExportStore:
     ps.setString(9, d.secretAccessKey)
     nullableLong(ps, 10, d.maxBytes)
     ps.setInt(11, d.linkSeconds)
-    ps.setTimestamp(12, new Timestamp(d.createdAt))
-    ps.setTimestamp(13, new Timestamp(d.updatedAt))
-    nullable(ps, 14, d.createdBy)
+    ps.setBoolean(12, d.signedInLinks)
+    ps.setTimestamp(13, new Timestamp(d.createdAt))
+    ps.setTimestamp(14, new Timestamp(d.updatedAt))
+    nullable(ps, 15, d.createdBy)
 
   private def readDestination(rs: ResultSet): ExportDestination =
     ExportDestination(
@@ -398,6 +401,7 @@ object PostgresExportStore:
       secretAccessKey = rs.getString("secret_access_key"),
       maxBytes = longOpt(rs, "max_bytes"),
       linkSeconds = rs.getInt("link_seconds"),
+      signedInLinks = rs.getBoolean("signed_in_links"),
       createdAt = rs.getTimestamp("created_at").getTime,
       updatedAt = rs.getTimestamp("updated_at").getTime,
       createdBy = Option(rs.getString("created_by"))

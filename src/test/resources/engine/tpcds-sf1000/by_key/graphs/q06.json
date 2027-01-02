@@ -78,7 +78,7 @@
       "id" : 2,
       "keys" : [
         {
-          "col" : 22,
+          "col" : 23,
           "type" : "VARCHAR"
         }
       ],
@@ -94,7 +94,7 @@
       "id" : 3,
       "keys" : [
         {
-          "col" : 31,
+          "col" : 32,
           "type" : "VARCHAR"
         }
       ],

@@ -308,7 +308,7 @@ Ctrl-C waits up to 90 s): run it as `FORCE_AFTER=90 qod stop`, or stop the demo 
 
 It creates a demo home under `/tmp/qod-demo` (override `QOD_DEMO_HOME`) holding the embedded PG data dir + the DuckLake data path, runs the whole demo config overlay (FlightSQL TLS on with a self-signed cert, so the banner's snippets skip verification; ACL/RLS/CLS on) - a posture produced ONLY on this code path, never on a normal `qod start` boot - seeds tenant `acme` (`acme_tpch.tpch1`) with TPC-H at SF 0.1, and prints a connect banner. Seeded principals: `alice`/`demo-alice` (analyst - sees `c_phone` masked + only `BUILDING` rows), `acme-admin`/`demo-acme-admin` (full), and any ungranted table is denied. Ctrl-C stops the manager, stops the embedded PG, and deletes the demo home. Insecure by design; not for production.
 
-Bootstrap is driven by `QOD_BOOTSTRAP_YAML` - a path (or `classpath:` reference) to a YAML manifest. Bootstrap runs only when you request demo data: pass `LOAD_TPCH=1` or `LOAD_TPCDS=1` (or `LOAD_SSB=1`, or `LOAD_TPC=1` for all) in the environment of `qod start`, which seeds the benchmark in the background and sets `QOD_BOOTSTRAP_YAML` to the bundled demo manifest (`classpath:bootstrap-demo.yaml`). A bare `qod start` does NOT bootstrap. The demo manifest imports two tenants (`acme` with pools `bi` and `etl`, `globex` with pool `bi`), 2 nodes per pool, and a starter RBAC role graph. The import is idempotent: it is skipped when the demo tenants already exist, so restarting the manager is safe. (`LOAD_*` seeding is not yet supported on Windows through `qod start` - the bundled loaders are bash.)
+Bootstrap is driven by `QOD_BOOTSTRAP_YAML` - a path (or `classpath:` reference) to a YAML manifest. Bootstrap runs only when you request demo data: pass `LOAD_TPCH=1` or `LOAD_TPCDS=1` (or `LOAD_SSB=1`, or `LOAD_TPC=1` for all) in the environment of `qod start`, which seeds the benchmark in the background and sets `QOD_BOOTSTRAP_YAML` to the bundled demo manifest (`classpath:bootstrap-demo.yaml`). A bare `qod start` does NOT bootstrap. The demo manifest imports two tenants (`acme` with pools `bi` and `etl`, `globex` with pool `bi`), 2 nodes per pool, and a starter RBAC role graph. A control plane is bootstrapped once: later starts skip the import, and so does any control plane that has a tenant, so restarting the manager is safe. To apply a changed manifest, use `qod manifest import`. (`LOAD_*` seeding is not yet supported on Windows through `qod start` - the bundled loaders are bash.)
 
 A second profile targets fronting a single DuckDB instance: `DEMO=minimal` (with any
 `LOAD_*` flag) imports `bootstrap-demo-minimal.yaml` instead: tenant `acme` only, one pool
@@ -318,6 +318,9 @@ consulted when `QOD_BOOTSTRAP_YAML` is unset, and bootstrap only imports into a 
 control plane, so switch profiles with `NUKE=1`:
 
     NUKE=1 DEMO=minimal LOAD_TPCH=1 qod start
+
+A manifest that cannot be loaded into a control plane not set up yet stops the start: the reason
+is in the log, on the line naming `QOD_BOOTSTRAP_YAML`.
 
 On a terminal, `NUKE=1` asks you to type the control-plane database's name
 before proceeding (it drops the control plane and the demo tenant-dbs and
@@ -350,7 +353,7 @@ There is no static API key and no open mode: every non-public `/api/...` call ne
 
 ### Regular-user login (profile only)
 
-The admin UI isn't admin-exclusive: a tenant-scoped `kind=user` principal can log in too, with the same `/api/auth/login` call plus a `tenant` (the blank/system login and OIDC SSO still require an admin grant). The resulting session is demoted to a fixed allowlist - `whoami`, `logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, its own PATs, its own query exports (see "Query exports") and the branch routes (see "Branches") - and gets `403 admin_required` on everything else; the UI lands such a session straight on `/profile` (change own password; view own usage + recent statements).
+The admin UI isn't admin-exclusive: a tenant-scoped `kind=user` principal can log in too, with the same `/api/auth/login` call plus a `tenant`, or through the tenant's own SSO at `/ui/?tenant=<tenant>` when the tenant signs in that way (the blank/system login, by password or SSO, still requires an admin grant). Either way the user needs a QoD user in that tenant, and what the identity provider says of their role grants nothing. The resulting session is demoted to a fixed allowlist - `whoami`, `logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, its own PATs, its own query exports (see "Query exports") and the branch routes (see "Branches") - and gets `403 admin_required` on everything else; the UI lands such a session straight on `/profile` (change own password; view own usage + recent statements).
 
 ```bash
 # Log in as a regular tenant user (demo credentials from the bootstrap manifest)
@@ -562,6 +565,8 @@ MCP troubleshooting:
   fewer columns or a part of the value. The size limit also bounds the `describe_table` sample, and
   the catalog's table preview and data diff pages in the console and over REST. A write whose
   returned rows are cut still runs to its end.
+- Values in a result: dates, times and timestamps are ISO-8601 texts, a zoned timestamp in UTC with
+  `Z`. An ENUM is its label, a BLOB is base64, and a list, a struct or a map is a text of JSON.
 
 ### Connect a chat client with OAuth (no token)
 
@@ -1040,7 +1045,7 @@ of their tenant set up. The export runs in the background. Off by default.
 | `QOD_EXPORT_ENABLED` | `false` | Whether an export can be started. While it is off, past exports can still be read and destinations managed |
 | `QOD_EXPORT_MAX_BYTES` | `536870912` (512 MiB) | The largest file, from 1 MiB to 83886080000 bytes. A destination can set a lower limit |
 | `QOD_EXPORT_MAX_CONCURRENT` | `4` | How many exports each manager runs at once (1 to 64) |
-| `QOD_EXPORT_MAX_LINK_SEC` | `3600` | The longest life of a download link, in seconds, at most `604800`; `0` = no links |
+| `QOD_EXPORT_MAX_LINK_SEC` | `3600` | The longest life, in seconds, of a link that anyone may use, at most `604800`. `0` = no links of either kind |
 | `QOD_EXPORT_TEMP_DIR` | the JVM's temporary folder (`/tmp` on Linux) | Where a Parquet file is written before its upload |
 
 With exports on, the temporary folder must be an absolute path to an existing folder the manager can
@@ -1097,6 +1102,8 @@ qod tenant export-destination add acme lake s3://exports/acme/ --access-key-id m
   --secret-prompt --endpoint http://minio.internal:9000 --url-style path
 # Limits of its own: files of at most 100 MiB, links of 5 minutes (--link-seconds 0 = no links)
 qod tenant export-destination update acme finance --max-bytes 104857600 --link-seconds 300
+# Links that open only for the user who ran the export, signed in to the console
+qod tenant export-destination update acme finance --signed-in-links
 # Another key: a change of the key id, folder, endpoint, region or URL style sends the secret again
 qod tenant export-destination update acme finance --access-key-id AKIA... --secret-stdin < new.secret
 qod tenant export-destination list acme
@@ -1111,11 +1118,12 @@ qod tenant export-destination remove acme finance
   there, is not refused, and its maintenance can then delete the exported Parquet files under its
   data path, as files its catalog does not know.
 - What the keys need under the folder, in AWS's names: `s3:PutObject` and `s3:AbortMultipartUpload`
-  to export, and `s3:GetObject` for download links; without links (`--link-seconds 0`) the first two
-  are enough. Grant `s3:ListBucket` on the bucket too: with it, and with read access, QoD can tell a
-  missing file from one it may not look at. If the keys lack either, an export whose last answer
-  from the store was lost can end `publish_unknown`, and someone must look for the file. A session
-  token is not taken, so temporary keys do not work.
+  to export, and `s3:GetObject` for download links, those that need a sign-in included. For a
+  destination that gives no links of either kind, the first two are enough. Grant `s3:ListBucket` on
+  the bucket too: with it, and with read access, QoD can tell a missing file from one it may not look
+  at. If the keys lack either, an export whose last answer from the store was lost can end
+  `publish_unknown`, and someone must look for the file. A session token is not taken, so temporary
+  keys do not work.
 - The manager checks the keys by uploading one byte in an upload it then aborts, so no file is made.
 - On AWS, name the region of a bucket outside `us-east-1`: without it the check fails
   (`400 destination_unreachable`, with the store's HTTP 400 or 301 in the text).
@@ -1139,6 +1147,8 @@ qod export destinations
 # --wait waits for the export's end (see below for its exit codes)
 qod export start acme_tpch "SELECT * FROM tpch1.orders" --destination finance --format parquet --wait
 qod export link exp-...
+# Save the file from here: a script's way, with either kind of link
+qod export download exp-... --out orders.parquet
 # A statement in a file, and a CSV to open in a spreadsheet
 qod export start acme_tpch --file orders.sql --destination finance --spreadsheet
 qod export get exp-...
@@ -1157,8 +1167,9 @@ qod export cancel exp-...
   refused start exits 1 too. Read `status` with `qod export get` (`qod export list` when no id was
   printed), and never start it again on exit 1 alone.
 - From an agent: `list_export_destinations`, `export_query`, then `get_export` every few seconds
-  until the status is no longer `running`. Its answer carries the download link. `list_exports` and
-  `cancel_export` do the rest.
+  until the status is no longer `running`. Its answer carries the download link. When it also says
+  `linkNeedsSignIn`, only the user can open that link: the agent gives it to them and never fetches
+  it. `list_exports` and `cancel_export` do the rest.
 - In the console, Profile > Exports lists a user's exports, with Details, Download, Cancel and Run
   again; a new one starts from the CLI or a chat client. Tenant > Export destinations holds the
   tenant's destinations and "This tenant's exports", every user's.
@@ -1175,7 +1186,7 @@ qod export cancel exp-...
   others.
 - A token with a `--tool` list must name `export_query` to export, over REST and the CLI too. A
   `--verb-ceiling RO` token may export. A token restricted on roles, databases, pools, tools,
-  `--max-rows` or branch-only sees, cancels and links only the exports it made itself.
+  `--max-rows` or branch-only sees, cancels, links and downloads only the exports it made itself.
 
 **The file.** A CSV has a header row, is UTF-8 with CRLF line ends, and writes NULL as an empty cell
 and an empty string as `""`. With `--spreadsheet` it starts with a byte order mark, and a header or
@@ -1184,11 +1195,9 @@ feed or a carriage return gets a leading `'`, so no formula runs. One row of a C
 MiB, and at most 500,000 values in its lists, structs and maps, nested ones counted: export wider
 ones as Parquet. In Parquet, ENUM, UUID and INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`,
 and a column whose name repeats an earlier one gets `_1`. In both formats a UHUGEINT value from
-2^127 up comes out wrong (issue #580): cast such a column to `VARCHAR`. In a CSV, a UNION value that
-is a list or a struct comes out empty, and one that is a map, a fixed-size array, a decimal, a
-HUGEINT, a `TIMESTAMPTZ` or another union fails the export: cast the column to `VARCHAR`, or export
-it as Parquet, where a union is a struct with a field for each member and `element1`, the number of
-the one that is set.
+2^127 up comes out wrong (issue #580): cast such a column to `VARCHAR`. In a CSV, a UNION value is
+written as the member it holds. In Parquet, a union is a struct with a field for each member and
+`element1`, the number of the one that is set.
 
 **Limits.** One running export for each user; one `SELECT` of at most 100,000 characters; the file
 size above; a token's `maxRows`; and the statement time limit (the pool's, else
@@ -1198,13 +1207,41 @@ more from the start, with the whole time limit again. An export stays listed for
 ended.
 
 **Download links.** A link is made for the user who started the export, once the manager has seen
-the file with the destination's keys. It lives as long as the destination says (900 seconds by
-default), never longer than `QOD_EXPORT_MAX_LINK_SEC`. Anyone holding it downloads the file until it
-expires, so treat it as a password. It carries the destination's access key id, never its secret.
-It opens in the user's browser, which must reach the destination's endpoint: for a store only the
-manager reaches, or a bucket policy that refuses the users' network, set `--link-seconds 0`. Users
-then read the file at its location. A user who lost the pool keeps downloading what they had already
-exported, until the export leaves the list or the file is deleted.
+the file with the destination's keys. One that needs no sign-in lives as long as the destination says
+(900 seconds by default), never longer than `QOD_EXPORT_MAX_LINK_SEC`. Anyone holding it downloads
+the file until it expires, so treat it as a password. It carries the destination's access key id,
+never its secret.
+
+With either kind of link, the console's Download button and `qod export download` take the file from a
+URL of the bucket that lives 60 seconds at most, whatever `--link-seconds` says: time to start the
+download, not to finish it. The user's browser, or the machine that runs the command, must reach the
+destination's endpoint. For a store only the manager reaches, or a bucket policy that refuses the
+users' network, give no links: `--link-seconds 0`, with `--no-signed-in-links` where links need a
+sign-in. Users then read the file at its location. A user who lost the pool keeps downloading what
+they had already exported, until the export leaves the list or the file is deleted.
+
+**Links that need a sign-in.** With `--signed-in-links` a destination's links lead to the console
+(`https://<qod>/ui/exports/<id>?tenant=<tenant>`), where the user who ran the export signs in and
+downloads the file, for 30 days after it ended. A destination gives this kind or links anyone may
+use, never both: turning it on sets `linkSeconds` to 0, and turning it off (`--no-signed-in-links`)
+leaves no links until `--link-seconds` is given.
+
+- **Turn it on once every manager replica runs 1.0.0 or later.** An earlier one ignores the option
+  and still answers that the change was made. The destination is then left without links, or, after a
+  REST call that sent `signedInLinks` without `linkSeconds` 0, with links that work for anyone. Turn
+  it on again after the upgrade.
+- **Move scripts first.** A script that fetches the URL of `qod export link` gets a web page with
+  status 200 once this is on, and may save it as its file. `qod export download` works before and
+  after.
+- The manager needs its public address: `QOD_PUBLIC_BASE_URL`, else `QOD_MGMT_PUBLIC_BASE_URL`. Set
+  both to the same one when a tenant signs in through an identity provider, which sends the user back
+  to the second. `QOD_EXPORT_MAX_LINK_SEC` must not be 0; 60 is enough for these links alone.
+- The user must reach the console as well as the bucket's endpoint.
+- The link opens the file for nobody else, administrators included. When a service account that
+  nobody signs in as ran the export, it opens for nobody: only the account's own token gets the file,
+  with `qod export download`. Send files meant for other people to a second destination, whose links
+  anyone may use.
+- Links handed out before it was turned on work until they expire.
 
 **When a start is refused:**
 
@@ -1231,15 +1268,19 @@ exported, until the export leaves the list or the file is deleted.
 | `credential_ended`, `account_disabled`, `pool_access_lost` | The session or token ended, the user or their tenant was disabled or removed, or the user lost the pool, before the file was published. Sign in again, or restore the access |
 | `cancelled`, `killed` | Stopped on purpose: by the user, or because its statement was killed (by an admin, or by a revoke of the token that started it) |
 
-**When a link is refused:**
+**When a link or a download is refused:**
 
 | Code | What to do |
 |---|---|
 | `409 file_gone` | The file is not at the export's location: it was deleted, by a lifecycle rule for example, or the destination was pointed at another store. Export again |
 | `409 file_unreadable` | The destination's keys may not read there, or the file is gone: on AWS, keys that may not list the bucket read 403 for both. A tenant admin adds `s3:GetObject` |
 | `409 links_off`, `409 destination_changed`, `409 destination_not_allowed` | The destination gives no links, was removed or moved to another folder since, or is one the operator no longer allows: read the file at its location |
+| `409 signed_in_links_unavailable` | The destination's links need a sign-in, and the operator removed the public address or set `QOD_EXPORT_MAX_LINK_SEC` to 0. Without the address, `qod export download` and the console still work |
 | `503 store_failed` | The store did not say whether the file is there, or its client failed: try again, then check the destination's settings |
 | `409 export_not_published`, `403 owner_only`, `404 export_not_found` | The export has no file, is another user's, or is unknown to you |
+
+When the store itself answers 403 to a fresh download, check the manager's clock: one that is more
+than a minute slow signs a URL that has already expired.
 
 **When a destination is refused:**
 
@@ -1249,6 +1290,8 @@ exported, until the export leaves the list or the file is deleted.
 | `400 invalid_location`, `400 managed_bucket`, `409 data_path_taken` | Choose another folder (see the first rule above), or a shorter one when the text gives a length |
 | `400 endpoint_not_allowed` | Ask the operator to list the endpoint in `QOD_USER_S3_ALLOWED_ENDPOINTS` |
 | `400 secret_required` | Send the secret again with this change |
+| `400 invalid_link_seconds` | Give a number up to `QOD_EXPORT_MAX_LINK_SEC`. Where links need a sign-in, give 0 or nothing, or add `--no-signed-in-links` |
+| `400 signed_in_links_unavailable` | The operator sets `QOD_PUBLIC_BASE_URL` to the `http(s)://` address where users open the console, and `QOD_EXPORT_MAX_LINK_SEC` above 0 |
 | `409 destination_changed` | Someone changed it meanwhile: list the destinations and make the change again |
 | `409 destination_exists`, `409 too_many_destinations` | Update the one of that name; remove one the tenant no longer uses |
 | `503 store_failed`, `503 deny_set_unavailable` | The store's client failed, or the data folders could not be read: try again |
@@ -1257,10 +1300,14 @@ exported, until the export leaves the list or the file is deleted.
 Any other code (`invalid_name`, `invalid_endpoint`, `invalid_max_bytes`, ...) names the value to
 fix.
 
-**Audit.** `export.start`, `export.finish` and `export.fail` are in the family `data-export`
-(`qod audit list --family data-export`), with the destination, the location, the rows and the bytes,
-and never a link. A change of a destination is `tenant.export-destination.add`, `update` or `remove`
-in the family `control-plane`.
+**Audit.** `export.start`, `export.finish`, `export.fail` and `export.open` are in the family
+`data-export` (`qod audit list --family data-export`), with the destination and the location, and
+never a link. `export.finish` adds the rows and the bytes. `export.open` says who asked for the file,
+from the console or with `qod export download`, and with which token, if any. It does not say that
+the file arrived, and a link that anyone may use, from `qod export link` or `get_export`, leaves no
+such row.
+A change of a destination is `tenant.export-destination.add`, `update` or `remove` in the family
+`control-plane`.
 
 **OPA.** For a tenant on OPA, `client.edge` reads `export` in the `connect` check, made at the
 start and again before the file is published. The statement's own check reads `node`, as for any
@@ -2040,7 +2087,8 @@ fact encrypted. QoD's pre-attach guard is what catches that, in both directions.
 **Upgrading on Kubernetes:** node credentials (`pgPassword`, and `encryptionKey` for encrypted
 `duckdb-file` databases) now reach a pod through a per-pool Secret instead of the pod's plain
 environment. Pods created by an earlier manager keep the old shape and are not migrated in
-place. Restart every node after upgrading, for example by scaling each pool down and back up.
+place. Restart every node after upgrading, for example by scaling each pool down and back up, unless
+the upgrade already replaced them with new pods (see "Upgrading a fleet" for when it does).
 
 ### Update a database
 
@@ -2784,7 +2832,7 @@ Authorization metrics (Prometheus sink, the default `QOD_METRICS_SINK=prometheus
 - `qod_authz_decide_duration_ms{kind}` (milliseconds, buckets 0.5 to 5000; exported as `_bucket`,
   `_count`, `_sum` and `_max`). p95:
   `histogram_quantile(0.95, sum(rate(qod_authz_decide_duration_ms_bucket[5m])) by (le, kind))`.
-- Per node, exported by the HA leader only (a single manager always is), after the node's first
+- Per node, exported by each release's node leader only (a single manager always is), after the node's first
   healthy probe tick: `qod_node_authz_{plan_cache_hits,plan_cache_misses,decide_calls,decide_unavailable,decide_refused,local_refusals,screen_calls,verdict_cache_evictions}_total{tenant, pool, node}`
   and the gauges `qod_node_authz_verdict_cache_size` / `qod_node_authz_credential_sets_size`.
   `screen_calls` includes the manager's own statements (preludes, health probe reads). A rising
@@ -3375,50 +3423,157 @@ rotated key reaches a server on its next heartbeat; restart the nodes for it to 
 
 ### Upgrading a fleet
 
-There is no fleet-wide upgrade command and no supported window where the manager and its servers run
-different releases: servers must run the manager's release. Each server's node is the qod-node that its
-`qod fleet join` bundles, so upgrading a server means upgrading the `qod` it runs and restarting the join.
-`qod node restart` on an old server starts the same old binary again. A server left on an older release
-fails closed: its node rejects the new manager's session handles, is never routed to, and its pool's
-statements answer as if no node could serve them. It does not serve wrong results. Plan a short
-window per pool, and run the steps back to back.
+On a fleet or Kubernetes, a node belongs to the node protocol of the manager that started it. A manager
+lists, routes to, restarts and counts only its own nodes. So managers and servers of two releases can
+run on one control plane while you upgrade. Releases with the same node protocol share their nodes. The
+release notes say when a release changes the node protocol. There is no fleet-wide upgrade command.
+
+**Upgrade without failed reads** (one exception with shared nodes, in step 5). You need HA
+(`QOD_HA_ENABLED=true`) and a load balancer in front of the managers. Set it up to check two paths on
+the REST port:
+
+- queries (FlightSQL) go to managers whose `GET /ready/nodes` answers 200. A manager of 0.20.0 or
+  earlier has no such path and answers 404: accept 404 too while one of them serves.
+- heartbeats (`qod fleet join --manager`) go to managers whose `GET /ready` answers 200. Every
+  request must be able to reach another manager, so set no session affinity (source address or
+  cookie): a server held on a manager of the other release never gets its node, and the new release
+  never becomes ready.
+
+A protocol change needs spare servers, because the new release starts its own nodes beside the old
+ones. With fewer spare servers, capacity drops while you replace servers. A release that changes the
+DuckLake format of a catalog is not covered by this procedure: its release notes say so.
 
 1. **Before you start.** Read the release notes' Upgrading block (one-way schema or DuckLake changes,
    a minimum release to upgrade from). Back up the control-plane database and every catalog database:
-   a DuckLake migration cannot be undone. See which release each server runs:
+   a DuckLake migration cannot be undone. Both releases work on one migrated control-plane database.
+   See which release each server runs:
 
        qod fleet servers            # qodVersion and duckdbVersion per server, and the node it runs
 
-2. **Upgrade the manager** (every replica under HA) the way you installed it, and check that it is
-   ready (`qod status`, or `qod healthcheck manager` in a container). From here until step 3 is done,
-   pools whose nodes sit on servers that have not been upgraded yet are down.
+2. **Start the new managers** beside the old ones.
+3. **Start the new servers** beside the old ones, on the new release's `qod` or image. Approve them if
+   your auto-approve rule does not (`qod fleet approve <name>`). A new manager answers 200 on
+   `/ready/nodes` once it can serve a pool and each enabled pool that is not suspended has, for reads
+   and for writes, as many routable nodes of the new release as the old release still serves, up to
+   the pool's size, for 30 s without a break or a new node of the old release. From then on the
+   old release no longer counts, and the path answers 200 while a pool can take a query. With the same
+   protocol the nodes are shared, so it does not wait. A lost old server can hold `/ready/nodes` at 503 until
+   `QOD_FLEET_REASSIGN_AFTER_SEC` has passed, or `qod fleet remove <name>`. With
+   `QOD_FLEET_REASSIGN_AFTER_SEC=-1` it holds the 503, and pauses autoscale of its pools, until
+   `qod fleet remove <name>`.
+4. **Stop the old managers** once every new manager answers 200 on `/ready/nodes`
+   (`qod ready --nodes`). Take each one out of the load balancer first, then stop it, and give it at
+   least `QOD_DRAIN_TIMEOUT_SEC` + 15 s to stop. A statement that outlives the drain time fails when
+   its manager stops. A client whose session was on a stopped manager signs in again.
+5. **Stop the old servers** (fleet) or delete the old pods (Kubernetes), once the old managers are
+   stopped and you will not roll back. On a fleet, one server at a time:
 
-3. **Upgrade each server, one at a time.** With a free server to take the node (better: the node
-   moves instead of going down while you work):
+       qod fleet drain <name>       # no new node goes there; with shared nodes, its node moves
+       qod pool list                # wait until no pool is pending and each has its nodes
+       # stop its qod fleet join, then:
+       qod fleet remove <name>
 
-       qod fleet drain <name>       # on the manager: the node moves to a free server, or goes pending
+   With shared nodes, a pool answers no read (or no write) while its only node for reads (or for
+   writes) moves. A dual node counts for both. So scale up that role by one before the drain, and back
+   down after. `qod fleet drain` also does not wait for the statements running on that node: the
+   server's join stops the node at its next heartbeat, and the node exits without finishing them, so
+   they fail. With shared nodes, drain when those statements may fail.
+
+   On Kubernetes the old release's pods stay, as a fleet's servers do, so a rollback finds them. When
+   the node protocol changed, delete them:
+
+       kubectl delete pod -n <namespace> -l managed-by=quack-on-demand,quack-node-protocol=<old>
+
+   `managed-by=quack-on-demand` is the manager's pod label (`QOD_K8S_POD_LABEL`; use the old
+   managers' value when it was set), and `<old>` the old release's node protocol
+   (`kubectl get pods -L quack-node-protocol`). The new managers then drop their rows, Services and
+   Secrets within a few minutes. Until then the pods use capacity. They drop the old release's
+   per-pool Secrets only when both use the same `QOD_K8S_POD_LABEL`: with another value those stay,
+   and you delete them (`kubectl get secrets -n <namespace> -l quack-node-protocol=<old>`).
+
+**While both releases run:**
+
+- A server that holds a node and heartbeats to a manager of another protocol gets `409 other_release`.
+  It keeps its node, says so once, and retries. This is normal. A server whose node no release claims
+  any more stops it, whichever release's manager tells it so. A join process of this
+  release ignores that answer from a manager of 0.20.0 or earlier, which gives it for a node of another
+  release too.
+- Scaling a pool down or stopping it also stops the other release's surplus nodes, without waiting for
+  their statements. A pool stop or scale keeps the row of another release's node that it
+  could not stop.
+- A stop of a suspended pool also stops nodes that the release which suspended it did not drain.
+- A manager of this release pauses autoscale for a pool while another release serves it, and its
+  autoscale never stops the other release's nodes.
+- A manager of 0.19 or earlier can also claim a server of a newer release.
+- A release is present while one of its managers runs: presence is a lease. When all of them are
+  silent for 120 s and none holds its node leadership (with HA), another release removes what is
+  gone of its nodes, after that release's manager
+  has run for at least two minutes: on a fleet a node whose server is removed (`qod fleet remove`),
+  reports another protocol, or stays silent past `QOD_FLEET_REASSIGN_AFTER_SEC` (never with `-1`), so
+  a node whose server still runs it stays. Releases up to 0.20.0 record no presence, so a silent server
+  of theirs keeps its node until `qod fleet remove <name>`. On Kubernetes only the rows of pods that no
+  longer exist: no release removes another release's running pod by itself.
+- While nodes of the other release are recorded (its servers or pods are kept for a rollback), a manager
+  that restarts answers 503 on `/ready/nodes` for at least 30 s. Restart one at a time.
+
+**Rollback.** Do the same in the other direction: start the old release's managers, wait until they
+serve, stop the newer managers, then the newer servers. To roll back to 0.20.0 or earlier without
+failed queries, keep the old servers running until you will not roll back. If they are stopped already,
+an earlier manager counts the newer nodes as its own and starts none. The rollback is then a change in
+place, during which queries fail: start the old managers, stop the newer ones, then install the old
+release on each server and restart its `qod fleet join`.
+
+If a pool was scaled down by autoscale and another up since the upgrade, the old release still has its
+former nodes, and they can use the servers the other pool needs: `/ready/nodes` then stays 503. Set the
+size of the pool that has too many with `qod pool scale` on the old release, or add a server.
+
+0.20.0 and earlier count the newer release's nodes as their own. So after a rollback to one of them, once
+the newer servers are stopped or changed, run `qod pool suspend` and then `qod pool resume` on the old
+release for each pool whose nodes the newer release started:
+
+- After a rollback in place, that is every pool that runs. Without this, the next upgrade side by side
+  takes the nodes for its own and stops them.
+- With the old servers kept, it is a pool created, woken, or stopped and started after the old managers
+  stopped: it has no old node, so its queries fail until you do this or until
+  `QOD_FLEET_REASSIGN_AFTER_SEC` has passed.
+
+**First upgrade from 0.20.0 or earlier.** The procedure works on a fleet: a released `qod fleet join`
+keeps its node when a manager refuses its heartbeat.
+
+**Upgrade in place** (no HA, or no spare servers and a short outage is fine):
+
+1. Upgrade the manager (every replica) the way you installed it, and check that it is ready
+   (`qod status`, or `qod healthcheck manager` in a container). After a protocol change, a pool whose
+   nodes sit on servers that are not upgraded yet is down until they are. `/ready/nodes` can stay 503
+   for up to 150 s after the last manager of the other release stops. After 0.20.0 or earlier it can
+   stay 503 until 30 s after the old release's servers are upgraded, removed or counted dead. On Kubernetes the
+   old release's pods stay: delete them as in step 5 above. Without room in the cluster for both sets
+   of pods, each new pod stays `Pending` until `QOD_K8S_STARTUP_TIMEOUT_SEC` (120 s), the manager
+   then removes it and tries again, and its pool is down until the old pods are deleted: delete them
+   as soon as the old managers have stopped.
+2. Upgrade each server, one at a time:
+
        uv tool upgrade qod          # on the server (or pip install -U qod), then restart the join:
        sudo systemctl restart qod-fleet-join
        qod fleet servers            # on the manager: <name> reachable, qodVersion = the manager's
-       qod fleet undrain <name>     # on the manager
 
-   With no free server, skip the drain: upgrade `qod` and restart the join. The server keeps its
-   assignment and starts the node again on the new release; that pool is down from the stop until the
-   node answers. Pin the version (`uv tool install qod==X.Y.Z`) rather than taking the latest when the
-   manager is not on the latest release. A `uvx qod fleet join ...` unit resolves its version at each
-   start: pin it there too (`uvx qod@X.Y.Z fleet join ...`). macOS: `sudo launchctl kickstart -k
+   After a protocol change the manager starts the server's node again at its next reconcile (every
+   30 s by default, `QOD_RECONCILE_INTERVAL_SEC`), on this server or on another free one. Before you go
+   on to the next server, check that `qod fleet servers` shows it running (`nodeState`).
+
+   Pin the version (`uv tool install qod==X.Y.Z`) rather than taking the latest when the manager is not
+   on the latest release. A `uvx qod fleet join ...` unit resolves its version at each start: pin it
+   there too (`uvx qod@X.Y.Z fleet join ...`). macOS: `sudo launchctl kickstart -k
    system/ai.starlake.qod-fleet-join` after the upgrade.
-
-4. **Check.** `qod fleet servers` shows every server on the manager's release and reachable, `qod pool
+3. Check: `qod fleet servers` shows every server on the manager's release and reachable, `qod pool
    list` shows no pool left `pending`, and a query on each pool answers. A server whose `qod fleet join`
    exits with code 2 at start reporting a node protocol mismatch is running a qod-node of another
    release (`--qod-node-bin` pointing at an old build): remove the flag or point it at the new build.
 
-Do not leave servers on the old release to "catch up later": the manager keeps assigning nodes to
-them, and those nodes never become routable. Retire such a server instead (drain, stop its join,
-`qod fleet remove <name>`).
+After an upgrade, do not leave servers on an old protocol to "catch up later": the manager gives them
+no node. Retire such a server instead (drain, stop its join, `qod fleet remove <name>`).
 
-Containers: the same steps, with step 3 as `docker pull starlakeai/quack-on-demand:<version>`, then
+Containers: in place, upgrade a server with `docker pull starlakeai/quack-on-demand:<version>`, then
 `docker stop qod-worker && docker rm qod-worker` (stop, not `rm -f`, so the node gets its
 stop timeout) and the same `docker run` with the new tag, keeping `QOD_FLEET_NAME`,
 `QOD_FLEET_ADVERTISE_HOST` and the node port as they were (the same name and address keep the
@@ -3526,11 +3681,20 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/schemas/tpch1/tables/orders/rows?l
   boundary once its body would pass `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` (16 MiB, at most
   64 MiB), also flagged `X-QoD-Truncated`. Pages in flight share a fifth of the manager's
   heap: past it a request waits up to its statement bound, then answers 503 `edge_busy`.
+  The tables listing has the same byte cap, budget and `X-QoD-Truncated`. A table detail reads
+  its column comments up to that cap (`X-QoD-Truncated` past it), and answers without them when
+  the budget has no room.
   At most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS` (256) edge requests are answered at once;
   past it a request answers 503 `edge_busy` at once.
 
 Things to know:
 
+- **Comments.** The tables listing and the table detail carry `comment`, the `COMMENT ON` text of a
+  table, view or column, at most 4096 characters (`commentTruncated` true when cut). It is null when
+  there is none, when the caller's column policy covers that column, for a member of an OPA
+  tenant who is not its admin, and in a detail read with `asOf`, `asOfTag` or `asOfTs`. CSV has the
+  same two columns at the end. If the comments cannot be read, the detail still answers, with null
+  ones.
 - **Same policy as every door.** Grants, pool permissions, row filters and column masks
   apply; masked columns look like ordinary columns. Statements carry origin `rest-data`
   and the token's id in audit and history (OPA sees `client.edge = "rest-data"`). An

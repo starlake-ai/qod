@@ -49,6 +49,13 @@ object SqlCommentStripper:
 
   def stripComments(sql: String): String =
     if sql == null || sql.isEmpty then sql
+    else removeEmptyLines(withoutComments(sql))
+
+  /** `sql` without its comments and otherwise as written: unlike [[stripComments]], the line breaks
+    * inside a quoted name or a text stay.
+    */
+  def withoutComments(sql: String): String =
+    if sql == null || sql.isEmpty then sql
     else
       val result = new StringBuilder()
       // Every boundary decision comes from `SqlLexer`, the one reader shared with
@@ -67,7 +74,7 @@ object SqlCommentStripper:
           case SqlLexer.Kind.LineComment => ()
           case _                         => result.append(sql.substring(t.start, t.end))
       }
-      removeEmptyLines(result.toString())
+      result.toString()
 
   /** The input split into its top-level statements, at every `;` DuckDB's lexer would treat as a
     * separator and at no other. A `;` inside any quoting form or inside a (nested) comment never

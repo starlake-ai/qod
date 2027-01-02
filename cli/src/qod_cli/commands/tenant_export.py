@@ -29,6 +29,11 @@ _ENDPOINT = (
     "none for AWS."
 )
 _LINK_SECONDS = "How long a download link lives, in seconds; 0 for no links."
+_SIGNED_IN_LINKS = (
+    "Whether a link opens only for the user who ran the export, signed in to the console, in place of one "
+    "that anyone holding it may use; not with a --link-seconds above 0. A script that fetches the URL of "
+    "`qod export link` stops working: move it to `qod export download` first."
+)
 
 # For a write that tries the keys: the manager makes three calls on the store, each ended after 5
 # minutes, and then answers.
@@ -43,6 +48,7 @@ _COLUMNS = [
     "urlStyle",
     "maxBytes",
     "linkSeconds",
+    "signedInLinks",
     "updatedAt",
     "createdBy",
 ]
@@ -61,6 +67,13 @@ def _read_secret(stdin: bool, prompt: bool) -> str | None:
     if not value.strip():
         raise typer.BadParameter("the secret access key read is blank")
     return value
+
+
+def _link_life(signed_in_links: bool | None, link_seconds: int | None) -> int | None:
+    """The life of the links to send: 0 with --signed-in-links, unless one was given. A manager of an
+    earlier release ignores the sign-in and answers 200 all the same; with the 0 it gives no links,
+    where it would go on giving ones that anyone may use."""
+    return 0 if signed_in_links and link_seconds is None else link_seconds
 
 
 def _write(
@@ -102,6 +115,7 @@ def list_destinations(ctx: typer.Context, tenant: str = _TENANT):
         "urlStyle": "--url-style",
         "maxBytes": "--max-bytes",
         "linkSeconds": "--link-seconds",
+        "signedInLinks": "--signed-in-links/--no-signed-in-links",
     },
 )
 def add(
@@ -123,7 +137,13 @@ def add(
         None, "--max-bytes", help="The largest file, in bytes; the manager's own limit by default."
     ),
     link_seconds: int = typer.Option(
-        None, "--link-seconds", help=f"{_LINK_SECONDS} By default 900, or the manager's maximum when lower."
+        None,
+        "--link-seconds",
+        help=f"{_LINK_SECONDS} By default 900, or the manager's maximum when lower; 0 with "
+        "--signed-in-links.",
+    ),
+    signed_in_links: bool = typer.Option(
+        None, "--signed-in-links/--no-signed-in-links", help=_SIGNED_IN_LINKS
     ),
 ):
     """Add a destination. The manager checks the keys by uploading one byte in an upload it then
@@ -144,7 +164,8 @@ def add(
         endpoint=endpoint,
         urlStyle=url_style,
         maxBytes=max_bytes,
-        linkSeconds=link_seconds,
+        linkSeconds=_link_life(signed_in_links, link_seconds),
+        signedInLinks=signed_in_links,
     )
 
 
@@ -163,6 +184,7 @@ def add(
         "urlStyle": "--url-style",
         "maxBytes": "--max-bytes",
         "linkSeconds": "--link-seconds",
+        "signedInLinks": "--signed-in-links/--no-signed-in-links",
     },
 )
 def update(
@@ -180,6 +202,11 @@ def update(
         None, "--max-bytes", help="The largest file, in bytes; 0 clears it, for the manager's own limit."
     ),
     link_seconds: int = typer.Option(None, "--link-seconds", help=_LINK_SECONDS),
+    signed_in_links: bool = typer.Option(
+        None,
+        "--signed-in-links/--no-signed-in-links",
+        help=f"{_SIGNED_IN_LINKS} Turned off, the destination gives no links until --link-seconds is set.",
+    ),
 ):
     """Change a destination; what is left out stays as it is. A change of the location, endpoint,
     region, URL style or key id needs the secret again. After any change, exports running there
@@ -191,7 +218,8 @@ def update(
         "endpoint": endpoint,
         "urlStyle": url_style,
         "maxBytes": max_bytes,
-        "linkSeconds": link_seconds,
+        "linkSeconds": _link_life(signed_in_links, link_seconds),
+        "signedInLinks": signed_in_links,
     }
     # The manager takes an update with nothing to change for a change, and ends the exports there.
     if not (secret_stdin or secret_prompt) and all(value is None for value in given.values()):

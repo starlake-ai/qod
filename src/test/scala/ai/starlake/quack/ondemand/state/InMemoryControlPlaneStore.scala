@@ -467,6 +467,15 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     nodes.get(nodeId).map(n => nodes.put(nodeId, n.copy(maxConcurrent = max))).isDefined
   def listNodes(poolId: String): List[RunningNode] =
     nodeIndex.collect { case (nid, pid) if pid == poolId => nodes(nid) }.toList.sortBy(_.nodeId)
+  override def reconcileView(): Option[ReconcileView] =
+    val byPool =
+      nodeIndex.readOnlySnapshot().toList.flatMap((nid, pid) => nodes.get(nid).map(pid -> _))
+    Some(
+      ReconcileView(
+        targets = pools.readOnlySnapshot().map((id, p) => id -> p.distribution).toMap,
+        nodes = byPool.groupMap(_._1)(_._2).map((pid, ns) => pid -> ns.sortBy(_.nodeId))
+      )
+    )
   def deleteNode(nodeId: String): Unit =
     nodes.remove(nodeId)
     nodeIndex.remove(nodeId)
@@ -580,6 +589,13 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
       if stored.isDefined && u.tenant.isEmpty then u else u.copy(patMaxTtlSec = stored)
     })
     ()
+
+  // Tokens are rows of PatStore's table, on Postgres only (ManifestTokensPostgresSpec): a test sets
+  // what an export reads.
+  @volatile var livePats: List[(PatRecord, String)]                               = Nil
+  def livePatsWithHash(ceilingSec: Long): List[(PatRecord, String)]               = livePats
+  def declarePat(userId: String, pat: DeclaredPat, ceilingSec: Long): PatDeclared =
+    throw new UnsupportedOperationException("no token table in memory")
 
   def deleteUser(id: String): Unit =
     users.remove(id)
@@ -1269,8 +1285,16 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     */
   def atomically[A](f: => A): A = f
 
-  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
-    synchronized(Option.when(tenants.isEmpty)(f))
+  private var bootstrapped = false
+
+  def awaitsBootstrap(): Boolean = synchronized(tenants.isEmpty && !bootstrapped)
+
+  def bootstrapOnce[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    synchronized(Option.when(awaitsBootstrap()) {
+      val done = f
+      bootstrapped = true
+      done
+    })
 
   // A semaphore, not a lock: the holder may release it from another thread (an IO Resource).
   private val pinLocks = TrieMap.empty[(String, String), java.util.concurrent.Semaphore]

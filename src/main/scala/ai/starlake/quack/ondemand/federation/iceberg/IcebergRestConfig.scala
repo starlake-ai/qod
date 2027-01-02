@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.federation.iceberg
 
 import ai.starlake.quack.model.Names
+import ai.starlake.quack.ondemand.federation.SourceConfigJson
 import io.circe.derivation.{Configuration, ConfiguredCodec}
 import io.circe.syntax.*
 import io.circe.{Codec, Decoder, Encoder}
@@ -346,7 +347,7 @@ object IcebergRestConfig:
   given Codec[IcebergRestConfig] = ConfiguredCodec.derived
 
   def fromJson(s: String): Either[String, IcebergRestConfig] =
-    io.circe.parser.decode[IcebergRestConfig](s).left.map(_.getMessage)
+    SourceConfigJson.decode[IcebergRestConfig](s)
 
   /** Normalize the alias (Names rule: lowercase, 1..63 chars, identifier pattern), run every
     * validation rule against the normalized alias, and wrap. Left carries every error at once.

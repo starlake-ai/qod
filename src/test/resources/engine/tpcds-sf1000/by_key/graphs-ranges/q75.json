@@ -66,28 +66,28 @@
       "id" : 1,
       "keys" : [
         {
-          "col" : 69,
+          "col" : 76,
           "type" : "BIGINT"
         },
         {
-          "col" : 70,
+          "col" : 77,
           "type" : "BIGINT"
         },
         {
-          "col" : 71,
+          "col" : 78,
           "type" : "BIGINT"
         },
         {
-          "col" : 72,
+          "col" : 79,
           "type" : "BIGINT"
         },
         {
-          "col" : 73,
+          "col" : 80,
           "type" : "BIGINT"
         }
       ],
       "kind" : "hash",
-      "partitions" : 20,
+      "partitions" : 8,
       "readers" : [
         2
       ]
@@ -98,7 +98,7 @@
       "id" : 2,
       "keys" : [
         {
-          "col" : 84,
+          "col" : 91,
           "type" : "BIGINT"
         }
       ],
@@ -299,6 +299,10 @@
         {
           "mode" : "whole",
           "op" : 24
+        },
+        {
+          "mode" : "partial",
+          "op" : 25
         }
       ],
       "outputs" : [
@@ -603,7 +607,7 @@
           "op" : 20
         }
       ],
-      "root" : 24,
+      "root" : 25,
       "tasks" : 8
     },
     {
@@ -617,7 +621,7 @@
       ],
       "ops" : [
         {
-          "mode" : "whole",
+          "mode" : "final",
           "op" : 25
         },
         {
@@ -635,7 +639,7 @@
       "reads" : [
       ],
       "root" : 27,
-      "tasks" : 20
+      "tasks" : 8
     },
     {
       "id" : 3,

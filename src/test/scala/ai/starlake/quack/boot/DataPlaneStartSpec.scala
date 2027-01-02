@@ -1,6 +1,6 @@
 package ai.starlake.quack.boot
 
-import ai.starlake.quack.ondemand.ha.{HaCoordinator, LockSession}
+import ai.starlake.quack.ondemand.ha.{HaCoordinator, LeaderTakeover, LockSession}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -44,8 +44,7 @@ class DataPlaneStartSpec extends AnyFlatSpec with Matchers:
       other.isLeader shouldBe false
       DataPlaneStart.failed(boom, Some(leader), IO.unit).attempt.unsafeRunSync()
       leader.isLeader shouldBe false
-      other.tickNow()
-      other.isLeader shouldBe true
+      LeaderTakeover.leads(other) shouldBe true
     finally
       leader.close()
       other.close()
@@ -73,8 +72,7 @@ class DataPlaneStartSpec extends AnyFlatSpec with Matchers:
       val stopFails = IO.raiseError[Unit](new IllegalStateException("kill failed"))
       DataPlaneStart.failed(boom, Some(leader), stopFails).attempt.unsafeRunSync() shouldBe
         Left(boom)
-      other.tickNow()
-      other.isLeader shouldBe true
+      LeaderTakeover.leads(other) shouldBe true
     finally
       leader.close()
       other.close()

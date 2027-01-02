@@ -42,6 +42,11 @@ import scala.sys.process.{Process, ProcessLogger}
   * under each profile; the `shared` family draws none there, and under `shared` the share rules
   * hold for whatever the events' facts offer, [[EventsData.Shared]]'s pinned shares among them.
   *
+  * The `setop` family ([[DifferentialQueries.SetOperationCount]] queries, over TPC-H and over the
+  * events alike) puts reads whose rows repeat together by INTERSECT, EXCEPT and UNION; over TPC-H,
+  * under `eager`, [[DifferentialQueries.Deduplicated]]'s queries must remove each task's duplicates
+  * before an exchange.
+  *
   * The `fulljoin` family ([[DifferentialQueries.FullJoinCount]] queries, over TPC-H and over the
   * events alike) full-joins grouped subqueries and partitions or groups on their merged keys; over
   * TPC-H, [[DifferentialQueries.Merged]]'s facts must hold a merged column, and under `eager` each
@@ -82,7 +87,7 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
     DifferentialQueries.generate(seed, count) shouldBe queries
     queries.map(_.name).distinct.size shouldBe
       count + DifferentialQueries.SharedCount + DifferentialQueries.FullJoinCount +
-      DifferentialQueries.Always.size
+      DifferentialQueries.SetOperationCount + DifferentialQueries.Always.size
     queries.take(count).map(_.family).toSet shouldBe DifferentialQueries.Families.toSet
     all(queries.map(_.sql)) should not include "\n"
     all(queries.map(_.sql)) should not include "\t"
@@ -321,7 +326,18 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
           withClue(s"dedup10's graph ${lone.map(StageGraph.json)}: ") {
             lone.exists(countDistinctSplit) shouldBe true
           }
-        // Each of them that split answers what it answers alone.
+        // Under `eager`, each query of DifferentialQueries.Deduplicated removes its tasks'
+        // duplicates before an exchange carries their rows: as many of its groupings with no call
+        // run in two halves as it says, and it answers what it answers alone.
+        if profile == "eager" then
+          DifferentialQueries.Deduplicated.foreach { (q, halves) =>
+            val graph = split.collectFirst { case (s, g) if s.name == q.name => g }
+            withClue(s"${q.name}'s graph ${graph.map(StageGraph.json)}: ") {
+              graph.map(distinctsSplit(describedFacts(dir, q.name), _)) shouldBe Some(halves)
+              lines.exists(_.startsWith(s"${q.name}: same, ")) shouldBe true
+            }
+          }
+        // Each of DifferentialQueries.Distincts that split answers what it answers alone.
         split
           .map(_._1.name)
           .filter(distincts.contains)
@@ -481,7 +497,8 @@ class EngineDifferentialSpec extends AnyFlatSpec with Matchers:
   they should "be the same for a seed, uniquely named, of every family" in {
     DifferentialQueries.generate(seed, count, EventsData.Queries) shouldBe eventsQueries
     eventsQueries.map(_.name).distinct.size shouldBe
-      count + DifferentialQueries.FullJoinCount + EventsData.Always.size
+      count + DifferentialQueries.FullJoinCount + DifferentialQueries.SetOperationCount +
+      EventsData.Always.size
     eventsQueries.take(count).map(_.family).toSet shouldBe DifferentialQueries.Families.toSet
     all(eventsQueries.map(_.sql)) should not include "\n"
   }
@@ -850,6 +867,18 @@ object EngineDifferentialSpec:
       o.body match
         case OpBody.Aggregate(groups, calls, _, _) =>
           Search.dedupArgument(groups, calls).isDefined &&
+          modes.get(o.id).exists(m => m.contains(OpMode.Partial) && m.contains(OpMode.Final))
+        case _ => false
+    )
+
+  /** How many of `facts`' groupings with no aggregate call, what a DISTINCT reads as there, `graph`
+    * runs in two halves: partial in one stage, final in another.
+    */
+  def distinctsSplit(facts: PlanFacts, graph: StageGraph): Int =
+    val modes = graph.stages.flatMap(_.ops).groupMap(_.op)(_.mode)
+    facts.operators.count(o =>
+      o.body match
+        case a: OpBody.Aggregate if a.groups.nonEmpty && a.aggregates.isEmpty =>
           modes.get(o.id).exists(m => m.contains(OpMode.Partial) && m.contains(OpMode.Final))
         case _ => false
     )

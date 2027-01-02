@@ -65,6 +65,29 @@ final case class PatWarnCandidate(
     warnedFor: Option[Instant]
 )
 
+/** A token a manifest declares: the SHA-256 hash of its value, never the value.
+  * `restriction.expiresAt` repeats `expiresAt`.
+  */
+final case class DeclaredPat(
+    name: String,
+    tokenHash: String,
+    expiresAt: Instant,
+    restriction: TokenRestriction
+)
+
+/** What importing a [[DeclaredPat]] did. */
+enum PatDeclared:
+  case Added
+
+  /** The user already holds this token, not revoked. Nothing was written. */
+  case Kept(stored: PatRecord)
+
+  /** This token was revoked, or deleted once dead. It stays dead. */
+  case Retired
+
+  /** The hash is another user's token. */
+  case OtherUser
+
 /** The token side of the expiry email (`PatExpiryMailer`). */
 trait PatWarningSource:
   /** Every token created from a sign-in (no parent) of an enabled user, not revoked, with an
@@ -130,6 +153,8 @@ final class PatStore(
     hc.setPoolName("qod-pat-store")
     new HikariDataSource(ReadCommitted.pin(hc))
 
+  import PatStore.{rowOf, writeSet}
+
   private def withConn[A](f: Connection => A): A =
     val c = dataSource.getConnection
     try f(c)
@@ -167,18 +192,6 @@ final class PatStore(
   def close(): Unit = if !dataSource.isClosed then dataSource.close()
 
   private val rnd = new SecureRandom()
-
-  /** `NULL` reads back as `None` (unrestricted); an empty array reads back as `Some(Set.empty)`
-    * (nothing allowed). Collapsing the two would silently widen a token that was minted to allow
-    * nothing.
-    */
-  private def readSet(rs: ResultSet, col: String): Option[Set[String]] =
-    Option(rs.getArray(col)).map { a =>
-      a.getArray.asInstanceOf[Array[AnyRef]].map(_.asInstanceOf[String]).toSet
-    }
-
-  private def writeSet(c: Connection, v: Option[Set[String]]): java.sql.Array =
-    v.map(s => c.createArrayOf("text", s.toArray[AnyRef])).orNull
 
   /** Mint a fresh token for `userId`, scoped by `restriction` and placed at `depth` under
     * `parentId` (both `None`/`0` for a root token minted directly by a human session). Returns the
@@ -683,19 +696,27 @@ final class PatStore(
     * a live token, delete is pure listing cleanup and can never resurrect or retire anything.
     * `Live` reports a row the caller owns that must be revoked first; a dead row owned by someone
     * else and an unknown id are both `NotFound`, so existence under another account never leaks.
+    * The hash is kept in `qodstate_pat_retired`, so a manifest that still declares the token does
+    * not bring it back.
     */
   def delete(userId: String, patId: String): PatStore.DeleteOutcome =
     withConn { c =>
       val del = c.prepareStatement(
-        "DELETE FROM qodstate_pat WHERE id = ? AND user_id = ? AND id IN " +
-          s"(SELECT pe.id FROM ($Effective) pe WHERE pe.id = ? AND NOT (${PatStore.LivePe}))"
+        "WITH gone AS (DELETE FROM qodstate_pat WHERE id = ? AND user_id = ? AND id IN " +
+          s"(SELECT pe.id FROM ($Effective) pe WHERE pe.id = ? AND NOT (${PatStore.LivePe})) " +
+          "RETURNING token_hash), " +
+          "retired AS (INSERT INTO qodstate_pat_retired (token_hash) " +
+          "SELECT token_hash FROM gone ON CONFLICT DO NOTHING) " +
+          "SELECT 1 FROM gone"
       )
       val deleted =
         try
           del.setString(1, patId)
           del.setString(2, userId)
           del.setString(3, patId)
-          del.executeUpdate() == 1
+          val rs = del.executeQuery()
+          try rs.next()
+          finally rs.close()
         finally del.close()
       if deleted then PatStore.DeleteOutcome.Deleted
       else
@@ -713,38 +734,6 @@ final class PatStore(
           finally rs.close()
         finally probe.close()
     }
-
-  private def rowOf(rs: ResultSet): PatRecord =
-    // The EFFECTIVE expiry fills both PatRecord.expiresAt and restriction.expiresAt: one value, two
-    // views, so a child narrowed against its parent never outlives the parent's effective expiry.
-    val expiresAt = Option(rs.getTimestamp("effective_expires_at")).map(_.toInstant)
-    PatRecord(
-      id = rs.getString("id"),
-      userId = rs.getString("user_id"),
-      name = rs.getString("name"),
-      createdAt = rs.getTimestamp("created_at").toInstant,
-      expiresAt = expiresAt,
-      lastUsedAt = Option(rs.getTimestamp("last_used_at")).map(_.toInstant),
-      revokedAt = Option(rs.getTimestamp("revoked_at")).map(_.toInstant),
-      parentId = Option(rs.getString("parent_id")),
-      depth = rs.getInt("depth"),
-      restriction = TokenRestriction(
-        roles = readSet(rs, "roles"),
-        databases = readSet(rs, "databases"),
-        pools = readSet(rs, "pools"),
-        tools = readSet(rs, "tools"),
-        verbCeiling = Option(rs.getString("verb_ceiling")),
-        dropAdmin = rs.getBoolean("drop_admin"),
-        stmtTimeoutMs =
-          Option(rs.getObject("stmt_timeout_ms")).map(_.asInstanceOf[Number].intValue),
-        maxRows = Option(rs.getObject("max_rows")).map(_.asInstanceOf[Number].intValue),
-        expiresAt = expiresAt,
-        branchOnly = rs.getBoolean("branch_only")
-      ),
-      chainCreatedAt = Option(rs.getTimestamp("chain_created_at")).map(_.toInstant),
-      limitedBy = Option(rs.getString("limited_by")).flatMap(PatLimit.fromWire),
-      storedExpiresAt = Option(rs.getTimestamp("expires_at")).map(_.toInstant)
-    )
 
 object PatStore:
 
@@ -849,6 +838,161 @@ object PatStore:
        |${maximumJoins(ceilingSec, tenantSec)}
        |CROSS JOIN LATERAL (SELECT COALESCE(p.chain_created_at, p.created_at)
        |  + m.max_sec * INTERVAL '1 second' AS policy_end) b""".stripMargin
+
+  /** `NULL` reads back as `None` (unrestricted); an empty array reads back as `Some(Set.empty)`
+    * (nothing allowed). Collapsing the two would silently widen a token that was minted to allow
+    * nothing.
+    */
+  private def readSet(rs: ResultSet, col: String): Option[Set[String]] =
+    Option(rs.getArray(col)).map { a =>
+      a.getArray.asInstanceOf[Array[AnyRef]].map(_.asInstanceOf[String]).toSet
+    }
+
+  private def writeSet(c: Connection, v: Option[Set[String]]): java.sql.Array =
+    v.map(s => c.createArrayOf("text", s.toArray[AnyRef])).orNull
+
+  /** Adds the token a manifest declares for `userId`, on the caller's transaction (the import's),
+    * as a token created now from a sign-in: the owner's maximum counts from here. A hash the
+    * control plane already knows is left as it is, whatever the manifest says of it.
+    */
+  private[state] def declareIn(
+      c: Connection,
+      userId: String,
+      pat: DeclaredPat,
+      ceilingSec: Long
+  ): PatDeclared =
+    val id = Names.newSurrogateId("pat")
+    val r  = pat.restriction
+    val ps = c.prepareStatement(
+      "INSERT INTO qodstate_pat (id, user_id, name, token_hash, created_at, expires_at, depth, " +
+        "roles, databases, pools, tools, verb_ceiling, drop_admin, stmt_timeout_ms, max_rows, " +
+        "branch_only) VALUES (?, ?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT (token_hash) DO NOTHING"
+    )
+    val added =
+      try
+        ps.setString(1, id)
+        ps.setString(2, userId)
+        ps.setString(3, pat.name)
+        ps.setString(4, pat.tokenHash)
+        ps.setTimestamp(5, Timestamp.from(pat.expiresAt))
+        ps.setArray(6, writeSet(c, r.roles))
+        ps.setArray(7, writeSet(c, r.databases))
+        ps.setArray(8, writeSet(c, r.pools))
+        ps.setArray(9, writeSet(c, r.tools))
+        ps.setString(10, r.verbCeiling.orNull)
+        ps.setBoolean(11, r.dropAdmin)
+        ps.setObject(12, r.stmtTimeoutMs.map(Int.box).orNull, java.sql.Types.INTEGER)
+        ps.setObject(13, r.maxRows.map(Int.box).orNull, java.sql.Types.INTEGER)
+        ps.setBoolean(14, r.branchOnly)
+        ps.executeUpdate() == 1
+      finally ps.close()
+    if added then
+      // Read after the insert, which waits for a delete of the same token under way.
+      if !isRetired(c, pat.tokenHash) then PatDeclared.Added
+      else
+        val del = c.prepareStatement("DELETE FROM qodstate_pat WHERE id = ?")
+        try
+          del.setString(1, id)
+          del.executeUpdate()
+        finally del.close()
+        PatDeclared.Retired
+    else
+      storedBy(c, pat.tokenHash, ceilingSec) match
+        case Some(o) if o.userId != userId    => PatDeclared.OtherUser
+        case Some(o) if o.revokedAt.isDefined => PatDeclared.Retired
+        case Some(o)                          => PatDeclared.Kept(o)
+        // Deleted between the insert and this read: only a dead token is.
+        case None => PatDeclared.Retired
+
+  /** Keeps the hashes of the dead tokens of the users whose `userColumn` is `id`, before those
+    * users are deleted. The table's trigger only knows the revoked ones: it cannot see the maximum.
+    */
+  private[state] def retireDeadIn(
+      c: Connection,
+      userColumn: String,
+      id: String,
+      ceilingSec: Long
+  ): Unit =
+    val ps = c.prepareStatement(
+      "INSERT INTO qodstate_pat_retired (token_hash) SELECT pe.token_hash FROM " +
+        s"(${effectiveSelect(ceilingSec, "t.pat_max_ttl_sec")}) pe WHERE NOT ($LivePe) " +
+        s"AND pe.user_id IN (SELECT id FROM qodstate_user WHERE $userColumn = ?) " +
+        "ON CONFLICT DO NOTHING"
+    )
+    try
+      ps.setString(1, id)
+      ps.executeUpdate()
+      ()
+    finally ps.close()
+
+  private def isRetired(c: Connection, hash: String): Boolean =
+    val ps = c.prepareStatement("SELECT 1 FROM qodstate_pat_retired WHERE token_hash = ?")
+    try
+      ps.setString(1, hash)
+      val rs = ps.executeQuery()
+      try rs.next()
+      finally rs.close()
+    finally ps.close()
+
+  private def storedBy(c: Connection, hash: String, ceilingSec: Long): Option[PatRecord] =
+    val ps = c.prepareStatement(
+      s"SELECT $ReadCols FROM (${effectiveSelect(ceilingSec, "t.pat_max_ttl_sec")}) pe " +
+        "WHERE pe.token_hash = ?"
+    )
+    try
+      ps.setString(1, hash)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(rowOf(rs)) else None
+      finally rs.close()
+    finally ps.close()
+
+  /** Every live token with its hash, oldest first, for an export that asks for them. */
+  private[state] def liveWithHashIn(c: Connection, ceilingSec: Long): List[(PatRecord, String)] =
+    val ps = c.prepareStatement(
+      s"SELECT $ReadCols, pe.token_hash FROM " +
+        s"(${effectiveSelect(ceilingSec, "t.pat_max_ttl_sec")}) pe WHERE $LivePe " +
+        "ORDER BY pe.created_at, pe.id"
+    )
+    try
+      val rs  = ps.executeQuery()
+      val buf = scala.collection.mutable.ListBuffer.empty[(PatRecord, String)]
+      try while rs.next() do buf += (rowOf(rs) -> rs.getString("token_hash"))
+      finally rs.close()
+      buf.toList
+    finally ps.close()
+
+  private def rowOf(rs: ResultSet): PatRecord =
+    // The EFFECTIVE expiry fills both PatRecord.expiresAt and restriction.expiresAt: one value, two
+    // views, so a child narrowed against its parent never outlives the parent's effective expiry.
+    val expiresAt = Option(rs.getTimestamp("effective_expires_at")).map(_.toInstant)
+    PatRecord(
+      id = rs.getString("id"),
+      userId = rs.getString("user_id"),
+      name = rs.getString("name"),
+      createdAt = rs.getTimestamp("created_at").toInstant,
+      expiresAt = expiresAt,
+      lastUsedAt = Option(rs.getTimestamp("last_used_at")).map(_.toInstant),
+      revokedAt = Option(rs.getTimestamp("revoked_at")).map(_.toInstant),
+      parentId = Option(rs.getString("parent_id")),
+      depth = rs.getInt("depth"),
+      restriction = TokenRestriction(
+        roles = readSet(rs, "roles"),
+        databases = readSet(rs, "databases"),
+        pools = readSet(rs, "pools"),
+        tools = readSet(rs, "tools"),
+        verbCeiling = Option(rs.getString("verb_ceiling")),
+        dropAdmin = rs.getBoolean("drop_admin"),
+        stmtTimeoutMs =
+          Option(rs.getObject("stmt_timeout_ms")).map(_.asInstanceOf[Number].intValue),
+        maxRows = Option(rs.getObject("max_rows")).map(_.asInstanceOf[Number].intValue),
+        expiresAt = expiresAt,
+        branchOnly = rs.getBoolean("branch_only")
+      ),
+      chainCreatedAt = Option(rs.getTimestamp("chain_created_at")).map(_.toInstant),
+      limitedBy = Option(rs.getString("limited_by")).flatMap(PatLimit.fromWire),
+      storedExpiresAt = Option(rs.getTimestamp("expires_at")).map(_.toInstant)
+    )
 
   /** Result of [[PatStore.delete]]: only an already-dead row (revoked or expired) is deletable. */
   enum DeleteOutcome:

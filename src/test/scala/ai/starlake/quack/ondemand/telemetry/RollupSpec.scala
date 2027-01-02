@@ -134,6 +134,23 @@ class RollupSpec extends AnyFlatSpec with Matchers:
     globex10.p99Ms.get shouldBe 59.9 +- eps
   }
 
+  it should "count a stopped statement once, by its own row" in withStore { s =>
+    seed(s)
+    s.recomputeRollups(None, h11.plusSeconds(1800))
+    val before = List("hour", "day").map(g => s.queryRollups(RollupQuery(g)))
+    // The second row of a statement that a kill or its time limit stopped, and an hour with nothing
+    // else in it.
+    s.appendStatements(
+      List(
+        ev(h10.plusSeconds(700), 900L, status = "killed"),
+        ev(h10.plusSeconds(701), 900L, status = "timeout"),
+        ev(h10.minusSeconds(1800), 900L, status = "killed")
+      )
+    )
+    s.recomputeRollups(None, h11.plusSeconds(1800))
+    List("hour", "day").map(g => s.queryRollups(RollupQuery(g))) shouldBe before
+  }
+
   it should "produce daily buckets with per-username dimension and None percentiles" in withStore {
     s =>
       seed(s)

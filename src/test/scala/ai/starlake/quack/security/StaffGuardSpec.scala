@@ -203,6 +203,7 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         "/api/export/list",
         "/api/export/cancel",
         "/api/export/link",
+        "/api/export/open",
         "/api/export/destinations"
       )
       for path <- refused do

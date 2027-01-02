@@ -144,6 +144,7 @@ object WeedStore:
         secretAccessKey = secret,
         maxBytes = None,
         linkSeconds = 900,
+        signedInLinks = false,
         createdAt = 0L,
         updatedAt = 0L,
         createdBy = None

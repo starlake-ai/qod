@@ -111,7 +111,13 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
         Map(
           // Signed in through an identity provider under a name no row has.
           "sso-root-tok"  -> session("root@corp.example", None, SessionScope.Superuser),
-          "sso-alice-tok" -> session("alice@corp.example", Some("acme"), SessionScope.NoAccess)
+          "sso-alice-tok" -> session("alice@corp.example", Some("acme"), SessionScope.NoAccess),
+          // Matched by a verified email: the session's own name is no user's, its account is.
+          "sso-carol-tok" -> session(
+            "carol@corp.example",
+            Some("acme"),
+            SessionScope(false, Set("acme"))
+          ).copy(binding = Some(SessionTokenStore.SessionBinding("carol", "standing")))
         )
 
     @volatile private var pats = Map.empty[String, PatPrincipal]
@@ -149,7 +155,11 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
           .get(t)
           .orElse(pats.get(t).map(p => session(p.user.username, p.user.tenant, p.scope)))
       ,
-      patIdOf = t => pats.get(t).map(_.patId)
+      // The manager's own resolves the token again.
+      patIdOf = t =>
+        reads.incrementAndGet()
+        resolved.incrementAndGet()
+        pats.get(t).map(_.patId)
     )
     def events(action: String): List[AuditEvent] = rows.events.toList.filter(_.action == action)
 
@@ -188,6 +198,7 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     def cancel(token: String, id: String) =
       run(h.cancel(ExportIdRequest(id), Some(token))(scopeOf))
     def link(token: String, id: String) = run(h.link(ExportIdRequest(id), Some(token))(scopeOf))
+    def open(token: String, id: String) = run(h.open(ExportIdRequest(id), Some(token))(scopeOf))
     def list(token: String, tenant: Option[String] = None) =
       run(h.list(ExportListRequest(tenant), Some(token))(scopeOf))
     def ids(token: String, tenant: Option[String] = None): List[String] =
@@ -409,11 +420,12 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
       run(w.h.list(ExportListRequest(), token)(w.scopeOf)),
       run(w.h.cancel(ExportIdRequest("exp-1"), token)(w.scopeOf)),
       run(w.h.link(ExportIdRequest("exp-1"), token)(w.scopeOf)),
+      run(w.h.open(ExportIdRequest("exp-1"), token)(w.scopeOf)),
       run(w.h.destinations(ExportDestinationsRequest(), token))
     )
     for token <- List(None, Some("gone-tok"), Some("sso-alice-tok")) do
-      all(token).map(code(_)) shouldBe List.fill(6)((401, "no_session_identity"))
-    all(Some("off-tok")).map(code(_)) shouldBe List.fill(6)((403, "account_disabled"))
+      all(token).map(code(_)) shouldBe List.fill(7)((401, "no_session_identity"))
+    all(Some("off-tok")).map(code(_)) shouldBe List.fill(7)((403, "account_disabled"))
   }
 
   it should "let an admin whose session names no row read, never start" in {
@@ -444,6 +456,10 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     counted(w.list("alice-tok")) shouldBe ((1, 1))
     counted(w.list("carol-tok", Some("acme"))) shouldBe ((1, 1))
     counted(w.link("alice-tok", id)) shouldBe ((1, 1))
+    counted(w.open("alice-tok", id)) shouldBe ((1, 1))
+    // The token its audit row names is the one resolved already.
+    val pat = w.token("alice", "pat-alice", TokenRestriction.Unrestricted)
+    counted(ok(w.open(pat, id))) shouldBe ((1, 1))
   }
 
   "every route" should "read nothing until it runs, so never on the caller's thread (R5)" in {
@@ -457,6 +473,7 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
       "list tenant"  -> (() => w.h.list(ExportListRequest(Some("acme")), token)(w.scopeOf)),
       "cancel"       -> (() => w.h.cancel(byId, token)(w.scopeOf)),
       "link"         -> (() => w.h.link(byId, token)(w.scopeOf)),
+      "open"         -> (() => w.h.open(byId, token)(w.scopeOf)),
       "destinations" -> (() => w.h.destinations(ExportDestinationsRequest(), token)),
       "tenant list"  -> (() =>
         w.h.tenantList(TenantExportDestinationListRequest("acme"), token)(w.scopeOf)
@@ -504,9 +521,11 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     w.ids(narrow) shouldBe List(byToken)
     ok(w.get(narrow, byToken)).job.id shouldBe byToken
     ok(w.link(narrow, byToken)).url should include(w.exports.store.job(byToken).get.key)
+    ok(w.open(narrow, byToken)).url should include(w.exports.store.job(byToken).get.key)
     for id <- List(bySession, held) do
       code(w.get(narrow, id)) shouldBe ((404, "export_not_found"))
       code(w.link(narrow, id)) shouldBe ((404, "export_not_found"))
+      code(w.open(narrow, id)) shouldBe ((404, "export_not_found"))
       code(w.cancel(narrow, id)) shouldBe ((404, "export_not_found"))
     w.exports.store.job(held).get.cancelRequested shouldBe false
     // Another token as narrow reaches neither; one that reads what its owner reads, and the
@@ -534,6 +553,7 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     w.ids(ro).toSet shouldBe Set(bySession, byRo, byDdl)
     ok(w.get(ro, bySession)).job.id shouldBe bySession
     ok(w.link(ro, bySession)).url should include(w.exports.store.job(bySession).get.key)
+    ok(w.open(ro, bySession)).url should include(w.exports.store.job(bySession).get.key)
     // A ceiling that covers no read reads nothing its owner made without it.
     w.ids(ddl) shouldBe List(byDdl)
     ok(w.get(ddl, byDdl)).job.id shouldBe byDdl
@@ -696,11 +716,89 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     val url = "https://minio.internal:9000/exports/finance/alice/exp-1.csv" +
       "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261227%2Fus-east-1" +
       "%2Fs3%2Faws4_request&X-Amz-Expires=900&X-Amz-Signature=0a1b2c"
-    val body = ExportLinkResponse(url, Instant.parse("2026-12-27T10:00:00Z")).asJson.noSpaces
-    for endpoint <- List("https://minio.internal:9000", "") do
+    val until  = Instant.parse("2026-12-27T10:00:00Z")
+    val bodies = List(
+      ExportLinkResponse(url, until, signIn = false).asJson.noSpaces,
+      ExportOpenResponse(url, until).asJson.noSpaces
+    )
+    for
+      endpoint <- List("https://minio.internal:9000", "")
+      body     <- bodies
+    do
       val mask = ManagedBucketMask("qod-managed", endpoint, "managed-storage")
       mask.maskBody(body, error = false) shouldBe body
       mask.isNoop shouldBe false
+  }
+
+  "open" should "be the owner's alone, live a minute, and be recorded under who asked" in {
+    val w = world()
+    ok(w.add("carol-tok"))
+    val id  = w.published("alice-tok")
+    val pat = w.token("alice", "pat-alice", TokenRestriction.Unrestricted)
+    for token <- List("alice-tok", pat) do
+      val opened = ok(w.open(token, id))
+      opened.url should endWith("&expires=60")
+      opened.toString should not include "fake.invalid"
+      opened.asJson.hcursor.get[String]("expiresAt") shouldBe Right(opened.expiresAt.toString)
+    for token <- List("carol-tok", "root-tok") do
+      code(w.open(token, id)) shouldBe ((403, "owner_only"))
+    code(w.open("bob-tok", id)) shouldBe ((404, "export_not_found"))
+    w.events(AuditActions.ExportOpen).map(e => (e.actor, e.patId, e.outcome, e.target)) shouldBe
+      List(("alice", None, "ok", Some(id)), ("alice", Some("pat-alice"), "ok", Some(id)))
+    all(w.rows.events.toList.map(_.toString)) should not include "fake.invalid"
+  }
+
+  "links that need a sign-in" should "be set by an admin, shown to users, and lead to the console" in {
+    val w  = world()
+    val on = destination().copy(signedInLinks = Some(true))
+    on.toString should include("signedInLinks=Some(true)")
+    val added = ok(run(w.h.tenantAdd(on, Some("carol-tok"))(w.scopeOf)))
+    (added.signedInLinks, added.linkSeconds) shouldBe ((true, 0))
+    ok(run(w.h.destinations(ExportDestinationsRequest(), Some("alice-tok")))).destinations
+      .map(d => (d.signedInLinks, d.linkSeconds)) shouldBe List((true, 0))
+    val id   = w.published("alice-tok")
+    val link = ok(w.link("alice-tok", id))
+    (link.url, link.signIn) shouldBe
+      ((s"https://qod.example.com/ui/exports/$id?tenant=acme", true))
+    link.asJson.hcursor.get[Boolean]("signIn") shouldBe Right(true)
+    ok(w.open("alice-tok", id)).url should startWith("https://fake.invalid/")
+
+    val change = TenantExportDestinationUpdateRequest("acme", "finance")
+    code(w.update("carol-tok", change.copy(linkSeconds = Some(300)))) shouldBe
+      ((400, "invalid_link_seconds"))
+    val off = change.copy(signedInLinks = Some(false), linkSeconds = Some(300))
+    off.toString should include("signedInLinks=Some(false)")
+    val shared = ok(w.update("carol-tok", off))
+    (shared.signedInLinks, shared.linkSeconds) shouldBe ((false, 300))
+    ok(w.link("alice-tok", id)).signIn shouldBe false
+  }
+
+  it should "be shown with no life of their own, whatever an older manager stored beside them" in {
+    val w = world()
+    ok(w.add("carol-tok"))
+    val row = w.exports.store.destination("acme", "finance").get
+    w.exports.store.updateDestination(
+      row.copy(signedInLinks = true, linkSeconds = 300, updatedAt = row.updatedAt + 1),
+      row.updatedAt
+    ) shouldBe a[ExportStore.Update.Updated]
+    ok(w.destinationsOf("carol-tok")).destinations
+      .map(d => (d.signedInLinks, d.linkSeconds)) shouldBe List((true, 0))
+  }
+
+  "an admin matched by email" should "export as their own user, and open what they exported" in {
+    val w = world()
+    ok(w.add("carol-tok"))
+    // Another user bears the session's own name: the account matched decides, never that name.
+    w.store.upsertUserWithHash(Some("acme"), "carol@corp.example", "x", "user", enabled = true)
+    val id = w.published("sso-carol-tok")
+    ok(w.get("sso-carol-tok", id)).job.user shouldBe "carol"
+    w.ids("sso-carol-tok") shouldBe List(id)
+    ok(w.open("sso-carol-tok", id)).url should endWith("&expires=60")
+    // The same user, however they signed in.
+    val hers = w.published("carol-tok")
+    ok(w.open("carol-tok", id)).url should endWith("&expires=60")
+    ok(w.open("sso-carol-tok", hers)).url should endWith("&expires=60")
+    code(w.open("sso-carol-tok", w.published("alice-tok"))) shouldBe ((403, "owner_only"))
   }
 
   "a job" should "carry its times as ISO text and its end's reason" in {
@@ -812,6 +910,7 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
       ExportEndpoints.list,
       ExportEndpoints.cancel,
       ExportEndpoints.link,
+      ExportEndpoints.open,
       ExportEndpoints.destinations,
       ExportEndpoints.tenantList,
       ExportEndpoints.tenantAdd,

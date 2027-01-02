@@ -7,16 +7,18 @@ import cats.effect.unsafe.implicits.global
 import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 
-/** The heap the REST data edge's `/rows` pages may hold at once. A page is encoded into one buffer
-  * that lives until the response is written ([[RestResultEncoder]]), up to twice
+/** The heap the REST data edge's pages may hold at once: those of `/rows` and of the tables
+  * listing, and the column comments of a table detail. A page is encoded into one buffer that lives
+  * until the response is written ([[RestResultEncoder]]), up to twice
   * `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` while the buffer doubles, and an out-of-memory error is fatal
   * to the manager, for every tenant. So one PAT with a valid token could otherwise take the heap
   * with concurrent large pages, bounded only by the connection count.
   *
-  * A data statement first reserves a page's worst case ([[reserve]], waiting at most the request's
-  * own statement bound, else `503 edge_busy`), keeps only what its body holds once it is encoded
-  * ([[settle]]), and gives that back when the response has been written or has failed ([[release]],
-  * from [[RestEdgeRoutes]]). Counted in KiB.
+  * Such a statement first reserves a page's worst case ([[reserve]], waiting at most the request's
+  * own statement bound, else `503 edge_busy`; a detail waits a second, else answers without the
+  * column comments), keeps only what its body holds once it is encoded ([[settle]]), and gives that
+  * back when the response has been written or has failed ([[release]], from [[RestEdgeRoutes]]).
+  * Counted in KiB.
   *
   * Nothing gives a reservation back on a clock while its page is being encoded: the buffer is still
   * growing, and the encoding is bounded by the statement's own deadline instead. Once the body

@@ -2,6 +2,8 @@
 a person reads, and that a destination's secret is taken from stdin or a prompt and shown nowhere."""
 
 import json
+import re
+from pathlib import Path
 
 import httpx
 import pytest
@@ -61,6 +63,7 @@ def _destination(**extra) -> dict:
         "urlStyle": None,
         "maxBytes": None,
         "linkSeconds": 900,
+        "signedInLinks": False,
         "accessKeyId": "AKIAEXAMPLE",
         "secretSet": True,
         "createdAt": "2026-12-27T10:11:12.345Z",
@@ -578,11 +581,247 @@ def test_json_is_the_managers_answer_untouched(runner):
 @respx.mock
 def test_link_prints_the_url_whole_on_a_line_of_its_own(runner):
     url = "https://exports.s3.amazonaws.com/x.csv?X-Amz-Signature=" + "0123456789" * 60
-    _route("/api/export/link", _ok({"url": url, "expiresAt": "2026-12-27T10:26:12Z"}))
+    _route("/api/export/link", _ok({"url": url, "expiresAt": "2026-12-27T10:26:12Z", "signIn": False}))
     result = runner.invoke(app, ["export", "link", ID])
     assert result.exit_code == 0, result.output
     assert result.stdout == url + "\n"
     assert "2026-12-27T10:26:12Z" in result.stderr and url not in result.stderr
+    assert "anyone holding this link" in result.stderr
+
+
+@respx.mock
+def test_link_says_who_can_open_one_that_needs_a_sign_in(runner):
+    url = f"https://qod.example.com/ui/exports/{ID}?tenant=acme"
+    _route("/api/export/link", _ok({"url": url, "expiresAt": "2027-01-26T10:11:12Z", "signIn": True}))
+    result = runner.invoke(app, ["export", "link", ID])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == url + "\n"
+    assert "for you alone, signed in, until 2027-01-26T10:11:12Z" in result.stderr
+    assert f"qod export download {ID}" in result.stderr
+    assert "anyone" not in result.stderr
+
+
+# ---- download ----
+
+STORE = "https://exports.s3.amazonaws.com/finance/x.csv"
+SIGNED = STORE + "?X-Amz-Signature=0a1b2c"
+CONTENT = b"x\r\n1\r\n"
+NAME = LOCATION.rsplit("/", 1)[-1]
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("QOD_TOKEN", "qod_pat_alice")
+    return tmp_path
+
+
+def _succeeded(size: int = len(CONTENT)):
+    """The export's row, and the route that opens its file."""
+    _route("/api/export/get", _ok(_job("succeeded", bytes=size, rows=1)))
+    return _route("/api/export/open", _ok({"url": SIGNED, "expiresAt": "2026-12-27T10:12:12Z"}))
+
+
+def _names(folder) -> list[str]:
+    return sorted(path.name for path in folder.iterdir())
+
+
+@respx.mock
+def test_download_saves_the_file_under_its_own_name(runner, folder):
+    opened = _succeeded()
+    store = respx.get(STORE).mock(return_value=httpx.Response(200, content=CONTENT))
+    result = runner.invoke(app, ["export", "download", ID])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == NAME + "\n"
+    assert (folder / NAME).read_bytes() == CONTENT
+    assert _names(folder) == [NAME]
+    assert _sent(opened) == {"id": ID}
+    assert opened.calls.last.request.headers["X-API-Key"] == "qod_pat_alice"
+    request = store.calls.last.request
+    assert str(request.url) == SIGNED
+    # The store learns nothing of the user's credential.
+    assert "x-api-key" not in request.headers and "qod_pat_alice" not in str(request.headers)
+    assert "X-Amz-Signature" not in result.output
+
+
+@respx.mock
+def test_download_leaves_an_existing_file_alone_unless_out_names_it(runner, folder):
+    opened = _succeeded()
+    respx.get(STORE).mock(return_value=httpx.Response(200, content=CONTENT))
+    (folder / NAME).write_bytes(b"mine")
+    result = runner.invoke(app, ["export", "download", ID])
+    assert result.exit_code == 1, result.output
+    assert f"{NAME} exists already" in result.stderr and "--out" in result.stderr
+    assert (folder / NAME).read_bytes() == b"mine"
+    assert not opened.called
+
+    result = runner.invoke(app, ["--json", "export", "download", ID, "--out", NAME])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"id": ID, "file": NAME, "bytes": len(CONTENT)}
+    assert (folder / NAME).read_bytes() == CONTENT
+    assert _names(folder) == [NAME]
+
+
+class _Cut(httpx.SyncByteStream):
+    """The first bytes of the file, then `error`."""
+
+    def __init__(self, error: BaseException):
+        self.error = error
+
+    def __iter__(self):
+        yield CONTENT[:2]
+        raise self.error
+
+
+@respx.mock
+def test_download_that_stops_half_way_leaves_the_folder_as_it_was(runner, folder):
+    (folder / "out.csv").write_bytes(b"mine")
+    for answer, said, code in [
+        (httpx.Response(403, text=f"<Error>{SIGNED}</Error>"), "HTTP 403", 1),
+        (httpx.Response(200, content=CONTENT[:2]), f"sent 2 bytes of {len(CONTENT)}", 1),
+        (httpx.Response(200, stream=_Cut(httpx.ReadError(f"lost {SIGNED}"))), "ReadError", 1),
+        (httpx.Response(200, stream=_Cut(KeyboardInterrupt())), "nothing was saved", 130),
+        (httpx.ConnectError(f"no route to {SIGNED}"), "ConnectError", 1),
+    ]:
+        _succeeded()
+        store = respx.get(STORE)
+        if isinstance(answer, httpx.Response):
+            store.mock(return_value=answer)
+        else:
+            store.mock(side_effect=answer)
+        for mode in ([], ["--json"]):
+            result = runner.invoke(app, [*mode, "export", "download", ID, "--out", "out.csv"])
+            assert result.exit_code == code, (said, result.output)
+            assert said in result.stderr, result.output
+            assert result.stdout == "" and "X-Amz-Signature" not in result.output
+            assert (folder / "out.csv").read_bytes() == b"mine"
+            assert _names(folder) == ["out.csv"]
+
+
+@respx.mock
+def test_download_of_an_export_without_a_file_says_why(runner, folder):
+    opened = _succeeded()
+    for job, said in [
+        (_job("running"), "is running: only an export that succeeded has a file"),
+        (_job("failed", errorCode="too_large", error="past 1 MiB"), "is failed (too_large: past 1 MiB)"),
+    ]:
+        _route("/api/export/get", _ok(job))
+        result = runner.invoke(app, ["export", "download", ID])
+        assert result.exit_code == 1, result.output
+        assert said in result.stderr
+    assert not opened.called
+    # The manager's own refusals, as they come.
+    _succeeded()
+    for status, code in [(403, "owner_only"), (409, "links_off"), (409, "file_gone")]:
+        _route("/api/export/open", _refused(status, code, "why it is refused"))
+        result = runner.invoke(app, ["export", "download", ID])
+        assert result.exit_code == 1, result.output
+        assert code in result.stderr and "why it is refused" in result.stderr
+    assert _names(folder) == []
+
+
+@respx.mock
+def test_download_to_a_folder_that_is_not_there_asks_for_no_link(runner, folder):
+    opened = _succeeded()
+    (folder / "mine").write_bytes(b"mine")
+    for out in ("gone/x.csv", "mine/x.csv"):
+        result = runner.invoke(app, ["export", "download", ID, "--out", out])
+        assert result.exit_code == 1, result.output
+        # The reason alone, with no traceback after it.
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert f"cannot write {out}" in result.stderr.replace("\\", "/")
+    assert not opened.called
+    assert _names(folder) == ["mine"]
+
+
+class _Meanwhile(httpx.SyncByteStream):
+    """The file, with `run` between its first bytes and the rest."""
+
+    def __init__(self, run):
+        self.run = run
+
+    def __iter__(self):
+        yield CONTENT[:2]
+        self.run()
+        yield CONTENT[2:]
+
+
+@respx.mock
+def test_two_downloads_to_one_file_at_once_leave_one_of_them_whole(runner, folder):
+    other = b"y\r\n" + b"2\r\n" * 9
+    ended = []
+
+    def second():
+        _succeeded(len(other))
+        respx.get(STORE).mock(return_value=httpx.Response(200, content=other))
+        ended.append(runner.invoke(app, ["export", "download", ID, "--out", "latest.csv"]))
+        assert (folder / "latest.csv").read_bytes() == other
+
+    _succeeded()
+    respx.get(STORE).mock(return_value=httpx.Response(200, stream=_Meanwhile(second)))
+    ended.append(runner.invoke(app, ["export", "download", ID, "--out", "latest.csv"]))
+    assert [result.exit_code for result in ended] == [0, 0], [result.output for result in ended]
+    # The last to end is the one that stays.
+    assert (folder / "latest.csv").read_bytes() == CONTENT
+    assert _names(folder) == ["latest.csv"]
+
+
+@respx.mock
+def test_download_touches_no_file_but_its_own(runner, folder, monkeypatch):
+    opened = _succeeded()
+    respx.get(STORE).mock(return_value=httpx.Response(200, content=CONTENT))
+    monkeypatch.setattr("qod_cli.commands.export.token_hex", lambda _: "0a1b2c3d")
+    (folder / "x.csv.partial").write_bytes(b"mine")
+    # The name this run picks, held by another.
+    taken = folder / "x.csv.0a1b2c3d.partial"
+    taken.write_bytes(b"theirs")
+    result = runner.invoke(app, ["export", "download", ID, "--out", "x.csv"])
+    assert result.exit_code == 1, result.output
+    assert "cannot write x.csv: File exists" in result.stderr
+    assert taken.read_bytes() == b"theirs" and not opened.called
+
+    taken.unlink()
+    result = runner.invoke(app, ["export", "download", ID, "--out", "x.csv"])
+    assert result.exit_code == 0, result.output
+    assert (folder / "x.csv").read_bytes() == CONTENT
+    assert (folder / "x.csv.partial").read_bytes() == b"mine"
+    assert _names(folder) == ["x.csv", "x.csv.partial"]
+
+
+@respx.mock
+def test_download_names_the_partial_file_it_cannot_remove(runner, folder, monkeypatch):
+    def held(path, missing_ok=False):
+        raise PermissionError(13, "held by another program", str(path))
+
+    monkeypatch.setattr(Path, "unlink", held)
+    left_before = set()
+    for answer, said, code in [
+        (httpx.Response(403, text=f"<Error>{SIGNED}</Error>"), "HTTP 403: nothing was saved", 1),
+        (httpx.Response(200, stream=_Cut(KeyboardInterrupt())), "stopped: nothing was saved", 130),
+    ]:
+        _succeeded()
+        respx.get(STORE).mock(return_value=answer)
+        result = runner.invoke(app, ["export", "download", ID, "--out", "x.csv"])
+        assert result.exit_code == code, result.output
+        first, second = result.stderr.splitlines()[-2:]
+        assert said in first
+        [left] = set(_names(folder)) - left_before
+        left_before.add(left)
+        assert re.fullmatch(r"x\.csv\.[0-9a-f]{8}\.partial", left)
+        assert second == f"{left} is still there, remove it: held by another program"
+        assert result.stdout == "" and "X-Amz-Signature" not in result.output
+
+
+@respx.mock
+def test_download_refuses_an_out_that_names_no_file_before_any_request(runner, folder):
+    _succeeded()
+    # What a script sends for a variable that is not set, then two folders.
+    for out in ("", ".", ".."):
+        result = runner.invoke(app, ["export", "download", ID, "--out", out])
+        assert result.exit_code == 2, (out, result.output)
+        assert "--out" in result.stderr
+    assert not respx.calls
+    assert _names(folder) == []
 
 
 # ---- destinations ----
@@ -596,8 +835,8 @@ def test_destinations_shows_the_names_to_export_to_whole(runner):
     result = runner.invoke(app, ["export", "destinations"])
     assert result.exit_code == 0, result.output
     assert [line.split() for line in result.stdout.splitlines()] == [
-        ["name", "location", "maxBytes", "linkSeconds"],
-        ["finance", location, "1000", "900"],
+        ["name", "location", "maxBytes", "linkSeconds", "signedInLinks"],
+        ["finance", location, "1000", "900", "False"],
     ]
 
 
@@ -639,15 +878,30 @@ def test_destination_add_sends_every_option_and_prompts_for_the_secret(runner):
     route = _route("/api/tenant/export-destination/add", _ok(_destination()))
     options = [
         "--region", "eu-west-1", "--endpoint", "http://127.0.0.1:9000", "--url-style", "path",
-        "--max-bytes", "1000", "--link-seconds", "0", "--secret-prompt",
+        "--max-bytes", "1000", "--link-seconds", "0", "--signed-in-links", "--secret-prompt",
     ]
     result = runner.invoke(app, [*ADD, *options], input=f"{SECRET}\n{SECRET}\n")
     assert result.exit_code == 0, result.output
     sent = _sent(route)
     assert sent["secretAccessKey"] == SECRET
     assert (sent["region"], sent["endpoint"], sent["urlStyle"]) == ("eu-west-1", "http://127.0.0.1:9000", "path")
-    assert (sent["maxBytes"], sent["linkSeconds"]) == (1000, 0)
+    assert (sent["maxBytes"], sent["linkSeconds"], sent["signedInLinks"]) == (1000, 0, True)
     assert SECRET not in result.output
+
+
+@respx.mock
+def test_destination_add_gives_no_life_of_its_own_to_links_that_need_a_sign_in(runner):
+    route = _route("/api/tenant/export-destination/add", _ok(_destination()))
+    for flags, sent in [
+        (["--signed-in-links"], (True, 0)),
+        (["--no-signed-in-links"], (False, None)),
+        # The manager's to refuse, and to say why.
+        (["--signed-in-links", "--link-seconds", "60"], (True, 60)),
+    ]:
+        result = runner.invoke(app, [*ADD, *flags, "--secret-stdin"], input=SECRET + "\n")
+        assert result.exit_code == 0, result.output
+        body = _sent(route)
+        assert (body["signedInLinks"], body.get("linkSeconds")) == sent
 
 
 @respx.mock
@@ -691,7 +945,22 @@ def test_destination_update_sends_only_what_changes(runner):
     result = runner.invoke(app, [*UPDATE, "--link-seconds", "0"])
     assert result.exit_code == 0, result.output
     assert _sent(route) == {"tenant": "acme", "name": "finance", "linkSeconds": 0}
-    assert "name         finance" in result.stdout.splitlines()
+    assert "name           finance" in result.stdout.splitlines()
+
+
+@respx.mock
+def test_destination_update_turns_links_that_need_a_sign_in_on_and_off(runner):
+    route = _route("/api/tenant/export-destination/update", _ok(_destination()))
+    # Turned on, the life of the links goes to 0 with it: a manager that does not know the sign-in yet
+    # then gives no links, in place of ones that anyone may use.
+    for flags, sent in [
+        (["--signed-in-links"], {"signedInLinks": True, "linkSeconds": 0}),
+        (["--no-signed-in-links"], {"signedInLinks": False}),
+        (["--signed-in-links", "--link-seconds", "60"], {"signedInLinks": True, "linkSeconds": 60}),
+    ]:
+        result = runner.invoke(app, [*UPDATE, *flags])
+        assert result.exit_code == 0, result.output
+        assert _sent(route) == {"tenant": "acme", "name": "finance", **sent}
 
 
 @respx.mock
@@ -740,7 +1009,7 @@ def test_destination_remove_waits_no_longer_than_any_command(runner):
     result = runner.invoke(app, REMOVE)
     assert result.exit_code == 0, result.output
     assert route.calls.last.request.extensions["timeout"]["read"] == 30
-    assert "name         finance" in result.stdout.splitlines()
+    assert "name           finance" in result.stdout.splitlines()
 
 
 WRITES = [("add", [*ADD, "--secret-stdin"]), ("update", [*UPDATE, "--secret-stdin"]), ("remove", REMOVE)]
@@ -799,3 +1068,7 @@ def test_the_help_says_what_the_manager_does(runner):
     assert "After any change, exports running there publish nothing, unless already completing" in update
     remove = _help(runner, "tenant", "export-destination", "remove")
     assert "unless already completing" in remove and "without links" in remove
+    # Whoever turns the setting on reads what it breaks.
+    for verb in ("add", "update"):
+        assert "move it to `qod export download` first" in _help(runner, "tenant", "export-destination", verb)
+    assert "one that exists there is left alone" in _help(runner, "export", "download")

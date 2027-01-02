@@ -52,6 +52,7 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
         tables.toList shouldBe List(
           "qodstate_audit",
           "qodstate_boot_secret",
+          "qodstate_bootstrap",
           "qodstate_branch",
           "qodstate_branch_merge",
           "qodstate_export_destination",
@@ -71,6 +72,7 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
           "qodstate_oauth_grant",
           "qodstate_oauth_token",
           "qodstate_pat",
+          "qodstate_pat_retired",
           "qodstate_platform_role",
           "qodstate_platform_role_permission",
           "qodstate_pool",
@@ -78,6 +80,7 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
           "qodstate_pool_load",
           "qodstate_pool_permission",
           "qodstate_release",
+          "qodstate_release_presence",
           "qodstate_revoked_jti",
           "qodstate_role",
           "qodstate_role_column_policy",
@@ -144,8 +147,11 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
       // 2 workload identity tables (workload_issuer + workload_mapping, Liquibase 0068) +
       // 1 scheduled-job table (scheduled_run, Liquibase 0069) +
       // 3 MCP OAuth tables (oauth_grant, oauth_token, oauth_code, Liquibase 0071) +
-      // 2 query export tables (export_destination + export_job, Liquibase 0074).
+      // 2 query export tables (export_destination + export_job, Liquibase 0074) +
+      // 1 retired-token table (pat_retired, Liquibase 0077) +
+      // 1 bootstrap-import table (bootstrap, Liquibase 0078) +
+      // 1 release-presence table (release_presence, Liquibase 0080).
       // qodstate_tenant_identity is gone -- auth provider is a tenant attribute now.
-      rs.getInt(1) shouldBe 49
+      rs.getInt(1) shouldBe 52
     finally c.close()
   }

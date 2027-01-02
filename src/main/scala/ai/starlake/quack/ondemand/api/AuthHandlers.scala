@@ -49,8 +49,8 @@ import sttp.model.headers.{Cookie, CookieValueWithMeta}
   *     such a login are that tenant's `qodstate_user` rows alone (`LoginRealm.Tenant`): the row the
   *     database authenticator verified, or the realm's row lookup when an identity provider proved
   *     the identity (the tenant's SSO callback, the manager-wide password grant). It never binds a
-  *     superuser row, so the principal must be an admin of that specific tenant or, for DB-mode
-  *     logins only, any user with a row on that tenant (profile-only session).
+  *     superuser row, so the principal must hold a row on that specific tenant: its admin, or any
+  *     other user of it (profile-only session).
   */
 enum RequiredScope:
   case System
@@ -81,10 +81,10 @@ enum RequiredScope:
   * [[ai.starlake.quack.ondemand.auth.SessionScope SessionScope]] carrying `superuser` and
   * `manageableTenants`. Empty grants => `403 not_provisioned`; on the row-lookup path that includes
   * an identity with no row in the requested tenant, whatever rows it holds elsewhere (a tenant
-  * login reads that tenant's rows only). The admin console is admin-only, so a principal with no
-  * admin grant is still refused `403 admin_required` on the system login and on an SSO tenant
-  * login. In `Db` mode a principal logging into a tenant it holds a row on mints a non-admin,
-  * profile-only session instead (`LoginResponse.admin = false`); a database-authenticated one
+  * login reads that tenant's rows only). A principal with no admin grant is refused `403
+  * admin_required` on the system login. Logging into a tenant it holds a row on, by password or
+  * through the tenant's SSO, it gets a non-admin, profile-only session instead
+  * (`LoginResponse.admin = false`), named by the row that matched; a database-authenticated one
   * holding no row on that tenant is refused `403 admin_required`.
   *
   * A password login naming a tenant whose sign-in mode is OIDC answers `400 sso_required` before
@@ -976,9 +976,8 @@ final class AuthHandlers(
     * `required` expresses what the chosen login URL demands:
     *   - `System`: no tenant was specified; any admin (superuser or tenant-admin) is accepted.
     *   - `Tenant(id)`: a specific tenant was requested; the grants are that tenant's rows alone, so
-    *     the principal must be an admin of that tenant. In `Db` mode only, a regular user holding a
-    *     row on that tenant is admitted too, with a non-admin, profile-only session
-    *     (`LoginResponse.admin = false`); an `Oidc` login never mints one.
+    *     the principal must be an admin of that tenant, or a regular user holding a row on it, who
+    *     gets a non-admin, profile-only session (`LoginResponse.admin = false`).
     *
     * The grant computation and the not_provisioned / admin_required gates are shared by both entry
     * points, so they cannot drift.
@@ -1071,7 +1070,7 @@ final class AuthHandlers(
     val staff = !isAdminPrincipal && grants.exists(g =>
       g.tenant.isEmpty && g.kind.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff)
     )
-    // Tenants where this principal exists at all (any role) -- what a
+    // Tenants where this principal exists at all (any role, admin included) -- what a
     // regular user may log into for the profile-only view.
     val selfTenants: Set[String] = grants.flatMap(_.tenant).toSet
 
@@ -1080,19 +1079,14 @@ final class AuthHandlers(
     // where the absence of a tenant did not restrict which admins could proceed.
     // `SystemStrict` (OIDC bare /ui/ login) admits a superuser or a staff principal only: `staff`
     // already requires no admin grant, so a tenant admin stays refused, staff row or not.
-    // `Tenant(t)` scope admits an admin of that specific tenant or a regular user holding a row on
-    // it (profile-only session), and nothing else: a tenant login's grants are that tenant's rows,
-    // so a superuser grant never opens a tenant (it fails closed if a profile ever carried one).
+    // `Tenant(t)` scope admits whoever holds a row on that specific tenant, by password or SSO: its
+    // admin, or a regular user (profile-only session). Nothing else: a tenant login's grants are
+    // that tenant's rows, never an IdP claim, so a superuser grant never opens a tenant (it fails
+    // closed if a profile ever carried one).
     val scopeOk = required match
       case RequiredScope.System       => isAdminPrincipal || staff
       case RequiredScope.SystemStrict => superuser || staff
-      case RequiredScope.Tenant(t)    =>
-        manageableTenants.contains(t) ||
-        // Profile-only sessions belong to the password logins: in Db mode every grant is a
-        // qodstate_user row (the one whose password the database authenticator verified, or the
-        // tenant's own row for a password answered by an IdP), so a "user" row is a real grant,
-        // never an IdP claim. The OIDC callback keeps its admin-only gate.
-        (mode == ManagementAuthMode.Db && selfTenants.contains(t))
+      case RequiredScope.Tenant(t)    => selfTenants.contains(t)
 
     val realm = if superuser || staff then "system" else "tenant"
 
@@ -1181,6 +1175,8 @@ final class AuthHandlers(
       )
     else
       val sessionScope = SessionScope(superuser, manageableTenants)
+      // Rows matched by the token's email are kept under that email, not the token's user name.
+      val account = grants.flatMap(_.matchedEmail).headOption.getOrElse(profile.username)
       // The JWT kind claim must reflect AUTHORITY, not the IdP's descriptive
       // claim: an admin principal (superuser or tenant admin) always mints
       // role=admin so isAdmin() and the guard admit them; a non-admin principal
@@ -1193,14 +1189,16 @@ final class AuthHandlers(
       val mintProfile =
         if staff then profile.copy(role = ai.starlake.quack.ondemand.state.UserKind.Staff)
         else if isAdminPrincipal then profile.copy(role = "admin")
-        // The IdP's role claim grants nothing: a claim of admin or staff on a principal holding
-        // neither is demoted to user.
-        else if profile.role.equalsIgnoreCase("admin") ||
-          profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff)
-        then profile.copy(role = "user")
-        else profile
-      // Rows matched by the token's email are kept under that email, not the token's user name.
-      val account = grants.flatMap(_.matchedEmail).headOption.getOrElse(profile.username)
+        else
+          // Everything a regular user's session reaches is a profile route, which finds the row by
+          // the session's user name: name the row that matched.
+          val named = profile.copy(username = account)
+          // The IdP's role claim grants nothing: a claim of admin or staff on a principal holding
+          // neither is demoted to user.
+          if profile.role.equalsIgnoreCase("admin") ||
+            profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff)
+          then named.copy(role = "user")
+          else named
       // `get` rethrows the failure of a read made before the password check.
       Try(standing.bind(account, mintProfile, sessionScope, before.map(_.get))) match
         case Failure(e) =>
@@ -1213,7 +1211,7 @@ final class AuthHandlers(
         case Success(Some(binding)) =>
           val token = tokens.mintWithScope(mintProfile, sessionScope, binding)
           audit.restAs(
-            profile.username,
+            mintProfile.username,
             realm,
             "auth",
             AuditActions.AuthLogin,
@@ -1228,11 +1226,11 @@ final class AuthHandlers(
           // only a superuser flag plus a set of manageable tenants (no single tenant id to read
           // here), so profile.tenant is the source for tenantOrEmpty.
           events.emit(
-            ManagerEvent.SessionOpened(profile.tenant.getOrElse(""), profile.username, via)
+            ManagerEvent.SessionOpened(profile.tenant.getOrElse(""), mintProfile.username, via)
           )
           val resp = LoginResponse(
             token = token,
-            username = profile.username,
+            username = mintProfile.username,
             tenant = None,
             superuser = superuser,
             manageableTenants = manageableTenants.toList.sorted,

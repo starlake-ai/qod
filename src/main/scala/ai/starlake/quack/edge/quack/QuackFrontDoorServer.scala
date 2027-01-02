@@ -6,7 +6,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import com.comcast.ip4s.{Host, Port}
 import com.typesafe.scalalogging.LazyLogging
-import fs2.io.net.{Network, ReadDeadline}
+import fs2.io.net.{Network, ReadDeadline, SocketOption}
 import fs2.io.net.tls.{TLSContext, TLSParameters}
 import org.http4s.{Header, HttpRoutes, MediaType, Request, Response, Status}
 import org.http4s.dsl.io.*
@@ -128,6 +128,9 @@ final class QuackFrontDoorServer(
           )
         )
         .withReceiveBufferSize(BoundedBody.ReadBufferBytes)
+        .withAdditionalSocketOptions(
+          List(SocketOption.backlog(QuackFrontDoorServer.ListenBacklog))
+        )
         .withMaxHeaderSize(cfg.maxHeaderBytes)
         .withMaxHeaderSizeErrorHandler(_ => IO.pure(BoundedBody.headersTooLarge))
         .withShutdownTimeout(1.second)
@@ -176,6 +179,13 @@ final class QuackFrontDoorServer(
 
 object QuackFrontDoorServer:
   private val StorePass: Array[Char] = "qod-quack-tls".toCharArray
+
+  /** How many connections may wait to be accepted; the system caps it (`kern.ipc.somaxconn` on
+    * macOS, 128; `net.core.somaxconn` on Linux). Java's default is 50, and a DuckDB client fetching
+    * a large result on 16 cores opened 53 at once: on macOS 14.5 some failed, and the query with
+    * them (#615).
+    */
+  val ListenBacklog: Int = 1024
 
   /** Ember's own idle timeout, so the deadline changes nothing for a client in use. */
   val TlsReadDeadline: FiniteDuration = 60.seconds

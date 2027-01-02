@@ -42,6 +42,11 @@ object RestEdgeEndpoints:
       "`rest`. Parameters: `pool` (default: a read-capable pool of the database), `format` " +
       "(`json` or `csv`; else `Accept`, else JSON)."
 
+  private val CommentNote =
+    "`comment` is the `COMMENT ON` text, at most 4096 characters (`commentTruncated` true when " +
+      "cut), null when there is none or the caller may not read it: a column their column policy " +
+      "covers, or any comment for a member of an OPA tenant who is not its admin."
+
   private val TimeTravelNote =
     " DuckLake tables only: at most one of `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601); " +
       "the pinned snapshot comes back in `X-QoD-Snapshot`. A view is read at the current state, " +
@@ -114,7 +119,9 @@ object RestEdgeEndpoints:
       .in(request)
       .description(
         "List the tables and views of a schema the caller can read: " +
-          s"""`[{"name", "type": "table"|"view"}]`; a schema with nothing visible is a 404. $PortNote"""
+          """`[{"name", "type": "table"|"view", "comment", "commentTruncated"}]`; a schema with """ +
+          s"nothing visible is a 404. $CommentNote `X-QoD-Truncated: true` when the list was cut " +
+          s"at a server or token limit, its size in bytes included. $PortNote"
       )
 
   val describeTable: PublicEndpoint[
@@ -128,7 +135,10 @@ object RestEdgeEndpoints:
       .in(request)
       .description(
         """Describe one table or view as the caller sees it after policy: `{"name", "type", """ +
-          s""""columns": [{"name", "type"}]}`. $PortNote$TimeTravelNote"""
+          """"comment", "commentTruncated", "columns": [{"name", "type", "comment", """ +
+          s""""commentTruncated"}]}`. $CommentNote None is shown under `asOf`, `asOfTag` or """ +
+          "`asOfTs`, and one that could not be read is null too. `X-QoD-Truncated: true` when " +
+          s"column comments were left out for their size. $PortNote$TimeTravelNote"
       )
 
   val readRows: PublicEndpoint[

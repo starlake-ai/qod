@@ -14,6 +14,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/aggregate_function_rewriter.hpp"
 #include "duckdb/optimizer/build_probe_side_optimizer.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/optimizer/constant_or_null_simplification.hpp"
 #include "duckdb/optimizer/cte_filter_pusher.hpp"
 #include "duckdb/optimizer/cte_inlining.hpp"
@@ -43,16 +44,19 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "duckdb/planner/subquery/recursive_dependent_join_planner.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include <functional>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -129,6 +133,146 @@ FactsOptimizer FactsOptimizerHandling(OptimizerType type) {
 	}
 }
 
+namespace {
+
+//! Columns no two rows `op` answers share the values of, when the plan shows some: a plain DISTINCT's, a set
+//! operation's without ALL, and an aggregate's groups (none for an aggregate with no group, which answers one row;
+//! not over several grouping sets, where two sets may answer one row), kept by the projections over it. Nothing when
+//! the plan shows none.
+std::optional<vector<ColumnBinding>> UniqueColumns(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		if (op.Cast<LogicalDistinct>().distinct_type != DistinctType::DISTINCT) {
+			return std::nullopt;
+		}
+		return op.GetColumnBindings();
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+		if (op.Cast<LogicalSetOperation>().setop_all) {
+			return std::nullopt;
+		}
+		return op.GetColumnBindings();
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		if (aggregate.grouping_sets.size() > 1) {
+			return std::nullopt;
+		}
+		vector<ColumnBinding> groups;
+		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+			groups.emplace_back(aggregate.group_index, ProjectionIndex(i));
+		}
+		return groups;
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto below = UniqueColumns(*op.children[0]);
+		if (!below) {
+			return std::nullopt;
+		}
+		auto &projection = op.Cast<LogicalProjection>();
+		column_binding_map_t<idx_t> answered;
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			auto &expr = *projection.expressions[i];
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				answered.emplace(expr.Cast<BoundColumnRefExpression>().Binding(), i);
+			}
+		}
+		vector<ColumnBinding> kept;
+		for (auto &binding : *below) {
+			auto found = answered.find(binding);
+			if (found == answered.end()) {
+				return std::nullopt;
+			}
+			kept.emplace_back(projection.table_index, ProjectionIndex(found->second));
+		}
+		return kept;
+	}
+	default:
+		return std::nullopt;
+	}
+}
+
+//! Whether `targets` are the columns `input` answers, each once and nothing else.
+bool AreColumnsOf(const vector<unique_ptr<Expression>> &targets, LogicalOperator &input) {
+	auto bindings = input.GetColumnBindings();
+	column_binding_set_t columns(bindings.begin(), bindings.end());
+	if (columns.size() != bindings.size() || targets.size() != bindings.size()) {
+		return false;
+	}
+	for (auto &target : targets) {
+		if (target->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    !columns.erase(target->Cast<BoundColumnRefExpression>().Binding())) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Puts `slot`, an operator of the plan `root`, under a GROUP BY on every column it answers, in their order, with no
+//! aggregate call and with the estimate of `estimated`, none when it has none: reading one here would set it on every
+//! operator below, before the passes that may still change them. What read one of those columns above reads the
+//! aggregate's group.
+void GroupOnEveryColumn(Binder &binder, unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &slot,
+                        const LogicalOperator &estimated) {
+	slot->ResolveOperatorTypes();
+	auto columns = slot->GetColumnBindings();
+	auto group_index = binder.GenerateTableIndex();
+	auto aggregate_index = binder.GenerateTableIndex();
+	auto aggregate = make_uniq<LogicalAggregate>(group_index, aggregate_index, vector<unique_ptr<Expression>>());
+	for (idx_t i = 0; i < columns.size(); i++) {
+		aggregate->groups.push_back(make_uniq<BoundColumnRefExpression>(slot->types[i], columns[i]));
+	}
+	aggregate->has_estimated_cardinality = estimated.has_estimated_cardinality;
+	aggregate->estimated_cardinality = estimated.estimated_cardinality;
+	aggregate->children.push_back(std::move(slot));
+	ColumnBindingReplacer replacer;
+	replacer.AddReplacements(columns, aggregate->GetColumnBindings());
+	replacer.BuildIndex();
+	// The aggregate's own groups and what is under it keep reading the columns themselves.
+	replacer.stop_operator = *aggregate;
+	slot = std::move(aggregate);
+	replacer.VisitOperator(*root);
+}
+
+//! Writes the plan's removals of duplicates as aggregates, which the planner splits: each task then removes the
+//! duplicates of its own rows before an exchange carries them. A DISTINCT on its input's columns, each once, becomes a
+//! GROUP BY on them with no aggregate call, a UNION's (a DISTINCT over a UNION ALL) included. Each input of an
+//! INTERSECT or an EXCEPT without ALL, which answer the same rows over inputs without duplicates, gets such a GROUP BY
+//! over it unless the plan shows it holds none (UniqueColumns). Left as they are: a DISTINCT ON; a DISTINCT on
+//! anything else than its input's columns (DuckDB compares a normalized value of an INTERVAL, a TIMETZ, a BIT, a
+//! VARIANT or a type holding one, and answers a first one); every ALL form, which counts duplicates; an input that
+//! answers one binding twice, as DUPLICATE_GROUPS would drop the second group and a set operation reads its inputs by
+//! position. Bottom-up, so that an input's DISTINCT is already an aggregate when its set operation is reached.
+void GroupBeforeExchanges(Binder &binder, unique_ptr<LogicalOperator> &root) {
+	std::function<void(unique_ptr<LogicalOperator> &)> walk = [&](unique_ptr<LogicalOperator> &slot) {
+		for (auto &child : slot->children) {
+			walk(child);
+		}
+		if (slot->type == LogicalOperatorType::LOGICAL_DISTINCT) {
+			auto &distinct = slot->Cast<LogicalDistinct>();
+			if (distinct.distinct_type == DistinctType::DISTINCT && !distinct.order_by &&
+			    AreColumnsOf(distinct.distinct_targets, *distinct.children[0])) {
+				auto replaced = std::move(slot);
+				slot = std::move(replaced->children[0]);
+				GroupOnEveryColumn(binder, root, slot, *replaced);
+			}
+		} else if ((slot->type == LogicalOperatorType::LOGICAL_EXCEPT ||
+		            slot->type == LogicalOperatorType::LOGICAL_INTERSECT) &&
+		           !slot->Cast<LogicalSetOperation>().setop_all) {
+			for (auto &input : slot->children) {
+				auto bindings = input->GetColumnBindings();
+				auto repeats = column_binding_set_t(bindings.begin(), bindings.end()).size() != bindings.size();
+				if (!repeats && !UniqueColumns(*input)) {
+					GroupOnEveryColumn(binder, root, input, *input);
+				}
+			}
+		}
+	};
+	walk(root);
+}
+
+} // namespace
+
 unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &context, unique_ptr<LogicalOperator> plan,
                                              const std::function<void(LogicalOperator &)> &at_join_elimination,
                                              const std::function<void(unique_ptr<LogicalOperator> &)> &at_shares,
@@ -201,6 +345,10 @@ unique_ptr<LogicalOperator> OptimizeForFacts(Binder &binder, ClientContext &cont
 	});
 	// Where the node runs JOIN_ELIMINATION, which the facts leave out: after JOIN_ORDER, before UNUSED_COLUMNS.
 	at_join_elimination(*plan);
+	// After JOIN_ORDER, so that the join order and the estimates are those DuckDB gives the statement as written, and
+	// before the shared scans, whose blocks are aggregates. Plan A and plan B both pass here, so the table indexes it
+	// takes stay one offset apart in the two.
+	GroupBeforeExchanges(binder, plan);
 	// Where the shared scans' groups are found (plan A) and their covers built (plan B): after JOIN_ORDER, before
 	// UNUSED_COLUMNS, so a cover's columns are pruned to what its references read.
 	at_shares(plan);

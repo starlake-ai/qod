@@ -232,6 +232,7 @@ class ReadOnlyCeilingTokenSpec
           ("get", byId, 404, Some("export_not_found")),
           ("cancel", byId, 404, Some("export_not_found")),
           ("link", byId, 404, Some("export_not_found")),
+          ("open", byId, 404, Some("export_not_found")),
           ("list", "{}", 200, None),
           ("destinations", "{}", 401, Some("no_session_identity"))
         ).foreach { (route, body, status, code) =>

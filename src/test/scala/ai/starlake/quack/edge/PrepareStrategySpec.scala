@@ -78,7 +78,7 @@ class PrepareStrategySpec extends AnyFlatSpec with Matchers:
     PrepareStrategy.choose("( SHOW TABLES )", StatementKind.Select) shouldBe
       PrepareStrategy.FullExecute
     PrepareStrategy.choose("( /* c */ (SUMMARIZE t))", StatementKind.Select) shouldBe
-      PrepareStrategy.FullExecute
+      PrepareStrategy.SchemaOnly
     PrepareStrategy.choose("( SELECT 1)", StatementKind.Select) shouldBe
       PrepareStrategy.ProbeWrap("SELECT * FROM (( SELECT 1)) AS _qod_probe LIMIT 0")
     // a write behind a parenthesis answers with rows of its own
@@ -115,10 +115,9 @@ class PrepareStrategySpec extends AnyFlatSpec with Matchers:
       PrepareStrategy.FullExecute
 
   it should "fall back to full execute for DuckDB's reads under a keyword of their own" in:
-    // Not wrapped as a subquery: the node refuses SUMMARIZE / DESC of a table to non-superusers,
-    // and the gateway's tenant rewrite (RefusedForms) only reads a statement headed by its verb.
+    // Not wrapped as a subquery: the node refuses DESC of a table to non-superusers, and the
+    // gateway's tenant rewrite (RefusedForms) only reads a statement headed by its verb.
     List(
-      "SUMMARIZE customer",
       "DESC customer",
       "TABLE customer",
       "PIVOT customer ON c_mktsegment USING count(*)",
@@ -129,6 +128,31 @@ class PrepareStrategySpec extends AnyFlatSpec with Matchers:
       withClue(sql)(
         PrepareStrategy.choose(sql, StatementKind.Select) shouldBe PrepareStrategy.FullExecute
       )
+    }
+
+  it should "leave the LIMIT 0 of a SUMMARIZE to the router, which rewrites it for a tenant" in:
+    List("SUMMARIZE customer", "SUMMARIZE TABLE customer;", "SUMMARIZE (SELECT 1)").foreach { sql =>
+      withClue(sql) {
+        PrepareStrategy.choose(sql, StatementClassifier.classify(sql)) shouldBe
+          PrepareStrategy.SchemaOnly
+        PrepareStrategy.SchemaOnly.probe(sql) shouldBe
+          Some(PrepareStrategy.Probe(sql, schemaOnly = true))
+      }
+    }
+
+  it should "put LIMIT 0 around a statement without its comments and semicolons" in:
+    PrepareStrategy.limitZero("/* a */ SUMMARIZE t -- b\n ;") shouldBe
+      "SELECT * FROM (SUMMARIZE t) AS _qod_probe LIMIT 0"
+
+  it should "keep the line breaks of a quoted name or a text" in:
+    List("SUMMARIZE \"a\r\n\r\nb\"", "SELECT 'x\n \ny' AS \"a\r\n\r\nb\"").foreach { sql =>
+      PrepareStrategy.limitZero(sql) shouldBe s"SELECT * FROM ($sql) AS _qod_probe LIMIT 0"
+    }
+
+  it should "drop a semicolon that invisible characters follow" in:
+    List("\uFEFF", "\u200B", "\u00A0 \n").foreach { end =>
+      PrepareStrategy.limitZero(s"SUMMARIZE t;$end") shouldBe
+        "SELECT * FROM (SUMMARIZE t) AS _qod_probe LIMIT 0"
     }
 
   it should "fall back to full execute for PRAGMA" in:

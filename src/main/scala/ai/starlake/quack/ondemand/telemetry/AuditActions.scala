@@ -159,10 +159,12 @@ object AuditActions:
   val MaintenancePolicyUpsert = "maintenance.policy.upsert"
   val MaintenancePolicyDelete = "maintenance.policy.delete"
   val MaintenanceRunManual    = "maintenance.run.manual"
-  // query exports (issue #495): the start, and the end once the job's row holds it
+  // query exports (issue #495): the start, the end once the job's row holds it, and each time its
+  // owner opened the file (issue #592)
   val ExportStart  = "export.start"
   val ExportFinish = "export.finish"
   val ExportFail   = "export.fail"
+  val ExportOpen   = "export.open"
   // a manager module's own statement run as the system caller (ManagerContext.systemSql)
   val ModuleSql = "module.sql"
   // data plane (FlightSQL)
@@ -304,6 +306,7 @@ object AuditActions:
     ExportStart,
     ExportFinish,
     ExportFail,
+    ExportOpen,
     ModuleSql
   ).sorted
 

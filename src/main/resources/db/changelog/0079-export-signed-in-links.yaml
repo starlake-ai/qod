@@ -1,0 +1,14 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0079-export-signed-in-links
+      author: qod
+      changes:
+        - addColumn:
+            tableName: qodstate_export_destination
+            columns:
+              - column:
+                  name: signed_in_links
+                  type: boolean
+                  defaultValueBoolean: false
+                  constraints:
+                    nullable: false

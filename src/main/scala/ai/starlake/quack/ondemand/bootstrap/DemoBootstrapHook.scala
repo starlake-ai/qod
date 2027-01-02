@@ -5,14 +5,24 @@ import ai.starlake.quack.ondemand.manifest.{ConfigManifest, ManifestImporter}
 import ai.starlake.quack.ondemand.state.{ControlPlaneStore, FederatedSourceStore}
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
+import io.circe.{DecodingFailure, Error, ParsingFailure}
 import io.circe.yaml.v12.parser
+import org.snakeyaml.engine.v2.exceptions.{
+  MarkedYamlEngineException,
+  ParserException,
+  ScannerException
+}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.util.Try
+import scala.util.control.NoStackTrace
 
-/** Reads the bundled (or operator-provided) demo manifest pointed at by `QOD_BOOTSTRAP_YAML` and
-  * imports it via [[ai.starlake.quack.ondemand.manifest.ManifestImporter ManifestImporter]].
-  * Non-fatal at every failure boundary -- a broken YAML loses you the demo, not the manager.
+/** Reads the manifest `QOD_BOOTSTRAP_YAML` points at (the bundled demo's, or an operator's) and
+  * imports it via [[ai.starlake.quack.ondemand.manifest.ManifestImporter ManifestImporter]], once,
+  * into a control plane that holds no tenant. A manifest that cannot be loaded there is a failure:
+  * the manager would otherwise come up empty and answer `/ready` (#607). A control plane that holds
+  * a tenant, or that a manifest already set up (#610), needs none, so it starts whatever became of
+  * the file.
   *
   * Dependencies are injected so the hook is unit-testable without touching the filesystem or the
   * real process environment.
@@ -26,9 +36,21 @@ object DemoBootstrapHook extends LazyLogging:
     */
   val LockTimeout: FiniteDuration = 5.seconds
 
-  /** Runs the hook. A manifest that cannot be read, parsed or imported is logged and the hook
-    * returns Unit; a store failure, a wait for the tenant table past `lockTimeout` included, is
-    * raised, so the leader duty fails and runs again on the next tick.
+  /** The manifest could not be loaded. Its message reaches the log at ERROR and the file holds
+    * passwords, so it carries none of the parsers' own messages, which quote the file, and no
+    * cause. A refusal by the importer is carried as written, the names it quotes included.
+    */
+  final case class BootstrapFailed(path: String, reason: String)
+      extends RuntimeException(
+        s"$EnvKey names '$path', which could not be loaded: $reason. Fix the file, or unset " +
+          s"$EnvKey to start without it"
+      )
+      with NoStackTrace
+
+  /** Runs the hook. A manifest that cannot be read, parsed or imported, or that holds nothing, is
+    * raised as [[BootstrapFailed]]; so is a store failure, a wait for the tenant table past
+    * `lockTimeout` included, as itself. The leader duty then fails: a single manager does not
+    * start, and an HA one runs it again on the next tick.
     *
     * @param env
     *   env-var reader (e.g. `sys.env.get`)
@@ -41,9 +63,12 @@ object DemoBootstrapHook extends LazyLogging:
     *   persisted too. Pass None to silently drop federation entries (the unit-test path uses this).
     * @param requireEncryption
     *   mirrors `quack-on-demand.requireEncryption`. A bootstrap manifest creates tenant-db rows
-    *   like any other import, so it is gated by the same policy; with the knob on, a demo manifest
-    *   full of plaintext databases logs its refusals and the manager boots without them, rather
-    *   than quietly seeding the one thing the knob exists to prevent.
+    *   like any other import, so it is gated by the same policy: with the knob on, the demo
+    *   manifest, full of plaintext databases, is refused.
+    * @param tenantFilesRoot
+    *   `QOD_TENANT_FILES_ROOT`, which a tenant's `locations` lie under; None refuses them
+    * @param patCeilingSec
+    *   `QOD_PAT_MAX_TTL_SEC`, 0 for none
     * @param lockTimeout
     *   how long an import into a store that looks empty waits for other tenant writes
     */
@@ -53,58 +78,80 @@ object DemoBootstrapHook extends LazyLogging:
       store: ControlPlaneStore,
       fedStore: Option[FederatedSourceStore] = None,
       requireEncryption: Boolean,
+      tenantFilesRoot: Option[String],
+      patCeilingSec: Long,
       lockTimeout: FiniteDuration = LockTimeout
   ): IO[Unit] = IO.blocking {
-    env(EnvKey) match
+    env(EnvKey).filter(_.trim.nonEmpty) match
       case None =>
         logger.info(s"bootstrap: no manifest configured ($EnvKey unset)")
-      case Some(path) =>
-        readFile(path) match
-          case scala.util.Failure(err) =>
-            logger.warn(s"bootstrap: manifest '$path' not readable: ${err.getMessage}")
-          case scala.util.Success(body) =>
-            parser.parse(body).flatMap(_.as[ConfigManifest]) match
-              case Left(parseErr) =>
-                logger.warn(s"bootstrap: failed to parse manifest '$path': ${parseErr.getMessage}")
-              case Right(manifest) =>
-                applyIfFresh(manifest, store, fedStore, path, requireEncryption, lockTimeout)
+      // Before the file is opened: this control plane is already set up.
+      case Some(path) if !store.awaitsBootstrap() => skipped(path)
+      case Some(path)                             =>
+        val manifest = load(path, readFile)
+        // Checked again under the lock. The check and the import are one transaction that keeps
+        // other tenants from being created meanwhile, so a leader that runs this on promotion
+        // while another replica serves REST never imports over its writes: the importer's
+        // delete-then-upsert semantics would wipe rows a tenant got since.
+        store.bootstrapOnce(lockTimeout) {
+          // Thrown out of the import's transaction, to roll back every row it wrote.
+          ManifestImporter
+            .apply(manifest, store, fedStore, requireEncryption, tenantFilesRoot, patCeilingSec)
+            .left
+            .foreach(errs => throw BootstrapFailed(path, errs.mkString("; ")))
+        } match
+          case None     => skipped(path)
+          case Some(()) =>
+            val fedCount = manifest.tenants.flatMap(_.tenantDbs).map(_.federatedSources.size).sum
+            logger.info(
+              s"bootstrap: imported manifest from '$path' " +
+                s"(tenants=${manifest.tenants.size}, roles=${manifest.roles.size}, " +
+                s"groups=${manifest.groups.size}, users=${manifest.users.size}, " +
+                s"federatedSources=$fedCount)"
+            )
   }
 
-  private def applyIfFresh(
-      manifest: ConfigManifest,
-      store: ControlPlaneStore,
-      fedStore: Option[FederatedSourceStore],
-      path: String,
-      requireEncryption: Boolean,
-      lockTimeout: FiniteDuration
-  ): Unit =
-    // Any tenant already present means this store is not a fresh boot, whether or not those
-    // tenants happen to be demo-named: the importer's delete-then-upsert semantics would otherwise
-    // wipe REST-API-added sibling rows under a non-demo tenant. The check and the import are one
-    // transaction that keeps other tenants from being created meanwhile, so a leader that runs
-    // this on promotion while another replica serves REST never imports over its writes.
-    try
-      store.whenNoTenants(lockTimeout) {
-        ManifestImporter.apply(manifest, store, fedStore, requireEncryption) match
-          case Left(errs) => throw BootstrapRefused(errs)
-          case Right(())  => ()
-      } match
-        case None =>
-          logger.info(
-            s"bootstrap: ${store.listTenants().size} tenant(s) already present in store, " +
-              s"skipping demo bootstrap import of '$path'"
-          )
-        case Some(()) =>
-          val fedCount = manifest.tenants.flatMap(_.tenantDbs).map(_.federatedSources.size).sum
-          logger.info(
-            s"bootstrap: imported manifest from '$path' " +
-              s"(tenants=${manifest.tenants.size}, roles=${manifest.roles.size}, " +
-              s"groups=${manifest.groups.size}, users=${manifest.users.size}, " +
-              s"federatedSources=$fedCount)"
-          )
-    catch
-      case BootstrapRefused(errs) =>
-        errs.foreach(e => logger.warn(s"bootstrap: import error: $e"))
+  private def skipped(path: String): Unit =
+    logger.info(
+      s"bootstrap: this control plane is already set up, skipping bootstrap import of '$path'"
+    )
 
-  /** Thrown out of the import's transaction to roll back every row it wrote. */
-  private final case class BootstrapRefused(errs: List[String]) extends RuntimeException
+  private def load(path: String, readFile: String => Try[String]): ConfigManifest =
+    val manifest = for
+      body <- readFile(path).toEither.left.map(e =>
+        s"it cannot be read (${Option(e.getMessage).getOrElse(e.getClass.getName)})"
+      )
+      read <- parser.parse(body).flatMap(_.as[ConfigManifest]).left.map(unreadable)
+      // A misspelt top-level key is no error to the decoder, which skips keys it does not know.
+      _ <- Either.cond(
+        List(read.tenants, read.roles, read.groups, read.users, read.platformRoles)
+          .exists(_.nonEmpty),
+        (),
+        "it holds no tenants, roles, groups, users or platformRoles (check the spelling of its " +
+          "top-level keys)"
+      )
+    yield read
+    manifest.fold(reason => throw BootstrapFailed(path, reason), identity)
+
+  /** Where and why the parse failed, with no value of the file. The parser's own message shows the
+    * line it stopped at, and the decoder's the value it refused.
+    */
+  private def unreadable(e: Error): String = e match
+    case ParsingFailure(_, y: MarkedYamlEngineException) =>
+      // Of these messages, only the scanner's and the parser's name no text of the file beyond one
+      // character: the composer's name an undefined alias, which `password: *secret` is.
+      val problem = y match
+        case _: ScannerException | _: ParserException => s": ${y.getProblem}"
+        case _                                        => ""
+      val at = y.getProblemMark
+        .map(m => s" at line ${m.getLine + 1}, column ${m.getColumn + 1}")
+        .orElse("")
+      s"it is not valid YAML$at$problem"
+    case _: ParsingFailure  => "it is not valid YAML"
+    case d: DecodingFailure =>
+      val at = d.pathToRootString.filter(_.nonEmpty).fold("")(p => s" at $p")
+      d.reason match
+        case DecodingFailure.Reason.WrongTypeExpectation(expected, _) =>
+          s"it is not a manifest$at: expected $expected"
+        case DecodingFailure.Reason.MissingField    => s"it is not a manifest$at: missing field"
+        case DecodingFailure.Reason.CustomReason(m) => s"it is not a manifest$at: $m"

@@ -69,6 +69,16 @@ class EventJournalSpec extends AnyFlatSpec with Matchers:
     store.batches.flatten.size shouldBe 2
   }
 
+  it should "count drops through the counters wired after construction" in {
+    var audits     = 0
+    var statements = 0
+    val journal    = new EventJournal(new RecordingStore, capacity = 1)
+    journal.onDropCounters(audits += _, statements += _)
+    (1 to 3).foreach(i => journal.offer(ev(i)))
+    (1 to 4).foreach(i => journal.offerStatement(stev(i)))
+    (audits, statements) shouldBe (2, 3)
+  }
+
   it should "count a failed append as drops and keep going" in {
     var dropped = 0
     val store   = new RecordingStore

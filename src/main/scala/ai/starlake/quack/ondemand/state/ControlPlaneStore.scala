@@ -7,7 +7,9 @@ import ai.starlake.quack.model.{
   MaintenancePolicy,
   MaintenanceRun,
   Pool,
+  PoolKey,
   ReapedRun,
+  RoleDistribution,
   RunCounters,
   RunningNode,
   SnapshotTag,
@@ -23,6 +25,24 @@ import ai.starlake.quack.model.{
 import io.circe.Json
 
 import scala.concurrent.duration.FiniteDuration
+
+/** A pool other releases have nodes of: how many serve, by role, and the ids of all of them, with
+  * the pool's stored target and whether it is in use (enabled, its tenant too, not suspended, a
+  * target over zero), all read at once.
+  */
+final case class OtherServing(
+    serving: RoleDistribution,
+    nodes: Set[String],
+    target: RoleDistribution,
+    inUse: Boolean
+)
+
+object ControlPlaneStore:
+
+  /** A release whose presence row is older than this no longer counts as serving, and counts as
+    * gone.
+    */
+  val PresenceGraceSec = 120
 
 /** Per-entity persistence for the normalized control plane (`qodstate_tenant`,
   * `qodstate_tenant_db`, `qodstate_pool`, `qodstate_node`) plus the RBAC graph (`qodstate_user`,
@@ -314,7 +334,72 @@ trait ControlPlaneStore:
     */
   def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean
 
+  /** The node protocol this store's rows are written with and filtered by, on a runtime several
+    * managers can share; None owns every row.
+    */
+  def nodeOwner: Option[Int] = None
+
+  /** The pool's node rows this manager owns: those of its node protocol, a store built without one
+    * (the local runtime) owning every row. The owner of a row is the protocol it was written with,
+    * else the one the claim of its node names, else the one its server's heartbeat reports. A row
+    * with none of them and no server (a Kubernetes row of an earlier release) is owned by every
+    * manager. [[snapshot]] lists the same rows. Every method keyed by a node id, and
+    * [[deleteNodesForPool]], reaches any release's row.
+    */
   def listNodes(poolId: String): List[RunningNode]
+
+  /** Every pool's target and the node rows [[listNodes]] lists, read together, which reconcile
+    * reads before it takes any pool's lock. None from a store that cannot answer them in one read:
+    * every pool then takes the full repair.
+    */
+  def reconcileView(): Option[ReconcileView] = None
+
+  /** The pool's node rows of other releases, grouped by their owner (None: a server that reports no
+    * node protocol). Empty in a store built without a node protocol.
+    */
+  def otherReleaseNodes(poolId: String): Map[Option[Int], List[RunningNode]] = Map.empty
+
+  /** Per pool id, the nodes of other releases that still serve, counted by role, and what the pool
+    * asks for. A fleet node: its server's heartbeat is younger than `serverDeadAfterSec` (None: of
+    * any age, as silence alone never calls a server dead), reports the node running under the
+    * protocol the row was written with, and still holds that node's claim. On every runtime, the
+    * owner is present: its presence row, when it has one, is younger than
+    * [[ControlPlaneStore.PresenceGraceSec]], or one of its managers holds its node lock. An owner
+    * with no presence row (an earlier release) is counted. A pool where none serves is listed with
+    * zero, so that a report that is wrong for a moment does not hide the other release.
+    */
+  def otherReleaseServing(serverDeadAfterSec: Option[Long]): Map[String, OtherServing] =
+    Map.empty
+
+  /** The node rows of other releases whose node is gone or may be, with their pool and owner. None
+    * while the owner's presence row is at most `graceSec` old or one of its managers holds its node
+    * lock: that release handles its own nodes. Else a row with no server is a candidate only, and
+    * the caller must see that its runtime no longer has the node: silence never proves a pod
+    * unused. A fleet row is gone when its server has no heartbeat record, reports another protocol
+    * than the row was written with, or has been silent longer than `serverDeadAfterSec` (None:
+    * silence alone never tells) and the owner has a presence row: an earlier release writes none,
+    * so nothing tells that its managers stopped, and a silent server may still serve theirs. Not
+    * gone when another server holds its claim: it was moving there when its manager stopped. That
+    * claim protects the row, unless its server reports this manager's protocol and the assignment
+    * names none (an earlier release wrote it). A fleet node whose managers are gone but whose
+    * server still runs it is not gone, so a rollback finds it running. Empty until this manager's
+    * own presence writes have been steady for two minutes.
+    */
+  def goneReleaseNodes(
+      serverDeadAfterSec: Option[Long],
+      graceSec: Int = ControlPlaneStore.PresenceGraceSec
+  ): List[(PoolKey, Option[Int], RunningNode)] = Nil
+
+  /** Releases the claim of a fleet node and deletes its row, only if [[goneReleaseNodes]] still
+    * names it once its server can no longer report: a server back in between keeps both. True when
+    * it was removed.
+    */
+  def removeGoneServerNode(
+      nodeId: String,
+      serverDeadAfterSec: Option[Long],
+      graceSec: Int = ControlPlaneStore.PresenceGraceSec
+  ): Boolean = false
+
   def deleteNode(nodeId: String): Unit
 
   /** True when a qodstate_node row exists for `nodeId` (any pool). */
@@ -414,6 +499,14 @@ trait ControlPlaneStore:
     * while a clear applies). A missing id is a no-op.
     */
   def setUserPatMaxTtl(userId: String, sec: Option[Long]): Unit
+
+  /** Adds the token a manifest declares for `userId`, or says why not ([[PatDeclared]]). A token
+    * that was revoked is never made live again.
+    */
+  def declarePat(userId: String, pat: DeclaredPat, ceilingSec: Long): PatDeclared
+
+  /** Every live token with its hash, oldest first; `ceilingSec` is QOD_PAT_MAX_TTL_SEC. */
+  def livePatsWithHash(ceilingSec: Long): List[(PatRecord, String)]
 
   // ---------------- RBAC: roles ------------------------------------------
 
@@ -611,13 +704,20 @@ trait ControlPlaneStore:
     */
   def atomically[A](f: => A): A
 
-  /** Runs `f` as one [[atomically]] transaction only while the store holds no tenant, and answers
-    * None without running it otherwise. No other transaction can create a tenant until `f` commits,
-    * so the emptiness `f` relies on still holds when its writes land. A store that already holds a
-    * tenant answers None without taking that lock; waits for the lock and inside `f` are bounded by
-    * `lockTimeout`, past which it throws.
+  /** Whether a bootstrap manifest may still be imported: the store holds no tenant, and no
+    * [[bootstrapOnce]] has committed on it. Tenants alone do not tell, as a manifest can hold only
+    * users.
     */
-  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A]
+  def awaitsBootstrap(): Boolean
+
+  /** Runs `f`, the import of a bootstrap manifest, as one [[atomically]] transaction that also
+    * records it, only while the store [[awaitsBootstrap]], and answers None without running it
+    * otherwise. No other transaction can create a tenant, or bootstrap, until `f` commits, so the
+    * emptiness `f` relies on still holds when its writes land. A store that does not await a
+    * bootstrap answers None without taking that lock; waits for the lock and inside `f` are bounded
+    * by `lockTimeout`, past which it throws.
+    */
+  def bootstrapOnce[A](lockTimeout: FiniteDuration)(f: => A): Option[A]
 
   /** Takes the snapshot-pin lock of (tenant, tenantDb), blocking while another holder has it, until
     * the returned handle is closed. Maintenance's expiry holds it from reading the pinned snapshots
@@ -785,6 +885,15 @@ trait ControlPlaneStore:
 
   /** Cheap liveness probe for readiness checks. */
   def ping(): Boolean = true
+
+/** [[ControlPlaneStore.reconcileView]]: by pool id, each pool's stored target and its node rows,
+  * ordered by node id as [[ControlPlaneStore.listNodes]] orders them. A pool with no node row has
+  * no entry in `nodes`.
+  */
+final case class ReconcileView(
+    targets: Map[String, ai.starlake.quack.model.RoleDistribution],
+    nodes: Map[String, List[RunningNode]]
+)
 
 /** A tombstone row for a managed-object-store prefix carved out for one tenant-db. `deletedAt` /
   * `purgeEligibleAt` are `None` while the tenant-db is live; both get set together when it is

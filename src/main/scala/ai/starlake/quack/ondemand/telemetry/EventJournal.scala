@@ -25,14 +25,22 @@ final class EventJournal(
     onStatementDrop: Int => Unit = _ => ()
 ) extends LazyLogging:
 
+  @volatile private var auditDropHook: Int => Unit     = onDrop
+  @volatile private var statementDropHook: Int => Unit = onStatementDrop
+
+  /** Wire the drop counters after construction (the metrics come up after the journal). */
+  def onDropCounters(audit: Int => Unit, statements: Int => Unit): Unit =
+    auditDropHook = audit
+    statementDropHook = statements
+
   private val queue          = new ArrayBlockingQueue[AuditEvent](capacity)
   private val statementQueue = new ArrayBlockingQueue[StatementEvent](capacity)
 
   def offer(e: AuditEvent): Unit =
-    if store.enabled then if !queue.offer(e) then onDrop(1)
+    if store.enabled then if !queue.offer(e) then auditDropHook(1)
 
   def offerStatement(e: StatementEvent): Unit =
-    if store.enabled then if !statementQueue.offer(e) then onStatementDrop(1)
+    if store.enabled then if !statementQueue.offer(e) then statementDropHook(1)
 
   /** Drain everything currently queued, in batches of at most batchMax. Audit events are flushed
     * first, then statement events. A failed batch append counts the dropped rows through the
@@ -45,7 +53,7 @@ final class EventJournal(
       try store.appendAudit(batch)
       catch
         case NonFatal(e) =>
-          onDrop(batch.size)
+          auditDropHook(batch.size)
           logger.error(
             s"telemetry journal audit append failed, ${batch.size} events dropped: ${e.getMessage}"
           )
@@ -57,7 +65,7 @@ final class EventJournal(
       try store.appendStatements(batch)
       catch
         case NonFatal(e) =>
-          onStatementDrop(batch.size)
+          statementDropHook(batch.size)
           logger.error(
             s"telemetry journal statement append failed, ${batch.size} events dropped: ${e.getMessage}"
           )

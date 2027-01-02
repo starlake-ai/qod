@@ -22,8 +22,9 @@ import scala.collection.concurrent.TrieMap
 
 class FleetReconcileSpec extends AnyFlatSpec with Matchers:
 
-  /** Fleet-like double: a finite count of free servers; `start` raises NoFreeServer when none is
-    * left. Nodes are pid-less, so liveness comes from `liveNodeIds` as for the fleet backend.
+  /** Fleet-like double: a finite count of free servers; a start's claim, made in slot order as the
+    * fleet backend's is ([[QuackBackend.claimStart]]), raises NoFreeServer when none is left. Nodes
+    * are pid-less, so liveness comes from `liveNodeIds` as for the fleet backend.
     */
   private final class FleetLikeBackend extends QuackBackend:
     def allowsLocalFiles = true
@@ -37,7 +38,9 @@ class FleetReconcileSpec extends AnyFlatSpec with Matchers:
     // Node ids whose start raises a non-NoFreeServer failure, free server or not.
     @volatile var failIds: Set[String]         = Set.empty
     val liveIds                                = scala.collection.mutable.Set.empty[String]
-    def start(spec: NodeSpec): IO[RunningNode] = IO.defer {
+    def start(spec: NodeSpec): IO[RunningNode] =
+      IO.uncancelable(poll => claimStart(spec).flatMap(_.run(poll)))
+    override def claimStart(spec: NodeSpec): IO[QuackBackend.ClaimedStart] = IO.defer {
       if failWith.isDefined then IO.raiseError(failWith.get)
       else if failIds(spec.nodeId) then IO.raiseError(new RuntimeException(s"boom ${spec.nodeId}"))
       else if freeServers <= 0 then
@@ -66,7 +69,9 @@ class FleetReconcileSpec extends AnyFlatSpec with Matchers:
           maxConcurrent = spec.maxConcurrent,
           serverName = Some("srv-" + nodes.size)
         )
-        nodes.put(spec.nodeId, n); liveIds += spec.nodeId; IO.pure(n)
+        nodes.put(spec.nodeId, n); liveIds += spec.nodeId
+        // The release frees the server, as the fleet's releases its claim.
+        IO.pure(QuackBackend.ClaimedStart(IO.pure(n), stop(spec.poolKey, spec.nodeId)))
     }
     def stop(key: PoolKey, id: String): IO[Unit] =
       IO { nodes.remove(id); liveIds -= id; freeServers += 1 }
@@ -842,6 +847,30 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  it should "free a server whose node no row names, and keep the pool's own" in {
+    val fx = new Fx
+    fx.run {
+      fx.join("a")
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      fx.join("b")
+      // A manager claimed -5 on `b` and died before writing the node row; the agent runs it.
+      fx.inner
+        .claim(
+          FleetAssignment(0, id(5), fx.key, 0, "t", "memory", Map.empty, "", "", ""),
+          30,
+          None
+        )
+        .isRight shouldBe true
+      fx.eventually(fx.inner.get("b").get.nodeState == "running")
+      val epoch = fx.inner.get("a").get.assignmentEpoch
+      fx.sup.reconcile().unsafeRunSync()
+      fx.inner.get("b").get.assignedNodeId shouldBe None
+      fx.holder(id(1)) shouldBe List("a")
+      fx.inner.get("a").get.assignmentEpoch shouldBe epoch
+      fx.rowIds shouldBe List(id(1))
+    }
+  }
+
   it should "fill a pending slot only once the waiting server is approved" in {
     val fx = new Fx
     fx.run {
@@ -856,6 +885,27 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
       fx.holder(id(1)) shouldBe List("a")
       fx.rowServer(id(1)) shouldBe Some("a")
       fx.sup.pendingCount(fx.key) shouldBe 0
+    }
+  }
+
+  it should "take no lock of a pool whose nodes run where their rows say, and one of a pool whose node moved" in {
+    val locks = new TallyPoolLocker
+    val fx    = new Fx(locks)
+    fx.run {
+      fx.join("a")
+      fx.join("b")
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      val before = locks.of(fx.key)
+      fx.sup.reconcile().unsafeRunSync()
+      locks.of(fx.key) shouldBe before
+      // -1 moves to `b` without its row: the pool is repaired under its lock, and the row follows.
+      fx.kill("a")
+      val moved = fx.inner.get("a").get.assignment.get.copy(token = "moved")
+      fx.inner.claimReplacing(moved, 30, None).isRight shouldBe true
+      fx.eventually(fx.inner.get("b").get.nodeState == "running")
+      fx.sup.reconcile().unsafeRunSync()
+      locks.of(fx.key) shouldBe before + 1
+      fx.rowServer(id(1)) shouldBe Some("b")
     }
   }
 
@@ -1058,6 +1108,42 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  it should "claim servers in slot order, then wait for every node at once" in {
+    val fx = new Fx
+    fx.join("a"); fx.join("b"); fx.join("c"); fx.join("d")
+    fx.run {
+      // No node gets past `starting` until the test lets them: every slot is claimed meanwhile.
+      fx.agents.values.foreach(_.starting = true)
+      val creating = fx.sup.createPool(fx.key, RoleDistribution(0, 0, 4)).start.unsafeRunSync()
+      fx.eventually((1 to 4).forall(i => fx.holder(id(i)).nonEmpty))
+      // The oldest free server goes to the lowest slot, as when the claims ran one after another.
+      (1 to 4).map(i => fx.holder(id(i))) shouldBe List("a", "b", "c", "d").map(List(_))
+      fx.agents.values.foreach(_.starting = false)
+      val nodes = creating.joinWithNever.unsafeRunSync()
+      nodes.map(_.nodeId) shouldBe (1 to 4).map(id).toList
+      nodes.map(_.serverName) shouldBe List("a", "b", "c", "d").map(Some(_))
+      fx.rowIds shouldBe (1 to 4).map(id).toList
+    }
+  }
+
+  it should "release every claim of a create when one of its nodes fails, without waiting for the others" in {
+    val fx = new Fx
+    fx.join("a"); fx.join("b"); fx.join("c")
+    fx.run {
+      // `a` and `b` would report their nodes `starting` until the startup timeout; `c` fails.
+      fx.agents("a").starting = true
+      fx.agents("b").starting = true
+      fx.agents("c").failing = true
+      val err = intercept[FleetNodeFailed] {
+        fx.sup.createPool(fx.key, RoleDistribution(0, 0, 3)).unsafeRunSync()
+      }
+      err.nodeId shouldBe id(3)
+      fx.inner.list().flatMap(_.assignedNodeId) shouldBe empty
+      fx.rowIds shouldBe empty
+      fx.sup.get(fx.key).toList.flatMap(_.nodes) shouldBe empty
+    }
+  }
+
   it should "not resurrect a node a concurrent scale to 0 is stopping (in-process pool lock)" in {
     val fx = new Fx(PoolLocker.inProcess())
     fx.join("a")
@@ -1088,8 +1174,9 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
   /** Forwards every call to `u` and records the node ids `stop` is called with. */
   private final class StopRecording(u: QuackBackend) extends QuackBackend:
     val stopped = new java.util.concurrent.ConcurrentLinkedQueue[String]()
-    def start(spec: NodeSpec): IO[RunningNode]       = u.start(spec)
-    def stop(key: PoolKey, nodeId: String): IO[Unit] =
+    def start(spec: NodeSpec): IO[RunningNode]                             = u.start(spec)
+    override def claimStart(spec: NodeSpec): IO[QuackBackend.ClaimedStart] = u.claimStart(spec)
+    def stop(key: PoolKey, nodeId: String): IO[Unit]                       =
       IO(stopped.add(nodeId)) *> u.stop(key, nodeId)
     def isAlive(nodeId: String): Boolean                            = u.isAlive(nodeId)
     def discoverExisting(): IO[List[RunningNode]]                   = u.discoverExisting()

@@ -539,15 +539,17 @@ export interface ExportListResponse {
   exports: ExportJob[];
 }
 
-/** Anyone holding `url` downloads the file until `expiresAt`: treat it as a password. */
-export interface ExportLinkResponse {
+/** The file of the caller's own export, to download now: anyone holding `url` downloads it until
+  * `expiresAt`, a minute away at most. */
+export interface ExportOpenResponse {
   url: string;
   expiresAt: string;
 }
 
 /** A folder a tenant's exports go to (`/api/tenant/export-destination/*`), with keys of its own. The
   * secret is write-only: `secretSet` says that one is stored. `maxBytes` null means the manager's
-  * limit, `linkSeconds` 0 no download links, `endpoint` null AWS. */
+  * limit, `linkSeconds` 0 no download links that open by themselves, `endpoint` null AWS. With
+  * `signedInLinks` a link leads to the console, for the user who ran the export alone. */
 export interface ExportDestination {
   tenant: string;
   name: string;
@@ -557,6 +559,7 @@ export interface ExportDestination {
   urlStyle: string | null;
   maxBytes: number | null;
   linkSeconds: number;
+  signedInLinks: boolean;
   accessKeyId: string | null;
   secretSet: boolean;
   createdAt: string;
@@ -579,6 +582,7 @@ export interface ExportDestinationAddRequest {
   urlStyle?: string;
   maxBytes?: number;
   linkSeconds?: number;
+  signedInLinks?: boolean;
 }
 
 /** A field left out stays as it is; an empty `region`, `endpoint` or `urlStyle`, or a `maxBytes` of
@@ -594,6 +598,7 @@ export interface ExportDestinationUpdateRequest {
   urlStyle?: string;
   maxBytes?: number;
   linkSeconds?: number;
+  signedInLinks?: boolean;
 }
 
 /** Workload identity (`/api/tenant/workload/*`): an issuer a tenant trusts. `effectiveAudience`

@@ -6,6 +6,7 @@ import ai.starlake.quack.ondemand.state.{
   ControlPlaneSnapshot,
   ControlPlaneStore,
   FederatedSourceStore,
+  PatRecord,
   UserKind
 }
 import com.typesafe.scalalogging.LazyLogging
@@ -62,13 +63,20 @@ object ManifestExporter extends LazyLogging:
     *   manifest. Secrets with an inline value are exported as "***REDACTED***"; external-ref
     *   secrets carry their ref verbatim. Pass None in file-mode or in tests that do not exercise
     *   federation.
+    * @param withTokens
+    *   writes the hashes of the users' live tokens (`users[].tokens`), which then work wherever the
+    *   manifest is imported. Off unless the caller asks for it.
+    * @param patCeilingSec
+    *   QOD_PAT_MAX_TTL_SEC, which bounds the expiry written for a token.
     */
   def build(
       store: ControlPlaneStore,
       exportedAt: Instant,
       managerVersion: String,
       hostname: String,
-      federatedStore: Option[FederatedSourceStore] = None
+      federatedStore: Option[FederatedSourceStore] = None,
+      withTokens: Boolean = false,
+      patCeilingSec: Long = 0L
   ): Either[ReservedNameRows, ConfigManifest] =
 
     // Pull the whole graph in one round-trip; the per-tenant loop below
@@ -83,7 +91,46 @@ object ManifestExporter extends LazyLogging:
         case g if !g.builtin && BuiltinRbac.isReserved(g.name) => s"${g.tenantId}/group/${g.name}"
       }).sorted
     if offenders.nonEmpty then Left(ReservedNameRows(offenders))
-    else Right(buildManifest(store, snap, exportedAt, managerVersion, hostname, federatedStore))
+    else
+      val tokens =
+        if withTokens then Some(exportedTokens(store.livePatsWithHash(patCeilingSec))) else None
+      Right(
+        buildManifest(store, snap, exportedAt, managerVersion, hostname, federatedStore, tokens)
+      )
+
+  /** The tokens an export writes, by user id. A token made from another one is left out, as an
+    * import would cut it loose from the token whose revocation ends it. One that never expires is
+    * left out too, as a manifest needs an expiry. The expiry written is the effective one, so a
+    * restored token never outlives what its owner's maximum allowed.
+    */
+  private def exportedTokens(
+      live: List[(PatRecord, String)]
+  ): Map[String, List[ManifestToken]] =
+    val (children, roots) = live.partition(_._1.parentId.isDefined)
+    val (dated, endless)  = roots.partition(_._1.expiresAt.isDefined)
+    if children.nonEmpty || endless.nonEmpty then
+      logger.error(
+        s"manifest export: left out ${children.size} token(s) made from another token and " +
+          s"${endless.size} token(s) that never expire: create new ones where the manifest is " +
+          "imported"
+      )
+    dated.groupMap(_._1.userId) { case (r, hash) =>
+      def axis(v: Option[Set[String]]) = v.map(_.toList.sorted)
+      ManifestToken(
+        name = r.name,
+        tokenHash = hash,
+        expiresAt = r.expiresAt.get,
+        roles = axis(r.restriction.roles),
+        databases = axis(r.restriction.databases),
+        pools = axis(r.restriction.pools),
+        tools = axis(r.restriction.tools),
+        verbCeiling = r.restriction.verbCeiling,
+        dropAdmin = r.restriction.dropAdmin,
+        stmtTimeoutMs = r.restriction.stmtTimeoutMs,
+        maxRows = r.restriction.maxRows,
+        branchOnly = r.restriction.branchOnly
+      )
+    }
 
   private def buildManifest(
       store: ControlPlaneStore,
@@ -91,7 +138,8 @@ object ManifestExporter extends LazyLogging:
       exportedAt: Instant,
       managerVersion: String,
       hostname: String,
-      federatedStore: Option[FederatedSourceStore]
+      federatedStore: Option[FederatedSourceStore],
+      tokensByUser: Option[Map[String, List[ManifestToken]]]
   ): ConfigManifest =
     val dbsByTenant = snap.tenantDbs.groupBy(_.tenantId)
     // Authorized locations are not part of the snapshot.
@@ -349,7 +397,8 @@ object ManifestExporter extends LazyLogging:
             roles = userRoleNames,
             groups = userGroupNames,
             poolGrants = userPoolGrants,
-            patMaxTtlSec = Some(u.patMaxTtlSec.getOrElse(0L))
+            patMaxTtlSec = Some(u.patMaxTtlSec.getOrElse(0L)),
+            tokens = tokensByUser.flatMap(_.get(u.id))
           )
         }
 
@@ -434,7 +483,8 @@ object ManifestExporter extends LazyLogging:
           if u.kind.equalsIgnoreCase(UserKind.Staff) then
             store.listUserPlatformRoleIds(u.id).flatMap(store.getPlatformRole).map(_.name).sorted
           else Nil,
-        patMaxTtlSec = Some(u.patMaxTtlSec.getOrElse(0L))
+        patMaxTtlSec = Some(u.patMaxTtlSec.getOrElse(0L)),
+        tokens = tokensByUser.flatMap(_.get(u.id))
       )
     }
 

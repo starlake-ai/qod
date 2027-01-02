@@ -39,9 +39,9 @@ object BodyBytes:
 /** Turns the data statement's `ArrowReader` into the edge's bodies: a JSON array of objects, or RFC
   * 4180 CSV.
   *
-  * This does not reuse `ArrowRowsDecoder`: its `toString` fallback loses information on nested
-  * types, and the JSON contract here is exact. Every value goes through ONE mapping to a circe
-  * [[Json]], and CSV is derived from it, so the two formats cannot disagree on a type:
+  * The JSON contract here is exact, and MCP's `ArrowRowsDecoder` takes its cells from it. Every
+  * value goes through ONE mapping to a circe [[Json]], and CSV is derived from it, so the two
+  * formats cannot disagree on a type:
   *
   *   - integers up to 64 bits (signed or unsigned) are JSON numbers;
   *   - DECIMAL is an exact plain number built from the vector's `BigDecimal`, never a double;
@@ -132,7 +132,7 @@ object RestResultEncoder:
   /** The one buffer a page is encoded into. Its backing array is handed on as the body without a
     * copy ([[BodyBytes]]), which `ByteArrayOutputStream.toByteArray` would make.
     */
-  private final class Utf8Buffer extends ByteArrayOutputStream(8192):
+  private[rest] final class Utf8Buffer(size: Int = 8192) extends ByteArrayOutputStream(size):
     /** Appends the UTF-8 bytes of `text`; returns how many. */
     def append(text: String): Int = append(text.getBytes(UTF_8))
 
@@ -229,7 +229,7 @@ object RestResultEncoder:
     case _: ListVector | _: LargeListVector | _: FixedSizeListVector | _: StructVector =>
       val nested = nestedLeast(v, dicts)
       i => if v.isNull(i) then 0L else nested(i)
-    case x: UnionVector      => i => leastOf(x.getVector(i), dicts)(i)
+    case x: UnionVector      => byMember(x)(leastOf(_, dicts))
     case x: DenseUnionVector =>
       i => leastOf(x.getVectorByType(x.getTypeId(i)), dicts)(x.getOffset(i))
     case _ => floorOf(v)
@@ -261,7 +261,7 @@ object RestResultEncoder:
         val own   = 2L + names + math.max(0, members.size - 1)
         val cells = members.map(nestedLeast(_, dicts))
         i => cells.foldLeft(own)((acc, c) => acc + c(i))
-      case x: UnionVector      => i => nestedLeast(x.getVector(i), dicts)(i)
+      case x: UnionVector      => byMember(x)(nestedLeast(_, dicts))
       case x: DenseUnionVector =>
         i => nestedLeast(x.getVectorByType(x.getTypeId(i)), dicts)(x.getOffset(i))
       case _ if holdsText(v) =>
@@ -338,7 +338,9 @@ object RestResultEncoder:
     else number(bd.toPlainString)
 
   private def instantOf(raw: Long, unit: TimeUnit): Instant = unit match
-    case TimeUnit.SECOND      => Instant.ofEpochSecond(raw)
+    // Through milliseconds, which stop at their bounds: infinity is more seconds than an Instant has.
+    case TimeUnit.SECOND =>
+      Instant.ofEpochMilli(java.util.concurrent.TimeUnit.SECONDS.toMillis(raw))
     case TimeUnit.MILLISECOND => Instant.ofEpochMilli(raw)
     case TimeUnit.MICROSECOND =>
       Instant.ofEpochSecond(Math.floorDiv(raw, 1000000L), Math.floorMod(raw, 1000000L) * 1000L)
@@ -393,11 +395,19 @@ object RestResultEncoder:
           case x: StructVector =>
             val children = x.getChildrenFromFields.asScala.toVector.map(floorOf)
             i => children.foldLeft(0L)((acc, c) => acc + c(i))
-          case x: UnionVector      => i => floorOf(x.getVector(i))(i)
+          case x: UnionVector      => byMember(x)(floorOf)
           case x: DenseUnionVector =>
             i => floorOf(x.getVectorByType(x.getTypeId(i)))(x.getOffset(i))
           case _ => _ => 0L
     i => if v.isNull(i) then 0L else f(i)
+
+  /** A reader for the rows of `x`: each row through the reader of the member it holds, at the same
+    * index. DuckDB numbers the members from 0, in order. `UnionVector.getVector(i)` looks a member
+    * up by its Arrow type and answers another, empty vector for a list or a struct.
+    */
+  private[quack] def byMember[A](x: UnionVector)(read: ValueVector => Int => A): Int => A =
+    val members = x.getChildrenFromFields.asScala.toVector.map(read)
+    i => members(x.getTypeValue(i))(i)
 
   private def base64Length(bytes: Long): Long = 4L * ((bytes + 2L) / 3L)
 
@@ -503,8 +513,7 @@ object RestResultEncoder:
       )
       i => Json.fromFields(children.map((name, enc) => name -> enc(i)))
     case x: UnionVector =>
-      // Sparse union: the member vector for this row's type id, at the same row index.
-      i => encoderFor(x.getVector(i), dicts)(i)
+      byMember(x)(encoderFor(_, dicts))
     case x: DenseUnionVector =>
       i => encoderFor(x.getVectorByType(x.getTypeId(i)), dicts)(x.getOffset(i))
     // Last resort for a vector type DuckDB does not export today; never reached by the pinned

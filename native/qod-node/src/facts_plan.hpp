@@ -5,7 +5,8 @@
 // no policy boundary, decorrelated as DuckDB's planner does, then optimized by an allowlist of DuckDB's own
 // optimizers called directly, in RunBuiltInOptimizers' order. Only rewrites that hold for any data and leave a
 // plan SQL can express are run: statistics never change an answer here (the two
-// optimizers that read estimates only choose an order).
+// optimizers that read estimates only choose an order). One rewrite is qod-node's own: removals of duplicates
+// are written as aggregates, which the planner splits (GroupBeforeExchanges).
 
 #include "duckdb.hpp"
 #include "duckdb/common/enums/optimizer_type.hpp"

@@ -14,7 +14,7 @@ const SSO_ERROR_COPY: Record<string, { title: string; detail: string }> = {
   admin_required: {
     title: 'Admin access required',
     detail:
-      'This console is restricted to admin users. If you are a tenant admin, sign in via your tenant URL (e.g. /ui/?tenant=YOURTENANT).',
+      'This sign-in is for platform administrators. If you belong to a tenant, sign in via your tenant URL (e.g. /ui/?tenant=YOURTENANT).',
   },
   invalid_state: {
     title: 'Session expired',
@@ -88,6 +88,7 @@ const CatalogTableDetail = lazy(() => import('./pages/CatalogTableDetail'));
 const IcebergTableDetail = lazy(() => import('./pages/IcebergTableDetail'));
 const Config = lazy(() => import('./pages/Config'));
 const Profile = lazy(() => import('./pages/Profile'));
+const ExportFile = lazy(() => import('./pages/ExportFile'));
 const SecurityAudit = lazy(() => import('./pages/SecurityAudit'));
 const Staff = lazy(() => import('./pages/Staff'));
 const QuickConnect = lazy(() => import('./pages/QuickConnect'));
@@ -107,13 +108,14 @@ const WorkloadIdentitiesPage = lazy(() => tenantPages().then(m => ({ default: m.
 const ExportDestinationsPage = lazy(() => tenantPages().then(m => ({ default: m.ExportDestinationsPage })));
 const AccessControlPage = lazy(() => tenantPages().then(m => ({ default: m.AccessControlPage })));
 
-/** The Profile page, one section per route (`/settings/profile/<section>`); the bare path opens the
- *  first section. Shared by every layout. */
+/** The Profile page, one section per route (`/settings/profile/<section>`), whose bare path opens the
+ *  first section, and the page an export's signed-in link leads to. Shared by every layout. */
 function profileRoutes() {
   return (
     <>
       <Route path="/settings/profile" element={<Navigate to={profileSectionPath(DEFAULT_PROFILE_SECTION)} replace />} />
       <Route path="/settings/profile/:section" element={<Profile />} />
+      <Route path="/exports/:id" element={<ExportFile />} />
     </>
   );
 }

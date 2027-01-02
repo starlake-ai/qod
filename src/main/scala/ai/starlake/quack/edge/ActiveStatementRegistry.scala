@@ -22,7 +22,9 @@ final case class ActiveStatement(
     /** False for a statement kept out of [[ActiveStatementRegistry.list]] (a schema probe): it is
       * killed, expired and revoked like any other, and its end is not recorded in history.
       */
-    listed: Boolean = true
+    listed: Boolean = true,
+    /** The pool's tenant-db (`PoolKey.tenantDb`), which the stored history keeps with a stop. */
+    tenantDb: Option[String] = None
 )
 
 /** Per-replica registry of currently-executing statements.
@@ -76,12 +78,14 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
       patId: Option[String] = None,
       now: Instant = Instant.now(),
       deadline: Option[Instant] = None,
-      listed: Boolean = true
+      listed: Boolean = true,
+      tenantDb: Option[String] = None
   ): String =
     val id      = UUID.randomUUID().toString
     val preview = if sql.length <= sqlPreviewChars then sql else sql.take(sqlPreviewChars) + "…"
-    val info    = ActiveStatement(id, user, tenant, pool, nodeId, preview, now, patId, listed)
-    val handle  = Handle(() => true, () => ())
+    val info    =
+      ActiveStatement(id, user, tenant, pool, nodeId, preview, now, patId, listed, tenantDb)
+    val handle = Handle(() => true, () => ())
     entries.put(id, Entry(info, new AtomicReference(handle), deadline))
     id
 

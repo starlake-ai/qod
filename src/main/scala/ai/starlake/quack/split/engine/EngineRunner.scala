@@ -806,7 +806,10 @@ final class EngineRunner(
                             StatementTask(node, EngineRun.StageTask, d.ms, StatementTask.Ok),
                             ran(StatementTask.Ok, Some(rows))
                           )
-                          quietly("rates")(rates.learn(r.poolKey, bytes, d.ms))
+                          // A task that reads a table lasts as long as its reading, whatever the
+                          // exchange could take.
+                          if graph.stage(d.stage).reads.isEmpty then
+                            quietly("rates")(rates.learn(r.poolKey, bytes, d.ms))
                           // A policy holder's streams follow its stage graph: kept out, as its tasks.
                           if r.shapeShown then
                             quietly("metrics")(

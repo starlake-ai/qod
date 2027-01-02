@@ -12,8 +12,13 @@ class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
     allowedEndpoints = List("http://127.0.0.1:9000"),
     maxBytes = 536870912L,
     maxLinkSec = 3600,
-    managedBucket = Some("qod-managed")
+    managedBucket = Some("qod-managed"),
+    publicAddress = Some("https://qod.example.com")
   )
+
+  /** A new destination's: nothing was stored before it. */
+  private def validate(in: Input, limits: Limits) =
+    ExportDestinationRules.validate(in, limits, signedInBefore = false)
 
   private def in(
       name: String = "Finance",
@@ -35,6 +40,7 @@ class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
     secretAccessKey = a.secretAccessKey,
     maxBytes = a.maxBytes,
     linkSeconds = a.linkSeconds,
+    signedInLinks = a.signedInLinks,
     createdAt = 1L,
     updatedAt = 1L,
     createdBy = None
@@ -120,6 +126,70 @@ class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
   it should "never print the secret" in {
     in().toString should not include "s3cr3t"
     validate(in(), limits).toOption.get.toString should not include "s3cr3t"
+  }
+
+  private def signedIn(linkSeconds: Option[Int] = None) =
+    in(linkSeconds = linkSeconds).copy(signedInLinks = true)
+
+  "links that need a sign-in" should "take the place of links anyone may use" in {
+    for sent <- List(None, Some(0)) do
+      validate(signedIn(sent), limits).map(a => (a.signedInLinks, a.linkSeconds)) shouldBe
+        Right((true, 0))
+    for sent <- List(-1, 1, 900, 3601) do
+      validate(signedIn(Some(sent)), limits).left.map(_._1) shouldBe Left("invalid_link_seconds")
+    validate(in(), limits).map(a => (a.signedInLinks, a.linkSeconds)) shouldBe Right((false, 900))
+  }
+
+  it should "be refused, with the setting to change, while none could be opened" in {
+    def refused(l: Limits): String =
+      val (code, why) = validate(signedIn(), l).left.toOption.get
+      code shouldBe "signed_in_links_unavailable"
+      why
+    refused(limits.copy(publicAddress = None)) should
+      (include("QOD_PUBLIC_BASE_URL") and include("QOD_MGMT_PUBLIC_BASE_URL"))
+    refused(limits.copy(maxLinkSec = 0)) should include("QOD_EXPORT_MAX_LINK_SEC")
+  }
+
+  // The operator's setting went away since: a change of the size alone is no reason to refuse.
+  it should "stay as stored whatever became of the operator's settings" in
+    List(limits.copy(publicAddress = None), limits.copy(maxLinkSec = 0)).foreach { l =>
+      ownLimits(signedIn().copy(maxBytes = Some(1024L)), l, signedInBefore = true) shouldBe
+        Right(OwnLimits(Some(1024L), 0, signedInLinks = true))
+    }
+
+  "publicAddress" should "be QOD_PUBLIC_BASE_URL, and the sign-in's own when that one is empty" in {
+    val (own, signIn) = ("https://qod.example.com", "https://sso.example.com")
+    publicAddress(own, signIn) shouldBe Some(own)
+    publicAddress(s" $own/ ", "") shouldBe Some(own)
+    publicAddress("  ", s"$signIn/") shouldBe Some(signIn)
+    publicAddress("", "http://localhost:20900") shouldBe Some("http://localhost:20900")
+    publicAddress("", "") shouldBe None
+  }
+
+  it should "be an http(s) URL with a host, or none" in
+    List("qod.example.com", "qod.example.com:20900", "/ui", "ftp://qod.example.com", "https://")
+      .foreach(bad => publicAddress(bad, "https://sso.example.com") shouldBe None)
+
+  "consoleLink" should "name the export and its tenant" in {
+    consoleLink("https://qod.example.com", "exp-1", "acme") shouldBe
+      "https://qod.example.com/ui/exports/exp-1?tenant=acme"
+    // An id an old manifest brought can hold more than letters and digits.
+    consoleLink("https://qod.example.com", "exp-1", "a&b=c") shouldBe
+      "https://qod.example.com/ui/exports/exp-1?tenant=a%26b%3Dc"
+  }
+
+  "an opened file's link" should "live a minute at most, and less where a limit is lower" in {
+    val shareable = destinationOf(validate(in(), limits).toOption.get)
+    val signIn    = shareable.copy(linkSeconds = 0, signedInLinks = true)
+    openSecondsNow(shareable, limits) shouldBe 60
+    openSecondsNow(shareable.copy(linkSeconds = 45), limits) shouldBe 45
+    openSecondsNow(shareable.copy(linkSeconds = 0), limits) shouldBe 0
+    openSecondsNow(signIn, limits) shouldBe 60
+    openSecondsNow(signIn, limits.copy(maxLinkSec = 20)) shouldBe 20
+    openSecondsNow(signIn, limits.copy(maxLinkSec = 0)) shouldBe 0
+    // Written beside the setting by an older manager: no link anyone may use comes of it.
+    linkSecondsNow(signIn.copy(linkSeconds = 900), limits) shouldBe 0
+    openSecondsNow(signIn.copy(linkSeconds = 5), limits) shouldBe 60
   }
 
   "normalizeName" should "read a name as the store keeps it" in {

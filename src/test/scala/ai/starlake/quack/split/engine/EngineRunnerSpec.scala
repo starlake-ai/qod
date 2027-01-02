@@ -1793,19 +1793,33 @@ class EngineRunnerSpec extends AnyFlatSpec with Matchers:
     held.meters(EngineInstruments.StreamRate) shouldBe empty
   }
 
-  it should "learn the pool's exchange throughput from the producers that sent enough to measure" in {
-    val big = new Harness(task =
+  /** What the pool's exchanges move at once a q01 has run whose producers sent 128 MiB into each
+    * exchange of `big` and 1 KiB into the other: its stage 0 reads lineitem and feeds e0, its stage
+    * 1 reads no table and feeds e1.
+    */
+  private def learnedFrom(big: Set[Int]): Double =
+    val h = new Harness(task =
       (_, p, _) =>
         IO.pure(
           TaskAnswer.Sent(
-            p.stage.toList.flatMap(_.sends).map(s => SentRows(s.exchange, 0, 1L, 128L << 20))
+            p.stage.toList
+              .flatMap(_.sends)
+              .map(s => SentRows(s.exchange, 0, 1L, if big(s.exchange) then 128L << 20 else 1024L))
           )
         )
     )
-    big.run()
+    h.run()
+    h.rates.of(Key)
+
+  it should "learn the pool's exchange throughput from the producers that read no table" in {
     // Each task lasts a whole number of the harness's seconds, so at most 128 MiB a second.
-    big.rates.of(Key) should (be > 0.0 and be <= 128.0 * 1024 * 1024)
-    val small = new Harness()
-    small.run()
-    small.rates.of(Key) shouldBe CostModel.DefaultExchangeBytesPerSec
+    learnedFrom(big = Set(1)) should (be > 0.0 and be <= 128.0 * 1024 * 1024)
+  }
+
+  it should "learn no exchange throughput from a producer that reads a table" in {
+    learnedFrom(big = Set(0)) shouldBe CostModel.DefaultExchangeBytesPerSec
+  }
+
+  it should "learn no exchange throughput from producers that sent too little to measure" in {
+    learnedFrom(big = Set.empty) shouldBe CostModel.DefaultExchangeBytesPerSec
   }

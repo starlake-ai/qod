@@ -1,6 +1,8 @@
 package ai.starlake.quack.edge.rest
 
 import ai.starlake.quack.model.SqlLiterals
+import ai.starlake.quack.ondemand.catalog.CatalogComments
+import ai.starlake.sql.IdentifierFold
 
 /** The SQL text the REST edge hands to the routed executor.
   *
@@ -50,22 +52,47 @@ object RestSql:
       " AND schema_name NOT IN ('information_schema', 'pg_catalog')" +
       s" ORDER BY schema_name LIMIT ${limit.toLong + 1}"
 
-  /** The table listing of one schema; `table_type` is `BASE TABLE` or `VIEW`. The schema compares
-    * case-insensitively, as the other routes bind it.
+  /** One character past what an answer carries, so [[CatalogComments.cut]] sees a longer text. */
+  private def comment(column: String): String = s"left($column, ${CatalogComments.MaxChars + 1})"
+
+  /** The table listing of one schema, with the columns of the answer, as the page encoder writes
+    * them. The metadata filter withholds the comments the caller may not read.
     */
   def listTables(catalog: String, schema: String, limit: Int): String =
-    "SELECT table_name, table_type FROM information_schema.tables" +
-      s" WHERE table_catalog = ${lit(catalog)} AND lower(table_schema) = lower(${lit(schema)})" +
-      s" ORDER BY table_name LIMIT ${limit.toLong + 1}"
+    "SELECT table_name AS name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END AS type," +
+      s" nullif(left(TABLE_COMMENT, ${CatalogComments.MaxChars}), '') AS comment," +
+      s" coalesce(length(TABLE_COMMENT) > ${CatalogComments.MaxChars}, false) AS \"commentTruncated\"" +
+      s" FROM information_schema.tables WHERE table_catalog = ${lit(catalog)}" +
+      s" AND ${sameName("table_schema", schema)} ORDER BY table_name LIMIT ${limit.toLong + 1}"
 
-  /** The `table_type` of one object, `BASE TABLE` or `VIEW`, for the table detail: matched on its
-    * name rather than looked up in a capped listing, so any object of a large schema is found.
-    * Schema and name compare case-insensitively, as DuckDB binds the probe's quoted name.
+  /** The `table_type` of one object, `BASE TABLE` or `VIEW`, and its comment, for the table detail:
+    * matched on its name rather than looked up in a capped listing, so any object of a large schema
+    * is found. Schema and name compare as DuckDB binds the probe's quoted name ([[sameName]]).
     */
-  def tableType(catalog: String, schema: String, name: String): String =
-    "SELECT table_type FROM information_schema.tables" +
-      s" WHERE table_catalog = ${lit(catalog)} AND lower(table_schema) = lower(${lit(schema)})" +
-      s" AND lower(table_name) = lower(${lit(name)}) LIMIT 1"
+  def tableEntry(catalog: String, schema: String, name: String): String =
+    s"SELECT table_type, ${comment("TABLE_COMMENT")} FROM information_schema.tables" +
+      s" WHERE ${named(catalog, schema, name)} LIMIT 1"
+
+  /** The columns of one object that have a comment, matched as [[tableEntry]] matches it. */
+  def columnComments(catalog: String, schema: String, name: String): String =
+    s"SELECT column_name, ${comment("COLUMN_COMMENT")} FROM information_schema.columns" +
+      s" WHERE ${named(catalog, schema, name)} AND COLUMN_COMMENT IS NOT NULL" +
+      " ORDER BY ordinal_position"
+
+  /** The `lower()` test adds nothing to [[sameName]], but it is the one DuckDB applies while it
+    * lists: without it, the columns listing binds every view of a DuckLake catalog, opening the
+    * files each one reads.
+    */
+  private def named(catalog: String, schema: String, name: String): String =
+    s"table_catalog = ${lit(catalog)} AND ${sameName("table_schema", schema)}" +
+      s" AND ${sameName("table_name", name)} AND lower(table_name) = lower(${lit(name)})"
+
+  /** [[IdentifierFold]] in SQL: ASCII letters alone fold. `lower()` folds the accented ones too,
+    * and a schema can hold both `"Clés"` and `"clÉs"`.
+    */
+  private def sameName(column: String, name: String): String =
+    s"translate($column, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = " +
+      lit(IdentifierFold.fold(name))
 
   /** The one data statement of `/rows`. `effectiveLimit` is `ExecCaller.effectiveMaxRows` over the
     * server cap, the token cap and the request's `limit`; one extra row is fetched so the encoder

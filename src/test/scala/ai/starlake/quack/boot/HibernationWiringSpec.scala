@@ -105,6 +105,33 @@ class HibernationWiringSpec extends AnyFlatSpec with Matchers:
     suspended shouldBe 1
     w.firstSeenForTest shouldBe empty
 
+  it should "suspend several pools side by side, at most MaxInParallel at a time" in:
+    val keys     = (1 to 10).map(i => PoolKey("t", "db", s"p$i")).toList
+    val inFlight = new java.util.concurrent.atomic.AtomicInteger(0)
+    val most     = new java.util.concurrent.atomic.AtomicInteger(0)
+    // Never active: the first sweep only sees them, the next one finds them idle.
+    @volatile var clock = now
+    val w               = new HibernationWiring(
+      cfg,
+      views = () => keys.map(k => idleView.copy(key = k)),
+      activityByKey = () => Map.empty,
+      flushLocal = () => (),
+      purge = () => (),
+      suspend = k =>
+        IO(most.accumulateAndGet(inFlight.incrementAndGet(), math.max)) *>
+          IO.sleep(300.millis) *> IO(inFlight.decrementAndGet()) *>
+          IO.pure(if k.pool == "p1" then Left("boom") else Right(())),
+      isLeader = () => true,
+      now = () => clock
+    )
+    w.sweep().unsafeRunSync()
+    w.firstSeenForTest.keySet shouldBe keys.toSet
+    clock = now.plusSeconds(31 * 60)
+    w.sweep().unsafeRunSync()
+    most.get shouldBe ai.starlake.quack.ondemand.PoolSupervisor.MaxInParallel
+    // Only the pool whose suspend failed stays a running candidate.
+    w.firstSeenForTest.keySet shouldBe Set(keys.head)
+
 object HibernationWiringSupportSpec
 
 class HibernationIdleForSpec extends AnyFlatSpec with Matchers:

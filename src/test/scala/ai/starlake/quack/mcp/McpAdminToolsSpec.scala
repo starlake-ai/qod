@@ -99,7 +99,13 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     val pools      = new PoolHandlers(sup, tracker, audit = auditRecorder)
     val nodes      = new NodeHandlers(sup, tracker, store, StateChangePublisher.noop)
     val statements =
-      new ActiveStatementHandlers(registry, new StatementHistoryStore(), store, haEnabled = false)
+      new ActiveStatementHandlers(
+        registry,
+        new StatementHistoryStore(),
+        ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
+        store,
+        haEnabled = false
+      )
     val maintenance = new MaintenanceHandlers(sup, store)
     val tags        = new TagHandlers(
       sup,

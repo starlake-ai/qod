@@ -6,7 +6,7 @@ import sttp.model.StatusCode
 
 /** The caller of a profile route that acts on the caller's own `qodstate_user` row (the S3
   * credential routes, the OAuth grant routes of MCP, the exports). The row comes from the
-  * credential only ([[RestCaller.resolve]]: a session's `(tenant, username)`, a PAT's owner), never
+  * credential only ([[RestCaller.resolve]]: a session's tenant and account, a PAT's owner), never
   * from a request field, so no such route can be aimed at another user. Every such route asks here,
   * so a fix to the check reaches them all.
   */
@@ -37,8 +37,11 @@ object ProfileCaller:
       principal: RestCaller.Principal
   ): Either[(StatusCode, ErrorResponse), Option[RbacUser]] =
     val row = principal match
-      case RestCaller.Principal.Session(s) => sup.findUser(s.profile.tenant, s.profile.username)
-      case RestCaller.Principal.Pat(p)     => sup.findUserById(p.user.id)
+      // The account the session's rights come from: signed in through an identity provider that
+      // matched a verified email, its own name is the provider's.
+      case RestCaller.Principal.Session(s) =>
+        sup.findUser(s.profile.tenant, s.binding.fold(s.profile.username)(_.account))
+      case RestCaller.Principal.Pat(p) => sup.findUserById(p.user.id)
     if row.exists(!_.enabled) then Left(AccountDisabled) else Right(row)
 
   val AccountDisabled: (StatusCode, ErrorResponse) =

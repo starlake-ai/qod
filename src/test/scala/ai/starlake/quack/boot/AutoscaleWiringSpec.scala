@@ -1,8 +1,12 @@
 package ai.starlake.quack.boot
 
 import ai.starlake.quack.AutoscaleConfig
-import ai.starlake.quack.model.{PoolKey, RoleDistribution}
+import ai.starlake.quack.edge.adapter.NodeLoadTracker
+import ai.starlake.quack.model.{PoolKey, RoleDistribution, Tenant, TenantDbKind}
+import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.autoscale.{AutoscaleAction, AutoscaleView}
+import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
+import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, OtherServing}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
@@ -161,6 +165,53 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     calls shouldBe 6
     w.backoffForTest.isEmpty shouldBe true
 
+  it should "scale several pools side by side, at most MaxInParallel at a time, booking each" in:
+    val keys     = (1 to 10).map(i => PoolKey("t", "db", s"p$i")).toList
+    val inFlight = new java.util.concurrent.atomic.AtomicInteger(0)
+    val most     = new java.util.concurrent.atomic.AtomicInteger(0)
+    val w        = new AutoscaleWiring(
+      cfg,
+      views = () => keys.map(k => hotView.copy(key = k)),
+      flushLocal = () => (),
+      purge = () => (),
+      scale = a =>
+        IO(most.accumulateAndGet(inFlight.incrementAndGet(), math.max)) *>
+          IO.sleep(scala.concurrent.duration.DurationInt(300).millis) *>
+          IO(inFlight.decrementAndGet()) *> IO.defer {
+            a match
+              case AutoscaleAction.ScaleOut(k, _, _) if k.pool == "p1" => IO.pure(Left("boom"))
+              case AutoscaleAction.ScaleOut(k, _, _) if k.pool == "p2" =>
+                IO.raiseError(new ai.starlake.quack.ondemand.PoolSupervisor.PoolBusy(k, "test"))
+              case _ => IO.pure(Right(()))
+          },
+      isLeader = () => true
+    )
+    w.sweep().unsafeRunSync()
+    most.get shouldBe ai.starlake.quack.ondemand.PoolSupervisor.MaxInParallel
+    // The failure is booked for its pool alone, and the busy pool is decided again next sweep.
+    w.failuresForTest shouldBe Map(keys.head -> 1)
+    w.stateForTest.contains(keys(1)) shouldBe false
+    keys.drop(2).foreach(k => w.stateForTest.contains(k) shouldBe true)
+
+  "servedElsewhere" should "name the pools another release serves, not those it only has rows of" in:
+    val sup = new PoolSupervisor(
+      new StubQuackBackend(tokenFor = StubQuackBackend.PerNodeToken),
+      new NodeLoadTracker(),
+      new InMemoryControlPlaneStore()
+    )
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    val key = PoolKey("acme", "acme_default", "sales")
+    val one = RoleDistribution(0, 0, 1)
+    sup.createPool(key, one).unsafeRunSync()
+    def elsewhere(serving: RoleDistribution) =
+      val others = Map(sup.poolId(key).get -> OtherServing(serving, Set("n"), one, true))
+      AutoscaleWiringSupport.servedElsewhere(sup, others)
+    elsewhere(one) shouldBe Set(key)
+    elsewhere(RoleDistribution(0, 0, 0)) shouldBe empty
+
   // The disabled fiber completes instead of looping. Main keys the PoolLoadStats
   // sink off the same flag, because this sweep is the sink's sole drainer.
   "fiber" should "start no loop when autoscale is disabled" in:
@@ -175,3 +226,50 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     )
     w.fiber.flatMap(_.join).unsafeRunSync().isSuccess shouldBe true
     flushed shouldBe 0
+
+  it should "take no decision for a pool another release serves, and say so once per change" in:
+    var applied = 0
+    var held    = Set(poolKey)
+    var reads   = 0
+    val w       = new AutoscaleWiring(
+      cfg.copy(scaleOutCooldownSec = 0),
+      views = () => List(hotView),
+      flushLocal = () => (),
+      purge = () => (),
+      scale = _ => IO { applied += 1; Right(()) },
+      isLeader = () => true,
+      servedElsewhere = () => { reads += 1; held }
+    )
+    val (_, events) = ai.starlake.quack.ondemand.runtime.testkit.LogCapture
+      .logged(classOf[AutoscaleWiring].getName) {
+        w.sweep().unsafeRunSync()
+        w.sweep().unsafeRunSync()
+      }
+    (applied, reads) shouldBe (0, 2)
+    val said = events.filter(_.getFormattedMessage.contains("paused"))
+    said.map(e =>
+      (e.getLevel.toString, e.getFormattedMessage.contains("stop its servers or delete its pods"))
+    ) shouldBe
+      List(("WARN", true))
+    held = Set.empty
+    w.sweep().unsafeRunSync()
+    applied shouldBe 1
+    w.pausedForTest shouldBe empty
+
+  it should "take no decision while presence is not settled" in:
+    var applied = 0
+    var settled = false
+    val w       = new AutoscaleWiring(
+      cfg,
+      views = () => List(hotView),
+      flushLocal = () => (),
+      purge = () => (),
+      scale = _ => IO { applied += 1; Right(()) },
+      isLeader = () => true,
+      presenceSettled = () => settled
+    )
+    w.sweep().unsafeRunSync()
+    applied shouldBe 0
+    settled = true
+    w.sweep().unsafeRunSync()
+    applied shouldBe 1

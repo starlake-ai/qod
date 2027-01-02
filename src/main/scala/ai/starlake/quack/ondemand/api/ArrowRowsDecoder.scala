@@ -3,22 +3,21 @@ package ai.starlake.quack.ondemand.api
 import ai.starlake.quack.edge.rest.RestResultEncoder
 import io.circe.Json
 import org.apache.arrow.vector.ipc.ArrowReader
-import org.apache.arrow.vector.{BitVector, FieldVector, FloatingPointVector}
-import org.apache.arrow.vector.util.Text
+import org.apache.arrow.vector.types.pojo.ArrowType
+import org.apache.arrow.vector.{DecimalVector, FieldVector, FloatingPointVector}
 
 import scala.jdk.CollectionConverters._
 
-/** Bounded Arrow-to-JSON row decoder for the catalog preview endpoint ([[CatalogPreviewHandlers]]).
-  * `decode` drains an `ArrowReader` one `loadNextBatch()` at a time and stops as soon as `maxRows`
-  * rows have been collected, so a query that would return millions of rows never fully buffers in
-  * the manager process -- once the cap is hit, no further batch is pulled from the reader.
+/** Bounded Arrow-to-JSON row decoder for MCP's `run_sql`, the catalog previews
+  * ([[CatalogPreviewHandlers]]) and the manager's own reads. `decode` drains an `ArrowReader` one
+  * `loadNextBatch()` at a time and stops as soon as `maxRows` rows have been collected, so a query
+  * that would return millions of rows never fully buffers in the manager process -- once the cap is
+  * hit, no further batch is pulled from the reader.
   *
-  * Value rendering: DuckDB integers/floats decode through Arrow's numeric vectors and render as
-  * native `Json` numbers; booleans render as `Json` booleans; strings (`Text`/`VarCharVector`)
-  * render as `Json` strings. Every other Arrow type (dates, decimals, lists, structs, ...) falls
-  * back to `getObject(i).toString`, which is lossy for structured types but keeps the preview
-  * viewer functional for the full DuckDB type zoo without a per-type branch here. Null cells always
-  * render as `Json.Null`, checked before the type dispatch.
+  * Value rendering is the REST data edge's ([[RestResultEncoder]]), with three differences: a
+  * column of HUGEINT or DECIMAL(38,0) holds numbers, a column of DOUBLE or FLOAT writes 12345678.9
+  * and not 1.23456789E7, and a list, a struct or a map is a text of its compact JSON, as the edge
+  * writes it. Null cells render as `Json.Null`.
   */
 object ArrowRowsDecoder:
 
@@ -49,7 +48,9 @@ object ArrowRowsDecoder:
   def page(reader: ArrowReader, maxRows: Int, maxBytes: Long): Page =
     val root    = reader.getVectorSchemaRoot
     val columns = root.getSchema.getFields.asScala.toList.map { f =>
-      PreviewColumn(f.getName, f.getType.toString)
+      // An ENUM's vector holds indexes, and its cells are the labels.
+      val tpe = if f.getDictionary == null then f.getType else ArrowType.Utf8.INSTANCE
+      PreviewColumn(f.getName, tpe.toString)
     }
 
     val rows      = List.newBuilder[List[Json]]
@@ -62,6 +63,7 @@ object ArrowRowsDecoder:
 
     while hasMore && collected < maxRows do
       val vecs     = root.getFieldVectors.asScala.toList
+      val cells    = vecs.zip(RestResultEncoder.batchCells(reader)).map(cellOf)
       val least    = if bounded then vecs.map(RestResultEncoder.leastOf(_, reader)) else Nil
       val rowCount = root.getRowCount
       var i        = 0
@@ -69,7 +71,7 @@ object ArrowRowsDecoder:
         val floor = least.foldLeft(0L)((acc, bytes) => acc + bytes(i))
         if used + floor > maxBytes then cut = true
         else
-          val row = vecs.map(v => renderCell(v, i))
+          val row = cells.map(_(i))
           if bounded then used += math.max(floor, row.foldLeft(0L)((acc, c) => acc + sizeOf(c)))
           if used > maxBytes then cut = true
           else
@@ -92,28 +94,17 @@ object ArrowRowsDecoder:
   private def sizeOf(cell: Json): Long =
     cell.asString.fold(cell.noSpaces.length.toLong)(_.length + 2L)
 
-  private def renderCell(vector: FieldVector, i: Int): Json =
-    if vector.isNull(i) then Json.Null
-    else
-      vector match
-        case bit: BitVector          => Json.fromBoolean(bit.get(i) != 0)
-        case fp: FloatingPointVector => renderDouble(fp.getValueAsDouble(i))
-        case _                       =>
-          vector.getObject(i) match
-            case null                => Json.Null
-            case d: java.lang.Double => renderDouble(d.doubleValue)
-            case f: java.lang.Float  => renderDouble(f.doubleValue)
-            case n: Number           =>
-              Json
-                .fromBigDecimal(new java.math.BigDecimal(n.toString))
-            case t: Text   => Json.fromString(t.toString)
-            case s: String => Json.fromString(s)
-            case other     => Json.fromString(other.toString)
-
-  /** A finite double as a JSON number; NaN, Infinity and -Infinity, which DuckDB's DOUBLE and FLOAT
-    * hold but JSON has no number for (and `BigDecimal` refuses), as the strings `"NaN"`,
-    * `"Infinity"` and `"-Infinity"`.
-    */
-  private[api] def renderDouble(d: Double): Json =
-    if d.isNaN || d.isInfinite then Json.fromString(d.toString)
-    else Json.fromBigDecimal(java.math.BigDecimal.valueOf(d))
+  /** The cells of one column, from the data edge's `edge`. */
+  private def cellOf(vector: FieldVector, edge: Int => Json): Int => Json = vector match
+    // The edge writes a HUGEINT, which DuckDB exports as a DECIMAL(38,0), as a text.
+    case d: DecimalVector =>
+      i => if d.isNull(i) then Json.Null else Json.fromBigDecimal(d.getObject(i))
+    // The edge writes 12345678.9 as 1.23456789E7, which a reader can take for another number.
+    case _: FloatingPointVector =>
+      i =>
+        val cell = edge(i)
+        cell.asNumber.fold(cell)(n => Json.fromBigDecimal(new java.math.BigDecimal(n.toString)))
+    case _ =>
+      i =>
+        val cell = edge(i)
+        if cell.isArray || cell.isObject then Json.fromString(cell.noSpaces) else cell

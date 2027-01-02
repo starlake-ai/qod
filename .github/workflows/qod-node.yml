@@ -26,8 +26,8 @@ name: qod-node
 #     asset the launchers download: too large to bundle in the jar.
 #
 # The DuckDB version is read from project/Versions.scala, like the quackwire workflow. release.yml,
-# snapshot.yml, quack-node-snapshot.yml, one-image.yml and nightly.yml call this workflow
-# (workflow_call) for the binaries they bundle and the Windows assets they publish (the callers
+# snapshot.yml, quack-node-snapshot.yml, one-image.yml, nightly.yml and upgrade.yml call this
+# workflow (workflow_call) for the binaries they bundle and the Windows assets they publish (the callers
 # upload them: this workflow only reads the repository). A push to main runs it through snapshot.yml,
 # so its own push trigger leaves main out; on a branch it runs where its paths change
 # (scripts/dev/fetch-qod-node-binaries.sh takes the artifacts of such a run, or of the newest run
@@ -185,6 +185,10 @@ jobs:
           path: ${{ env.ARROW_HOME }}
           key: ${{ steps.arrow.outputs.cache-primary-key }}
 
+      # After Arrow's build, which sets its own number of jobs and whose nested builds would read this.
+      - name: Build on every core
+        run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(getconf _NPROCESSORS_ONLN)" >> "$GITHUB_ENV"
+
       - name: Build and test (development build)
         run: |
           set -euo pipefail
@@ -225,12 +229,13 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DUCKDB_HOME -e ARROW_HOME \
+            -e CMAKE_BUILD_PARALLEL_LEVEL \
             -v "$PWD:$PWD" -v "$DUCKDB_HOME:$DUCKDB_HOME:ro" -v "$ARROW_HOME:$ARROW_HOME:ro" -w "$PWD" \
             "$MANYLINUX_IMAGE" bash -euc '
               cmake -S native/qod-node -B native/qod-node/build-exchange -DCMAKE_BUILD_TYPE=Release \
                 -DQOD_NODE_TESTS=ON -DDUCKDB_HOME="$DUCKDB_HOME" \
                 -DQOD_NODE_EXCHANGE=ON -DQOD_NODE_ARROW_HOME="$ARROW_HOME"
-              cmake --build native/qod-node/build-exchange --config Release -j "$(nproc)"
+              cmake --build native/qod-node/build-exchange --config Release
               "$DUCKDB_HOME/bin/duckdb" -c "INSTALL httpfs;"
               DUCKDB_CLI="$DUCKDB_HOME/bin/duckdb" ctest --test-dir native/qod-node/build-exchange \
                 -R "^(exchange_tokens|exchange_engine|exchange_flight|stage_functions_engine|handle|process)$" \
@@ -250,6 +255,7 @@ jobs:
           cmake --build native/qod-node/build-release --config Release --target qod-node'
           if [[ "$RUNNER_OS" == Linux ]]; then
             docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DUCKDB_HOME -e ARROW_HOME \
+              -e CMAKE_BUILD_PARALLEL_LEVEL \
               -v "$PWD:$PWD" -v "$DUCKDB_HOME:$DUCKDB_HOME:ro" -v "$ARROW_HOME:$ARROW_HOME:ro" -w "$PWD" \
               "$MANYLINUX_IMAGE" bash -euc "$build"
             source scripts/release/glibc-floor.sh
@@ -393,6 +399,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export CMAKE_BUILD_PARALLEL_LEVEL="$NUMBER_OF_PROCESSORS"
           cli="$(cygpath -u "$DUCKDB_HOME")/bin/duckdb.exe"
           read -r version source_id < <("$cli" -noheader -list -c "SELECT library_version, source_id FROM pragma_version()" | tr '|' ' ')
           echo "DuckDB $version ($source_id)"

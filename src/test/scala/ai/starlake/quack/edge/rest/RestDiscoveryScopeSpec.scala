@@ -83,6 +83,16 @@ class RestDiscoveryScopeSpec extends AnyFlatSpec with Matchers:
   private object SqlQuote:
     def apply(s: String): String = "\"" + s + "\""
 
+  /** Comments on a granted table, two of its columns and an ungranted table. */
+  private def commentSql(cat: String): List[String] =
+    val c = SqlQuote(cat)
+    List(
+      s"COMMENT ON TABLE $c.main.customer IS 'who buys'",
+      s"COMMENT ON COLUMN $c.main.customer.c_id IS 'the key'",
+      s"COMMENT ON COLUMN $c.main.customer.c_email IS 'work address'",
+      s"COMMENT ON TABLE $c.main.orders IS 'not for alice'"
+    )
+
   private val AtClause  = """ AT \(VERSION => \d+\)""".r
   private val UsePrefix = """(?s)^\s*(USE\s+[^;]+);\s*(.*)$""".r
 
@@ -145,6 +155,7 @@ class RestDiscoveryScopeSpec extends AnyFlatSpec with Matchers:
       rowPolicies: List[RoleRowPolicy] = Nil,
       nodeSeedSql: List[String] = Nil,
       nodeRefuses: Boolean = false,
+      opaTenant: Boolean = false,
       recorded: Option[scala.collection.mutable.ListBuffer[(String, String)]] = None
   )(body: RestEdgeHandlers => A): A =
     withDuckDb(kc.catalog) { conn =>
@@ -153,7 +164,7 @@ class RestDiscoveryScopeSpec extends AnyFlatSpec with Matchers:
       val h = harness(
         kc,
         customerColumns,
-        metadataFilter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
+        metadataFilter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => opaTenant),
         respond = refusingUngranted(
           permissions,
           sql =>
@@ -241,6 +252,74 @@ class RestDiscoveryScopeSpec extends AnyFlatSpec with Matchers:
           columnsOf(h.table("acme", db(kc), "main", "customer", req()).unsafeRunSync())
             .map(_._1) shouldBe List("c_id", "c_email", "ssn")
           h.table("acme", db(kc), "main", "orders", req()).unsafeRunSync().isLeft shouldBe true
+        }
+      }
+  }
+
+  // ---- comments -----------------------------------------------------------------------------
+
+  /** The comments of the tables listing of `main`, then of `customer` and its columns. */
+  private def comments(kc: KindCase, h: RestEdgeHandlers) =
+    def one(j: Json) =
+      j.hcursor.get[String]("name").toOption.get -> j.hcursor
+        .get[Option[String]]("comment")
+        .toOption
+        .get
+    def body(out: Out) =
+      out.fold(e => fail(s"expected 200, got $e"), ok => parse(ok.body).toOption.get)
+    val listed = body(h.tables("acme", db(kc), "main", req()).unsafeRunSync())
+    val detail = body(h.table("acme", db(kc), "main", "customer", req()).unsafeRunSync())
+    (
+      listed.asArray.get.toList.map(one),
+      one(detail),
+      detail.hcursor.downField("columns").as[List[Json]].toOption.get.map(one)
+    )
+
+  "comments" should "be shown for what the caller may read, for every kind" in {
+    for kc <- AllKinds do
+      withClue(s"${kc.kind}: ") {
+        withHandlers(kc, permissions = grants(kc), nodeSeedSql = commentSql(kc.catalog)) { h =>
+          comments(kc, h) shouldBe (
+            List("customer" -> Some("who buys")),
+            "customer" -> Some("who buys"),
+            List("c_id" -> Some("the key"), "c_email" -> Some("work address"), "ssn" -> None)
+          )
+        }
+      }
+  }
+
+  it should "leave out those of a column the caller's column policy covers" in {
+    for kc <- AllKinds do
+      withClue(s"${kc.kind}: ") {
+        withHandlers(
+          kc,
+          permissions = grants(kc),
+          columnPolicies = List(maskEmail),
+          nodeSeedSql = commentSql(kc.catalog)
+        ) { h =>
+          comments(kc, h) shouldBe (
+            List("customer" -> Some("who buys")),
+            "customer" -> Some("who buys"),
+            List("c_id" -> Some("the key"), "c_email" -> None, "ssn" -> None)
+          )
+        }
+      }
+  }
+
+  it should "all be left out for a user of an OPA tenant" in {
+    for kc <- AllKinds do
+      withClue(s"${kc.kind}: ") {
+        withHandlers(
+          kc,
+          permissions = grants(kc),
+          nodeSeedSql = commentSql(kc.catalog),
+          opaTenant = true
+        ) { h =>
+          comments(kc, h) shouldBe (
+            List("customer" -> None),
+            "customer" -> None,
+            List("c_id" -> None, "c_email" -> None, "ssn" -> None)
+          )
         }
       }
   }

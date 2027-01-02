@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter._
 import ai.starlake.quack.model.{
   NodeSpec,
@@ -158,7 +159,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          21000 + n.size,
+          TestPorts.ofSlot(21000, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -781,7 +782,30 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     }
     calls shouldBe empty
 
-  "FlightSqlRouter.transactionControl" should "pair transaction statements within one request" in:
+  "FlightSqlRouter.transactionControl" should "say whether a request sent inside a transaction may keep rows" in:
+    def mayCommit(sql: String) = FlightSqlRouter
+      .transactionControl(sql, ai.starlake.quack.route.StatementClassifier.classify)
+      .mayCommit
+    for sql <- List(
+        "COMMIT",
+        "INSERT INTO t VALUES (1); END",
+        "COMMIT; BEGIN",
+        "ROLLBACK; INSERT INTO t VALUES (1)",
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (1); COMMIT",
+        "ROLLBACK; INSERT INTO t VALUES (1); BEGIN"
+      )
+    do withClue(s"$sql: ")(mayCommit(sql) shouldBe true)
+    for sql <- List(
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+        "ROLLBACK",
+        "INSERT INTO t VALUES (1); ROLLBACK",
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (1)",
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (1); ABORT"
+      )
+    do withClue(s"$sql: ")(mayCommit(sql) shouldBe false)
+
+  it should "pair transaction statements within one request" in:
     def tc(sql: String) =
       FlightSqlRouter.transactionControl(sql, ai.starlake.quack.route.StatementClassifier.classify)
     def refused(sql: String) = tc(sql).refusal.isDefined
@@ -1358,7 +1382,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          22000 + n.size,
+          TestPorts.ofSlot(22000, s.nodeId),
           "tok",
           Some(2L),
           None,
@@ -1430,7 +1454,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          23000 + n.size,
+          TestPorts.ofSlot(23000, s.nodeId),
           "tok",
           Some(3L),
           None,
@@ -1640,7 +1664,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          25000 + n.size,
+          TestPorts.ofSlot(25000, s.nodeId),
           "tok",
           Some(5L),
           None,
@@ -1782,7 +1806,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          24000 + n.size,
+          TestPorts.ofSlot(24000, s.nodeId),
           "tok",
           Some(4L),
           None,
@@ -2605,7 +2629,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          26000 + n.size,
+          TestPorts.ofSlot(26000, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -2747,6 +2771,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     new ai.starlake.quack.ondemand.api.ActiveStatementHandlers(
       router.registry,
       history,
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       new InMemoryControlPlaneStore(),
       haEnabled = true
     )
@@ -2902,7 +2927,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          26100 + n.size,
+          TestPorts.ofSlot(26100, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -3039,7 +3064,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          22000 + n.size,
+          TestPorts.ofSlot(22000, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -3371,6 +3396,57 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     viaLink(router, "c-s5", poolKey, "INSERT INTO t VALUES (1)")
     calls.map(_._1).toList shouldBe List(None, None)
 
+  // The stamp opens a transaction of the manager's: a client's BEGIN would nest in it and a
+  // client's COMMIT would end it.
+  it should "not stamp a request that holds a transaction of its own, wherever it stands" in:
+    List(
+      "INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2); COMMIT",
+      "INSERT INTO t VALUES (1); START TRANSACTION; INSERT INTO t VALUES (2); END",
+      "CREATE TABLE u (i INT); BEGIN; INSERT INTO u VALUES (2); ROLLBACK; INSERT INTO t VALUES (3)"
+    ).foreach { sql =>
+      val (router, _, _, calls) = stampedSetup()
+      val out = router.execute("c-s5b", "alice", poolKey, sql, recordAs = None).unsafeRunSync()
+      withClue(sql) {
+        out shouldBe a[Right[?, ?]]
+        calls.map(_._1).toList shouldBe List(None)
+        calls.head._2 should include(sql)
+      }
+    }
+
+  it should "not stamp a front door's write that opens or ends a transaction after it" in:
+    List("BEGIN", "START TRANSACTION", "COMMIT", "END", "ROLLBACK", "ABORT").foreach { verb =>
+      val (router, _, _, calls) = stampedSetup()
+      viaLink(router, "c-s5c", poolKey, s"INSERT INTO t VALUES (1); $verb")
+      withClue(verb)(calls.map(_._1).toList shouldBe List(None))
+    }
+
+  it should "stamp a request of several writes that only names a transaction verb" in:
+    List(
+      "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+      "INSERT INTO t VALUES ('; COMMIT')",
+      "INSERT INTO t VALUES (1) -- ; BEGIN",
+      "INSERT INTO t VALUES (1); /* COMMIT; */ SELECT 1",
+      "INSERT INTO \"; BEGIN\" VALUES (1)",
+      "INSERT INTO t SELECT begin FROM commit"
+    ).foreach { sql =>
+      val (router, _, _, calls) = stampedSetup()
+      viaLink(router, "c-s5d", poolKey, sql)
+      withClue(sql)(calls.map(_._1.isDefined).toList shouldBe List(true))
+    }
+
+  it should "refuse on FlightSQL a write that leaves a transaction open or ends none, sending nothing" in:
+    List(
+      "INSERT INTO t VALUES (1); BEGIN"         -> "opens a transaction it does not end",
+      "INSERT INTO t VALUES (1); COMMIT; BEGIN" -> "ends a transaction it did not open"
+    ).foreach { (sql, why) =>
+      val (router, _, _, calls) = stampedSetup()
+      val out = router.execute("c-s5e", "alice", poolKey, sql, recordAs = None).unsafeRunSync()
+      withClue(sql) {
+        out.left.toOption.get.reason should include(why)
+        calls shouldBe empty
+      }
+    }
+
   it should "not stamp on a memory pool" in:
     val (router, _, _) = setup() // the existing InMemory setup routes through query only
     // covered implicitly: setup()'s client has no queryStamped override, so a stamped call
@@ -3477,7 +3553,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          27000 + n.size,
+          TestPorts.ofSlot(27000, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -3729,7 +3805,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
               s.poolKey,
               s.role,
               "127.0.0.1",
-              28000 + n.size,
+              TestPorts.ofSlot(28000, s.nodeId),
               "tok",
               Some(1L),
               None,
@@ -4307,7 +4383,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          29000 + n.size,
+          TestPorts.ofSlot(29000, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -5104,7 +5180,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          24000 + n.size,
+          TestPorts.ofSlot(24000, s.nodeId),
           "tok",
           Some(1L),
           None,

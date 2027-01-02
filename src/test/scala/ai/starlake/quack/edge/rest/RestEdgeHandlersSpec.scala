@@ -2,7 +2,7 @@ package ai.starlake.quack.edge.rest
 
 import ai.starlake.quack.{FlightConfig, RestEdgeConfig}
 import ai.starlake.quack.Main.given
-import ai.starlake.quack.edge.{QueryResult, RouterFailure}
+import ai.starlake.quack.edge.{QueryResult, RouterFailure, StatementStopped}
 import ai.starlake.quack.edge.adapter.{NodeLoadTracker, TestArrow}
 import ai.starlake.quack.edge.policy.ProtectedWriteGuard
 import ai.starlake.quack.edge.rest.RestEdgeHandlers.Route
@@ -30,6 +30,7 @@ import cats.effect.unsafe.{IORuntime, Scheduler}
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
 import io.circe.parser.parse
+import org.apache.arrow.vector.ipc.ArrowReader
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.slf4j.LoggerFactory
@@ -196,7 +197,9 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     "pool_t"     -> "1::INTEGER AS id, 'x' AS pool",
     "tag_t"      -> "1::INTEGER AS id, 'x' AS \"asOfTag\"",
     "nested_t"   -> "1::INTEGER AS id, [1, 2] AS xs",
-    "limit_t"    -> "1::INTEGER AS id, 5 AS \"limit\""
+    "limit_t"    -> "1::INTEGER AS id, 5 AS \"limit\"",
+    "typed_t"    -> ("1::INTEGER AS id, 'x' AS txt, TIMESTAMP '2024-01-01' AS ts, " +
+      "TIMESTAMP_NS '2024-01-01' AS ns")
   )
 
   private def result(
@@ -213,24 +216,29 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     val name = NameRe.findFirstMatchIn(sql).map(_.group(3))
     if sql.contains("information_schema.schemata") then
       result("SELECT * FROM (VALUES ('main'), ('sales')) t(schema_name)", closes)
-    else if sql.startsWith("SELECT table_type FROM information_schema.tables") then
+    else if sql.startsWith("SELECT table_type,") then
       // The table detail's type lookup, matched on the name.
       val kind =
-        if sql.contains("lower('v_customer')") then "'VIEW'"
-        else if sql.contains("lower('customer')") then "'BASE TABLE'"
+        if sql.contains("= 'v_customer'") then "'VIEW'"
+        else if sql.contains("= 'customer'") then "'BASE TABLE'"
         else ""
       result(
-        if kind.isEmpty then "SELECT 'x' AS table_type WHERE false"
-        else s"SELECT $kind AS table_type",
+        if kind.isEmpty then "SELECT 'x' AS table_type, '' AS c WHERE false"
+        else s"SELECT $kind AS table_type, 'Who buys' AS c",
         closes
       )
+    else if sql.contains("information_schema.columns") then
+      result("SELECT 'c_id' AS column_name, repeat('x', 4097) AS c", closes)
     else if sql.contains("information_schema.tables") then
       if sql.contains("'empty'") then
-        result("SELECT 'x' AS table_name, 'BASE TABLE' AS table_type WHERE false", closes)
+        result(
+          "SELECT 'x' AS name, 'table' AS type, '' AS comment, false AS \"commentTruncated\" WHERE false",
+          closes
+        )
       else
         result(
-          "SELECT * FROM (VALUES ('customer', 'BASE TABLE'), ('v_customer', 'VIEW')) " +
-            "t(table_name, table_type)",
+          "SELECT * FROM (VALUES ('customer', 'table', 'Who buys', false), " +
+            "('v_customer', 'view', NULL, false)) t(name, type, comment, \"commentTruncated\")",
           closes
         )
     else if sql.startsWith("SELECT * FROM") && sql.endsWith("LIMIT 0") then
@@ -249,7 +257,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       )
 
   final class Fixture(val handlers: RestEdgeHandlers, val calls: ListBuffer[Call]):
-    val closes = new AtomicInteger()
+    val closes  = new AtomicInteger()
+    val refused = ListBuffer.empty[String]
 
   private val baseCfg = RestEdgeConfig(
     enabled = true,
@@ -289,6 +298,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         executor(recorded = false),
         (_, _) => catalog,
         tags,
+        recordRefusedProbe = (_, _, sql, _) => fx.refused += sql,
         stmtTimeout = stmtTimeout,
         pageBudget = pageBudget
       ),
@@ -469,7 +479,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     val detail = fixture()
     okOf(detail.handlers.table("acme", "acme_lake", "main", "customer", req()).unsafeRunSync())
     detail.calls.map(c => (c.sql.endsWith("LIMIT 0"), c.recorded)) shouldBe
-      List((true, false), (false, true))
+      List((true, false), (false, true), (false, true))
   }
 
   it should "cut a page at the byte cap at a row boundary, flagging it truncated" in {
@@ -507,13 +517,41 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     fx.closes.get shouldBe 2
   }
 
-  it should "list tables and views with their type" in {
+  private def entry(
+      name: String,
+      tpe: String,
+      comment: Option[String] = None,
+      truncated: Boolean = false
+  ): Json = Json.obj(
+    "name"             -> Json.fromString(name),
+    "type"             -> Json.fromString(tpe),
+    "comment"          -> comment.fold(Json.Null)(Json.fromString),
+    "commentTruncated" -> Json.fromBoolean(truncated)
+  )
+
+  it should "show no comment when the table is read at another snapshot" in {
+    val fx  = fixture()
+    val out =
+      okOf(
+        fx.handlers.table("acme", "acme_lake", "main", "customer", req("asOf=3")).unsafeRunSync()
+      )
+    out.body should not include "Who buys"
+    json(out.body).hcursor.downField("comment").focus shouldBe Some(Json.Null)
+    fx.calls.map(_.sql).filter(_.contains("information_schema.columns")) shouldBe empty
+  }
+
+  it should "list tables and views with their type and comment" in {
     val out =
       okOf(fixture().handlers.tables("acme", "acme_lake", "main", req()).unsafeRunSync())
     json(out.body) shouldBe Json.arr(
-      Json.obj("name" -> Json.fromString("customer"), "type"   -> Json.fromString("table")),
-      Json.obj("name" -> Json.fromString("v_customer"), "type" -> Json.fromString("view"))
+      entry("customer", "table", Some("Who buys")),
+      entry("v_customer", "view")
     )
+    val csv = okOf(
+      fixture().handlers.tables("acme", "acme_lake", "main", req("format=csv")).unsafeRunSync()
+    )
+    csv.body shouldBe "name,type,comment,commentTruncated\r\n" +
+      "customer,table,Who buys,false\r\nv_customer,view,,false\r\n"
   }
 
   it should "describe one table with the columns the probe returned" in {
@@ -521,16 +559,167 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     val out =
       okOf(fx.handlers.table("acme", "acme_lake", "main", "customer", req()).unsafeRunSync())
     json(out.body) shouldBe Json.obj(
-      "name"    -> Json.fromString("customer"),
-      "type"    -> Json.fromString("table"),
-      "columns" -> Json.arr(
-        Json.obj("name" -> Json.fromString("c_id"), "type"     -> Json.fromString("INTEGER")),
-        Json.obj("name" -> Json.fromString("c_email"), "type"  -> Json.fromString("VARCHAR")),
-        Json.obj("name" -> Json.fromString("c_region"), "type" -> Json.fromString("VARCHAR"))
+      "name"             -> Json.fromString("customer"),
+      "type"             -> Json.fromString("table"),
+      "comment"          -> Json.fromString("Who buys"),
+      "commentTruncated" -> Json.False,
+      "columns"          -> Json.arr(
+        entry("c_id", "INTEGER", Some("x" * 4096), truncated = true),
+        entry("c_email", "VARCHAR"),
+        entry("c_region", "VARCHAR")
       )
     )
     header(out.headers, "X-QoD-Snapshot") shouldBe Some("7")
     fx.calls.head.sql should endWith("LIMIT 0")
+  }
+
+  it should "describe the table without column comments when they cannot be read" in {
+    val fx = fixture(respond = Some { closes => sql =>
+      if sql.contains("information_schema.columns") then
+        IO.pure(Left(RouterFailure.AccessDenied("access denied: information_schema.columns")))
+      else defaultResponder(closes, 3)(sql)
+    })
+    val out =
+      okOf(fx.handlers.table("acme", "acme_lake", "main", "customer", req()).unsafeRunSync())
+    fx.calls.exists(_.sql.contains("information_schema.columns")) shouldBe true
+    out.body should not include "access denied"
+    val body = json(out.body).hcursor
+    body.get[String]("comment") shouldBe Right("Who buys")
+    body.downField("columns").focus shouldBe Some(
+      Json.arr(entry("c_id", "INTEGER"), entry("c_email", "VARCHAR"), entry("c_region", "VARCHAR"))
+    )
+  }
+
+  /** The default answers, but `rows` for the statements holding `marker`. */
+  private def answering(marker: String)(
+      rows: => ArrowReader
+  ): Option[AtomicInteger => Responder] = Some { closes => sql =>
+    if sql.contains(marker) then
+      IO(Right(QueryResult(rows, () => closes.incrementAndGet(): Unit, "n-data", 1L)))
+    else defaultResponder(closes, 3)(sql)
+  }
+
+  private def detailOf(fx: Fixture, query: String = ""): RestOk =
+    okOf(fx.handlers.table("acme", "acme_lake", "main", "customer", req(query)).unsafeRunSync())
+
+  it should "describe the table without what broke while its rows were read" in {
+    val columns = fixture(respond =
+      answering("information_schema.columns")(
+        TestArrow.brokenReader("SELECT 'c_id' AS column_name, 'x' AS c")
+      )
+    )
+    val noColumns = json(detailOf(columns).body).hcursor
+    noColumns.get[String]("type") shouldBe Right("table")
+    noColumns.get[String]("comment") shouldBe Right("Who buys")
+    noColumns.downField("columns").downArray.focus shouldBe Some(entry("c_id", "INTEGER"))
+    columns.closes.get shouldBe 3
+
+    val table = fixture(respond =
+      answering("information_schema.tables")(
+        TestArrow.brokenReader("SELECT 'VIEW' AS table_type, 'x' AS c")
+      )
+    )
+    val noEntry = json(detailOf(table).body).hcursor
+    noEntry.downField("type").focus shouldBe Some(Json.Null)
+    noEntry.downField("comment").focus shouldBe Some(Json.Null)
+    noEntry.downField("columns").downArray.focus shouldBe
+      Some(entry("c_id", "INTEGER", Some("x" * 4096), truncated = true))
+    table.closes.get shouldBe 3
+  }
+
+  it should "cut a listing whose comments pass the byte cap, flagging it truncated" in {
+    val fx = fixture(
+      cfg = baseCfg.copy(maxResponseBytes = 10000),
+      respond = answering("information_schema.tables")(
+        TestArrow.readerFor(
+          "SELECT 't' || range AS name, 'table' AS type, repeat('x', 4096) AS comment," +
+            " true AS \"commentTruncated\" FROM range(10)"
+        )
+      )
+    )
+    val out = okOf(fx.handlers.tables("acme", "acme_lake", "main", req()).unsafeRunSync())
+    out.bytes.length should be <= 10000
+    json(out.body).asArray.map(_.size) shouldBe Some(2)
+    header(out.headers, "X-QoD-Truncated") shouldBe Some("true")
+  }
+
+  it should "stop reading column comments at the byte cap, and say so" in {
+    val fx = fixture(
+      cfg = baseCfg.copy(maxResponseBytes = 5000),
+      respond = answering("information_schema.columns")(
+        TestArrow.readerFor(
+          "SELECT * FROM (VALUES ('c_id', repeat('x', 4000)), ('c_email', repeat('y', 4000)))" +
+            " t(column_name, c)"
+        )
+      )
+    )
+    val out = detailOf(fx)
+    header(out.headers, "X-QoD-Truncated") shouldBe Some("true")
+    json(out.body).hcursor.downField("columns").focus shouldBe Some(
+      Json.arr(
+        entry("c_id", "INTEGER", Some("x" * 4000)),
+        entry("c_email", "VARCHAR"),
+        entry("c_region", "VARCHAR")
+      )
+    )
+    header(detailOf(fixture()).headers, "X-QoD-Truncated") shouldBe None
+  }
+
+  it should "count a column comment as the bytes it takes in the answer" in {
+    // 4000 quotes: 4000 bytes of text, 8002 as JSON.
+    val fx = fixture(
+      cfg = baseCfg.copy(maxResponseBytes = 6000),
+      respond = answering("information_schema.columns")(
+        TestArrow.readerFor("SELECT 'c_id' AS column_name, repeat('\"', 4000) AS c")
+      )
+    )
+    val out = detailOf(fx)
+    header(out.headers, "X-QoD-Truncated") shouldBe Some("true")
+    out.bytes.length should be <= 6000
+    json(out.body).hcursor.downField("columns").downArray.focus shouldBe
+      Some(entry("c_id", "INTEGER"))
+  }
+
+  it should "quote the comments of a table detail in CSV" in {
+    val fx = fixture(respond =
+      answering("information_schema.columns")(
+        TestArrow.readerFor("SELECT 'c_id' AS column_name, 'a, \"b\"' || chr(10) || 'c' AS c")
+      )
+    )
+    detailOf(fx, "format=csv").body shouldBe
+      "name,type,comment,commentTruncated\r\n" +
+      "c_id,INTEGER,\"a, \"\"b\"\"\nc\",false\r\n" +
+      "c_email,VARCHAR,,false\r\nc_region,VARCHAR,,false\r\n"
+  }
+
+  it should "not let a client cache a type that could not be read" in {
+    val broken = fixture(respond =
+      answering("information_schema.tables")(
+        TestArrow.brokenReader("SELECT 'VIEW' AS table_type, 'x' AS c")
+      )
+    )
+    header(detailOf(broken, "asOf=3").headers, "Cache-Control") shouldBe Some("private, no-cache")
+    header(detailOf(fixture(), "asOf=3").headers, "Cache-Control") shouldBe
+      Some("private, max-age=300")
+  }
+
+  it should "log why a detail has no comments, without the node's text" in {
+    val stopped                              = StatementStopped(RouterFailure.TimedOut("hunter2"))
+    val timedOut: AtomicInteger => Responder = closes =>
+      sql =>
+        if sql.contains("information_schema.") then IO.pure(Left(RouterFailure.TimedOut("hunter2")))
+        else defaultResponder(closes, 3)(sql)
+    val overdue = answering("information_schema.columns")(
+      TestArrow.brokenReader("SELECT 'c_id' AS column_name, 'x' AS c", stopped)
+    )
+    List(
+      Some(timedOut) -> List("type and comment", "column comments"),
+      overdue        -> List("column comments")
+    ).foreach { (respond, missing) =>
+      val (_, lines) = capturingLevels(detailOf(fixture(respond = respond)))
+      val warned     = lines.collect { case (Level.WARN, line) => line.stripSuffix("null") }
+      warned shouldBe missing.map(what => s"rest [rid-0001] $what not read: statement_timeout")
+    }
   }
 
   it should "refuse the rows vocabulary on the listing and detail endpoints" in {
@@ -971,6 +1160,96 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     budget.holds("rid-0001") shouldBe false
   }
 
+  "a tables listing" should "take its share of the page budget, as a page of rows does" in {
+    val budget = RestPageBudget.forHeap(1024L * 1024, 10L * 1024 * 1024, 1.minute)
+    budget.reserve("other", 1.second).unsafeRunSync() shouldBe true
+    val fx                   = fixture(pageBudget = budget, stmtTimeout = Some(100.millis))
+    def list(schema: String) =
+      fx.handlers.tables("acme", "acme_lake", schema, req()).unsafeRunSync()
+    val e = errOf(list("main"))
+    (e._1, e._3.error) shouldBe (StatusCode.ServiceUnavailable, "edge_busy")
+    fx.calls shouldBe empty
+    budget.release("other").unsafeRunSync()
+    okOf(list("main"))
+    budget.holds("rid-0001") shouldBe true
+    budget.release("rid-0001").unsafeRunSync()
+    errOf(list("empty"))._3.error shouldBe "not_found"
+    budget.holds("rid-0001") shouldBe false
+  }
+
+  it should "be cut at the token's row limit, and say so" in {
+    val fx  = fixture(TokenRestriction.Unrestricted.copy(maxRows = Some(1)))
+    val out = okOf(fx.handlers.tables("acme", "acme_lake", "main", req()).unsafeRunSync())
+    json(out.body).asArray.map(_.size) shouldBe Some(1)
+    header(out.headers, "X-QoD-Truncated") shouldBe Some("true")
+  }
+
+  it should "wake a cold pool before it takes its share" in {
+    val budget = RestPageBudget.forHeap(1024L * 1024, 10L * 1024 * 1024, 1.minute)
+    val held   = new java.util.concurrent.ConcurrentLinkedQueue[(String, Boolean)]()
+    val watching: AtomicInteger => Responder = closes =>
+      sql =>
+        held.add(sql -> budget.holds("rid-0001"))
+        if sql == "SELECT 1" then result("SELECT 1", closes) else defaultResponder(closes, 3)(sql)
+    val fx = fixture(respond = Some(watching), pageBudget = budget)
+    okOf(fx.handlers.tables("acme", "acme_cold", "main", req("pool=cpool")).unsafeRunSync())
+    held.toArray.toList.map { case (sql: String, h) => (sql.take(8), h) } shouldBe
+      List("SELECT 1" -> false, "SELECT t" -> true)
+    fx.calls.find(_.sql == "SELECT 1").map(_.recorded) shouldBe Some(false)
+    // A pool that serves is asked for the listing alone.
+    budget.release("rid-0001").unsafeRunSync()
+    held.clear()
+    okOf(fx.handlers.tables("acme", "acme_lake", "main", req()).unsafeRunSync())
+    held.size shouldBe 1
+  }
+
+  it should "answer 404 and record it once when a cold pool refuses to wake" in {
+    val refusing: AtomicInteger => Responder =
+      _ => _ => IO.pure(Left(RouterFailure.AccessDenied("access denied: pool cpool")))
+    val fx  = fixture(respond = Some(refusing))
+    val out = errOf(
+      fx.handlers.tables("acme", "acme_cold", "main", req("pool=cpool")).unsafeRunSync()
+    )
+    out._1 shouldBe StatusCode.NotFound
+    fx.refused.toList shouldBe List("SELECT 1")
+    fx.calls.map(_.sql).toList shouldBe List("SELECT 1")
+  }
+
+  it should "keep only its body's share once encoded, as a table detail does" in {
+    // Room for one page and a little more: 2.4 MiB, a page reserving 2 MiB.
+    def roomAfter(serve: Fixture => Any): Boolean =
+      val budget = RestPageBudget.forHeap(1024L * 1024, 12L * 1024 * 1024, 1.minute)
+      serve(fixture(pageBudget = budget))
+      budget.reserve("next", 5.seconds).unsafeRunSync()
+    roomAfter(fx =>
+      okOf(fx.handlers.tables("acme", "acme_lake", "main", req()).unsafeRunSync())
+    ) shouldBe true
+    roomAfter(detailOf(_)) shouldBe true
+  }
+
+  "a table detail" should "answer without the column comments when the page budget has no room" in {
+    val budget = RestPageBudget.forHeap(1024L * 1024, 10L * 1024 * 1024, 1.minute)
+    budget.reserve("other", 1.second).unsafeRunSync() shouldBe true
+    val fx    = fixture(pageBudget = budget)
+    val start = System.nanoTime()
+    val out   = json(detailOf(fx).body).hcursor
+    // It waits a second for room, not the statement's whole bound.
+    (System.nanoTime() - start).nanos should be < 10.seconds
+    out.get[String]("comment") shouldBe Right("Who buys")
+    out.downField("columns").downArray.focus shouldBe Some(entry("c_id", "INTEGER"))
+    fx.calls.exists(_.sql.contains("information_schema.columns")) shouldBe false
+    budget.holds("rid-0001") shouldBe false
+    // With room, it reads them and holds its body's share until the answer is written.
+    budget.release("other").unsafeRunSync()
+    json(detailOf(fx).body).hcursor.downField("columns").downArray.focus shouldBe
+      Some(entry("c_id", "INTEGER", Some("x" * 4096), truncated = true))
+    budget.holds("rid-0001") shouldBe true
+    budget.release("rid-0001").unsafeRunSync()
+    // At another snapshot it reads no comments, so it takes nothing.
+    detailOf(fx, "asOf=3")
+    budget.holds("rid-0001") shouldBe false
+  }
+
   "a page whose rows arrive past the statement bound" should "get 504 and give its reservation back" in {
     val budget = RestPageBudget.forHeap(1024L * 1024, 10L * 1024 * 1024, 1.minute)
     val loads  = new AtomicInteger()
@@ -1106,7 +1385,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       okOf(fx.handlers.table("acme", "acme_lake", "main", "v_customer", req()).unsafeRunSync())
     json(d.body).hcursor.get[String]("type") shouldBe Right("view")
     fx.calls.map(_.sql).filter(_.contains("information_schema.tables")) shouldBe List(
-      RestSql.tableType("acme_lake", "main", "v_customer")
+      RestSql.tableEntry("acme_lake", "main", "v_customer")
     )
   }
 
@@ -1241,4 +1520,77 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     e._3.message should not include "not-a-uuid"
     // With no filter, the node's refusal is not the client's doing.
     errOf(rows(fixture(respond = Some(invalid)), "customer"))._1 shouldBe StatusCode.BadGateway
+  }
+
+  it should "be a 502 upstream_error when the error is not about a filter value" in {
+    def answer(error: String, query: String) =
+      val failing: AtomicInteger => Responder = closes =>
+        sql =>
+          if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+          else IO.pure(Left(RouterFailure.BadRequest(s"permanent failure: $error")))
+      errOf(rows(fixture(respond = Some(failing)), "customer", query))
+    List(
+      "Out of Memory Error: failed to offload data block of size 96.0 KiB (9.5 MiB/9.5 MiB used).",
+      "IO Error: Could not read from file",
+      "Invalid Input Error: Authorization callback failed: Out of Memory Error: failed to offload"
+    ).foreach { error =>
+      withClue(error) {
+        val filtered = answer(error, "c_email=eq.a")
+        (filtered._1, filtered._3.error) shouldBe (StatusCode.BadGateway, "upstream_error")
+        filtered._3.message should not include "Error:"
+        answer(error, "")._3.error shouldBe "upstream_error"
+      }
+    }
+    // The router's prefix does not hide a conversion error.
+    answer(
+      "Conversion Error: Could not convert string 'x' to UUID",
+      "c_email=eq.x"
+    )._3.error shouldBe
+      "invalid_filter"
+  }
+
+  it should "be a 502 when the edge had checked every filter value itself, as with a view whose own data does not convert" in {
+    def answer(query: String) =
+      val failing: AtomicInteger => Responder = closes =>
+        sql =>
+          if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+          else
+            IO.pure(
+              Left(
+                RouterFailure.BadRequest(
+                  "permanent failure: Conversion Error: Could not convert string 'n/a' to INT32"
+                )
+              )
+            )
+      errOf(rows(fixture(respond = Some(failing)), "typed_t", query))
+    // An integer or a timestamp is checked before the statement is sent, and a pattern, a range or
+    // a null test on a text column compares text: none of them can fail to convert on the node.
+    List(
+      "id=gte.0",
+      "id=in.(1,2)",
+      "ts=gt.2024-01-01T00:00:00",
+      "txt=like.x*",
+      "txt=gt.x",
+      "txt=not.is.null"
+    ).foreach { query =>
+      withClue(query) {
+        val e = answer(query)
+        (e._1, e._3.error) shouldBe (StatusCode.BadGateway, "upstream_error")
+      }
+    }
+    // A text column may be a UUID, and TIMESTAMP_NS holds fewer years than the edge's check allows.
+    List(
+      "txt=eq.x",
+      "txt=not.eq.x",
+      "txt=neq.x",
+      "txt=in.(x,y)",
+      "ns=gt.9999-01-01T00:00:00",
+      "ns=in.(9999-01-01T00:00:00)",
+      "id=gte.0&txt=eq.x"
+    ).foreach { query =>
+      withClue(query) {
+        val e = answer(query)
+        (e._1, e._3.error) shouldBe (StatusCode.BadRequest, "invalid_filter")
+      }
+    }
   }

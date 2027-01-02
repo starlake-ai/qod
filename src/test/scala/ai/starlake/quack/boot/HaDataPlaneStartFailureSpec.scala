@@ -4,7 +4,7 @@ import ai.starlake.quack.{FlightConfig, Main, ManagerConfig, QuackNativeConfig}
 import ai.starlake.quack.edge.config.AuthenticationConfig
 import ai.starlake.quack.observability.metrics.MetricsConfig
 import ai.starlake.quack.observability.metrics.MetricsConfigCodec.given
-import ai.starlake.quack.ondemand.ha.HaCoordinator
+import ai.starlake.quack.ondemand.ha.{HaCoordinator, LeaderTakeover}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import cats.effect.{ExitCode, FiberIO, IO}
 import cats.effect.unsafe.implicits.global
@@ -136,9 +136,8 @@ class HaDataPlaneStartFailureSpec extends AnyFlatSpec with Matchers with BeforeA
       () => ()
     )
     try
-      other.tickNow()
       withClue("another replica could not take the leader lock: ") {
-        other.isLeader shouldBe true
+        LeaderTakeover.leads(other) shouldBe true
       }
     finally other.close()
   }

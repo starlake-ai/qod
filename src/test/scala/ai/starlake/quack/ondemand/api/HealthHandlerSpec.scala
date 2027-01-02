@@ -22,22 +22,22 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
     )
 
   "HealthHandler.health (liveness)" should "return ok when the database is reachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => true)
+    val h = new HealthHandler(sup(), dbHealthy = () => true, servesPool = () => false)
     h.health.unsafeRunSync().isRight shouldBe true
   }
 
   it should "return ok even when the database is unreachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => false)
+    val h = new HealthHandler(sup(), dbHealthy = () => false, servesPool = () => true)
     h.health.unsafeRunSync().isRight shouldBe true
   }
 
   "HealthHandler.ready (readiness)" should "return ok when the database is reachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => true)
+    val h = new HealthHandler(sup(), dbHealthy = () => true, servesPool = () => false)
     h.ready.unsafeRunSync().isRight shouldBe true
   }
 
   it should "return 503 when the database is unreachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => false)
+    val h = new HealthHandler(sup(), dbHealthy = () => false, servesPool = () => true)
     h.ready.unsafeRunSync() shouldBe Left(StatusCode.ServiceUnavailable)
   }
 
@@ -48,17 +48,18 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
       dbHealthy = () => {
         thread.set(Thread.currentThread().getName)
         true
-      }
+      },
+      servesPool = () => true
     )
     h.ready.unsafeRunSync().isRight shouldBe true
     thread.get should not be empty
     thread.get should not fullyMatch regex("io-compute-\\d+")
   }
 
-  "CachedDbHealth" should "ping at most once per interval" in {
+  "CachedCheck" should "ping at most once per interval" in {
     var now   = 0L
     val pings = new AtomicInteger
-    val h     = new CachedDbHealth(
+    val h     = new CachedCheck(
       () => {
         pings.incrementAndGet()
         true
@@ -81,7 +82,7 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val pings   = new AtomicInteger
-    val h       = new CachedDbHealth(
+    val h       = new CachedCheck(
       () => {
         if pings.incrementAndGet() == 2 then
           entered.countDown()
@@ -109,7 +110,7 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
   it should "answer false until the first ping answered" in {
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)
-    val h       = new CachedDbHealth(() => {
+    val h       = new CachedCheck(() => {
       entered.countDown()
       release.await(10, TimeUnit.SECONDS)
       true
@@ -125,7 +126,7 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
 
   it should "ping again after a ping that threw" in {
     val pings = new AtomicInteger
-    val h     = new CachedDbHealth(() => {
+    val h     = new CachedCheck(() => {
       if pings.incrementAndGet() == 1 then throw new IllegalStateException("boom")
       true
     })
@@ -138,7 +139,7 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val pings   = new AtomicInteger
-    val h       = new CachedDbHealth(
+    val h       = new CachedCheck(
       () => {
         if pings.incrementAndGet() == 2 then
           entered.countDown()
@@ -164,7 +165,7 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
   it should "recover once a ping answers true again" in {
     var now    = 0L
     var answer = false
-    val h      = new CachedDbHealth(() => answer, ttlNanos = 100L, nanoTime = () => now)
+    val h      = new CachedCheck(() => answer, ttlNanos = 100L, nanoTime = () => now)
     h.healthy() shouldBe false
     answer = true
     now = 99L

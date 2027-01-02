@@ -27,6 +27,14 @@ def test_ready(runner):
 
 
 @respx.mock
+def test_ready_nodes(runner):
+    route = respx.get(f"{BASE}/ready/nodes").mock(return_value=httpx.Response(503))
+    result = runner.invoke(app, ["ready", "--nodes"])
+    assert route.called
+    assert result.exit_code == 1
+
+
+@respx.mock
 def test_config_client_json_mode(runner):
     respx.get(f"{BASE}/api/config/client").mock(
         return_value=httpx.Response(200, json={"flightSqlHost": "e", "flightSqlPort": 31338})

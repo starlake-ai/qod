@@ -686,7 +686,13 @@ final class FlightSqlRouter(
         * ([[BoundStatement]]): what history, audit and the active list show. Required, so no caller
         * can leave the values in them.
         */
-      recordAs: Option[String]
+      recordAs: Option[String],
+      /** Only the columns of `sql`'s answer are wanted ([[PrepareStrategy.SchemaOnly]], a
+        * SUMMARIZE): LIMIT 0 goes around the statement that runs for it, the tenant rewrite's
+        * SELECT or a superuser's own text. A tenant's statement the rewrite does not know runs as
+        * written, for the node to refuse as it always does.
+        */
+      schemaOnly: Boolean = false
   ): IO[Either[RouterFailure, QueryResult]] =
     adminExecutor match
       // Before anything reads it: see FlightSqlRouter.Unsendable.
@@ -743,7 +749,8 @@ final class FlightSqlRouter(
               commitMessage = commitMessage,
               timeout = timeout,
               arrivedAt = arrivedAt,
-              recordAs = recordAs
+              recordAs = recordAs,
+              schemaOnly = schemaOnly
             ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs, r.left)))
             // The session state follows the request's first statement: `BEGIN; ...; COMMIT`
             // would leave it "in a transaction" (pinned, writes unstamped) though the request
@@ -1011,7 +1018,9 @@ final class FlightSqlRouter(
       /** [[execute]]'s `arrivedAt`: when the statement's time limit starts. None is now. */
       arrivedAt: Option[java.time.Instant] = None,
       /** [[execute]]'s `recordAs`. */
-      recordAs: Option[String]
+      recordAs: Option[String],
+      /** [[execute]]'s `schemaOnly`. */
+      schemaOnly: Boolean = false
   ): IO[Either[RouterFailure, Routed[A]]] =
     if !QuackProtocol.sendable(sql) then IO.pure(Left(FlightSqlRouter.Unsendable))
     else if purpose == DecidePurpose.DryRun && !FlightSqlRouter.dryRunnable(effectiveSet) then
@@ -1038,7 +1047,8 @@ final class FlightSqlRouter(
         commitMessage,
         timeout,
         arrivedAt.getOrElse(java.time.Instant.now()),
-        recordAs
+        recordAs,
+        schemaOnly
       ).map(_.left.map(shownTo(effectiveSet, sql)))
 
   /** `failure` as the principal of `effectiveSet` reads it: a node's error can name the managed
@@ -1078,7 +1088,8 @@ final class FlightSqlRouter(
       commitMessage: Option[String],
       timeout: Option[FiniteDuration],
       arrivedAt: java.time.Instant,
-      recordAs: Option[String]
+      recordAs: Option[String],
+      schemaOnly: Boolean
   ): IO[Either[RouterFailure, Routed[A]]] =
     // The statement as history, audit and the active list show it.
     val shownSql    = recordAs.getOrElse(sql)
@@ -1205,7 +1216,12 @@ final class FlightSqlRouter(
                         "ROLLBACK to continue"
                       abort(answer) *> refused(RouterFailure.BadRequest(answer))
               }
-          case _ => run(sql, preferredNode)
+          case _ =>
+            val own =
+              if schemaOnly && !FlightSqlRouter.rewritable(effectiveSet) then
+                PrepareStrategy.limitZero(sql)
+              else sql
+            run(own, preferredNode)
       case Some(RefusedForms.Form.Rewritten(other))           => run(other, preferredNode)
       case Some(RefusedForms.Form.Summarize(columns, target)) =>
         evaluate match
@@ -1235,8 +1251,13 @@ final class FlightSqlRouter(
                 case Left(failure)         => refused(failure)
                 case Right((rows, nodeId)) =>
                   FlightSqlRouter.summarizeColumns(rows) match
-                    case Some(cols) => run(RefusedForms.summarizeSql(target, cols), Some(nodeId))
-                    case None       => run(sql, preferredNode)
+                    case Some(cols) =>
+                      val summary = RefusedForms.summarizeSql(target, cols)
+                      run(
+                        if schemaOnly then PrepareStrategy.limitZero(summary) else summary,
+                        Some(nodeId)
+                      )
+                    case None => run(sql, preferredNode)
               }
 
   /** The literal of each computed location ([[ComputedLocations]]), each evaluated in turn by the
@@ -2165,6 +2186,11 @@ final class FlightSqlRouter(
                     finalSql,
                     commitMessage
                   )
+                    // The stamp opens a transaction of the manager's, which the client's own
+                    // transaction statements would end or nest in.
+                    .filterNot(_ =>
+                      FlightSqlRouter.transactionControl(finalSql, classifier.classify).present
+                    )
                 else None
               import ai.starlake.quack.route.{PlacementDirectory, PlacementRequest, RoutingRefs}
               val refs =
@@ -2246,7 +2272,8 @@ final class FlightSqlRouter(
                             nodeId,
                             activeSql,
                             patId,
-                            deadline = deadline
+                            deadline = deadline,
+                            tenantDb = Some(poolKey.tenantDb)
                           )
                         )
                         val pickedAt = System.nanoTime()
@@ -2300,7 +2327,8 @@ final class FlightSqlRouter(
                                     deadline = deadline,
                                     // A probe (the FlightSQL Prepare-time probe, the dry run) is
                                     // not listed, but its deadline and a revocation bind it.
-                                    listed = recordExecution || internal
+                                    listed = recordExecution || internal,
+                                    tenantDb = Some(poolKey.tenantDb)
                                   )
                                 )
                               // Killed before its send (between the decision, the run and here):
@@ -2925,7 +2953,8 @@ final class FlightSqlRouter(
                   clientSql,
                   patId,
                   deadline = deadline,
-                  listed = recordLoad || internal
+                  listed = recordLoad || internal,
+                  tenantDb = Some(poolKey.tenantDb)
                 )
                 val t0 = System.nanoTime()
                 stoppable(stmtId, limit, handOut)(stop =>
@@ -3144,11 +3173,23 @@ object FlightSqlRouter:
   /** `UNDROP TABLE` inside a client transaction (review M5): refused on both doors, since its
     * recovery commits on a connection of its own and the client's ROLLBACK would not undo it.
     */
-  /** The transaction statements of one request on a front door whose requests share no node
-    * connection: whether it holds any (`present`), and why it cannot run (`refusal`) when they do
-    * not pair up within it.
+  /** The transaction statements of one request: whether it holds any (`present`), and why it cannot
+    * run (`refusal`) on a front door whose requests share no node connection, when they do not pair
+    * up within it. `opens` / `closes` say what the last of them does, `lastLeads` that it is also
+    * the request's first statement, and `batch` that the request holds more than one statement.
+    * `mayCommit`: sent inside a transaction, the request may leave rows that no ROLLBACK undoes,
+    * through its COMMIT or through a statement that runs after its ROLLBACK.
     */
-  final case class TransactionControl(present: Boolean, refusal: Option[RouterFailure])
+  final case class TransactionControl(
+      present: Boolean,
+      refusal: Option[RouterFailure],
+      holdsBegin: Boolean = false,
+      mayCommit: Boolean = false,
+      opens: Boolean = false,
+      closes: Boolean = false,
+      lastLeads: Boolean = false,
+      batch: Boolean = false
+  )
 
   /** Reads `sql`'s statements, split as DuckDB's lexer splits them and each classified by
     * `classify`, for BEGIN / START and COMMIT / END / ROLLBACK / ABORT (the classifier's buckets).
@@ -3156,12 +3197,14 @@ object FlightSqlRouter:
     * refused: the next request would run on another connection, outside it.
     */
   def transactionControl(sql: String, classify: String => StatementKind): TransactionControl =
-    val kinds = SqlCommentStripper
-      .splitStatements(sql)
-      .map(classify)
-      .filter(k =>
-        k == StatementKind.Begin || k == StatementKind.Commit || k == StatementKind.Rollback
-      )
+    def isTx(k: StatementKind) =
+      k == StatementKind.Begin || k == StatementKind.Commit || k == StatementKind.Rollback
+    val all            = SqlCommentStripper.splitStatements(sql).map(classify)
+    val kinds          = all.filter(isTx)
+    val (_, mayCommit) = all.foldLeft((true, false)) { case ((open, may), k) =>
+      if isTx(k) then (k == StatementKind.Begin, may || k == StatementKind.Commit)
+      else (open, may || !open)
+    }
     val (open, strayEnd) = kinds.foldLeft((false, false)) { case ((open, stray), k) =>
       if k == StatementKind.Begin then (true, stray) else (false, stray || !open)
     }
@@ -3169,7 +3212,16 @@ object FlightSqlRouter:
       if strayEnd then Some("it ends a transaction it did not open")
       else if open then Some("it opens a transaction it does not end")
       else None
-    TransactionControl(kinds.nonEmpty, why.map(w => RouterFailure.BadRequest(crossRequestTx(w))))
+    TransactionControl(
+      kinds.nonEmpty,
+      why.map(w => RouterFailure.BadRequest(crossRequestTx(w))),
+      holdsBegin = kinds.contains(StatementKind.Begin),
+      mayCommit = mayCommit,
+      opens = kinds.lastOption.contains(StatementKind.Begin),
+      closes = kinds.lastOption.exists(_ != StatementKind.Begin),
+      lastLeads = all.lastIndexWhere(isTx) == 0,
+      batch = all.sizeIs > 1
+    )
 
   private def crossRequestTx(why: String): String =
     s"transaction refused: $why. Each FlightSQL request runs on a node connection of its own, " +

@@ -20,7 +20,8 @@ final class TestExports(
     audit: ExportAudit,
     cfg: ExportConfig = ExportConfig(enabled = true),
     /** The store the service and the runner are given, over `store`: one that counts its calls. */
-    seenAs: ExportStore => ExportStore = identity
+    seenAs: ExportStore => ExportStore = identity,
+    publicAddress: Option[String] = Some("https://qod.example.com")
 ):
   private val temp = Files.createTempDirectory("qod-test-exports")
 
@@ -81,7 +82,8 @@ final class TestExports(
         opening()
         objects
       },
-      limits = ExportDestinationRules.Limits(Nil, cfg.maxBytes, cfg.maxLinkSec, None),
+      limits =
+        ExportDestinationRules.Limits(Nil, cfg.maxBytes, cfg.maxLinkSec, None, publicAddress),
       audit = audit
     )
   )

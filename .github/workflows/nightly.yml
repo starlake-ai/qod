@@ -15,12 +15,13 @@
 # qod-node.yml in this run and staged like a release's: git tracks no qod-node binary), the
 # Iceberg REST fixture, the duckdb-quack submodule, opa, uv, the PostgreSQL 14 programs that move
 # a `qod serve` data folder, and SeaweedFS (QOD_DEMO_WEED_BIN) for the specs that start a store
-# (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec). PowerShell is on the runner.
+# (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec, TenantIsolationStoreE2ESpec). PowerShell
+# is on the runner.
 # Every cancelled test is listed in the summary with its reason. Expected there: the Windows-only
 # and root-only cases, the opt-in ones (QOD_AUTHZ_LATENCY, QOD_BENCH_*, QOD_E2E_SMOKE),
-# OldProtocolNodeSpec, as the staged qod-node speaks the current protocol, and the fixtures not
-# provisioned yet: an object store named through QOD_S3_* and MySQL (SL_TEST_MYSQL_*, which also
-# needs a DuckDB mysql extension).
+# OldProtocolNodeSpec, as the staged qod-node speaks the current protocol, the store cases of
+# TenantIsolationStoreE2ESpec, which a step of its own runs right after `sbt test`, and the fixture
+# not provisioned yet: MySQL (SL_TEST_MYSQL_*, which also needs a DuckDB mysql extension).
 name: nightly
 
 on:
@@ -189,7 +190,8 @@ jobs:
           echo "QOD_PG14_BIN=$bin" >> "$GITHUB_ENV"
 
       # The version and sha256 `qod serve --demo --s3` uses, through its own code: for the specs that
-      # start a store (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec).
+      # start a store (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec,
+      # TenantIsolationStoreE2ESpec).
       - name: Install SeaweedFS
         run: |
           set -euo pipefail
@@ -219,6 +221,7 @@ jobs:
       # sbt's 4 GB beside the test JVM's 2 GB, Postgres and the fixtures, a 2-core, 7.9 GB runner
       # swapped until it was lost.
       - name: Compile
+        id: compile
         run: sbt -no-colors Test/fullClasspath
 
       - name: sbt test
@@ -255,9 +258,34 @@ jobs:
           # -no-colors: the summary step greps plain `[info]` lines.
           sbt -no-colors test 2>&1 | tee "$RUNNER_TEMP/sbt-test.log"
 
-      # sbt's exit code is the verdict; this only says what happened. ScalaTest marks a failed
-      # test `*** FAILED ***`, an aborted suite `*** ABORTED ***` and a cancelled test
-      # `!!! CANCELED !!!`, its reason on the next line.
+      # The one spec that needs the manager's own default store. The manager, its nodes and their
+      # spawn scripts read QOD_S3_* from the environment, so these stay out of the step above, where
+      # they would reach every other spec. The store is the Iceberg fixture's rustfs. It runs after a
+      # red `sbt test` too, and a cancelled case fails it, as a cancel would hide a broken spec.
+      - name: Storage isolation between tenants (QOD_S3_*)
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        env:
+          SBT_OPTS: "-Xss8M -Xmx2G"
+          QOD_S3_ENDPOINT: localhost:9000
+          QOD_S3_ACCESS_KEY_ID: admin
+          QOD_S3_SECRET_ACCESS_KEY: password
+          QOD_S3_REGION: us-east-1
+          QOD_S3_URL_STYLE: path
+          QOD_S3_USE_SSL: "false"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/store-isolation.log"
+          sbt -no-colors "testOnly ai.starlake.quack.it.authz.TenantIsolationStoreE2ESpec" 2>&1 \
+            | tee -a "$RUNNER_TEMP/sbt-test.log" | tee "$log"
+          grep -q '^\[info\] TenantIsolationStoreE2ESpec:' "$log" || { echo "::error::the spec did not run"; exit 1; }
+          if grep -F '!!! CANCELED !!!' "$log"; then
+            echo "::error::a storage isolation case was cancelled"
+            exit 1
+          fi
+
+      # The exit codes of the two steps above are the verdict; this only says what happened, from the
+      # log both write. ScalaTest marks a failed test `*** FAILED ***`, an aborted suite
+      # `*** ABORTED ***` and a cancelled test `!!! CANCELED !!!`, its reason on the next line.
       - name: Summarize the run
         if: always()
         run: |

@@ -36,7 +36,7 @@
       "ops" : [
         {
           "mode" : "whole",
-          "op" : 7
+          "op" : 8
         }
       ],
       "outputs" : [
@@ -92,10 +92,10 @@
           },
           "keep" : [
           ],
-          "op" : 7
+          "op" : 8
         }
       ],
-      "root" : 7,
+      "root" : 8,
       "tasks" : 8
     },
     {
@@ -103,7 +103,7 @@
       "inputs" : [
         {
           "exchange" : 0,
-          "op" : 8,
+          "op" : 9,
           "slot" : 1
         }
       ],
@@ -138,7 +138,7 @@
         },
         {
           "mode" : "whole",
-          "op" : 8
+          "op" : 7
         },
         {
           "mode" : "whole",
@@ -181,8 +181,16 @@
           "op" : 18
         },
         {
-          "mode" : "partial",
+          "mode" : "whole",
           "op" : 19
+        },
+        {
+          "mode" : "whole",
+          "op" : 20
+        },
+        {
+          "mode" : "partial",
+          "op" : 21
         }
       ],
       "outputs" : [
@@ -256,16 +264,16 @@
           "cut" : null,
           "keep" : [
           ],
-          "op" : 6
+          "op" : 7
         },
         {
           "cut" : null,
           "keep" : [
           ],
-          "op" : 16
+          "op" : 18
         }
       ],
-      "root" : 19,
+      "root" : 21,
       "tasks" : 8
     },
     {
@@ -273,29 +281,29 @@
       "inputs" : [
         {
           "exchange" : 1,
-          "op" : 19,
+          "op" : 21,
           "slot" : 0
         }
       ],
       "ops" : [
         {
           "mode" : "final",
-          "op" : 19
-        },
-        {
-          "mode" : "whole",
-          "op" : 20
-        },
-        {
-          "mode" : "whole",
           "op" : 21
+        },
+        {
+          "mode" : "whole",
+          "op" : 22
+        },
+        {
+          "mode" : "whole",
+          "op" : 23
         }
       ],
       "outputs" : [
       ],
       "reads" : [
       ],
-      "root" : 21,
+      "root" : 23,
       "tasks" : 1
     }
   ],

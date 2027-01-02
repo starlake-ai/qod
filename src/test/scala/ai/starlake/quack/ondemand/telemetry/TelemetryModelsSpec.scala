@@ -231,13 +231,16 @@ class TelemetryModelsSpec extends AnyFlatSpec with Matchers:
       )
   }
 
-  it should "count errorCount only for statuses not in (ok, denied)" in {
+  it should "count errorCount only for statuses not in (ok, denied), and a stopped statement once" in {
     val store = new RecordingTelemetryStore
     store.appendStatements(
       List(
         ev(status = "ok"),
         ev(status = "denied"),
         ev(status = "error"),
+        ev(status = "cancelled"),
+        // The second row of a stopped statement: its own row counts it.
+        ev(status = "killed"),
         ev(status = "timeout")
       )
     )

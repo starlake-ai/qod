@@ -16,6 +16,7 @@ import ai.starlake.quack.edge.config.{
   WorkloadIdentityConfig
 }
 import ai.starlake.quack.boot.{
+  AutoscaleWiringSupport,
   BootFactories,
   BootPreflight,
   CatalogReaders,
@@ -56,6 +57,7 @@ import ai.starlake.quack.ondemand.ha.{
   PgPoolLocker,
   PgStateChangePublisher,
   PoolLocker,
+  PresenceHeartbeat,
   StateChangePublisher
 }
 import ai.starlake.quack.ondemand.auth.GrantsLookup
@@ -751,14 +753,22 @@ object Main extends IOApp with LazyLogging:
     val engineStatsTracker = new EngineStatsTracker
     // Each node's authorization counters (decision 26): the health probe reads them on healthy
     // ticks on every replica, MetricsBindings exports them as qod_node_authz_<counter>_total from
-    // the HA leader only.
+    // each release's node leader only.
     val nodeAuthzStats = new NodeAuthzStatsTracker
     logger.info("state storage: postgres (normalized qodstate_* tables via Liquibase)")
+    // On the runtimes several managers can share, a node belongs to the node protocol of the
+    // manager that started it: during an upgrade each release sees only its own.
+    val nodeOwner: Option[Int] =
+      Option.when(RuntimeType.isMultiManager(mgrCfg.runtimeType))(QodNodeBinary.Protocol)
     val store: PostgresControlPlaneStore =
       PostgresControlPlaneStore.fromDefaultMetastore(
         mgrCfg.defaultMetastore.asMap,
-        tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+        tls = PgTls.fromConfig(mgrCfg.defaultMetastore),
+        patCeilingSec = mgrCfg.pat.maxTtlSec,
+        nodeOwner = nodeOwner
       )
+    // Before anything reads node rows, and until the process ends.
+    if store.nodeOwner.isDefined then PresenceHeartbeat.start(() => store.touchPresence())
     // After every module changelog (above) and before pool restore, which renders federated
     // sources: modules whose providers need stored state load it here (ManagerModule.prepare).
     ai.starlake.quack.ondemand.module.ModuleMigrations
@@ -1127,8 +1137,29 @@ object Main extends IOApp with LazyLogging:
     def catalogReader(tenant: String, tenantDb: String): DuckLakeCatalogReader =
       catalogReaders.get(tenant, tenantDb)
 
-    val dbHealth = new CachedDbHealth(() => store.ping())
-    val health   = new HealthHandler(sup, () => dbHealth.healthy())
+    val dbHealth   = new CachedCheck(() => store.ping())
+    val nodesReady = new NodeReadiness(
+      sup,
+      tracker.snapshot,
+      scala.concurrent.duration.DurationLong(edgeCfg.resumeHoldTimeoutSec).seconds
+    )
+    val othersServing =
+      ReleaseTakeover.servedByOthers(haOn, () => sup.otherReleaseServing())
+    val presenceSettled =
+      ReleaseTakeover.presenceSettled(haOn, () => store.presenceSettled)
+    val takeover =
+      new ReleaseTakeover(
+        sup,
+        tracker.snapshot,
+        () => nodesReady.servesPool(),
+        othersServing,
+        presenceSettled
+      )
+    val health = new HealthHandler(
+      sup,
+      () => dbHealth.healthy(),
+      () => takeover.ready()
+    )
 
     val sessionTokens = new SessionTokenStore(
       secret = mgrCfg.auth.management.sessionJwtSecret,
@@ -1317,10 +1348,14 @@ object Main extends IOApp with LazyLogging:
 
     val stmtHistory =
       new ai.starlake.quack.edge.StatementHistoryStore(serverOf = sup.serverOfNode)
+    // Built here for the kill handlers, which the HA wiring below needs; its drop counters are
+    // wired in runWithMetrics, once the metrics are up.
+    val eventJournal       = new EventJournal(telemetryStore, mgrCfg.telemetry.journalCapacity)
     val activeStatements   = new ActiveStatementRegistry()
     val activeStmtHandlers = new ai.starlake.quack.ondemand.api.ActiveStatementHandlers(
       activeStatements,
       stmtHistory,
+      eventJournal,
       store,
       haEnabled = haOn,
       audit = auditRecorder
@@ -1860,13 +1895,7 @@ object Main extends IOApp with LazyLogging:
         metricsReg.composite
           .counter("qod_journal_dropped_total", "table", "stmt_history")
           .increment(n.toDouble)
-      val eventJournal =
-        new EventJournal(
-          telemetryStore,
-          mgrCfg.telemetry.journalCapacity,
-          onDrop = journalDropped,
-          onStatementDrop = journalStatementDropped
-        )
+      eventJournal.onDropCounters(audit = journalDropped, statements = journalStatementDropped)
       // Workload identity sign-in on the FlightSQL edge (the Quack front door offers none). The
       // verifiers hold the STS exchange pool and the issuers' key sets, so they are built once,
       // here.
@@ -2585,7 +2614,11 @@ object Main extends IOApp with LazyLogging:
           maxBytes = mgrCfg.queryExport.maxBytes,
           maxLinkSec = mgrCfg.queryExport.maxLinkSec,
           managedBucket =
-            Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket)
+            Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket),
+          publicAddress = ai.starlake.quack.ondemand.exports.ExportDestinationRules.publicAddress(
+            mgrCfg.publicBaseUrl,
+            mgrCfg.auth.management.publicBaseUrl
+          )
         ),
         audit = auditRecorder,
         // Wired like `poolActivity.sink`, for the same reason.
@@ -3017,7 +3050,8 @@ object Main extends IOApp with LazyLogging:
       // coordinator, refresh and gated reconcile loops once the listeners are up.
       val haRuntime =
         val bootstrap = DemoBootstrapHook.run(
-          env = k => sys.env.get(k).orElse(sys.props.get(k)),
+          // A blank variable, as Docker Compose passes, does not hide the demo's property.
+          env = k => sys.env.get(k).filter(_.trim.nonEmpty).orElse(sys.props.get(k)),
           readFile = path =>
             if path.startsWith("classpath:") then
               val resource = path.stripPrefix("classpath:")
@@ -3039,7 +3073,9 @@ object Main extends IOApp with LazyLogging:
           ,
           store = store,
           fedStore = manifestFedStore,
-          requireEncryption = mgrCfg.requireEncryption
+          requireEncryption = mgrCfg.requireEncryption,
+          tenantFilesRoot = mgrCfg.tenantFiles.rootOpt,
+          patCeilingSec = mgrCfg.pat.maxTtlSec
         )
         haWiring.prepare(
           bootstrap = bootstrap,
@@ -3061,7 +3097,7 @@ object Main extends IOApp with LazyLogging:
             .discoverExisting()
             .flatMap(found =>
               IO.delay(logger.info(s"discovered ${found.size} pre-existing node(s)"))
-            ),
+            ) *> sup.collectUnreadCredentials(),
           reconcile = sup.reconcile(),
           seedRevoked = IO.blocking(sessionTokens.seedRevoked(store.listRevokedJti())),
           restoreReplica = IO.blocking(sup.restore()),
@@ -3275,7 +3311,8 @@ object Main extends IOApp with LazyLogging:
                         d,
                         force = false,
                         reason = "autoscale",
-                        onBusy = PoolSupervisor.OnBusy.Skip("autoscale")
+                        onBusy = PoolSupervisor.OnBusy.Skip("autoscale"),
+                        trimOtherReleases = false
                       )
                       .attempt
                       .flatMap {
@@ -3286,7 +3323,10 @@ object Main extends IOApp with LazyLogging:
                       }
                   },
                   isLeader = () => coordinator.forall(_.isLeader),
-                  audit = auditRecorder
+                  audit = auditRecorder,
+                  servedElsewhere =
+                    () => AutoscaleWiringSupport.servedElsewhere(sup, othersServing()),
+                  presenceSettled = presenceSettled
                 )
                 val autoscaleFiber = autoscaleWiring.fiber
 
@@ -3492,9 +3532,9 @@ object Main extends IOApp with LazyLogging:
               sessions,
               () => sup.list(),
               nodeAuthzStats,
-              // Only the HA leader exports the node authz counters (every replica probes every
-              // node); a single manager has no coordinator and always leads.
-              isLeader = () => coordinator.forall(_.isLeader),
+              // Only the HA node leader of this release exports the node authz counters (every
+              // replica probes every node); a single manager has no coordinator and always leads.
+              leadsNodes = () => coordinator.forall(_.leadsNodes),
               engineStatsTracker
             )
           val metricsEndpoint = new MetricsEndpoint(metricsReg.prometheus, () => bindings.refresh())

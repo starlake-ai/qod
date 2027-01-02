@@ -1,0 +1,37 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0077-pat-retired
+      author: qod
+      # No rollback block: Liquibase generates the drop of createTable itself, and the release check
+      # reads a written drop as one way.
+      changes:
+        # The hashes of dead tokens whose row was deleted, so importing a manifest that still
+        # declares one does not bring it back. Deleting a token, its user or its tenant writes them.
+        # The trigger covers a revoked token deleted by an earlier release during a rolling upgrade.
+        - createTable:
+            tableName: qodstate_pat_retired
+            columns:
+              - column: { name: token_hash, type: TEXT, constraints: { primaryKey: true, nullable: false } }
+
+  - changeSet:
+      id: 0077-pat-retired-trigger
+      author: qod
+      changes:
+        - sql:
+            splitStatements: false
+            sql: |
+              CREATE OR REPLACE FUNCTION qod_pat_retire() RETURNS trigger
+              LANGUAGE plpgsql AS $$
+              BEGIN
+                INSERT INTO qodstate_pat_retired (token_hash) VALUES (OLD.token_hash)
+                  ON CONFLICT DO NOTHING;
+                RETURN NULL;
+              END;
+              $$
+        - sql:
+            sql: CREATE TRIGGER qod_pat_retire AFTER DELETE ON qodstate_pat FOR EACH ROW WHEN (OLD.revoked_at IS NOT NULL) EXECUTE FUNCTION qod_pat_retire()
+      rollback:
+        - sql:
+            sql: DROP TRIGGER IF EXISTS qod_pat_retire ON qodstate_pat
+        - sql:
+            sql: DROP FUNCTION IF EXISTS qod_pat_retire()

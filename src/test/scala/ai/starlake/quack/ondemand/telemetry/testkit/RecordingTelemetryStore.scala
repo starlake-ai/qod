@@ -175,9 +175,11 @@ class RecordingTelemetryStore extends TelemetryStore:
       case None           => ()
       case Some((lo, hi)) =>
         val (dlo, dhi) = RollupMath.dayWindow((lo, hi))
+        val counted    =
+          stmtRows.toList.map(_._2).filterNot(e => StatementEvent.StopStatuses(e.status))
 
         // -- Hourly rollups: [lo, hi) on raw events, username = "" ------------ //
-        val hourInRange = stmtRows.toList.map(_._2).filter { e =>
+        val hourInRange = counted.filter { e =>
           !e.ts.isBefore(lo) && e.ts.isBefore(hi)
         }
         rollupBuckets.filterInPlace { b =>
@@ -206,7 +208,7 @@ class RecordingTelemetryStore extends TelemetryStore:
         }
 
         // -- Daily rollups: [dlo, dhi) on raw events, per-user username ------- //
-        val dayInRange = stmtRows.toList.map(_._2).filter { e =>
+        val dayInRange = counted.filter { e =>
           !e.ts.isBefore(dlo) && e.ts.isBefore(dhi)
         }
         rollupBuckets.filterInPlace { b =>

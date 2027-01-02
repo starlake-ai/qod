@@ -128,7 +128,8 @@ class TenantSignInIsolationSpec
     (Some(Globex), "erin", "admin"),
     (None, "dave", "admin"),
     (Some(Acme), "dave", "user"),
-    (Some(Acme), "carol@acme.example", "admin")
+    (Some(Acme), "carol@acme.example", "admin"),
+    (Some(Acme), "frank@acme.example", "user")
   )
   // The SSO directory: the SecurityFixtures root and alice rows (the control plane holds them
   // already), then the shared rows.
@@ -893,11 +894,25 @@ class TenantSignInIsolationSpec
       signIn.session shouldBe None
     }
 
-  it should "be refused admin_required when the tenant's own row is not an admin, whatever a same-named superuser row holds" in
+  it should "open a profile-only session when the tenant's own row is not an admin, whatever a same-named superuser row holds" in
     withManager(seed = acmeSignsInThroughSso) { w =>
-      val signIn = ssoSignIn(w, Acme, "dave", "dave@corp.example")
-      signIn.location shouldBe "/ui/?error=admin_required"
-      signIn.session shouldBe None
+      val signIn  = ssoSignIn(w, Acme, "dave", "dave@corp.example")
+      val session = signIn.session.getOrElse(fail(s"no session: ${signIn.location}"))
+      val who     = whoami(w, session)
+      who.get[String]("username") shouldBe Right("dave")
+      who.get[String]("role") shouldBe Right("user")
+      who.get[Boolean]("superuser") shouldBe Right(false)
+      who.get[List[String]]("manageableTenants") shouldBe Right(Nil)
+      who.get[Option[String]]("tenant") shouldBe Right(Some(Acme))
+      // The guard keeps it to the profile routes: neither the tenant's admin routes nor a
+      // superuser's are its own.
+      List(s"/api/user/list?tenant=$Acme", "/api/pool/list", "/api/tenant/list").foreach { path =>
+        withClue(s"$path: ") {
+          statusAndCode(get(w.h.httpClient, w.url(path), Some(session))) shouldBe
+            "403 admin_required"
+        }
+      }
+      get(w.h.httpClient, w.url("/api/profile/pools"), Some(session)).statusCode() shouldBe 200
     }
 
   it should "match the tenant row an email claim names only when the IdP marks that email verified" in
@@ -956,6 +971,28 @@ class TenantSignInIsolationSpec
       val token = json(created).get[String]("token").getOrElse(fail("no token in the answer"))
       val owner = patAuth.resolve(token).map(p => (p.user.tenant, p.user.username))
       owner shouldBe Some((Some(Acme), "carol"))
+    }
+
+  it should "be owned by the regular user's row that a verified email matched" in
+    withManager(seed = acmeSignsInThroughSso, withPats = true) { w =>
+      // The IdP names the user 'mallory', whom no row holds; the verified address names the row.
+      // The profile routes find the caller's row by the session's own name, so it must be the
+      // row's.
+      val signIn  = ssoSignIn(w, Acme, "mallory", "frank@acme.example")
+      val session = signIn.session.getOrElse(fail(s"no session: ${signIn.location}"))
+      whoami(w, session).get[String]("username") shouldBe Right("frank@acme.example")
+      val created = post(
+        w.h.httpClient,
+        w.url("/api/auth/pat/create"),
+        Json.obj("name" -> Json.fromString("frank-from-sso")).noSpaces,
+        Some(session)
+      )
+      withClue(s"pat/create: ${statusAndCode(created)}") {
+        created.statusCode() shouldBe 200
+      }
+      val token = json(created).get[String]("token").getOrElse(fail("no token in the answer"))
+      patAuth.resolve(token).map(p => (p.user.tenant, p.user.username, p.isAdmin)) shouldBe
+        Some((Some(Acme), "frank@acme.example", false))
     }
 
   // ---------------------------------------------------------------------------------------------

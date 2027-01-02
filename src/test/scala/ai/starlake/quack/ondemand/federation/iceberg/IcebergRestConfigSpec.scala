@@ -291,6 +291,20 @@ class IcebergRestConfigSpec extends AnyFlatSpec with Matchers:
     IcebergRestConfig.fromJson("{ not json").isLeft shouldBe true
   }
 
+  // The reason reaches the manager's log, and the parsers' own messages quote what they refuse.
+  it should "name what it cannot read without quoting it" in
+    List("clientSecret", "token").foreach { field =>
+      val number =
+        IcebergRestConfig.fromJson(s"""{"uri":"u","$field":82002777}""").left.toOption.get
+      number should (include(field) and include("expected string"))
+      number should not include "82002777"
+      IcebergRestConfig
+        .fromJson(s"""{"uri":"u","$field":hunter2}""")
+        .left
+        .toOption
+        .get should not include "hun"
+    }
+
   it should "reject an unknown authType wire value" in {
     val r = IcebergRestConfig.fromJson("""{"uri":"u","warehouse":"w","authType":"kerberos"}""")
     r.isLeft shouldBe true

@@ -85,6 +85,18 @@ object TestArrow:
         conn.close()
         throw e
 
+  /** [[readerFor]], but no batch can be read, as when the node's connection breaks. */
+  def brokenReader(
+      sql: String,
+      error: => Throwable = new java.io.IOException("connection reset")
+  ): ArrowReader =
+    val conn = shared.duplicate()
+    new ClosingReader(
+      exported(conn.createStatement().executeQuery(sql)),
+      conn,
+      () => throw error
+    )
+
   private def exported(rs: ResultSet): ArrowReader =
     rs.asInstanceOf[DuckDBResultSet]
       .arrowExportStream(sharedAllocator, 1024L)

@@ -11,12 +11,16 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/setting_info.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <iostream>
@@ -93,6 +97,71 @@ int Count(duckdb::LogicalOperator &op, duckdb::LogicalOperatorType type) {
 		count += Count(*child, type);
 	}
 	return count;
+}
+
+//! Every operator of `type` under `op` (itself included), in pre-order.
+void Find(duckdb::LogicalOperator &op, duckdb::LogicalOperatorType type, std::vector<duckdb::LogicalOperator *> &out) {
+	if (op.type == type) {
+		out.push_back(&op);
+	}
+	for (auto &child : op.children) {
+		Find(*child, type, out);
+	}
+}
+
+//! Whether every column an operator's own expressions read is one a child of it answers, all over the plan.
+bool ReadsResolve(duckdb::LogicalOperator &op) {
+	std::vector<duckdb::ColumnBinding> below;
+	for (auto &child : op.children) {
+		for (auto &binding : child->GetColumnBindings()) {
+			below.push_back(binding);
+		}
+	}
+	bool resolved = true;
+	std::function<void(const duckdb::Expression &)> walk = [&](const duckdb::Expression &expr) {
+		if (expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_COLUMN_REF) {
+			auto &binding = expr.Cast<duckdb::BoundColumnRefExpression>().Binding();
+			resolved = resolved && std::find(below.begin(), below.end(), binding) != below.end();
+		}
+		duckdb::ExpressionIterator::EnumerateChildren(expr, walk);
+	};
+	// A get's own expressions read the columns it scans.
+	if (op.type != duckdb::LogicalOperatorType::LOGICAL_GET) {
+		duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+		    op, [&](duckdb::unique_ptr<duckdb::Expression> *expr) { walk(**expr); });
+	}
+	for (auto &child : op.children) {
+		resolved = resolved && ReadsResolve(*child);
+	}
+	return resolved;
+}
+
+//! What removing duplicates before an exchange leaves of `sql`'s facts plan: its DISTINCT operators, and its
+//! aggregates with groups and no call, each given by its number of groups, in pre-order. The plan answers the
+//! statement's own types, and every column read in it resolves.
+void ExpectDeduplicated(duckdb::Connection &con, const std::string &what, const std::string &sql, int distincts,
+                        const std::vector<size_t> &grouped) {
+	WithFacts(con, sql, [&](qod::FactsPlan &facts) {
+		Expect(facts.refusal.empty() && facts.plan, what + ": planned, refusal \"" + facts.refusal + "\"");
+		if (!facts.plan) {
+			return;
+		}
+		auto kept = Count(*facts.plan, duckdb::LogicalOperatorType::LOGICAL_DISTINCT);
+		Expect(kept == distincts, what + ": " + std::to_string(kept) + " DISTINCT left");
+		std::vector<duckdb::LogicalOperator *> aggregates;
+		Find(*facts.plan, duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY, aggregates);
+		std::vector<size_t> seen;
+		std::string shown;
+		for (auto *op : aggregates) {
+			if (op->expressions.empty()) {
+				seen.push_back(op->Cast<duckdb::LogicalAggregate>().groups.size());
+				shown += " " + std::to_string(seen.back());
+			}
+		}
+		Expect(seen == grouped, what + ": the aggregates with no call group by" + shown);
+		Expect(facts.plan->types == facts.types, what + ": the plan answers the statement's types");
+		Expect(ReadsResolve(*facts.plan), what + ": every column read is one an operator below answers");
+	});
 }
 
 duckdb::LogicalGet *FirstGet(duckdb::LogicalOperator &op) {
@@ -273,6 +342,78 @@ int main() {
 	WithFacts(con, "SELECT k FROM t WHERE v > (SELECT avg(w) FROM u WHERE u.k = t.k)", [&](qod::FactsPlan &facts) {
 		Expect(facts.plan && Count(*facts.plan, duckdb::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) == 0,
 		       "a correlated subquery is decorrelated");
+	});
+
+	// ---- duplicates removed before an exchange: a plain DISTINCT is a GROUP BY with no call, and so is each input of
+	// an INTERSECT or an EXCEPT that may hold duplicates. DuckDB puts a DISTINCT over either, which is one too.
+	ExpectDeduplicated(con, "a DISTINCT", "SELECT DISTINCT g, k % 3 AS m FROM t", 0, {2});
+	ExpectDeduplicated(con, "a DISTINCT under an ORDER BY", "SELECT DISTINCT g, k % 3 AS m FROM t ORDER BY m DESC, g", 0,
+	                   {2});
+	ExpectDeduplicated(con, "a DISTINCT under a LIMIT", "SELECT DISTINCT g, k FROM t LIMIT 5", 0, {2});
+	ExpectDeduplicated(con, "a DISTINCT over a DISTINCT",
+	                   "SELECT DISTINCT g FROM (SELECT DISTINCT g, k FROM t) s WHERE g > 1", 0, {1, 2});
+	ExpectDeduplicated(con, "a DISTINCT of one column twice", "SELECT DISTINCT g, g AS h FROM t", 0, {2});
+	ExpectDeduplicated(con, "a DISTINCT of a join's keys", "SELECT DISTINCT t.k, u.k AS uk FROM t JOIN u ON t.k = u.k", 0,
+	                   {2});
+	ExpectDeduplicated(con, "a DISTINCT read by a join, a filter and an aggregate",
+	                   "SELECT s.g, count(*) AS c FROM (SELECT DISTINCT g, k FROM t) s JOIN u ON s.k = u.k "
+	                   "WHERE s.g + u.w > 3 GROUP BY s.g",
+	                   0, {2});
+	ExpectDeduplicated(con, "a DISTINCT in a CTE read twice",
+	                   "WITH c AS MATERIALIZED (SELECT DISTINCT g, k, v FROM t) SELECT a.g, b.k FROM c a JOIN c b "
+	                   "ON a.k = b.k WHERE a.g < 5",
+	                   0, {3});
+	ExpectDeduplicated(con, "a UNION", "SELECT g FROM t UNION SELECT w FROM u", 0, {1});
+	ExpectDeduplicated(con, "an INTERSECT", "SELECT g, k FROM t INTERSECT SELECT w, k FROM u", 0, {2, 2, 2});
+	ExpectDeduplicated(con, "an EXCEPT", "SELECT g, k FROM t EXCEPT SELECT w, k FROM u", 0, {2, 2, 2});
+	ExpectDeduplicated(con, "an INTERSECT of an INTERSECT",
+	                   "SELECT g FROM t INTERSECT SELECT w FROM u INTERSECT SELECT k FROM u", 0,
+	                   {1, 1, 1, 1, 1});
+	ExpectDeduplicated(con, "an INTERSECT whose input answers one column twice",
+	                   "SELECT g, g AS h FROM t INTERSECT SELECT w, k FROM u", 0, {2, 2, 2});
+	ExpectDeduplicated(con, "an EXCEPT that casts an input", "SELECT g FROM t EXCEPT SELECT v FROM t", 0, {1, 1, 1});
+	ExpectDeduplicated(con, "a DISTINCT over an INTERSECT",
+	                   "SELECT DISTINCT g FROM (SELECT g, k FROM t INTERSECT SELECT w, k FROM u) s", 0,
+	                   {1, 2, 2, 2});
+	// An input already free of duplicates gets no second pass.
+	ExpectDeduplicated(con, "an INTERSECT of DISTINCTs",
+	                   "SELECT DISTINCT g FROM t INTERSECT SELECT DISTINCT w FROM u", 0, {1, 1, 1});
+	ExpectDeduplicated(con, "an EXCEPT of GROUP BYs that answer their groups",
+	                   "SELECT k, g, count(*) AS c FROM t GROUP BY g, k EXCEPT SELECT k, w, sum(k) AS c FROM u GROUP BY k, w",
+	                   0, {3});
+	ExpectDeduplicated(con, "an EXCEPT of a GROUP BY that leaves a group out",
+	                   "SELECT g, count(*) AS c FROM t GROUP BY g, k EXCEPT SELECT w, count(*) AS c FROM u GROUP BY w", 0,
+	                   {2, 2});
+	ExpectDeduplicated(con, "an INTERSECT of a ROLLUP, whose sets may answer one row twice",
+	                   "SELECT g, count(*) AS c FROM t GROUP BY ROLLUP (g) INTERSECT SELECT w, count(*) AS c FROM u "
+	                   "GROUP BY w",
+	                   0, {2, 2});
+	// Left as they are.
+	ExpectDeduplicated(con, "a DISTINCT ON", "SELECT DISTINCT ON (g) g, k FROM t ORDER BY g, k", 1, {});
+	ExpectDeduplicated(con, "a DISTINCT over an INTERVAL, compared by its normalized value",
+	                   "SELECT DISTINCT to_days(g) AS i FROM t", 1, {});
+	ExpectDeduplicated(con, "a UNION ALL", "SELECT g FROM t UNION ALL SELECT w FROM u", 0, {});
+	ExpectDeduplicated(con, "an INTERSECT ALL", "SELECT g FROM t INTERSECT ALL SELECT w FROM u", 0, {});
+	ExpectDeduplicated(con, "an EXCEPT ALL", "SELECT g FROM t EXCEPT ALL SELECT w FROM u", 0, {});
+	// The estimates are those DuckDB gave: the DISTINCT's own (its statistics count g's 7 values), an input's own.
+	WithFacts(con, "SELECT DISTINCT g FROM t", [&](qod::FactsPlan &facts) {
+		std::vector<duckdb::LogicalOperator *> aggregates;
+		Find(*facts.plan, duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY, aggregates);
+		Expect(aggregates.size() == 1, "a DISTINCT is one GROUP BY");
+		for (auto *op : aggregates) {
+			auto rows = op->EstimateCardinality(*con.context);
+			Expect(rows == 7, "the DISTINCT's estimate is the GROUP BY's: " + std::to_string(rows));
+		}
+	});
+	WithFacts(con, "SELECT g, k FROM t WHERE k < 40 INTERSECT SELECT w, k FROM u", [&](qod::FactsPlan &facts) {
+		std::vector<duckdb::LogicalOperator *> aggregates;
+		Find(*facts.plan, duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY, aggregates);
+		Expect(aggregates.size() == 3, "an INTERSECT's inputs are both grouped, and its answer");
+		for (size_t i = 1; i < aggregates.size(); i++) {
+			auto *op = aggregates[i];
+			Expect(op->EstimateCardinality(*con.context) == op->children[0]->EstimateCardinality(*con.context),
+			       "an input's estimate is its GROUP BY's");
+		}
 	});
 
 	// ---- what has no facts

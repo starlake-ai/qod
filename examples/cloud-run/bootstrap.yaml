@@ -1,0 +1,44 @@
+# What QoD serves and to whom. Every copy imports this file into its own empty control plane.
+# Fill in TOKEN_HASH and TOKEN_EXPIRES_AT (README.md, step 2). start.sh fills in the password.
+apiVersion: quack-on-demand/v1
+kind: ConfigManifest
+exportedAt: '2026-01-01T00:00:00Z'
+exportedFrom: { managerVersion: bootstrap, hostname: cloud-run }
+tenants:
+  - name: demo
+    tenantDbs:
+      - name: demo_warehouse
+        kind: duckdb-file
+        readOnly: true
+        dataPath: /data/warehouse.duckdb
+        # dbName is the catalog's name in SQL. schemaName must exist in the file.
+        metastore: { dbName: warehouse, schemaName: main }
+        # Below the size of the spill disk in service.yaml.
+        initSql: "SET max_temp_directory_size = '2GB';"
+    pools:
+      - name: web
+        tenantDb: demo_warehouse
+        roleDistribution: { writeonly: 0, readonly: 0, dual: 1 }
+        # Within the QoD container's limits in service.yaml, less the Java heap.
+        cpu: "4"
+        memory: 4Gi
+roles:
+  - tenant: demo
+    name: readall
+    permissions:
+      - { catalog: "*", schema: "*", table: "*", verb: RO }
+groups:
+  - tenant: demo
+    name: web
+    poolGrants: [ { pool: web } ]
+users:
+  - tenant: demo
+    username: app
+    password: __RANDOM_PASSWORD__
+    kind: user
+    roles: [readall]
+    groups: [web]
+    tokens:
+      - name: app
+        tokenHash: TOKEN_HASH
+        expiresAt: TOKEN_EXPIRES_AT

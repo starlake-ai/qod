@@ -41,6 +41,7 @@ final class InMemoryExportStore(tenants: Set[String] = Set("acme", "globex")) ex
           secretAccessKey = d.secretAccessKey,
           maxBytes = d.maxBytes,
           linkSeconds = d.linkSeconds,
+          signedInLinks = d.signedInLinks,
           updatedAt = d.updatedAt
         )
         destinations.put(d.id, next)

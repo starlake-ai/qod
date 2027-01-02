@@ -2,6 +2,8 @@ package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.{ActiveStatementRegistry, ConnectionContext, StatementHistoryStore}
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
+import ai.starlake.quack.ondemand.telemetry.{EventJournal, StatementEvent, StatementQuery}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -11,13 +13,81 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 
 class KillBroadcastSpec extends AnyFlatSpec with Matchers:
 
-  private def freshHandlers(registry: ActiveStatementRegistry, history: StatementHistoryStore) =
+  private def freshHandlers(
+      registry: ActiveStatementRegistry,
+      history: StatementHistoryStore,
+      journal: EventJournal = EventJournal.noop
+  ) =
     new ActiveStatementHandlers(
       registry,
       history,
+      journal,
       new InMemoryControlPlaneStore(),
       haEnabled = false
     )
+
+  /** Runs `stop` on handlers of `registry`, and returns what the stored history then holds. */
+  private def stored(
+      registry: ActiveStatementRegistry,
+      history: StatementHistoryStore = new StatementHistoryStore()
+  )(stop: ActiveStatementHandlers => Unit): List[StatementEvent] =
+    val telemetry = new RecordingTelemetryStore
+    val journal   = new EventJournal(telemetry)
+    stop(freshHandlers(registry, history, journal))
+    journal.drainNow()
+    telemetry.searchStatements(StatementQuery()).map(_.event)
+
+  // The console's History page and `GET /api/history/statements` read the stored history (#630).
+  "A stop" should "be stored in the statement history, as killed or as timeout" in:
+    val t0    = java.time.Instant.now().minusSeconds(5)
+    val stops = List[(String, String => ActiveStatementHandlers => Unit)](
+      "killed"  -> (id => _.onKillBroadcast(KillBroadcast.encode(id, None))),
+      "killed"  -> (_ => h => { h.killByPats(Set("pat-a")); () }),
+      "timeout" -> (_ => h => { h.expireOverdue(); () })
+    )
+    for (status, stop) <- stops do
+      val registry = new ActiveStatementRegistry()
+      val id       = registry.register(
+        "alice",
+        "acme",
+        "bi",
+        "n1",
+        "SELECT 1",
+        patId = Some("pat-a"),
+        now = t0,
+        deadline = Some(t0.plusSeconds(1)),
+        tenantDb = Some("acme_sales")
+      )
+      val rows = stored(registry)(stop(id))
+      rows should have size 1
+      val row = rows.head
+      row.status shouldBe status
+      (row.username, row.tenant, row.tenantDb, row.pool, row.nodeId) shouldBe
+        ("alice", "acme", Some("acme_sales"), "bi", "n1")
+      (row.sql, row.patId, row.error) shouldBe ("SELECT 1", Some("pat-a"), None)
+      row.durationMs should be >= 5000L
+
+  it should "be stored without the password its statement holds" in:
+    val registry = new ActiveStatementRegistry()
+    val history  = new StatementHistoryStore()
+    val id       =
+      registry.register("root", "acme", "bi", "n1", "CREATE USER bob PASSWORD 'topsecret'")
+    val rows = stored(registry, history)(_.onKillBroadcast(KillBroadcast.encode(id, None)))
+    (rows.map(_.sql) ++ history.snapshot(10).map(_.sql)) shouldBe
+      List.fill(2)(ai.starlake.quack.edge.admin.AdminSqlParser.RedactedPlaceholder)
+
+  it should "store no more of a long statement than its own row does" in:
+    val registry = new ActiveStatementRegistry()
+    val long     = "SELECT " + "1," * 400 + "1"
+    val id       = registry.register("alice", "acme", "bi", "n1", long)
+    stored(registry)(_.onKillBroadcast(KillBroadcast.encode(id, None))).map(_.sql) shouldBe
+      List(long.take(500))
+
+  it should "store nothing for a probe" in:
+    val registry = new ActiveStatementRegistry()
+    val t0       = java.time.Instant.parse("2026-12-17T10:00:00Z")
+    registry.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0), listed = false)
+    stored(registry) { h => h.expireOverdue(t0) shouldBe 1; () } shouldBe Nil
 
   "onKillBroadcast" should "kill an owned statement within the tenant scope and record killed" in:
     val registry = new ActiveStatementRegistry()

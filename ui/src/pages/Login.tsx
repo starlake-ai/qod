@@ -40,7 +40,10 @@ export default function Login() {
   const location = useLocation();
   const [username, setUsername] = useState('admin@localhost.local');
   const [password, setPassword] = useState('');
-  const [tenant,   setTenant]   = useState(loadSavedTenant);
+  // A tenant's own sign-in URL names it (`?tenant=`), as an export's link does.
+  const [tenant,   setTenant]   = useState(
+    () => new URLSearchParams(location.search).get('tenant') || loadSavedTenant()
+  );
   const [err, setErr]           = useState<string | null>(null);
   // Informational (non-error) notice on the login form, e.g. after a
   // password change whose automatic re-login attempt failed, or after

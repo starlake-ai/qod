@@ -157,3 +157,11 @@ databaseChangeLog:
       file: db/changelog/0075-pool-exports.yaml
   - include:
       file: db/changelog/0076-tenant-db-read-only.yaml
+  - include:
+      file: db/changelog/0077-pat-retired.yaml
+  - include:
+      file: db/changelog/0078-bootstrap-once.yaml
+  - include:
+      file: db/changelog/0079-export-signed-in-links.yaml
+  - include:
+      file: db/changelog/0080-node-protocol.yaml

@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.edge.adapter.TestArrow
 import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{IntVector, VarCharVector, VectorSchemaRoot}
 import org.apache.arrow.vector.ipc.{ArrowStreamReader, ArrowStreamWriter}
@@ -10,6 +11,7 @@ import org.scalatest.matchers.should.Matchers
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
 import java.nio.charset.StandardCharsets
 import java.util.Collections
+import scala.util.Using
 
 /** Real in-memory Arrow round trip: build a `VectorSchemaRoot` with an `IntVector` + a
   * `VarCharVector` (one row null), serialize it via `ArrowStreamWriter`, and read it back through
@@ -116,6 +118,68 @@ class ArrowRowsDecoderSpec extends AnyFlatSpec with Matchers:
       finally reader.close()
     finally allocator.close()
   }
+
+  /** The JSON of the one cell `SELECT expr` answers, over DuckDB's own Arrow export. */
+  private def one(expr: String): String =
+    Using.resource(TestArrow.readerFor(s"SELECT $expr AS v")) { reader =>
+      ArrowRowsDecoder.decode(reader, 10)._2.head.head.noSpaces
+    }
+
+  it should "render each type as its value, not as Arrow stores it (#588)" in
+    List(
+      "4294967295::UINTEGER"                          -> "4294967295",
+      "65535::USMALLINT"                              -> "65535",
+      "255::UTINYINT"                                 -> "255",
+      "18446744073709551615::UBIGINT"                 -> "18446744073709551615",
+      "'b'::ENUM('a', 'b')"                           -> "\"b\"",
+      "DATE '2024-01-02'"                             -> "\"2024-01-02\"",
+      "DATE '1969-12-31'"                             -> "\"1969-12-31\"",
+      "TIME '10:00:00.5'"                             -> "\"10:00:00.5\"",
+      "TIMESTAMP '2024-01-02 10:00:00'"               -> "\"2024-01-02T10:00:00\"",
+      "TIMESTAMPTZ '2024-01-02 12:00:00+02'"          -> "\"2024-01-02T10:00:00Z\"",
+      "'2024-01-02 10:00:00.123'::TIMESTAMP_MS"       -> "\"2024-01-02T10:00:00.123\"",
+      "'\\x00\\xFF'::BLOB"                            -> "\"AP8=\"",
+      "1.1::FLOAT"                                    -> "1.1",
+      "INTERVAL '1 month 2 days'"                     -> "\"P1M2D\"",
+      "[DATE '2024-01-02', NULL]"                     -> "\"[\\\"2024-01-02\\\",null]\"",
+      "{'d': DATE '2024-01-02', 'e': 'b'::ENUM('b')}" ->
+        "\"{\\\"d\\\":\\\"2024-01-02\\\",\\\"e\\\":\\\"b\\\"}\"",
+      "MAP {'k': 4294967295::UINTEGER}" ->
+        "\"[{\\\"key\\\":\\\"k\\\",\\\"value\\\":4294967295}]\"",
+      "[5::HUGEINT]"        -> "\"[\\\"5\\\"]\"",
+      "NULL::DATE"          -> "null",
+      "NULL::ENUM('a')"     -> "null",
+      "NULL::DECIMAL(10,2)" -> "null",
+      "NULL::DOUBLE"        -> "null"
+    ).foreach((expr, json) => withClue(s"$expr: ")(one(expr) shouldBe json))
+
+  it should "keep numbers, booleans and texts as they were" in
+    List(
+      "(-9223372036854775808)::BIGINT"                   -> "-9223372036854775808",
+      "(-128)::TINYINT"                                  -> "-128",
+      "1.50::DECIMAL(10,2)"                              -> "1.50",
+      "1.5::DOUBLE"                                      -> "1.5",
+      "123456789.75::DOUBLE"                             -> "123456789.75",
+      "0.00025::DOUBLE"                                  -> "0.00025",
+      "0::DOUBLE"                                        -> "0.0",
+      "'nan'::DOUBLE"                                    -> "\"NaN\"",
+      "16777216::FLOAT"                                  -> "16777216",
+      "170141183460469231731687303715884105727::HUGEINT" ->
+        "170141183460469231731687303715884105727",
+      "sum(x) FROM (VALUES (1), (2)) t(x)" -> "3",
+      "true"                               -> "true",
+      "'x'"                                -> "\"x\"",
+      "[1, 2]"                             -> "\"[1,2]\"",
+      "{'a': 1}"                           -> "\"{\\\"a\\\":1}\""
+    ).foreach { (expr, json) =>
+      val query = if expr.contains(" FROM ") then s"(SELECT $expr)" else expr
+      withClue(s"$expr: ")(one(query) shouldBe json)
+    }
+
+  it should "name an ENUM column's type as the text its cells are" in
+    Using.resource(TestArrow.readerFor("SELECT 'b'::ENUM('a', 'b') AS e, 1 AS n")) { reader =>
+      ArrowRowsDecoder.decode(reader, 10)._1.map(_.dataType) shouldBe List("Utf8", "Int(32, true)")
+    }
 
   it should "stop at maxRows and report truncated" in {
     val allocator = new RootAllocator()

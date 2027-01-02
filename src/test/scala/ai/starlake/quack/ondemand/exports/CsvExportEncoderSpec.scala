@@ -98,6 +98,16 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
       "h,s,d,b,f,ni,pi,nan\r\n-1,-42,-1.50,-5,-1.5,'-Infinity,Infinity,NaN\r\n"
   }
 
+  it should "with spreadsheet, keep the sign of a HUGEINT a UNION holds, and defuse its text" in {
+    val u = "UNION(h HUGEINT, s VARCHAR)"
+    csv(
+      s"SELECT union_value(h := (-5)::HUGEINT)::$u AS a UNION ALL SELECT union_value(s := '-5')::$u",
+      spreadsheet = true
+    )._2.text.drop(1) shouldBe "a\r\n-5\r\n'-5\r\n"
+    csv("SELECT union_value(u := union_value(h := (-5)::HUGEINT)) AS a", spreadsheet = true)._2.text
+      .drop(1) shouldBe "a\r\n-5\r\n"
+  }
+
   it should "with spreadsheet, defuse an ENUM's text, whose vector holds integer indexes" in {
     csv(
       "SELECT '-x'::ENUM('-x', 'y') AS en, ['=a'::ENUM('=a', 'b')] AS le",
@@ -297,6 +307,8 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
           s"range($n - 500000) AS b",
       // A union nothing of its own: it is written as the member it holds.
       n => s"SELECT [union_value(n := i::INTEGER) FOR i IN range($n)] AS a",
+      // And what that member holds.
+      n => s"SELECT union_value(l := range($n)) AS a",
       // Every column of the row.
       n => s"SELECT range(200000) AS a, range($n - 200000) AS b, NULL::INTEGER[] AS c"
     )
@@ -352,6 +364,7 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
         "MAP {'k': range, 'z': NULL} AS m, " +
         "CASE WHEN range % 2 = 0 THEN union_value(n := range::INTEGER) " +
         "ELSE union_value(s := 'v,' || range) END::UNION(n INTEGER, s VARCHAR) AS u, " +
+        "union_value(l := [1.50::DECIMAL(10,2), NULL]) AS ul, " +
         "{'a': [1, NULL], 'b': 'x,y'} AS st, 'say \"hi\"' AS q, NULL::VARCHAR AS nul, " +
         "'' AS e, '=1+1' AS f FROM range(0, 3000)"
     val edge = Using.resource(TestArrow.readerFor(sql))(RestResultEncoder.csv(_, Int.MaxValue))

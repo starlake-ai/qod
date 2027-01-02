@@ -142,6 +142,16 @@ class RdbmsConfigSpec extends AnyFlatSpec with Matchers with EitherValues:
     RdbmsConfig.fromJson("""{"host":"h"}""").value shouldBe RdbmsConfig(host = "h")
   }
 
+  // The reason reaches the manager's log, and the parsers' own messages quote what they refuse.
+  it should "name what it cannot read without quoting it" in {
+    val number = RdbmsConfig.fromJson("""{"host":"h","password":82002777}""").left.value
+    number should (include("password") and include("expected string"))
+    number should not include "82002777"
+    val bare = RdbmsConfig.fromJson("""{"host":"h","password":hunter2}""").left.value
+    bare should include("line 1, column 24")
+    bare should not include "hun"
+  }
+
   it should "refuse invisible, bidi and separator characters that would display unlike what attaches" in {
     for (label, ch) <- List(
         "C1 control"     -> "\u0085",

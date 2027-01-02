@@ -99,18 +99,16 @@ class TpchLakePlanSpec extends AnyFlatSpec with Matchers:
     }
 
   it should "keep on four nodes by default the TPC-H queries it predicts gain less" in {
-    // On four nodes q09 and q11 gain less than QOD_SPLIT_MIN_GAIN (1.5) in both schemas, and q05
-    // and q08 on by_date, where lineitem is cut by date only: the comparison that set the benchmark
-    // at eight. On by_key q05 and q08 split, since lineitem stays in its order key ranges and the
-    // joins' other sides move into them by range exchanges instead of hashing lineitem.
-    val gainLess =
-      Map("by_key" -> List("q09", "q11"), "by_date" -> List("q05", "q08", "q09", "q11"))
+    // On four nodes q09 and q11 gain less than QOD_SPLIT_MIN_GAIN (1.5) in both schemas: the
+    // comparison that set the benchmark at eight. q05 and q08 split in both, on by_date too, where
+    // lineitem is cut by date only and hashed for its joins: it is sent while it is read.
+    val gainLess = List("q09", "q11")
     TpchSf1000.Schemas.foreach { s =>
       answers(sf1000(s), s"sf1000 $s n4", "default", TpchLake.Queries)
         .filter(_.contains(" one_node "))
         .map(_.split(' ').toList)
         .collect { case q :: _ :: _ :: _ :: _ :: _ :: reason :: _ => q -> reason }
-        .toMap shouldBe OneNodeAtSf1000(s) ++ gainLess(s).map(_ -> SplitDecider.NotWorthIt)
+        .toMap shouldBe OneNodeAtSf1000(s) ++ gainLess.map(_ -> SplitDecider.NotWorthIt)
     }
   }
 

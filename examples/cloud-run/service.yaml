@@ -1,0 +1,152 @@
+# gcloud run services replace service.yaml --region REGION --project PROJECT_ID
+# Fill in SERVICE_ACCOUNT and BUCKET. README.md has the steps.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: qod
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/scalingMode: manual
+    run.googleapis.com/manualInstanceCount: '2'
+spec:
+  template:
+    metadata:
+      annotations:
+        # The local disk needs the second generation environment.
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/startup-cpu-boost: 'true'
+        # QoD and its node also work between requests.
+        run.googleapis.com/cpu-throttling: 'false'
+        # Sends a client that keeps cookies back to the same copy, which Flight SQL clients need.
+        run.googleapis.com/sessionAffinity: 'true'
+        run.googleapis.com/container-dependencies: '{"edge":["qod"]}'
+    spec:
+      containerConcurrency: 1000
+      timeoutSeconds: 3600
+      serviceAccountName: SERVICE_ACCOUNT
+      containers:
+      # The service's one port, for Flight SQL and the REST data edge.
+      - name: edge
+        image: docker.io/library/haproxy:3.0
+        command: [haproxy, -W, -db, -f, /etc/qod-edge/haproxy.cfg]
+        ports:
+        - name: h2c
+          containerPort: 8080
+        resources:
+          limits:
+            cpu: '0.5'
+            memory: 256Mi
+        volumeMounts:
+        - name: haproxy
+          mountPath: /etc/qod-edge
+      - name: qod
+        # 1.0.0 or later.
+        image: starlakeai/quack-on-demand:1.0.0
+        command: [bash, /etc/qod-start/start.sh]
+        resources:
+          limits:
+            cpu: '4'
+            memory: 8Gi
+        env:
+        # The DuckDB file's path in the bucket. Give new data a new name, so that every copy of a
+        # revision serves the same file.
+        - name: DATA_OBJECT
+          value: data/warehouse.duckdb
+        - name: QOD_PG_EMBEDDED
+          value: 'true'
+        # No admin account: every change is a new deploy.
+        - name: QOD_ADMIN_USERNAME
+          value: ''
+        - name: JAVA_OPTS
+          value: -Xmx2g
+        # Cloud Run ends TLS.
+        - name: PROXY_TLS_ENABLED
+          value: 'false'
+        - name: QOD_DATA_EDGE_ENABLED
+          value: 'true'
+        # DuckDB's own protocol takes no access token.
+        - name: QOD_QUACK_ENABLED
+          value: 'false'
+        # Cloud Run kills a container 10 s after it asks it to stop.
+        - name: QOD_DRAIN_TIMEOUT_SEC
+          value: '3'
+        - name: QOD_AUDIT_SINK
+          value: stdout
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: spill
+          mountPath: /duckdb-tmp
+        - name: bucket
+          mountPath: /bucket
+        - name: start
+          mountPath: /etc/qod-start
+        - name: bootstrap
+          mountPath: /etc/qod
+        # Covers the copy of the file: 80 tries, 3 s apart. Raise failureThreshold for a large file
+        # (Cloud Run allows 600 s).
+        startupProbe:
+          httpGet:
+            path: /ready/nodes
+            port: 20900
+          initialDelaySeconds: 5
+          periodSeconds: 3
+          timeoutSeconds: 3
+          failureThreshold: 80
+        # A copy whose node is down gets no new clients until it is back.
+        readinessProbe:
+          httpGet:
+            path: /ready/nodes
+            port: 20900
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+          successThreshold: 1
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 20900
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 4
+      volumes:
+      # Local disks, wiped when the copy stops. Without a quota increase, a copy gets 10 GiB in all.
+      - name: data
+        emptyDir:
+          medium: Disk
+          sizeLimit: 6Gi
+      # Where a QoD node writes what does not fit in memory.
+      - name: spill
+        emptyDir:
+          medium: Disk
+          sizeLimit: 3Gi
+      - name: bucket
+        csi:
+          driver: gcsfuse.run.googleapis.com
+          readOnly: true
+          volumeAttributes:
+            bucketName: BUCKET
+            mountOptions: uid=1000,gid=1000,implicit-dirs
+      # key is the secret's version. Use a number, not latest: a copy that starts later must read
+      # the same file as the others.
+      - name: haproxy
+        secret:
+          secretName: qod-haproxy
+          items:
+          - key: '1'
+            path: haproxy.cfg
+      - name: start
+        secret:
+          secretName: qod-start
+          items:
+          - key: '1'
+            path: start.sh
+      - name: bootstrap
+        secret:
+          secretName: qod-bootstrap
+          items:
+          - key: '1'
+            path: bootstrap.yaml
+  traffic:
+  - latestRevision: true
+    percent: 100

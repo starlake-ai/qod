@@ -5,11 +5,39 @@
       "from" : 0,
       "id" : 0,
       "keys" : [
+        {
+          "col" : 10,
+          "type" : "BIGINT"
+        },
+        {
+          "col" : 9,
+          "type" : "BIGINT"
+        }
       ],
-      "kind" : "broadcast",
-      "partitions" : 1,
+      "kind" : "hash",
+      "partitions" : 8,
       "readers" : [
-        1
+        2
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 1,
+      "id" : 1,
+      "keys" : [
+        {
+          "col" : 15,
+          "type" : "BIGINT"
+        },
+        {
+          "col" : 14,
+          "type" : "BIGINT"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 8,
+      "readers" : [
+        2
       ]
     },
     {
@@ -58,8 +86,8 @@
         ],
         "type" : "BIGINT"
       },
-      "from" : 1,
-      "id" : 1,
+      "from" : 2,
+      "id" : 2,
       "keys" : [
         {
           "col" : 16,
@@ -69,28 +97,111 @@
       "kind" : "range",
       "partitions" : 8,
       "readers" : [
-        2
+        3
       ]
     },
     {
       "cut" : null,
-      "from" : 2,
-      "id" : 2,
+      "from" : 3,
+      "id" : 3,
       "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        3
+        4
       ]
     }
   ],
-  "final" : 3,
+  "final" : 4,
   "shared" : [
   ],
   "stages" : [
     {
       "id" : 0,
+      "inputs" : [
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 2
+        },
+        {
+          "mode" : "whole",
+          "op" : 3
+        },
+        {
+          "mode" : "whole",
+          "op" : 4
+        }
+      ],
+      "outputs" : [
+        0
+      ],
+      "reads" : [
+        {
+          "cut" : {
+            "column" : "cs_order_number",
+            "ranges" : [
+              {
+                "hi" : "20395841",
+                "lo" : null,
+                "nulls" : true
+              },
+              {
+                "hi" : "40395814",
+                "lo" : "20395841",
+                "nulls" : false
+              },
+              {
+                "hi" : "60395804",
+                "lo" : "40395814",
+                "nulls" : false
+              },
+              {
+                "hi" : "80395994",
+                "lo" : "60395804",
+                "nulls" : false
+              },
+              {
+                "hi" : "100396399",
+                "lo" : "80395994",
+                "nulls" : false
+              },
+              {
+                "hi" : "120395689",
+                "lo" : "100396399",
+                "nulls" : false
+              },
+              {
+                "hi" : "140396177",
+                "lo" : "120395689",
+                "nulls" : false
+              },
+              {
+                "hi" : null,
+                "lo" : "140396177",
+                "nulls" : false
+              }
+            ],
+            "type" : "BIGINT"
+          },
+          "keep" : [
+          ],
+          "op" : 2
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 3
+        }
+      ],
+      "root" : 4,
+      "tasks" : 8
+    },
+    {
+      "id" : 1,
       "inputs" : [
       ],
       "ops" : [
@@ -108,7 +219,7 @@
         }
       ],
       "outputs" : [
-        0
+        1
       ],
       "reads" : [
         {
@@ -173,10 +284,15 @@
       "tasks" : 8
     },
     {
-      "id" : 1,
+      "id" : 2,
       "inputs" : [
         {
           "exchange" : 0,
+          "op" : 8,
+          "slot" : 0
+        },
+        {
+          "exchange" : 1,
           "op" : 8,
           "slot" : 1
         }
@@ -184,91 +300,22 @@
       "ops" : [
         {
           "mode" : "whole",
-          "op" : 2
-        },
-        {
-          "mode" : "whole",
-          "op" : 3
-        },
-        {
-          "mode" : "whole",
-          "op" : 4
-        },
-        {
-          "mode" : "whole",
           "op" : 8
         }
       ],
       "outputs" : [
-        1
+        2
       ],
       "reads" : [
-        {
-          "cut" : {
-            "column" : "cs_order_number",
-            "ranges" : [
-              {
-                "hi" : "20395841",
-                "lo" : null,
-                "nulls" : true
-              },
-              {
-                "hi" : "40395814",
-                "lo" : "20395841",
-                "nulls" : false
-              },
-              {
-                "hi" : "60395804",
-                "lo" : "40395814",
-                "nulls" : false
-              },
-              {
-                "hi" : "80395994",
-                "lo" : "60395804",
-                "nulls" : false
-              },
-              {
-                "hi" : "100396399",
-                "lo" : "80395994",
-                "nulls" : false
-              },
-              {
-                "hi" : "120395689",
-                "lo" : "100396399",
-                "nulls" : false
-              },
-              {
-                "hi" : "140396177",
-                "lo" : "120395689",
-                "nulls" : false
-              },
-              {
-                "hi" : null,
-                "lo" : "140396177",
-                "nulls" : false
-              }
-            ],
-            "type" : "BIGINT"
-          },
-          "keep" : [
-          ],
-          "op" : 2
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
-          "op" : 3
-        }
       ],
       "root" : 8,
       "tasks" : 8
     },
     {
-      "id" : 2,
+      "id" : 3,
       "inputs" : [
         {
-          "exchange" : 1,
+          "exchange" : 2,
           "op" : 9,
           "slot" : 1
         }
@@ -292,7 +339,7 @@
         }
       ],
       "outputs" : [
-        2
+        3
       ],
       "reads" : [
         {
@@ -357,10 +404,10 @@
       "tasks" : 8
     },
     {
-      "id" : 3,
+      "id" : 4,
       "inputs" : [
         {
-          "exchange" : 2,
+          "exchange" : 3,
           "op" : 13,
           "slot" : 0
         }

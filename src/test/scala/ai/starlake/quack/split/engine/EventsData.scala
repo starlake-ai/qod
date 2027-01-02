@@ -199,7 +199,8 @@ object EventsData:
     * counted distinct and grouped through its join; a lone count of distinct values over a join
     * already hashed on the counted key (`distinct1`, which the planner once planned on that
     * placement and qod-node's writer refused) and over a materialized CTE; VARCHAR keys equal but
-    * for case, which match nothing; DOUBLE sums; an ordered top-n; and [[Shared]].
+    * for case, which match nothing; DOUBLE sums; an ordered top-n; an INTERSECT and an EXCEPT whose
+    * inputs both hold the NULL key, many times over in `events`; and [[Shared]].
     */
   val Always: List[DiffQuery] = List(
     DiffQuery(
@@ -295,6 +296,19 @@ object EventsData:
       "SELECT event_id, user_id, amount FROM events ORDER BY amount DESC, event_id LIMIT 25",
       true,
       "topn"
+    ),
+    DiffQuery(
+      "nullset1",
+      "SELECT user_id AS k1 FROM events WHERE kind <> 'view' INTERSECT SELECT user_id FROM blocked",
+      false,
+      "setop"
+    ),
+    DiffQuery(
+      "nullset2",
+      "SELECT user_id AS k1, kind AS k2 FROM events WHERE amount > 10 EXCEPT " +
+        "SELECT user_id, 'view' FROM events WHERE user_id IS NULL OR user_id < 50",
+      false,
+      "setop"
     )
   ) ++ Shared.map(_._1)
 

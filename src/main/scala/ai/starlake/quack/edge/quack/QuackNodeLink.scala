@@ -13,7 +13,8 @@ import ai.starlake.quack.edge.adapter.{
 import ai.starlake.quack.edge.authz.NodeHandles
 import ai.starlake.quack.model.RunningNode
 import cats.effect.{IO, Outcome}
-import cats.effect.kernel.DeferredSource
+import cats.effect.kernel.{Deferred, DeferredSource}
+import cats.syntax.all.*
 import com.typesafe.scalalogging.LazyLogging
 
 import java.net.URI
@@ -38,6 +39,14 @@ enum LinkFailure(val message: String):
       extends LinkFailure(s"${LinkFailure.handleCause(refused)}: $detail")
 
 object LinkFailure:
+
+  /** Whether `f` kept the statement from being sent: its session handle failed, it was interrupted
+    * before it went, or the node's process was replaced.
+    */
+  def unsent(f: LinkFailure): Boolean = f match
+    case HandleFailed(_, _) => true
+    case other              =>
+      other.message == NodeInterrupt.Unsent || other.message == QuackNodeLink.ProcessReplaced
 
   /** A failed session handle's cause, worded so that a 503 is not reported as a refusal. */
   def handleCause(refused: Boolean): String =
@@ -79,6 +88,15 @@ final class QuackNodeLink(
 
   private val minter = new java.util.concurrent.atomic.AtomicReference(authorize)
 
+  /** The stops under way on this connection, each completed once the node answered it
+    * ([[askedAgain]]).
+    */
+  private val stops =
+    new java.util.concurrent.atomic.AtomicReference(Set.empty[Deferred[IO, Unit]])
+
+  private val unconfirmed = new java.util.concurrent.atomic.AtomicBoolean(false)
+  private val closed      = new java.util.concurrent.atomic.AtomicBoolean(false)
+
   /** Mints every later session handle with `next`: a client transaction's link carries statements
     * of one session whose grants can change between them (they follow the tenant's policy version,
     * [[ai.starlake.quack.edge.SessionGrants]]), and each is judged under the grants of its own.
@@ -119,12 +137,64 @@ final class QuackNodeLink(
       IO.pure(Left(LinkFailure.Permanent("a PREPARE is never relayed without its session handle")))
     else relay(QuackWire.rewriteHeader(frame, nodeConnectionId))
 
+  /** Forward a client's CANCEL_REQUEST, asked again until the node stopped the statement, even if
+    * the client gives up on it, and until the connection is closed.
+    */
+  def forwardCancel(frame: QuackWire.Frame): IO[Either[LinkFailure, Array[Byte]]] =
+    askedAgain(
+      IO.defer(
+        if closed.get() then IO.pure(Left(LinkFailure.Permanent(QuackNodeLink.Closed)))
+        else forward(frame)
+      )
+    ).uncancelable
+
+  /** `cancel`, asked again until the node stopped the statement ([[NodeInterrupt.untilStopped]]).
+    * [[stopsAnswered]] waits for it.
+    */
+  private def askedAgain[A](cancel: IO[A]): IO[A] =
+    IO.deferred[Unit].flatMap { answered =>
+      IO(stops.updateAndGet(_ + answered))
+        .bracket(_ => NodeInterrupt.untilStopped(cancel))(_ =>
+          IO(stops.updateAndGet(_ - answered)) *> answered.complete(()).void
+        )
+    }
+
+  /** Whether the node answered every stop under way on this connection, waited for at most
+    * [[NodeInterrupt.Within]], and once. Until then the statement may still run, and the next
+    * cancels reach it only while the connection is open and has no other statement: a DISCONNECT or
+    * a PREPARE would leave it running. Never once a stop went unanswered, whether it is still under
+    * way (a client's) or gave up ([[cancel]], [[interrupt]]): the statement may run on, and a
+    * statement sent after it would wait for it, then take the interrupts still on their way to it.
+    */
+  private def stopsAnswered: IO[Boolean] = IO.defer {
+    val pending = stops.get().toList
+    if unconfirmed.get() then IO.pure(false)
+    else if pending.isEmpty then IO.pure(true)
+    else
+      pending
+        .traverse_(_.get)
+        .as(true)
+        .timeoutTo(NodeInterrupt.Within, stillRuns(NodeInterrupt.Within).as(false))
+  }
+
+  private def stillRuns(within: FiniteDuration): IO[Unit] = IO {
+    if unconfirmed.compareAndSet(false, true) then
+      logger.error(NodeInterrupt.notStopped(node.nodeId, nodeConnectionId, within))
+  }
+
+  /** The node's answer to `asked`, a FETCH of the running statement's result. */
+  def fetch(
+      asked: QuackWire.FetchRequest,
+      clientQueryId: Long
+  ): IO[Either[LinkFailure, Array[Byte]]] =
+    relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, asked))
+
   /** Relay `req` as this connection's next PREPARE, after a fresh session handle; the node's
     * response bytes as they are. A failed handle ([[LinkFailure.HandleFailed]]) means `req` was not
     * sent. With an `interrupt` (an engine run's final stage): one already completed once the handle
     * is in keeps `req` unsent (`Transient`, [[NodeInterrupt.Unsent]]), and one that completes while
     * `req` runs has the node interrupt it ([[interrupt]], [[NodeInterrupt.around]]); either way the
-    * call still ends with the node's own answer.
+    * call still ends with the node's own answer. A cancel interrupts it too ([[interruptible]]).
     */
   def prepare(
       req: QuackWire.PrepareRequest,
@@ -135,13 +205,35 @@ final class QuackNodeLink(
       case Left(f)   => IO.pure(Left(f))
       case Right(()) =>
         val sent = relay(QuackWire.encodePrepareRequest(nodeConnectionId, clientQueryId, req))
-        interrupt match
-          case None    => sent
-          case Some(i) =>
-            i.tryGet.flatMap {
-              case Some(_) => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
-              case None    => NodeInterrupt.around(i, this.interrupt(NodeInterrupt.Within))(sent)
+        interruptible(interrupt)(sent)
+    }
+
+  /** `call`, which runs a statement on this connection. With an `interrupt`: one already completed
+    * sends nothing ([[NodeInterrupt.Unsent]]), and one that completes while `call` runs has the
+    * node interrupt it. So does a cancel, which ends once the node answered: a request through
+    * `post` ends for nothing else, and a cancel that only waited for it would last as long as the
+    * statement. A `cancelable` link's requests end with their caller, which cancels the statement
+    * itself ([[cancel]]).
+    */
+  private def interruptible[A](
+      interrupt: Option[DeferredSource[IO, Unit]]
+  )(call: IO[Either[LinkFailure, A]]): IO[Either[LinkFailure, A]] =
+    interrupt.fold(IO.pure(Option.empty[Unit]))(_.tryGet).flatMap {
+      case Some(_)            => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
+      case None if cancelable =>
+        interrupt.fold(call)(NodeInterrupt.around(_, this.interrupt(NodeInterrupt.Within))(call))
+      case None =>
+        IO.deferred[Unit].flatMap { cancelled =>
+          val stop = interrupt.fold[DeferredSource[IO, Unit]](cancelled)(
+            NodeInterrupt.either(_, cancelled)
+          )
+          IO.uncancelable { poll =>
+            NodeInterrupt.around(stop, this.interrupt(NodeInterrupt.Within))(call).start.flatMap {
+              running =>
+                poll(running.joinWithNever).onCancel(cancelled.complete(()) *> running.cancel)
             }
+          }
+        }
     }
 
   /** Run `sql` on this connection after a fresh session handle, and discard its result: the
@@ -175,14 +267,7 @@ final class QuackNodeLink(
     authorized(clientQueryId).flatMap {
       case Left(f)   => IO.pure(Left(f))
       case Right(()) =>
-        val read = collected(sql, clientQueryId, maxBytes)
-        interrupt match
-          case None    => read
-          case Some(i) =>
-            i.tryGet.flatMap {
-              case Some(_) => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
-              case None    => NodeInterrupt.around(i, this.interrupt(NodeInterrupt.Within))(read)
-            }
+        interruptible(interrupt)(collected(sql, clientQueryId, maxBytes))
     }
 
   /** [[collect]] once its session handle went out. */
@@ -257,34 +342,35 @@ final class QuackNodeLink(
   def heartbeat(): IO[Either[LinkFailure, Unit]] =
     needsCancelable(acknowledged(QuackWire.encodeHeartbeat(nodeConnectionId)))
 
-  /** Cancel every query of this connection (CANCEL_REQUEST, the wildcard uuid): the node aborts a
-    * statement in flight at once, where a DISCONNECT waits for the FETCH that holds the connection
-    * (decision 10). Best effort and bounded by `within` (on a cancelable link, which a timeout can
-    * cancel); it never fails its caller. Sent even when the process was replaced, like [[close]]'s
-    * DISCONNECT, as it carries no statement. On a link that is not cancelable it sends nothing and
-    * logs the caller's mistake at ERROR (only plan E's links cancel).
+  /** Cancel every query of this connection (CANCEL_REQUEST, the wildcard uuid), asked again until
+    * the statement stopped ([[NodeInterrupt.untilStopped]]): the node aborts a statement in flight
+    * at once, where a DISCONNECT waits for the FETCH that holds the connection (decision 10). Best
+    * effort and bounded by `within` (on a cancelable link, which a timeout can cancel); it never
+    * fails its caller. Sent even when the process was replaced, like [[close]]'s DISCONNECT, as it
+    * carries no statement. On a link that is not cancelable it sends nothing and logs the caller's
+    * mistake at ERROR (only plan E's links cancel).
     */
   def cancel(within: FiniteDuration): IO[Unit] =
     if !cancelable then IO(logger.error(s"cancel: ${QuackNodeLink.NeedsCancelable}"))
     else
-      sent(QuackWire.encodeCancel(nodeConnectionId))
+      askedAgain(sent(QuackWire.encodeCancel(nodeConnectionId)))
         .flatMap {
           case Left(f)  => IO(logger.debug(s"CANCEL for $nodeConnectionId failed (ignored): $f"))
           case Right(_) => IO.unit
         }
-        .timeoutTo(within, IO.unit)
+        .timeoutTo(within, stillRuns(within))
         .handleError(_ => ())
 
-  /** Ask the node to interrupt the statement this link runs: a CANCEL_REQUEST (the wildcard uuid)
-    * on a request of its own, through `send` on any link, which `within` bounds; the statement's
-    * request then ends with DuckDB's interrupt (decision 10). For an engine run's final stage,
-    * whose link is not [[cancelable]] as the front door relays it ([[prepare]]'s `interrupt`). Best
-    * effort, never fails; sent even when the process was replaced, as it carries no statement.
+  /** Ask the node to interrupt the statement this link runs: a CANCEL_REQUEST (the wildcard uuid),
+    * asked again until the statement stopped ([[NodeInterrupt.untilStopped]]), on a request of its
+    * own, through `send` on any link, which `within` bounds; the statement's request then ends with
+    * DuckDB's interrupt (decision 10). For an engine run's final stage, whose link is not
+    * [[cancelable]] as the front door relays it ([[prepare]]'s `interrupt`). Best effort, never
+    * fails; sent even when the process was replaced, as it carries no statement.
     */
   def interrupt(within: FiniteDuration): IO[Unit] =
-    IO.defer(transport.send(url, QuackWire.encodeCancel(nodeConnectionId)))
-      .void
-      .timeoutTo(within, IO.unit)
+    askedAgain(IO.defer(transport.send(url, QuackWire.encodeCancel(nodeConnectionId))).void)
+      .timeoutTo(within, stillRuns(within))
       .handleError { e =>
         logger.debug(s"CANCEL for $nodeConnectionId failed (ignored): ${e.getMessage}")
       }
@@ -308,14 +394,20 @@ final class QuackNodeLink(
     * kept as is but for DuckDB's excerpt of the statement, which would carry the handle) and a
     * transport failure on it (the handle never reached the node), each worded for what happened so
     * that a 503 is not reported as a refusal. No principal to vouch for (`authorize` throws) is
-    * `Permanent`: nothing could be minted, and no other node would do better.
+    * `Permanent`: nothing could be minted, and no other node would do better. A stop under way on
+    * this connection is waited for first ([[stopsAnswered]]).
     */
   private def authorized(clientQueryId: Long): IO[Either[LinkFailure, Unit]] =
-    IO(minter.get()()).attempt.flatMap {
-      case Left(e) =>
-        IO.pure(Left(LinkFailure.Permanent(Option(e.getMessage).getOrElse(e.toString))))
-      case Right(prelude) =>
-        run(prelude, clientQueryId).map(_.left.map(handleFailure))
+    stopsAnswered.flatMap {
+      case false =>
+        IO.pure(Left(LinkFailure.HandleFailed(refused = false, QuackNodeLink.StillStopping)))
+      case true =>
+        IO(minter.get()()).attempt.flatMap {
+          case Left(e) =>
+            IO.pure(Left(LinkFailure.Permanent(Option(e.getMessage).getOrElse(e.toString))))
+          case Right(prelude) =>
+            run(prelude, clientQueryId).map(_.left.map(handleFailure))
+        }
     }
 
   /** [[run]] answers a node error with `Permanent` and a transport failure with `Transient`. Either
@@ -388,16 +480,15 @@ final class QuackNodeLink(
     * was replaced (`stillServes`): it carries no statement, and the random 128-bit connection id
     * matches nothing on a replacement or a stranger on the port, while a process that survived its
     * stop would otherwise keep the client's transaction open. A failing or hanging DISCONNECT never
-    * fails the caller and never holds the release back.
+    * fails the caller, never holds the release back, and holds the caller for at most
+    * [[NodeInterrupt.Within]]: a server that went away answers nothing for minutes. A stop under
+    * way is waited for first ([[stopsAnswered]]).
     */
   def close(): IO[Unit] =
-    (IO(hold.release()) *>
-      sent(QuackWire.encodeDisconnect(nodeConnectionId))
-        .flatMap {
-          case Left(f) =>
-            IO(logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${f.message}"))
-          case Right(_) => IO.unit
-        }
+    (IO(hold.release()) *> stopsAnswered *> IO(closed.set(true)) *>
+      IO.defer(transport.send(url, QuackWire.encodeDisconnect(nodeConnectionId)))
+        .void
+        .timeoutTo(NodeInterrupt.Within, IO.unit)
         .handleError { e =>
           logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${e.getMessage}")
         }).guarantee(IO(hold.release()))
@@ -405,6 +496,12 @@ final class QuackNodeLink(
 object QuackNodeLink:
 
   private val MaxDrainRounds = 1_000_000L
+
+  /** What a cancel is answered once the connection is closed. */
+  val Closed: String = "the statement has ended"
+
+  /** Why a statement was not sent: the one stopped before it on the connection may still run. */
+  val StillStopping: String = "the statement stopped before it on this connection may still run"
 
   /** Why a heartbeat or a cancel sent nothing: the link was not opened `cancelable`. */
   val NeedsCancelable: String = "heartbeat and cancel need a cancelable link"

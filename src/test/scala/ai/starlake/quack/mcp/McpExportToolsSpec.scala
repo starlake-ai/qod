@@ -49,13 +49,16 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     open.foreach(_.exports.close())
     open = Nil
 
-  private def world(cfg: ExportConfig = ExportConfig(enabled = true)): World =
-    val w = new World(cfg)
+  private def world(
+      cfg: ExportConfig = ExportConfig(enabled = true),
+      publicAddress: Option[String] = Some(Settings.issuer)
+  ): World =
+    val w = new World(cfg, publicAddress)
     open = w :: open
     w
 
   /** Tenant acme with alice, bob and its admin carol, whose destination `finance` gives links. */
-  private final class World(cfg: ExportConfig):
+  private final class World(cfg: ExportConfig, publicAddress: Option[String]):
     private val control = new InMemoryControlPlaneStore()
     private val sup     =
       new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, control)
@@ -156,7 +159,7 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
         .newProxyInstance(getClass.getClassLoader, Array(classOf[ExportStore]), call)
         .asInstanceOf[ExportStore]
 
-    val exports = new TestExports(ExportAudit.over(audit), cfg, failing)
+    val exports = new TestExports(ExportAudit.over(audit), cfg, failing, publicAddress)
     exports.grantLive = id => grants.values.exists(g => g.id == id && g.live)
 
     private val handlers = new ExportHandlers(
@@ -300,7 +303,7 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
 
   private def keys(j: Json): Set[String] = j.hcursor.keys.fold(Set.empty[String])(_.toSet)
 
-  private val LinkKeys = Set("link", "linkExpiresAt", "linkError")
+  private val LinkKeys = Set("link", "linkExpiresAt", "linkNeedsSignIn", "linkError")
 
   private val OnSales = TokenRestriction.Unrestricted.copy(databases = Some(Set("sales")))
 
@@ -445,6 +448,50 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     bare()
     w.remove("finance")
     bare()
+  }
+
+  it should "say that a link needs the user's sign-in, and that it is not the agent's to open" in {
+    val w     = world()
+    val alice = w.token("alice", "pat-alice")
+    val id    = w.published(alice)
+    keys(ok(w.get(alice, id))) should not contain "linkNeedsSignIn"
+    val signed = w.exports.objects.calls.count(_ == "link")
+    w.update(TenantExportDestinationUpdateRequest("acme", "finance", signedInLinks = Some(true)))
+    val job = ok(w.get(alice, id))
+    str(job, "link") shouldBe s"https://qod.example.com/ui/exports/$id?tenant=acme"
+    job.hcursor.get[Boolean]("linkNeedsSignIn") shouldBe Right(true)
+    val until = Instant.parse(str(job, "linkExpiresAt"))
+    until.isAfter(Instant.now().plusSeconds(29L * 24 * 3600)) shouldBe true
+    // No agent gets the store's own link to such a file, nor a word of it.
+    w.exports.objects.calls.count(_ == "link") shouldBe signed
+    val said = descriptionOf(w, alice, "get_export")
+    said should (include("linkNeedsSignIn") and include("never open it yourself"))
+    val listed =
+      ok(w.ask(alice, "list_export_destinations")).hcursor.downField("destinations").downArray
+    (listed.get[Boolean]("signedInLinks"), listed.get[Int]("linkSeconds")) shouldBe
+      ((Right(true), Right(0)))
+    descriptionOf(w, alice, "list_export_destinations") should include(
+      "0: no links, unless signedInLinks is true"
+    )
+  }
+
+  it should "name the refusal of a link that needs a sign-in, which no retry cures" in {
+    // Settings an operator can change under a destination whose links need a sign-in.
+    val noAddress = world(publicAddress = None)
+    val noLinks   = world(ExportConfig(enabled = true, maxLinkSec = 0))
+    for w <- List(noAddress, noLinks) do
+      val alice = w.token("alice", "pat-alice")
+      val id    = w.published(alice)
+      val row   = w.exports.store.destination("acme", "finance").get
+      w.exports.store.updateDestination(
+        row.copy(signedInLinks = true, linkSeconds = 0, updatedAt = row.updatedAt + 1),
+        row.updatedAt
+      ) shouldBe a[ExportStore.Update.Updated]
+      val job = ok(w.get(alice, id))
+      (str(job, "status"), str(job, "linkError")) shouldBe
+        (("succeeded", "signed_in_links_unavailable"))
+      keys(job) intersect LinkKeys shouldBe Set("linkError")
+      descriptionOf(w, alice, "get_export") should include("signed_in_links_unavailable: ")
   }
 
   it should "say that a link could not be made just now, with its code (M1)" in {

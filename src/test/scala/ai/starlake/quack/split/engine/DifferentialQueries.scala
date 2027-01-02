@@ -238,8 +238,9 @@ object DifferentialQueries:
     * draw from one generator, then the schema's `shared` family for `seed` (for TPC-H,
     * [[SharedCount]] queries from their own stream, [[shared]]), then the `fulljoin` family for
     * `seed` when one of the schema's sources has a decimal column ([[FullJoinCount]] queries from
-    * their own stream, [[fullJoins]]), then the schema's queries every run holds ([[Always]] for
-    * TPC-H).
+    * their own stream, [[fullJoins]]), then the `setop` family for `seed` ([[SetOperationCount]]
+    * queries from their own stream, [[setOperations]]), then the schema's queries every run holds
+    * ([[Always]] for TPC-H).
     */
   def generate(seed: Long, count: Int, schema: Schema = Tpch): List[DiffQuery] =
     val rnd      = new Random(seed)
@@ -250,7 +251,8 @@ object DifferentialQueries:
       val family         = Families((i - 1) % Families.size)
       val (sql, ordered) = query(family, rnd, schema)
       DiffQuery(f"d$i%04d", sql, ordered, family)
-    } ++ schema.shared(seed) ++ fulljoin ++ schema.always
+    } ++ schema.shared(seed) ++ fulljoin ++
+      setOperations(seed, SetOperationCount, schema.sources) ++ schema.always
 
   /** How many shared-family queries [[generate]] adds over TPC-H ([[Tpch]], `s0001`...):
     * [[JoinedCount]] of them, the last, of the joined shape.
@@ -264,6 +266,42 @@ object DifferentialQueries:
 
   /** How many full-join-family queries [[generate]] adds (`f0001`...). */
   val FullJoinCount = 16
+
+  /** How many set-operation-family queries [[generate]] adds (`i0001`...). */
+  val SetOperationCount = 16
+
+  /** Queries that put two or three reads of one source's keys together by INTERSECT, EXCEPT or
+    * UNION, each read under its own predicate ([[where]]'s, the source's rare one, or one no row
+    * passes) and sometimes a DISTINCT or a GROUP BY of its own, whose rows repeat and, in the
+    * events, hold NULLs, which these operations match as equal values; the answer as it is, counted
+    * by its first key, or read by a DISTINCT of that key. From their own stream of the seed, so the
+    * other families do not move.
+    */
+  private def setOperations(seed: Long, n: Int, sources: List[Source]): List[DiffQuery] =
+    val rnd = new Random(seed ^ 0x5345544f50L)
+    (1 to n).toList.map { i =>
+      val s              = pick(rnd, sources)
+      val keys           = some(rnd, s.keys, 1 + rnd.nextInt(2))
+      def read(): String =
+        val filter = rnd.nextInt(6) match
+          case 0 => s" WHERE ${s.rare}"
+          case 1 => s" WHERE ${s.unique.head} IS NULL"
+          case _ => where(rnd, s)
+        val from = s"FROM ${s.from}$filter"
+        val cols = keyed(keys).mkString(", ")
+        rnd.nextInt(4) match
+          case 0 => s"SELECT DISTINCT $cols $from"
+          case 1 => s"SELECT $cols $from GROUP BY ${keys.mkString(", ")}"
+          case _ => s"SELECT $cols $from"
+      val combined = (1 to 1 + rnd.nextInt(2)).foldLeft(read()) { (acc, _) =>
+        s"$acc ${pick(rnd, List("INTERSECT", "EXCEPT", "INTERSECT", "EXCEPT", "UNION"))} ${read()}"
+      }
+      val sql = rnd.nextInt(3) match
+        case 0 => combined
+        case 1 => s"SELECT k1, count(*) AS a1 FROM ($combined) q GROUP BY k1"
+        case _ => s"SELECT DISTINCT k1 FROM ($combined) q"
+      DiffQuery(f"i$i%04d", sql, false, "setop")
+    }
 
   /** Queries that put together by a full outer join two grouped subqueries over one source under
     * their own predicates (so each side has groups the other lacks), on one or two keys compared
@@ -1257,12 +1295,64 @@ object DifferentialQueries:
     )
   )
 
+  /** Removals of duplicates, each beside how many of its operators group with no aggregate call
+    * (what the facts write a DISTINCT as, and each input of an INTERSECT or an EXCEPT that may hold
+    * duplicates) and must run in two halves under the `eager` profile, the duplicates of a task
+    * removed before an exchange carries its rows: a DISTINCT on one column and on two; under a
+    * LIMIT, read by one row; a UNION of two tables; an INTERSECT and an EXCEPT of two tables whose
+    * columns repeat, the DISTINCT over each running whole on what it answers; and two over inputs
+    * that hold no duplicates already, where no second pass is added.
+    */
+  val Deduplicated: List[(DiffQuery, Int)] = List(
+    DiffQuery("unique1", "SELECT DISTINCT l_suppkey FROM lineitem", false, "distinct") -> 1,
+    DiffQuery(
+      "unique2",
+      "SELECT DISTINCT l_shipmode, l_returnflag FROM lineitem WHERE l_quantity > 10",
+      false,
+      "distinct"
+    ) -> 1,
+    DiffQuery(
+      "unique3",
+      "SELECT count(*) AS a1 FROM (SELECT DISTINCT l_partkey FROM lineitem LIMIT 100) q",
+      true,
+      "distinct"
+    ) -> 1,
+    DiffQuery(
+      "unique4",
+      "SELECT l_suppkey AS k1 FROM lineitem UNION SELECT ps_suppkey FROM partsupp",
+      false,
+      "setop"
+    ) -> 1,
+    DiffQuery(
+      "unique5",
+      "SELECT l_suppkey AS k1 FROM lineitem WHERE l_quantity > 10 INTERSECT " +
+        "SELECT ps_suppkey FROM partsupp WHERE ps_availqty < 5000",
+      false,
+      "setop"
+    ) -> 2,
+    DiffQuery(
+      "unique6",
+      "SELECT ps_suppkey AS k1 FROM partsupp EXCEPT " +
+        "SELECT l_suppkey FROM lineitem WHERE l_shipdate < DATE '1992-03-01'",
+      false,
+      "setop"
+    ) -> 2,
+    DiffQuery(
+      "unique7",
+      "SELECT DISTINCT l_suppkey AS k1 FROM lineitem INTERSECT " +
+        "SELECT ps_suppkey FROM partsupp GROUP BY ps_suppkey",
+      false,
+      "setop"
+    ) -> 2
+  )
+
   /** Queries every run holds, whatever its seed and count: [[Raising]], [[Rollups]], [[Distincts]],
-    * [[OneNode]], [[Reruns]], [[Shared]], [[SharedNot]], [[Merged]], [[MergedAsWritten]],
-    * [[MergedNot]], then [[Partitionings]].
+    * [[Deduplicated]], [[OneNode]], [[Reruns]], [[Shared]], [[SharedNot]], [[Merged]],
+    * [[MergedAsWritten]], [[MergedNot]], then [[Partitionings]].
     */
   val Always: List[DiffQuery] =
-    Raising ++ Rollups ++ Distincts.map(_._1) ++ OneNode.map(_._1) ++ Reruns.map(_._1) ++
+    Raising ++ Rollups ++ Distincts.map(_._1) ++ Deduplicated.map(_._1) ++ OneNode.map(_._1) ++
+      Reruns.map(_._1) ++
       Shared.map(_._1) ++ SharedNot.map(_._1) ++ Merged ++ MergedAsWritten ++ MergedNot.map(_._1) ++
       Partitionings
 

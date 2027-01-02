@@ -878,8 +878,9 @@ final case class ManagerConfig(
       envVar = "QOD_PUBLIC_BASE_URL",
       description =
         "Externally visible base URL (e.g. https://qod.example.com) used to build password-reset " +
-          "links mailed to users. When empty the link is host-relative (/ui/reset-password?...) " +
-          "and Main logs a boot warning."
+          "links mailed to users, and the links of query exports that need a sign-in, which fall " +
+          "back to QOD_MGMT_PUBLIC_BASE_URL. When empty the reset link is host-relative " +
+          "(/ui/reset-password?...) and Main logs a boot warning."
     )
     publicBaseUrl: String = "",
     @field @ConfigField(

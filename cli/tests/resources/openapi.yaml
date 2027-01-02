@@ -3078,6 +3078,14 @@ paths:
         required: false
         schema:
           type: string
+      - name: tokens
+        in: query
+        description: 'true: write the hashes of the users'' live personal access tokens
+          too. The tokens then work wherever the manifest is imported. Tokens that
+          never expire and tokens made from another token are left out.'
+        required: false
+        schema:
+          type: boolean
       - name: X-API-Key
         in: header
         required: false
@@ -3102,8 +3110,8 @@ paths:
                 type: string
         '400':
           description: 'Invalid value for: query parameter mode, Invalid value for:
-            query parameter tenant, Invalid value for: header X-API-Key, Invalid value
-            for: cookie qod_session'
+            query parameter tenant, Invalid value for: query parameter tokens, Invalid
+            value for: header X-API-Key, Invalid value for: cookie qod_session'
           content:
             text/plain:
               schema:
@@ -4666,7 +4674,12 @@ paths:
       tags:
       - rest-edge
       description: 'List the tables and views of a schema the caller can read: `[{"name",
-        "type": "table"|"view"}]`; a schema with nothing visible is a 404. Served
+        "type": "table"|"view", "comment", "commentTruncated"}]`; a schema with nothing
+        visible is a 404. `comment` is the `COMMENT ON` text, at most 4096 characters
+        (`commentTruncated` true when cut), null when there is none or the caller
+        may not read it: a column their column policy covers, or any comment for a
+        member of an OPA tenant who is not its admin. `X-QoD-Truncated: true` when
+        the list was cut at a server or token limit, its size in bytes included. Served
         by the REST data edge under /data/v1 on the manager port when quack-data-edge
         is enabled (QOD_DATA_EDGE_ENABLED); expose it through a reverse proxy with
         one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` only; the token''s
@@ -4717,15 +4730,22 @@ paths:
       tags:
       - rest-edge
       description: 'Describe one table or view as the caller sees it after policy:
-        `{"name", "type", "columns": [{"name", "type"}]}`. Served by the REST data
-        edge under /data/v1 on the manager port when quack-data-edge is enabled (QOD_DATA_EDGE_ENABLED);
-        expose it through a reverse proxy with one `/data/` prefix rule. Auth: `Authorization:
-        Bearer <PAT>` only; the token''s tools axis must allow `rest`. Parameters:
-        `pool` (default: a read-capable pool of the database), `format` (`json` or
-        `csv`; else `Accept`, else JSON). DuckLake tables only: at most one of `asOf`
-        (snapshot id), `asOfTag`, `asOfTs` (ISO-8601); the pinned snapshot comes back
-        in `X-QoD-Snapshot`. A view is read at the current state, with no `X-QoD-Snapshot`,
-        and `asOf*` on it is a 400 `invalid_selector`.'
+        `{"name", "type", "comment", "commentTruncated", "columns": [{"name", "type",
+        "comment", "commentTruncated"}]}`. `comment` is the `COMMENT ON` text, at
+        most 4096 characters (`commentTruncated` true when cut), null when there is
+        none or the caller may not read it: a column their column policy covers, or
+        any comment for a member of an OPA tenant who is not its admin. None is shown
+        under `asOf`, `asOfTag` or `asOfTs`, and one that could not be read is null
+        too. `X-QoD-Truncated: true` when column comments were left out for their
+        size. Served by the REST data edge under /data/v1 on the manager port when
+        quack-data-edge is enabled (QOD_DATA_EDGE_ENABLED); expose it through a reverse
+        proxy with one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` only;
+        the token''s tools axis must allow `rest`. Parameters: `pool` (default: a
+        read-capable pool of the database), `format` (`json` or `csv`; else `Accept`,
+        else JSON). DuckLake tables only: at most one of `asOf` (snapshot id), `asOfTag`,
+        `asOfTs` (ISO-8601); the pinned snapshot comes back in `X-QoD-Snapshot`. A
+        view is read at the current state, with no `X-QoD-Snapshot`, and `asOf*` on
+        it is a 400 `invalid_selector`.'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTablesTable
       parameters:
       - name: tenant
@@ -4851,6 +4871,18 @@ paths:
   /ready:
     get:
       operationId: getReady
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        default:
+          description: ''
+  /ready/nodes:
+    get:
+      operationId: getReadyNodes
       responses:
         '200':
           description: ''
@@ -5899,8 +5931,10 @@ paths:
     post:
       description: 'The export destinations of your own tenant, by name. `maxBytes`
         and `linkSeconds` are the limits as they apply now: the destination''s own,
-        or the manager''s where they are lower. `accessKeyId` and `createdBy` are
-        always left empty here: they are for the tenant''s administrators, on /api/tenant/export-destination/list.
+        or the manager''s where they are lower. `signedInLinks`: a link leads to the
+        console and opens for the user who ran the export alone, and `linkSeconds`
+        is then 0. `accessKeyId` and `createdBy` are always left empty here: they
+        are for the tenant''s administrators, on /api/tenant/export-destination/list.
         503 store_unavailable: try again.'
       operationId: postApiExportDestinations
       parameters:
@@ -5992,18 +6026,22 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /api/export/link:
     post:
-      description: 'A download link to the file of your own export that succeeded.
-        Anyone holding the link downloads the file until `expiresAt`, so treat it
-        as a password. 403 owner_only: only the user who started an export gets one.
-        404 export_not_found. 409 export_not_published: the export did not succeed,
-        or not yet. 409 links_off: the destination gives no links; read the file at
-        the export''s `location`. 409 destination_changed: the destination was removed
-        or moved since. 409 destination_not_allowed: the operator no longer allows
-        the destination''s store; read the file at the export''s `location`. 409 file_gone:
-        the file is not at the export''s location: it was deleted, or the destination
-        was pointed at another store. 409 file_unreadable: the destination''s keys
-        could not read the file, or it is gone. 503 store_failed or store_unavailable:
-        try again.'
+      description: 'A link to the file of your own export that succeeded. With `signIn`
+        false, anyone holding the link downloads the file until `expiresAt`, so treat
+        it as a password. With `signIn` true, the destination''s links need a sign-in:
+        the link leads to the console, where you alone can download the file, for
+        30 days after the export ended. A script takes the file with /api/export/open,
+        with either kind of link. 403 owner_only: only the user who started an export
+        gets one. 404 export_not_found. 409 export_not_published: the export did not
+        succeed, or not yet. 409 links_off: the destination gives no links; read the
+        file at the export''s `location`. 409 signed_in_links_unavailable: the destination''s
+        links need a sign-in, and the operator''s settings allow none now. 409 destination_changed:
+        the destination was removed or moved since. 409 destination_not_allowed: the
+        operator no longer allows the destination''s store; read the file at the export''s
+        `location`. 409 file_gone: the file is not at the export''s location: it was
+        deleted, or the destination was pointed at another store. 409 file_unreadable:
+        the destination''s keys could not read the file, or it is gone. 503 store_failed
+        or store_unavailable: try again.'
       operationId: postApiExportLink
       parameters:
       - name: X-API-Key
@@ -6077,6 +6115,60 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExportListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/export/open:
+    post:
+      description: 'The file of your own export that succeeded, to download now, whether
+        or not the destination''s links need a sign-in. `url` is the object store''s
+        own: anyone holding it downloads the file until `expiresAt`, a minute away
+        at most, so follow it at once and send it no QoD credential. Each one is recorded
+        in the audit log under your name. 403 owner_only: only the user who started
+        an export opens its file. 404 export_not_found. 409 export_not_published:
+        the export did not succeed, or not yet. 409 links_off: the destination gives
+        no links; read the file at the export''s `location`. 409 signed_in_links_unavailable:
+        the operator allows no download link at all. 409 destination_changed: the
+        destination was removed or moved since. 409 destination_not_allowed: the operator
+        no longer allows the destination''s store; read the file at the export''s
+        `location`. 409 file_gone: the file is not at the export''s location. 409
+        file_unreadable: the destination''s keys could not read the file, or it is
+        gone. 503 store_failed or store_unavailable: try again.'
+      operationId: postApiExportOpen
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportIdRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportOpenResponse'
         '400':
           description: 'Invalid value for: body, Invalid value for: header X-API-Key,
             Invalid value for: cookie qod_session'
@@ -8429,7 +8521,10 @@ paths:
         s3://<bucket>/<folder>/ and keys that may write there, and read there for
         download links. The keys are tried at once by starting an upload and dropping
         it. `linkSeconds` is how long a download link lives, 0 for no links; `maxBytes`
-        is the largest file. The secret is write-only. 400 destination_unreachable:
+        is the largest file. `signedInLinks` true gives links that need the exporting
+        user''s sign-in instead, and goes with a `linkSeconds` of 0 or none: 400 invalid_link_seconds
+        otherwise, and 400 signed_in_links_unavailable when the operator''s settings
+        allow no such link. The secret is write-only. 400 destination_unreachable:
         the keys could not write under the folder. 400 managed_bucket: the folder
         lies in the server''s own storage. 403 tenant_forbidden: you do not administer
         that tenant. 404 tenant_not_found. 409 destination_exists. 409 too_many_destinations.
@@ -8570,17 +8665,23 @@ paths:
     post:
       description: 'Change an export destination of a tenant you administer; a field
         left out stays as it is. An empty `region`, `endpoint` or `urlStyle` clears
-        it, and so does a `maxBytes` of 0. After any change, one that leaves every
-        field as it was included, an export still running there publishes nothing,
-        unless it was already completing. 400 secret_required: a change of the location,
-        endpoint, region, URL style or key id sends the secret again. 400 destination_unreachable:
-        the keys could not write under the folder. 400 managed_bucket: the folder
-        lies in the server''s own storage. 403 tenant_forbidden: you do not administer
-        that tenant. 404 tenant_not_found. 404 destination_not_found. 409 destination_changed:
-        someone else changed it meanwhile, read it again and retry. 409 data_path_taken:
-        the folder lies at, under or above a database''s data folder. 503 deny_set_unavailable
-        and store_failed: nothing was changed, try again. 503 store_unavailable: the
-        change may be done all the same, look at the list before you try again.'
+        it, and so does a `maxBytes` of 0. `signedInLinks` true makes the links need
+        the exporting user''s sign-in; set back to false it leaves no links, unless
+        `linkSeconds` comes with it. True goes with a `linkSeconds` of 0 or none:
+        400 invalid_link_seconds otherwise. 400 signed_in_links_unavailable: the operator''s
+        settings allow no such link; only an update that turns the setting on is refused
+        so, not one of a destination that has it already. After any change, one that
+        leaves every field as it was included, an export still running there publishes
+        nothing, unless it was already completing. 400 secret_required: a change of
+        the location, endpoint, region, URL style or key id sends the secret again.
+        400 destination_unreachable: the keys could not write under the folder. 400
+        managed_bucket: the folder lies in the server''s own storage. 403 tenant_forbidden:
+        you do not administer that tenant. 404 tenant_not_found. 404 destination_not_found.
+        409 destination_changed: someone else changed it meanwhile, read it again
+        and retry. 409 data_path_taken: the folder lies at, under or above a database''s
+        data folder. 503 deny_set_unavailable and store_failed: nothing was changed,
+        try again. 503 store_unavailable: the change may be done all the same, look
+        at the list before you try again.'
       operationId: postApiTenantExport-destinationUpdate
       parameters:
       - name: X-API-Key
@@ -10929,6 +11030,7 @@ components:
       - name
       - location
       - linkSeconds
+      - signedInLinks
       - secretSet
       - createdAt
       - updatedAt
@@ -10951,6 +11053,8 @@ components:
         linkSeconds:
           type: integer
           format: int32
+        signedInLinks:
+          type: boolean
         accessKeyId:
           type: string
         secretSet:
@@ -11058,12 +11162,15 @@ components:
       required:
       - url
       - expiresAt
+      - signIn
       properties:
         url:
           type: string
         expiresAt:
           type: string
           format: date-time
+        signIn:
+          type: boolean
     ExportListRequest:
       title: ExportListRequest
       type: object
@@ -11087,6 +11194,18 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ExportJobDto'
+    ExportOpenResponse:
+      title: ExportOpenResponse
+      type: object
+      required:
+      - url
+      - expiresAt
+      properties:
+        url:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
     ExportStartRequest:
       title: ExportStartRequest
       type: object
@@ -11367,6 +11486,9 @@ components:
           $ref: '#/components/schemas/FleetAssignmentDto'
         approval:
           type: string
+        nodeProtocol:
+          type: integer
+          format: int32
     FleetNodeAuthzLimitsDto:
       title: FleetNodeAuthzLimitsDto
       type: object
@@ -14139,6 +14261,8 @@ components:
         linkSeconds:
           type: integer
           format: int32
+        signedInLinks:
+          type: boolean
     TenantExportDestinationListRequest:
       title: TenantExportDestinationListRequest
       type: object
@@ -14187,6 +14311,8 @@ components:
         linkSeconds:
           type: integer
           format: int32
+        signedInLinks:
+          type: boolean
     TenantListResponse:
       title: TenantListResponse
       type: object

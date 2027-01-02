@@ -508,6 +508,10 @@ final class PostgresTelemetryStore(
       finally ps.close()
     }
 
+  /** Leaves out the second row of a stopped statement ([[StatementEvent.StopStatuses]]). */
+  private val notAStop: String =
+    StatementEvent.StopStatuses.toList.sorted.mkString("status NOT IN ('", "', '", "')")
+
   override def recomputeRollups(fromExclusive: Option[Instant], toInclusive: Instant): Unit =
     RollupMath.hourWindow(fromExclusive, toInclusive, fetchOldestRaw()) match
       case None           => ()
@@ -548,7 +552,7 @@ final class PostgresTelemetryStore(
                 "   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)," +
                 "   percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms)" +
                 " FROM qodstate_stmt_history" +
-                " WHERE ts >= ? AND ts < ?" +
+                s" WHERE ts >= ? AND ts < ? AND $notAStop" +
                 " GROUP BY 1, tenant, pool"
             )
             try
@@ -584,7 +588,7 @@ final class PostgresTelemetryStore(
                 "   COALESCE(sum(COALESCE(compute_ms, duration_ms)), 0)," +
                 "   NULL, NULL, NULL" +
                 " FROM qodstate_stmt_history" +
-                " WHERE ts >= ? AND ts < ?" +
+                s" WHERE ts >= ? AND ts < ? AND $notAStop" +
                 " GROUP BY 1, tenant, pool, username"
             )
             try

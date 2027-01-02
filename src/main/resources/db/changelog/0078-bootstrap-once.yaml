@@ -1,0 +1,13 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0078-bootstrap-once
+      author: qod
+      # No rollback block: Liquibase generates the drop of createTable itself, and the release check
+      # reads a written drop as one way.
+      changes:
+        # Holds a row once a bootstrap manifest (QOD_BOOTSTRAP_YAML) was imported, written with the
+        # import. Later starts then leave the control plane alone, even one with no tenants (#610).
+        - createTable:
+            tableName: qodstate_bootstrap
+            columns:
+              - column: { name: imported_at, type: TIMESTAMP WITH TIME ZONE, constraints: { nullable: false } }

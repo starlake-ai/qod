@@ -1,5 +1,6 @@
 package ai.starlake.quack.it.authz
 
+import ai.starlake.quack.ondemand.exports.WeedStore
 import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import io.circe.Json
@@ -20,9 +21,13 @@ import scala.util.{Try, Using}
   * Cancelled unless `QOD_S3_ACCESS_KEY_ID`, `QOD_S3_SECRET_ACCESS_KEY` and `QOD_S3_ENDPOINT` name a
   * reachable store holding the bucket `warehouse`: `scripts/fixtures/iceberg-fixture.yml`, with
   * `QOD_S3_URL_STYLE=path` and `QOD_S3_USE_SSL=false`, which nodes read from this JVM's
-  * environment. Manager on 20941 (REST) / 31361 (FlightSQL) / 29561 (front door), nodes
-  * 23390-23399, its own control plane; every object and database is named after a per-run hex, and
-  * every database is dropped by exact name at the end.
+  * environment. nightly.yml runs it in a step of its own, the only one with these variables. That
+  * store is the managed one too, so a tenant admin is shown its display bucket and no
+  * `objectStore`: the cases read the real values as a superuser. The database holding its own keys
+  * is on another store, a [[WeedStore]], and its case is cancelled without `weed`. Manager on 20941
+  * (REST) / 31361 (FlightSQL) / 29561 (front door), nodes 23390-23399, its own control plane; every
+  * object and database is named after a per-run hex, and every database is dropped by exact name at
+  * the end.
   */
 class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
@@ -57,6 +62,9 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
   private lazy val root: Path = Files.createTempDirectory("qod-iso-store").toRealPath()
 
   private var stack: AuthzStack = null
+
+  /** The store of the database holding its own keys: not the managed one, nor its key. */
+  private var weed: WeedStore.Running = null
 
   /** A superuser's session. */
   private lazy val su: String = stack.login(None, "admin", "admin")
@@ -108,6 +116,7 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
         }
         stack.stop()
     finally
+      if weed != null then Try(weed.stop())
       Try {
         val tree = Files.walk(root)
         try tree.sorted(java.util.Comparator.reverseOrder()).forEach(p => Files.deleteIfExists(p))
@@ -170,6 +179,10 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
       .get[Map[String, String]]("objectStore")
       .getOrElse(fail("no objectStore on the row"))
 
+  /** Where the database's files really are: a tenant admin is shown the display bucket. */
+  private def effectivePath(t: String, name: String): String =
+    rowOf(t, name, su).hcursor.get[String]("effectiveDataPath").getOrElse(fail("no path"))
+
   private def updateStore(t: String, name: String, token: String, store: Map[String, String]) =
     stack.postStatus(
       "/api/database/update",
@@ -225,11 +238,16 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
   private def rowsRead(t: String, db: String, pool: String, user: String) =
     stack.flight(s"SELECT count(*) FROM $db.main.t", user, Pw, t, pool)
 
-  private def refused(out: (Int, String)): Unit =
+  /** Refused as a superuser's to change, for the reason `why`: the same code answers others. */
+  private def refused(out: (Int, String), why: String): Unit =
     withClue(out._2.take(300)) {
       out._1 shouldBe 403
       field(out._2, "error") shouldBe "superuser_required"
+      field(out._2, "message") should include(why)
     }
+
+  private val NoOwnKeys   = "it holds no keys of its own"
+  private val NeedsSecret = "needs its secret, s3_secret_access_key"
 
   private val Elsewhere = Map("s3_endpoint" -> "http://127.0.0.1:1", "s3_url_style" -> "path")
 
@@ -247,10 +265,9 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
       val t     = s"${Prefix}a1$run"
       val token = tenantWithAdmin(t, "pa")
       val name  = createDb(t, "placed", token)
-      val row   = rowOf(t, name, token)
-      val path  = row.hcursor.get[String]("effectiveDataPath").getOrElse(fail("no path"))
+      val path  = effectivePath(t, name)
       path should startWith(s"s3://$Bucket/$Prefix$run/")
-      objectStoreOf(t, name, token) shouldBe Map.empty
+      objectStoreOf(t, name, su) shouldBe Map.empty
       openPool(t, name, "pa", token)
       serving(t, "pa", "pa")
       writeRows(t, name, "pa", "pa", path)
@@ -262,8 +279,8 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
 
       List(Elsewhere, Elsewhere ++ MadeUp, MadeUp).foreach { store =>
         withClue(store.keySet.toString) {
-          refused(updateStore(t, name, token, store))
-          objectStoreOf(t, name, token) shouldBe Map.empty
+          refused(updateStore(t, name, token, store), NoOwnKeys)
+          objectStoreOf(t, name, su) shouldBe Map.empty
         }
       }
       secrets(t, "pa") shouldBe before
@@ -292,13 +309,17 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
   "A superuser's database holding its own keys" should
     "keep them for a tenant admin who does not send the secret" in {
       ready()
+      assume(WeedStore.bin.isDefined, "no weed binary (QOD_DEMO_WEED_BIN or PATH)")
+      weed = WeedStore.start()
+      val bucket = s"own-$run"
+      weed.createBucket(bucket)
       val t     = s"${Prefix}a3$run"
       val token = tenantWithAdmin(t, "pc")
-      val path  = s"s3://$Bucket/$Prefix$run/own/$t/"
+      val path  = s"s3://$bucket/$t/"
       val keys  = Map(
-        "s3_access_key_id"     -> sys.env("QOD_S3_ACCESS_KEY_ID"),
-        "s3_secret_access_key" -> sys.env.getOrElse("QOD_S3_SECRET_ACCESS_KEY", ""),
-        "s3_endpoint"          -> s"http://$endpoint",
+        "s3_access_key_id"     -> WeedStore.Key,
+        "s3_secret_access_key" -> WeedStore.Secret,
+        "s3_endpoint"          -> weed.endpoint,
         "s3_url_style"         -> "path",
         "s3_region"            -> "us-east-1"
       )
@@ -314,13 +335,15 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
       writeRows(t, name, "pc", "pc", path)
       val before = secrets(t, "pc")
       withClue(before.toString) {
-        before.exists(l => l.startsWith("qod_db_store") && l.endsWith(endpoint)) shouldBe true
+        before.exists(l =>
+          l.startsWith("qod_db_store") && l.endsWith(s"127.0.0.1:${weed.port}")
+        ) shouldBe true
       }
       val shown = objectStoreOf(t, name, token)
-      shown.keySet should not contain "s3_secret_access_key"
+      shown shouldBe keys - "s3_secret_access_key"
 
       val moved = shown.updated("s3_endpoint", "http://127.0.0.1:1")
-      refused(updateStore(t, name, token, moved))
+      refused(updateStore(t, name, token, moved), NeedsSecret)
       objectStoreOf(t, name, token) shouldBe shown
       secrets(t, "pc") shouldBe before
 
@@ -353,12 +376,12 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
       val t     = s"${Prefix}a2$run"
       val token = tenantWithAdmin(t, "pb")
       val name  = createDb(t, "managed", token, "managedStorage" -> Json.True)
-      val row   = rowOf(t, name, token)
-      val path  = row.hcursor.get[String]("effectiveDataPath").getOrElse(fail("no path"))
+      val path  = effectivePath(t, name)
       path should startWith(s"s3://$Bucket/$t")
-      val shown = objectStoreOf(t, name, token)
-      shown.keySet should contain("s3_endpoint")
-      shown.keySet should not contain "s3_secret_access_key"
+      objectStoreOf(t, name, token) shouldBe Map.empty
+      val held = objectStoreOf(t, name, su)
+      held.keySet should contain("s3_endpoint")
+      held.keySet should not contain "s3_secret_access_key"
       openPool(t, name, "pb", token)
       serving(t, "pb", "pb")
       writeRows(t, name, "pb", "pb", path)
@@ -366,19 +389,19 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
       withClue(before.toString)(before.exists(_.startsWith("qod_db_store")) shouldBe true)
 
       List(
-        shown.updated("s3_endpoint", "http://127.0.0.1:1"),
-        shown ++ MadeUp,
-        shown - "s3_endpoint",
+        held.updated("s3_endpoint", "http://127.0.0.1:1"),
+        held ++ MadeUp,
+        held - "s3_endpoint",
         MadeUp,
         Map.empty[String, String]
       ).foreach { store =>
-        withClue(store.keySet.toString)(refused(updateStore(t, name, token, store)))
+        withClue(store.keySet.toString)(refused(updateStore(t, name, token, store), NoOwnKeys))
       }
-      objectStoreOf(t, name, token) shouldBe shown
+      objectStoreOf(t, name, su) shouldBe held
       secrets(t, "pb") shouldBe before
 
-      // What it was shown, sent back, is no change, and an edit not touching it goes through.
-      updateStore(t, name, token, shown)._1 shouldBe 200
+      // What the row holds, sent as it is, is no change, and an edit not touching it goes through.
+      updateStore(t, name, token, held)._1 shouldBe 200
       val (code, body) = stack.postStatus(
         "/api/database/update",
         obj("tenant" -> s(t), "name" -> s(name), "initSql" -> s("SET threads = 2;")),
@@ -388,7 +411,7 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
       serving(t, "pb", "pb")
       secrets(t, "pb") shouldBe before
       rowsRead(t, name, "pb", "pb") shouldBe Right(List("20000"))
-      objectStoreOf(t, name, token) shouldBe shown
+      objectStoreOf(t, name, su) shouldBe held
     }
 
   // ---------- a user's own keys and a folder holding its own ----------
@@ -422,9 +445,6 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
 
   private def added(out: (Int, String)): Unit =
     withClue(out._2.take(300))(out._1 shouldBe 200)
-
-  private def effectivePath(t: String, name: String, token: String): String =
-    rowOf(t, name, token).hcursor.get[String]("effectiveDataPath").getOrElse(fail("no path"))
 
   "A row holding the manager's own key" should "read as signing with it, from the environment" in {
     ready()
@@ -521,11 +541,11 @@ class TenantIsolationStoreE2ESpec extends AnyFlatSpec with Matchers with BeforeA
 
     // A folder QoD placed for A, and one of managed storage, count against B's user.
     val placedA = createDb(ta, "placed", tokenA)
-    val placed  = effectivePath(ta, placedA, tokenA).stripSuffix("/") + "/"
+    val placed  = effectivePath(ta, placedA).stripSuffix("/") + "/"
     inDataFolder(addScope(tokenB, s"${placed}x/"))
     isRefused(read(s"${placed}x.parquet"), LocationDenied)
     val managedA = createDb(ta, "managed", tokenA, "managedStorage" -> Json.True)
-    val managed  = effectivePath(ta, managedA, tokenA).stripSuffix("/") + "/"
+    val managed  = effectivePath(ta, managedA).stripSuffix("/") + "/"
     inDataFolder(addScope(tokenB, s"${managed}x/"))
     isRefused(read(s"${managed}x.parquet"), LocationDenied)
 

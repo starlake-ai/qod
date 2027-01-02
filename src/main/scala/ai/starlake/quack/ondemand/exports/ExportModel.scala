@@ -22,6 +22,10 @@ final case class ExportDestination(
     secretAccessKey: String,
     maxBytes: Option[Long],
     linkSeconds: Int,
+    /** Whether its links lead to the console, for the user who ran the export alone, in place of
+      * links that anyone may use. `linkSeconds` counts for nothing while it holds.
+      */
+    signedInLinks: Boolean,
     createdAt: Long,
     updatedAt: Long,
     createdBy: Option[String]
@@ -36,7 +40,8 @@ final case class ExportDestination(
     s"ExportDestination(id=$id,tenantId=$tenantId,name=$name,location=$location," +
       s"endpoint=$endpoint,region=$region,urlStyle=$urlStyle,accessKeyId=$accessKeyId," +
       s"secretAccessKey=${FederatedSecret.RedactedMarker},maxBytes=$maxBytes," +
-      s"linkSeconds=$linkSeconds,createdAt=$createdAt,updatedAt=$updatedAt,createdBy=$createdBy)"
+      s"linkSeconds=$linkSeconds,signedInLinks=$signedInLinks,createdAt=$createdAt," +
+      s"updatedAt=$updatedAt,createdBy=$createdBy)"
 
 object ExportDestination:
   /** At most this many destinations per tenant (decision 5). */

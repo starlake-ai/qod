@@ -48,11 +48,16 @@ enum PNode:
   */
 final case class Alt(dist: Dist, closedSec: Double, work: Double, replicated: Double, plan: PNode)
 
-/** A CTE definition's plan, its task count and its seconds through its own last stage. */
-final case class CteDef(alt: Alt, tasks: Int, seconds: Double)
+/** A CTE definition's plan, its task count, its seconds through its own last stage, and the seconds
+  * of that stage's work each of its readers' exchanges sends over ([[Search.sendingSec]]).
+  */
+final case class CteDef(alt: Alt, tasks: Int, seconds: Double, workPerReader: Double)
 
 /** The cost model's inputs: the shape's rate, the exchange throughput of one node and the fixed
-  * cost of a stage.
+  * cost of a stage. A stage whose rows go to every node, by hash or by range, sends them while it
+  * works, so it takes the longer of its work and its sending, never their sum (Ganguly, Hasan and
+  * Krishnamurthy, SIGMOD 1992), plus the fixed cost. A gather or a broadcast adds its whole sending
+  * ([[Search.sendingSec]]).
   */
 final case class CostModel(
     secPerGib: Double,
@@ -251,9 +256,12 @@ final class Search(
       case Dist.Spread(tasks, _) => tasks
       case _                     => 1
 
-  private def stageSec(a: Alt): Double =
+  /** The seconds the busiest node of `a`'s open stage works on what it reads. */
+  private def workSec(a: Alt): Double =
     val perNode = a.work + a.replicated * math.ceil(tasksOf(a.dist).toDouble / nodes)
-    perNode / ShapeStats.Gib * cost.secPerGib + cost.stageOverheadSec
+    perNode / ShapeStats.Gib * cost.secPerGib
+
+  private def stageSec(a: Alt): Double = workSec(a) + cost.stageOverheadSec
 
   private def rows(op: FactOp): Double = sized.rows(op.id)
 
@@ -265,7 +273,16 @@ final class Search(
   private def bytes(op: FactOp): Double =
     rows(op) * sized.rowBytes(op.id).getOrElse(width(op.output))
 
-  private def transferSec(b: Double): Double = b / cost.exchangeBytesPerSec
+  /** The seconds a node takes to move `b` bytes through an exchange of `kind`, past the `workSec`
+    * it works meanwhile. Rows that go to every node leave while it works: they add nothing when it
+    * sends them faster than it works. A gather or a broadcast adds its whole sending: one node
+    * receives every byte, so a row estimate that is too low (DuckDB's of a join, often) costs the
+    * whole of its error there, and rows that looked free to send would be gathered rather than
+    * aggregated or spread first.
+    */
+  private def sendingSec(kind: ExchangeKind, workSec: Double, b: Double): Double =
+    val sending = b / cost.exchangeBytesPerSec
+    if kind.partitioned then math.max(0, sending - workSec) else sending
 
   /** Partitions of a hash exchange of `b` bytes: ceil(b / target), at least N, at most 4N and
     * [[StageGraph.MaxTasks]].
@@ -320,18 +337,19 @@ final class Search(
       kind != ExchangeKind.Range || (cut.isDefined && placement.isDefined),
       "a range move needs its cut and placement"
     )
-    val tasks = tasksOf(a.dist)
-    val plan  =
+    val tasks                          = tasksOf(a.dist)
+    def closedSending(perNode: Double) = total(a) + sendingSec(kind, workSec(a), perNode)
+    val plan                           =
       PNode.Move(kind, keys, if kind.partitioned then p else 1, tasks, a.plan, b, cut, subset)
     kind match
       case ExchangeKind.Gather =>
-        Alt(Dist.Single, total(a) + transferSec(b), b, 0, plan)
+        Alt(Dist.Single, closedSending(b), b, 0, plan)
       case ExchangeKind.Broadcast =>
-        Alt(Dist.Replicated, total(a) + transferSec(b), 0, b, plan)
+        Alt(Dist.Replicated, closedSending(b), 0, b, plan)
       case ExchangeKind.Hash | ExchangeKind.Range =>
         Alt(
           Dist.Spread(p, placement.getOrElse(hashPlacement(keys))),
-          total(a) + transferSec(b / nodes),
+          closedSending(b / nodes),
           b / p * math.ceil(p.toDouble / nodes),
           0,
           plan
@@ -439,6 +457,28 @@ final class Search(
 
   // ---- CTEs ----
 
+  /** How many references read each CTE in the statement as it runs: a consumer of a shared share is
+    * its compensation, and a CTE no reference reads is left out. A definition's stage sends to all
+    * its readers while it reads, so each reader's exchange has only its share of that reading to
+    * send over. An explicit stack, so no recursion follows the plan's depth.
+    */
+  private lazy val readersOf: Map[Int, Int] =
+    val seen    = mutable.Set[Int]()
+    val readers = mutable.Map[Int, Int]()
+    var pending = List(facts.root)
+    while pending.nonEmpty do
+      val id = replacedBy.getOrElse(pending.head, pending.head)
+      pending = pending.tail
+      if seen.add(id) then
+        val op = facts.op(id)
+        op.body match
+          case OpBody.CteRef(cteId) =>
+            readers.updateWith(cteId)(n => Some(n.getOrElse(0) + 1))
+            pending = facts.cteDefinition(cteId).toList ++ pending
+          case _: OpBody.MaterializedCte => pending = op.children(1) :: pending
+          case _                         => pending = op.children ++ pending
+    readers.toMap
+
   /** The definition of `cteId` (a materialized CTE's, or a share's cover), planned once: its
     * cheapest alternative through its own stage.
     */
@@ -447,7 +487,7 @@ final class Search(
       cteId, {
         val definition = facts.cteDefinition(cteId).get
         val best       = table(definition).sortBy(total).head
-        CteDef(best, tasksOf(best.dist), total(best))
+        CteDef(best, tasksOf(best.dist), total(best), workSec(best) / readersOf.getOrElse(cteId, 1))
       }
     )
 
@@ -463,8 +503,8 @@ final class Search(
       p: Int,
       subset: Boolean = false
   ): Option[Alt] =
-    val cteId = ref.body.asInstanceOf[OpBody.CteRef].cteId
-    cteDef(cteId)
+    val cteId      = ref.body.asInstanceOf[OpBody.CteRef].cteId
+    val worked     = cteDef(cteId).workPerReader
     val definition = facts.op(facts.cteDefinition(cteId).get)
     val position   = ref.output.zipWithIndex.toMap
     val defKeys    =
@@ -474,14 +514,14 @@ final class Search(
         PNode.CteRead(ref.id, cteId, kind, defKeys, if kind.partitioned then p else 1, subset)
       val b = bytes(ref)
       kind match
-        case ExchangeKind.Gather    => Alt(Dist.Single, transferSec(b), b, 0, plan)
-        case ExchangeKind.Broadcast => Alt(Dist.Replicated, transferSec(b), 0, b, plan)
+        case ExchangeKind.Gather    => Alt(Dist.Single, sendingSec(kind, worked, b), b, 0, plan)
+        case ExchangeKind.Broadcast => Alt(Dist.Replicated, sendingSec(kind, worked, b), 0, b, plan)
         case ExchangeKind.Range     =>
           sys.error(s"a CTE reference (op ${ref.id}) is never read through a range exchange")
         case ExchangeKind.Hash =>
           Alt(
             Dist.Spread(p, hashPlacement(keys)),
-            transferSec(b / nodes),
+            sendingSec(kind, worked, b / nodes),
             b / p * math.ceil(p.toDouble / nodes),
             0,
             plan

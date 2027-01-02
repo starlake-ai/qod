@@ -1,11 +1,15 @@
 """`qod export ...`: run one SELECT as yourself and write its whole result to one of your tenant's
-export destinations (CSV or Parquet), then read, cancel or link it."""
+export destinations (CSV or Parquet), then read, cancel, link or download it."""
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
+from secrets import token_hex
+from typing import BinaryIO, NoReturn
 
+import httpx
 import typer
 
 from ..output import print_fields, print_rows, show, visible_lines
@@ -48,6 +52,13 @@ def _show(ctx: typer.Context, answer: dict, statement: bool = True) -> None:
         typer.echo(
             f"the file may be at {job.get('location')}: check there before exporting again", err=True
         )
+
+
+def _stop(why: str) -> NoReturn:
+    """Ends the command with `why`, which can quote the manager or a file's name."""
+    for line in visible_lines(f"error: {why}"):
+        typer.echo(line, err=True)
+    raise typer.Exit(1)
 
 
 def _statement(sql: str | None, file: Path | None) -> str:
@@ -228,21 +239,100 @@ def cancel(ctx: typer.Context, export_id: str = _ID):
 @app.command("link")
 @covers("POST", "/api/export/link", {"id": "ID"})
 def link(ctx: typer.Context, export_id: str = _ID):
-    """A download link to the file of your own export that succeeded. Anyone holding it downloads the
-    file until it expires, so treat it as a password."""
+    """A link to the file of your own export that succeeded. Anyone holding it downloads the file
+    until it expires, so treat it as a password; when the destination's links need a sign-in, it opens
+    in the console, for you alone. A script saves the file with `qod export download`, with either
+    kind of link."""
 
     def for_people(answer: dict) -> None:
         print(answer["url"])
-        typer.echo(f"anyone holding this link downloads the file until {answer['expiresAt']}", err=True)
+        if answer.get("signIn"):
+            said = (
+                f"this link opens in the console, for you alone, signed in, until {answer['expiresAt']}; "
+                f"to save the file from here: `qod export download {export_id}`"
+            )
+        else:
+            said = f"anyone holding this link downloads the file until {answer['expiresAt']}"
+        typer.echo(said, err=True)
 
     answer = call(ctx, "POST", "/api/export/link", body={"id": export_id}, quiet=True)
     show(answer, ctx.obj.json_output, for_people)
+
+
+@app.command("download")
+@covers("POST", "/api/export/open", {"id": "ID"})
+def download(
+    ctx: typer.Context,
+    export_id: str = _ID,
+    out: Path = typer.Option(
+        None,
+        "--out",
+        dir_okay=False,
+        help="Save the file as this one, replacing it once the new file is whole. Without it the file "
+        "keeps its name, in the current folder, and one that exists there is left alone.",
+    ),
+):
+    """Save the file of your own export that succeeded. The command prints the file's path."""
+    # Empty, as a script's unset variable is: a path to the current folder, which click lets through.
+    if out is not None and not out.name:
+        raise typer.BadParameter("it names no file", param_hint="--out")
+    job = _job(call(ctx, "POST", "/api/export/get", body={"id": export_id}, quiet=True))
+    if job["status"] != "succeeded":
+        why = f" ({job['errorCode']}: {job['error']})" if job.get("errorCode") else ""
+        _stop(f"export {export_id} is {job['status']}{why}: only an export that succeeded has a file")
+    target = out if out is not None else Path(job["location"].rsplit("/", 1)[-1])
+    if out is None and target.exists():
+        _stop(f"{target} exists already: name the file to write with --out")
+    # A name of this run's own: two runs that write to one target would otherwise share the file.
+    partial = target.with_name(f"{target.name}.{token_hex(4)}.partial")
+    try:
+        file = partial.open("xb")
+    except OSError as exc:
+        _stop(f"cannot write {target}: {exc.strerror}")
+    # From here on the partial file is there, to remove however the run ends.
+    try:
+        with file:
+            opened = call(ctx, "POST", "/api/export/open", body={"id": export_id}, quiet=True)
+            _fetch(opened["url"], file, job["bytes"])
+        os.replace(partial, target)
+    except OSError as exc:
+        _stop(f"cannot write {target}: {exc.strerror}")
+    except KeyboardInterrupt:
+        typer.echo("stopped: nothing was saved", err=True)
+        raise typer.Exit(130)
+    finally:
+        _remove(partial)
+    saved = {"id": export_id, "file": str(target), "bytes": job["bytes"]}
+    show(saved, ctx.obj.json_output, lambda _: print(target))
+
+
+def _remove(partial: Path) -> None:
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as exc:
+        for line in visible_lines(f"{partial} is still there, remove it: {exc.strerror}"):
+            typer.echo(line, err=True)
+
+
+def _fetch(url: str, file: BinaryIO, size: int) -> None:
+    """Writes the `size` bytes at `url` to `file`. The request carries no QoD credential, and no error
+    names the URL, which downloads the file for anyone who reads it."""
+    try:
+        with httpx.stream("GET", url, timeout=60.0, follow_redirects=True) as answer:
+            if answer.status_code != 200:
+                _stop(f"the object store answered HTTP {answer.status_code}: nothing was saved")
+            for chunk in answer.iter_bytes():
+                file.write(chunk)
+    except httpx.HTTPError as exc:
+        _stop(f"the object store gave no whole answer ({type(exc).__name__}): nothing was saved")
+    if file.tell() != size:
+        _stop(f"the object store sent {file.tell()} bytes of {size}: nothing was saved")
 
 
 @app.command("destinations")
 @covers("POST", "/api/export/destinations")
 def destinations(ctx: typer.Context):
     """Your tenant's export destinations: the names `qod export start` takes."""
-    columns = ["name", "location", "maxBytes", "linkSeconds"]
+    columns = ["name", "location", "maxBytes", "linkSeconds", "signedInLinks"]
     answer = call(ctx, "POST", "/api/export/destinations", body={}, quiet=True)
     show(answer, ctx.obj.json_output, lambda found: print_rows(found["destinations"], columns))

@@ -146,19 +146,67 @@ class RestSqlSpec extends AnyFlatSpec with Matchers:
     RestSql.probe(file) shouldBe """SELECT * FROM "mydb"."sales"."orders" LIMIT 0"""
   }
 
+  private def folded(column: String): String =
+    s"translate($column, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+
   "listSchemas and listTables" should "interpolate catalog and schema only as literals" in {
     RestSql.listSchemas("my'db", 50) shouldBe
       "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = 'my''db'" +
       " AND schema_name NOT IN ('information_schema', 'pg_catalog') ORDER BY schema_name LIMIT 51"
     RestSql.listTables("db", "s'x", 50) shouldBe
-      "SELECT table_name, table_type FROM information_schema.tables" +
-      " WHERE table_catalog = 'db' AND lower(table_schema) = lower('s''x') ORDER BY table_name LIMIT 51"
+      "SELECT table_name AS name, CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END AS type," +
+      " nullif(left(TABLE_COMMENT, 4096), '') AS comment," +
+      " coalesce(length(TABLE_COMMENT) > 4096, false) AS \"commentTruncated\"" +
+      s" FROM information_schema.tables WHERE table_catalog = 'db' AND ${folded("table_schema")} = 's''x'" +
+      " ORDER BY table_name LIMIT 51"
   }
 
-  "tableType" should "match one object by name, case-insensitively, with values only as literals" in {
-    RestSql.tableType("db", "s'x", "Order-Items") shouldBe
-      "SELECT table_type FROM information_schema.tables WHERE table_catalog = 'db'" +
-      " AND lower(table_schema) = lower('s''x') AND lower(table_name) = lower('Order-Items') LIMIT 1"
+  "tableEntry and columnComments" should
+    "match one object by name, case-insensitively, with values only as literals" in {
+      val named = s" WHERE table_catalog = 'db' AND ${folded("table_schema")} = 's''x'" +
+        s" AND ${folded("table_name")} = 'order-items' AND lower(table_name) = lower('Order-Items')"
+      RestSql.tableEntry("db", "s'x", "Order-Items") shouldBe
+        s"SELECT table_type, left(TABLE_COMMENT, 4097) FROM information_schema.tables$named LIMIT 1"
+      RestSql.columnComments("db", "s'x", "Order-Items") shouldBe
+        s"SELECT column_name, left(COLUMN_COMMENT, 4097) FROM information_schema.columns$named" +
+        " AND COLUMN_COMMENT IS NOT NULL ORDER BY ordinal_position"
+    }
+
+  "the name lookups" should "tell apart two names that differ only in the case of an accented letter" in {
+    Class.forName("org.duckdb.DuckDBDriver")
+    Using.resource(DriverManager.getConnection("jdbc:duckdb:")) { conn =>
+      val st = conn.createStatement()
+      List("Cl\u00e9s" -> "lower", "cl\u00c9s" -> "upper").foreach { (name, comment) =>
+        st.execute(s"CREATE TABLE \"$name\" (\"$comment\" INTEGER)")
+        st.execute(s"COMMENT ON TABLE \"$name\" IS '$comment'")
+        st.execute(s"COMMENT ON COLUMN \"$name\".\"$comment\" IS '$comment'")
+      }
+      def second(sql: String): List[String] = Using.resource(st.executeQuery(sql)) { rs =>
+        Iterator.continually(rs.next()).takeWhile(identity).map(_ => rs.getString(2)).toList
+      }
+      // The ASCII letters still fold, as DuckDB binds the probe's quoted name.
+      List("CL\u00e9S" -> "lower", "CL\u00c9S" -> "upper").foreach { (asked, comment) =>
+        withClue(s"$asked: ") {
+          second(RestSql.tableEntry("memory", "MAIN", asked)) shouldBe List(comment)
+          second(RestSql.columnComments("memory", "MAIN", asked)) shouldBe List(comment)
+        }
+      }
+    }
+  }
+
+  "the column comments" should "be looked up by name inside the listing, so no other view is bound" in {
+    // DuckDB binds a DuckLake view, its files included, for each view whose columns it lists.
+    Class.forName("org.duckdb.DuckDBDriver")
+    Using.resource(DriverManager.getConnection("jdbc:duckdb:")) { conn =>
+      val sql  = RestSql.columnComments("memory", "main", "Orders")
+      val plan =
+        Using.resource(conn.createStatement().executeQuery(s"EXPLAIN (FORMAT json) $sql")) { rs =>
+          rs.next()
+          rs.getString(2)
+        }
+      val listing = plan.split("\"name\"").find(_.contains("DUCKDB_COLUMNS")).getOrElse(plan)
+      listing should include("lower(table_name) = 'orders'")
+    }
   }
 
   "the rendered statements" should "mean what the grammar says in DuckDB" in {

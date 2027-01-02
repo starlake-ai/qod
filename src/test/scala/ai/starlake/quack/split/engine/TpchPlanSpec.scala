@@ -39,7 +39,7 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
     "q02" -> ("4,8,8,1", "range,broadcast,gather"),
     "q03" -> ("5,8,1", "broadcast,gather"),
     "q04" -> ("8,1", "gather"),
-    "q05" -> ("5,8,8,1", "broadcast,hash,gather"),
+    "q05" -> ("8,5,8,8,1", "range,range,hash,gather"),
     "q06" -> ("8,1", "gather"),
     "q07" -> ("5,8,1", "broadcast,gather"),
     "q08" -> ("5,4,8,1", "broadcast,broadcast,gather"),
@@ -47,16 +47,16 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
     "q10" -> ("8,5,8,8,1", "range,range,hash,gather"),
     "q11" -> ("8,8,1", "gather,gather"),
     "q12" -> ("8,1", "gather"),
-    "q13" -> ("8,5,1", "range,gather"),
-    "q14" -> ("8,1", "gather"),
+    "q13" -> ("8,5,8,1", "hash,hash,gather"),
+    "q14" -> ("8,4,8,1", "hash,hash,gather"),
     "q15" -> ("8,8,1", "hash,gather"),
     "q16" -> ("4,8,1", "range,gather"),
     "q17" -> ("4,8,8,8,8,1", "broadcast,hash,broadcast,hash,gather"),
     "q18" -> ("8,5,8,1", "range,range,gather"),
     "q19" -> ("4,8,1", "broadcast,gather"),
-    "q20" -> ("4,8,8,8,1,8,1", "broadcast,hash,broadcast,hash,hash,gather"),
+    "q20" -> ("4,8,8,1,8,1", "broadcast,hash,hash,hash,gather"),
     "q21" -> ("8,1", "gather"),
-    "q22" -> ("5,1,5,8,8,8,1", "gather,broadcast,hash,broadcast,hash,gather")
+    "q22" -> ("5,1,5,8,8,1", "gather,broadcast,hash,hash,gather")
   )
 
   "The planner" should "plan every TPC-H query faster than one node, in a graph that keeps the format" in:
@@ -111,7 +111,7 @@ class TpchPlanSpec extends AnyFlatSpec with Matchers:
     reads.map(_._2).distinct.size shouldBe 2
 
   it should "read one exchange at both of Q20's CTE references in one stage when nothing broadcasts" in:
-    // With broadcasts allowed, q20 broadcasts part and reads its CTE references in two stages.
+    // With broadcasts allowed, q20 broadcasts part.
     val (facts, g) = graphOf("q20", EngineSettings.Default.copy(broadcastMaxBytes = 0))
     val refs       = facts.operators.filter(_.body.isInstanceOf[OpBody.CteRef]).map(_.id).toSet
     val reads      =

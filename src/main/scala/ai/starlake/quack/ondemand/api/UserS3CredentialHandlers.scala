@@ -11,8 +11,8 @@ import sttp.model.StatusCode
 /** Users' own S3 credentials (in-engine authorization, decision 23).
   *
   * The profile routes act on the caller's own `qodstate_user` row only: the row comes from the
-  * credential ([[RestCaller.resolve]]: a session's `(tenant, username)`, a PAT's owner), never from
-  * a request field, so they cannot be aimed at another user. A disabled owner is refused (`403
+  * credential ([[RestCaller.resolve]]: a session's tenant and account, a PAT's owner), never from a
+  * request field, so they cannot be aimed at another user. A disabled owner is refused (`403
   * account_disabled`, a session JWT outlives a disablement). An add is validated by
   * [[UserS3CredentialRules]] (with the operator's `allowedEndpoints`), then checked against the
   * live data folders that count against the caller's tenant (`dataFolderOverlap`, the location

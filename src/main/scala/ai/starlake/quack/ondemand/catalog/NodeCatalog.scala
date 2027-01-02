@@ -74,7 +74,8 @@ object NodeCatalog:
 
   def tablesSql(alias: String, schema: String, table: Option[String] = None): String =
     val tablePred = table.fold("")(t => s" AND table_name = ${lit(t)}")
-    s"""SELECT schema_name, table_name, estimated_size, comment
+    s"""SELECT schema_name, table_name, estimated_size,
+       |  ${CatalogComments.selected("comment")} AS comment
        |FROM duckdb_tables()
        |WHERE database_name = ${lit(alias)} AND schema_name = ${lit(schema)}$tablePred
        |ORDER BY table_name""".stripMargin
@@ -85,7 +86,8 @@ object NodeCatalog:
        |    FROM duckdb_constraints() k
        |    WHERE k.database_name = c.database_name AND k.schema_name = c.schema_name
        |      AND k.table_name = c.table_name AND k.constraint_type = 'PRIMARY KEY'), []),
-       |    c.column_name) AS is_pk, c.comment
+       |    c.column_name) AS is_pk,
+       |  ${CatalogComments.selected("c.comment")} AS comment
        |FROM duckdb_columns() c
        |WHERE c.database_name = ${lit(alias)} AND c.schema_name = ${lit(schema)}
        |  AND c.table_name = ${lit(table)}

@@ -485,6 +485,67 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     out shouldBe out2
   }
 
+  it should "announce its own columns, types included, and no row" in {
+    assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
+    // The Arrow schema and the rows of one call.
+    def answer(who: String, sql: String, schemaOnly: Boolean) =
+      connections += 1
+      gated
+        .execute(
+          s"c-$connections",
+          who,
+          poolKey,
+          sql,
+          Some(users(who)),
+          recordExecution = !schemaOnly,
+          recordAs = None,
+          schemaOnly = schemaOnly
+        )
+        .unsafeRunSync() match
+        case Left(f)  => fail(s"$who [$sql]: ${f.reason}")
+        case Right(r) =>
+          try
+            val schema = r.rows.getVectorSchemaRoot.getSchema
+            var rows   = 0
+            while r.rows.loadNextBatch() do rows += r.rows.getVectorSchemaRoot.getRowCount
+            (schema, rows)
+          finally r.close()
+    for (who, sql) <- List(
+        "alice" -> "SUMMARIZE t",
+        "alice" -> "SUMMARIZE TABLE tpch1.t;",
+        "root"  -> "SUMMARIZE t",
+        "root"  -> "SUMMARIZE (SELECT id, v FROM t)"
+      )
+    do
+      withClue(s"$who [$sql]: ") {
+        val (announced, none) = answer(who, sql, schemaOnly = true)
+        val (sent, rows)      = answer(who, sql, schemaOnly = false)
+        announced shouldBe sent
+        announced.getFields.size shouldBe 12
+        none shouldBe 0
+        rows should be > 0
+      }
+    // Refused as the statement itself is: no grant, and a query, which no tenant user summarizes.
+    for (who, sql) <- List("bob" -> "SUMMARIZE t", "alice" -> "SUMMARIZE (SELECT id FROM t)") do
+      def reason(schemaOnly: Boolean): String =
+        connections += 1
+        gated
+          .execute(
+            s"c-$connections",
+            who,
+            poolKey,
+            sql,
+            Some(users(who)),
+            recordExecution = !schemaOnly,
+            recordAs = None,
+            schemaOnly = schemaOnly
+          )
+          .unsafeRunSync() match
+          case Left(f)  => f.reason
+          case Right(r) => r.close(); fail(s"$who [$sql] was answered")
+      withClue(s"$who [$sql]: ")(reason(schemaOnly = true) shouldBe reason(schemaOnly = false))
+  }
+
   it should "read its columns on the transaction's own link inside a client transaction" in {
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
     assume(duckdbPresent, "no DuckDB 2.0 CLI on PATH")

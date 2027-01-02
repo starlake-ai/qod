@@ -232,6 +232,10 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
         "CASE WHEN i % 2 = 1 THEN 'alice' ELSE 'bob' END, (i * 15)::DECIMAL(12,2), " +
         "TIMESTAMP '2026-01-01 00:00:00' + to_hours(i) FROM range(1, 11) t(i)",
       s"CREATE VIEW $c.v_orders AS SELECT o_id, o_total FROM $c.orders",
+      s"COMMENT ON TABLE $c.orders IS 'one row per order'",
+      s"COMMENT ON COLUMN $c.orders.o_total IS 'net of tax'",
+      s"COMMENT ON VIEW $c.v_orders IS 'orders, without the customer'",
+      s"COMMENT ON COLUMN $c.v_orders.o_total IS 'as in orders'",
       s"CREATE TABLE $c.secret (x INTEGER)",
       s"INSERT INTO $c.secret VALUES (42)",
       s"CREATE TABLE $c.notes (n_id INTEGER, body VARCHAR)",
@@ -358,7 +362,9 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     strings(r, "name") shouldBe List("notes", "orders", "v_orders")
     strings(r, "type") shouldBe List("table", "table", "view")
     okResp(get(lake(s"schemas/$LakeSchema/tables"), alice, "format=csv")).body shouldBe
-      "name,type\r\nnotes,table\r\norders,table\r\nv_orders,view\r\n"
+      "name,type,comment,commentTruncated\r\nnotes,table,,false\r\n" +
+      "orders,table,one row per order,false\r\n" +
+      "v_orders,view,\"orders, without the customer\",false\r\n"
   }
 
   "the table detail" should "describe the probed columns of a table and of a view" in {
@@ -372,15 +378,26 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       "o_total"    -> "DECIMAL(12,2)",
       "o_ts"       -> "TIMESTAMP"
     )
+    t.json.hcursor.get[String]("comment").toOption shouldBe Some("one row per order")
+    t.json.hcursor
+      .downField("columns")
+      .as[List[Json]]
+      .toOption
+      .get
+      .map(
+        _.hcursor.get[Option[String]]("comment").toOption.get
+      ) shouldBe List(None, None, Some("net of tax"), None)
     snapshotOf(t) should be > 0L
     val v = okResp(get(lakeTable("v_orders"), alice))
     v.json.hcursor.get[String]("type").toOption shouldBe Some("view")
+    v.json.hcursor.get[String]("comment").toOption shouldBe Some("orders, without the customer")
     // A view is read at the current state: no snapshot pin, so no header and no caching.
     v.header("X-QoD-Snapshot") shouldBe None
     v.header("Cache-Control") shouldBe Some("private, no-cache")
     okResp(get(lakeTable("v_orders"), alice, "format=csv")).body shouldBe
       // RFC 4180: a field holding a comma is quoted.
-      "name,type\r\no_id,INTEGER\r\no_total,\"DECIMAL(12,2)\"\r\n"
+      "name,type,comment,commentTruncated\r\no_id,INTEGER,,false\r\n" +
+      "o_total,\"DECIMAL(12,2)\",as in orders,false\r\n"
   }
 
   "/rows" should "filter, order and encode a DuckLake table in JSON" in {

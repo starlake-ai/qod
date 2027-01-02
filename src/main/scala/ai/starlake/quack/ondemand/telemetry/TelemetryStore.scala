@@ -153,6 +153,19 @@ final case class StatementEvent(
     accessDecision: Option[String] = None
 )
 
+object StatementEvent:
+
+  /** The status of the row a kill adds to a statement. */
+  val Killed: String = "killed"
+
+  /** The status of the row a statement's time limit adds to it. */
+  val TimedOut: String = "timeout"
+
+  /** The rows a stop adds beside a statement's own, which already counts it: usage leaves them out,
+    * so a stopped statement and its time are counted once.
+    */
+  val StopStatuses: Set[String] = Set(Killed, TimedOut)
+
 /** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot.
   */
 final case class MeasuredRun(

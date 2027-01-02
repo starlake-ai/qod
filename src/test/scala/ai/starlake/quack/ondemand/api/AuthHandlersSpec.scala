@@ -2024,8 +2024,8 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
 
   it should "refuse a tenant password login under identitySource=oidc when that tenant signs in through SSO (400 sso_required)" in {
     // The tenant's own authProvider decides before any grant is read: an admin row of the tenant
-    // does not reopen the password path. The admin-only rule of the tenant SSO login itself is
-    // pinned in AuthHandlersOidcSpec.
+    // does not reopen the password path. Who the tenant SSO login itself admits is pinned in
+    // AuthHandlersOidcSpec.
     val oidcTenant = Tenant(
       id = "t-a",
       authProvider = "keycloak",

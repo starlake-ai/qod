@@ -32,6 +32,30 @@
         {
           "col" : 20,
           "type" : "VARCHAR"
+        },
+        {
+          "col" : 21,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 22,
+          "type" : "VARCHAR"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 16,
+      "readers" : [
+        3
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 1,
+      "id" : 2,
+      "keys" : [
+        {
+          "col" : 20,
+          "type" : "VARCHAR"
         }
       ],
       "kind" : "hash",
@@ -43,17 +67,41 @@
     {
       "cut" : null,
       "from" : 2,
-      "id" : 2,
+      "id" : 3,
+      "keys" : [
+        {
+          "col" : 44,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 45,
+          "type" : "VARCHAR"
+        },
+        {
+          "col" : 46,
+          "type" : "VARCHAR"
+        }
+      ],
+      "kind" : "hash",
+      "partitions" : 16,
+      "readers" : [
+        3
+      ]
+    },
+    {
+      "cut" : null,
+      "from" : 3,
+      "id" : 4,
       "keys" : [
       ],
       "kind" : "gather",
       "partitions" : 1,
       "readers" : [
-        3
+        4
       ]
     }
   ],
-  "final" : 3,
+  "final" : 4,
   "shared" : [
   ],
   "stages" : [
@@ -200,7 +248,8 @@
         }
       ],
       "outputs" : [
-        1
+        1,
+        2
       ],
       "reads" : [
       ],
@@ -209,6 +258,33 @@
     },
     {
       "id" : 2,
+      "inputs" : [
+        {
+          "exchange" : 2,
+          "op" : 13,
+          "slot" : 0
+        }
+      ],
+      "ops" : [
+        {
+          "mode" : "whole",
+          "op" : 13
+        },
+        {
+          "mode" : "whole",
+          "op" : 14
+        }
+      ],
+      "outputs" : [
+        3
+      ],
+      "reads" : [
+      ],
+      "root" : 14,
+      "tasks" : 13
+    },
+    {
+      "id" : 3,
       "inputs" : [
         {
           "exchange" : 1,
@@ -221,9 +297,9 @@
           "slot" : 0
         },
         {
-          "exchange" : 1,
-          "op" : 13,
-          "slot" : 0
+          "exchange" : 3,
+          "op" : 15,
+          "slot" : 1
         }
       ],
       "ops" : [
@@ -234,14 +310,6 @@
         {
           "mode" : "whole",
           "op" : 12
-        },
-        {
-          "mode" : "whole",
-          "op" : 13
-        },
-        {
-          "mode" : "whole",
-          "op" : 14
         },
         {
           "mode" : "whole",
@@ -273,18 +341,18 @@
         }
       ],
       "outputs" : [
-        2
+        4
       ],
       "reads" : [
       ],
       "root" : 21,
-      "tasks" : 13
+      "tasks" : 16
     },
     {
-      "id" : 3,
+      "id" : 4,
       "inputs" : [
         {
-          "exchange" : 2,
+          "exchange" : 4,
           "op" : 21,
           "slot" : 0
         }

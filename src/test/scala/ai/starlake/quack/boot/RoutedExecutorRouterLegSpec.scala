@@ -1,5 +1,6 @@
 package ai.starlake.quack.boot
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.edge.{FlightSqlRouter, RouterFailure, SessionRegistry}
 import ai.starlake.quack.model.{
@@ -64,7 +65,7 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          21800 + n.size,
+          TestPorts.ofSlot(21800, s.nodeId),
           "tok",
           Some(1L),
           None,

@@ -89,6 +89,34 @@ class PortAllocatorSpec extends AnyFlatSpec with Matchers:
     a.release(22004)
     a.tryLease(22003) shouldBe true
 
+  // Pools are repaired side by side: one adopts a node, marking its port, while another leases a
+  // port for a new node. A lease holds the allocator while it checks and probes, so a mark or a
+  // release made meanwhile waits for it, and the lease never takes a port marked in between.
+  "a port mark" should "wait for a lease in progress" in:
+    val first = freePorts(2)
+    val a     = new PortAllocator(first, first + 1)
+    val done  = new java.util.concurrent.CountDownLatch(1)
+    val mark  = new Thread(() => { a.markLeased(first); done.countDown() })
+    a.synchronized {
+      mark.start()
+      done.await(300, java.util.concurrent.TimeUnit.MILLISECONDS) shouldBe false
+    }
+    done.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    a.lease() shouldBe Some(first + 1)
+
+  "a port release" should "wait for a lease in progress" in:
+    val first = freePorts(2)
+    val a     = new PortAllocator(first, first + 1)
+    a.lease() shouldBe Some(first)
+    val done    = new java.util.concurrent.CountDownLatch(1)
+    val release = new Thread(() => { a.release(first); done.countDown() })
+    a.synchronized {
+      release.start()
+      done.await(300, java.util.concurrent.TimeUnit.MILLISECONDS) shouldBe false
+    }
+    done.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    a.lease() shouldBe Some(first)
+
   "ExchangePort" should "be the port above the node's" in:
     ExchangePort.of(21900) shouldBe 21901
     ExchangePort.EnvVar shouldBe "QOD_EXCHANGE_PORT"

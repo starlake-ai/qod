@@ -33,7 +33,9 @@ final class ManifestHandlers(
     requireEncryption: Boolean,
     /** QOD_TENANT_FILES_ROOT: an imported local location must lie under it, as on location/add. */
     tenantFilesRoot: Option[String] = None,
-    /** QOD_PAT_MAX_TTL_SEC, for the import's report of values above it. */
+    /** QOD_PAT_MAX_TTL_SEC, for the import's report of values above it and the expiry of an
+      * exported token.
+      */
     patCeilingSec: Long = 0L,
     /** Ends and audits the OAuth grants of MCP an import revoked (Main:
       * `McpOAuthRevocations.revoked`, `by` `opt-out`). No default: an online import must end them,
@@ -58,7 +60,8 @@ final class ManifestHandlers(
   def exportYaml(
       apiKey: Option[String],
       mode: Option[String] = None,
-      tenant: Option[String] = None
+      tenant: Option[String] = None,
+      withTokens: Boolean = false
   )(
       scopeOf: SessionScope.Resolver
   ): IO[Either[(StatusCode, ErrorResponse), String]] = IO.blocking {
@@ -66,7 +69,16 @@ final class ManifestHandlers(
       case Some(err) => Left(err)
       case None      =>
         rbacTarget(mode, tenant).flatMap { target =>
-          ManifestExporter.build(store, Instant.now, managerVersion, hostname, federatedStore) match
+          ManifestExporter.build(
+            store,
+            Instant.now,
+            managerVersion,
+            hostname,
+            federatedStore,
+            // One tenant's RBAC holds no user, so no token either.
+            withTokens = withTokens && target.isEmpty,
+            patCeilingSec = patCeilingSec
+          ) match
             // Same code and status as SupervisorError.ReservedName (SupervisorErrorHttp).
             case Left(refused) =>
               Left(StatusCode.BadRequest -> ErrorResponse("reserved_name", refused.message))
@@ -180,7 +192,10 @@ final class ManifestHandlers(
                       s"OAuth grant(s) failed: ${e.getMessage}"
                   )
                 )
-            Right(importDone(m, apiKey))
+            val tokens =
+              if applied.tokensAdded == 0 then Map.empty[String, String]
+              else Map("tokensAdded" -> applied.tokensAdded.toString)
+            Right(importDone(m, apiKey, tokens))
 
   /** After a committed import: reload caches, tell the replicas, record it. */
   private def importDone(

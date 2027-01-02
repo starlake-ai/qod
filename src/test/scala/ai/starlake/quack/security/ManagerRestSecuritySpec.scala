@@ -435,12 +435,14 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
         .get[String]("id") shouldBe Right(id)
       answered("/api/export/link", byId, bob).hcursor.get[String]("url") shouldBe
         Right(s"https://fake.invalid/$key?${FakeExportObjectStore.Credential}&expires=900")
+      answered("/api/export/open", byId, bob).hcursor.get[String]("url") shouldBe
+        Right(s"https://fake.invalid/$key?${FakeExportObjectStore.Credential}&expires=60")
       val cancelled = call("/api/export/cancel", byId, Some(bob))
       (cancelled.statusCode(), errorCode(cancelled.body())) shouldBe ((
         409,
         Some("export_finished")
       ))
-      for route <- List("start", "get", "list", "cancel", "link", "destinations") do
+      for route <- List("start", "get", "list", "cancel", "link", "open", "destinations") do
         call(s"/api/export/$route", byId, None).statusCode() shouldBe 401
         // Whole segments: the router would see one, which no route of the core is.
         errorCode(call(s"/api/export%2F$route", byId, Some(bob)).body()) should

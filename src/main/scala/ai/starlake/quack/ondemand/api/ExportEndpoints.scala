@@ -8,9 +8,9 @@ import sttp.tapir.json.circe._
 
 /** Query exports (issue 495), registered in [[EndpointModules.all]].
   *
-  *   - `/api/export/{start,get,list,cancel,link,destinations}`: a tenant user's own exports, on the
-  *     profile allowlist (`ManagerServer.ProfileApiPaths`) and open to a token with an `RO` ceiling
-  *     (`ReadOnlyCeilingRoutes`). Identity comes from the credential only.
+  *   - `/api/export/{start,get,list,cancel,link,open,destinations}`: a tenant user's own exports,
+  *     on the profile allowlist (`ManagerServer.ProfileApiPaths`) and open to a token with an `RO`
+  *     ceiling (`ReadOnlyCeilingRoutes`). Identity comes from the credential only.
   *   - `/api/tenant/export-destination/{list,add,update,remove}`: the tenant's admins and
   *     superusers (TenantScopeCheck). The secret is write-only. No MCP tool serves them
   *     (`McpCoverageSpec`).
@@ -111,11 +111,16 @@ object ExportEndpoints:
     base.post
       .in("export" / "link")
       .description(
-        "A download link to the file of your own export that succeeded. Anyone holding the link " +
-          "downloads the file until `expiresAt`, so treat it as a password. 403 owner_only: only " +
+        "A link to the file of your own export that succeeded. With `signIn` false, anyone " +
+          "holding the link downloads the file until `expiresAt`, so treat it as a password. With " +
+          "`signIn` true, the destination's links need a sign-in: the link leads to the console, " +
+          "where you alone can download the file, for 30 days after the export ended. A script " +
+          "takes the file with /api/export/open, with either kind of link. 403 owner_only: only " +
           "the user who started an export gets one. 404 export_not_found. 409 " +
           "export_not_published: the export did not succeed, or not yet. 409 links_off: the " +
           "destination gives no links; read the file at the export's `location`. 409 " +
+          "signed_in_links_unavailable: the destination's links need a sign-in, and the " +
+          "operator's settings allow none now. 409 " +
           "destination_changed: the destination was removed or moved since. 409 " +
           "destination_not_allowed: the operator no longer allows the destination's store; read " +
           "the file at the export's `location`. 409 file_gone: the file is not at the export's " +
@@ -128,6 +133,28 @@ object ExportEndpoints:
       .in(authToken)
       .out(jsonBody[ExportLinkResponse])
 
+  val open: PublicEndpoint[(ExportIdRequest, Option[String]), Failure, ExportOpenResponse, Any] =
+    base.post
+      .in("export" / "open")
+      .description(
+        "The file of your own export that succeeded, to download now, whether or not the " +
+          "destination's links need a sign-in. `url` is the object store's own: anyone holding it " +
+          "downloads the file until `expiresAt`, a minute away at most, so follow it at once and " +
+          "send it no QoD credential. Each one is recorded in the audit log under your name. 403 " +
+          "owner_only: only the user who started an export opens its file. 404 " +
+          "export_not_found. 409 export_not_published: the export did not succeed, or not yet. " +
+          "409 links_off: the destination gives no links; read the file at the export's " +
+          "`location`. 409 signed_in_links_unavailable: the operator allows no download link at " +
+          "all. 409 destination_changed: the destination was removed or moved since. 409 " +
+          "destination_not_allowed: the operator no longer allows the destination's store; read " +
+          "the file at the export's `location`. 409 file_gone: the file is not at the export's " +
+          "location. 409 file_unreadable: the destination's keys could not read the file, or it " +
+          "is gone. 503 store_failed or store_unavailable: try again."
+      )
+      .in(jsonBody[ExportIdRequest])
+      .in(authToken)
+      .out(jsonBody[ExportOpenResponse])
+
   val destinations: PublicEndpoint[
     (ExportDestinationsRequest, Option[String]),
     Failure,
@@ -139,7 +166,10 @@ object ExportEndpoints:
       .description(
         "The export destinations of your own tenant, by name. `maxBytes` and `linkSeconds` are " +
           "the limits as they apply now: the destination's own, or the manager's where they are " +
-          "lower. `accessKeyId` and `createdBy` are " +
+          "lower. " +
+          "`signedInLinks`: a link leads to the console and opens for the user who ran the export " +
+          "alone, and `linkSeconds` is then 0. " +
+          "`accessKeyId` and `createdBy` are " +
           "always left empty here: they are for the tenant's administrators, on " +
           "/api/tenant/export-destination/list. 503 store_unavailable: try again."
       )
@@ -178,7 +208,10 @@ object ExportEndpoints:
         "Add an export destination to a tenant you administer: a folder " +
           "s3://<bucket>/<folder>/ and keys that may write there, and read there for download " +
           "links. The keys are tried at once by starting an upload and dropping it. `linkSeconds` " +
-          "is how long a download link lives, 0 for no links; `maxBytes` is the largest file. The " +
+          "is how long a download link lives, 0 for no links; `maxBytes` is the largest file. " +
+          "`signedInLinks` true gives links that need the exporting user's sign-in instead, and " +
+          "goes with a `linkSeconds` of 0 or none: 400 invalid_link_seconds otherwise, and 400 " +
+          "signed_in_links_unavailable when the operator's settings allow no such link. The " +
           "secret is write-only. 400 destination_unreachable: the keys could not write under the " +
           "folder. 400 managed_bucket: the folder lies in the server's own storage. 403 " +
           "tenant_forbidden: you do not administer that tenant. 404 tenant_not_found. 409 " +
@@ -202,7 +235,14 @@ object ExportEndpoints:
       .description(
         "Change an export destination of a tenant you administer; a field left out stays as it " +
           "is. An empty `region`, `endpoint` or `urlStyle` clears it, and so does a `maxBytes` " +
-          "of 0. After any change, one that leaves every field as it was included, an export " +
+          "of 0. " +
+          "`signedInLinks` true makes the links need the exporting user's sign-in; set back to " +
+          "false it leaves no links, unless `linkSeconds` comes with it. True goes with a " +
+          "`linkSeconds` of 0 or none: 400 invalid_link_seconds otherwise. 400 " +
+          "signed_in_links_unavailable: the operator's settings allow no such link; only an " +
+          "update that turns the setting on is refused so, not one of a destination that has " +
+          "it already. " +
+          "After any change, one that leaves every field as it was included, an export " +
           "still running there publishes nothing, unless it was already completing. 400 " +
           "secret_required: a change of the location, endpoint, region, URL style or " +
           "key id sends the secret again. 400 destination_unreachable: the keys could not write " +

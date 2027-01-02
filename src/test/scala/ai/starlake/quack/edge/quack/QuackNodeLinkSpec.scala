@@ -525,7 +525,7 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
 
   // ---- plan E: a cancelable link's heartbeat and cancel
 
-  private def opened(t: FakeTransport): QuackNodeLink =
+  private def opened(t: QuackTransport): QuackNodeLink =
     QuackNodeLink
       .open(
         t,
@@ -646,12 +646,25 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
   /** A node that answers the session handle at once and the statement once a CANCEL_REQUEST for its
     * connection arrived, with DuckDB's interrupt, as qod-node does, or after 3 s with another
     * error, so a call that sends no cancel fails rather than hangs. Records the SQL of every
-    * PREPARE and the connection of every CANCEL_REQUEST.
+    * PREPARE and the connection of every CANCEL_REQUEST. The first `lost` cancels stop nothing: the
+    * very first is answered once the statement stopped, the others at once, as a node answers them.
     */
-  private final class InterruptingNode extends QuackTransport:
+  private final class InterruptingNode(lost: Int = 0) extends QuackTransport:
     private val cancelled = cats.effect.Deferred.unsafe[IO, Unit]
     val prepared          = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val cancels           = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+
+    /** Whether the statement had stopped when the DISCONNECT came, after which a cancel finds no
+      * connection.
+      */
+    @volatile var stoppedAtDisconnect: Option[Boolean] = None
+
+    /** Whether the statement had stopped when each PREPARE came. */
+    val stoppedAtPrepare = new java.util.concurrent.ConcurrentLinkedQueue[Boolean]()
+
+    /** Ends the statement, so that nothing waits for it after a test. */
+    def stop: IO[Unit] = cancelled.complete(()).void
+
     def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
       val f = frame(body).toOption.get
       f.header.msgType match
@@ -659,14 +672,24 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
         case Type.PrepareRequest    =>
           val sql = decodePrepareRequest(f).toOption.get.sql
           prepared.add(sql)
-          if sql == handleSql then IO.pure(prepareResp(more = false))
+          val stopped = cancelled.tryGet.map(c => stoppedAtPrepare.add(c.isDefined))
+          if sql == handleSql then stopped.as(prepareResp(more = false))
           else
             IO.race(cancelled.get, IO.sleep(3.seconds)).map {
               case Left(_)  => errorResp("INTERRUPT Error: Interrupted!")
               case Right(_) => errorResp("no CANCEL arrived")
             }
+        case Type.Disconnect =>
+          cancelled.tryGet
+            .map(c => stoppedAtDisconnect = stoppedAtDisconnect.orElse(Some(c.isDefined)))
+            .as(encodeSuccess())
+        case Type.CancelRequest if stoppedAtDisconnect.isDefined =>
+          IO.pure(errorResp("Invalid connection id"))
         case Type.CancelRequest =>
-          IO(cancels.add(f.header.connectionId)) *> cancelled.complete(()).as(encodeSuccess())
+          IO { cancels.add(f.header.connectionId); cancels.size }.flatMap { n =>
+            if n > lost then cancelled.complete(()).void
+            else IO.whenA(n == 1)(cancelled.get)
+          } *> IO.pure(encodeSuccess())
         case _ => IO.pure(encodeSuccess())
     }
 
@@ -704,6 +727,59 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
       Left(LinkFailure.Transient(ai.starlake.quack.edge.adapter.NodeInterrupt.Unsent))
     t.prepared.toArray.toList shouldBe List(handleSql)
     t.cancels shouldBe empty
+
+  "interrupt and cancel" should "ask the node again until the statement stopped" in:
+    def asked(call: QuackNodeLink => IO[Unit], open: QuackTransport => QuackNodeLink): Int =
+      val t = new InterruptingNode(lost = 2)
+      call(open(t)).unsafeRunSync()
+      t.cancels.size
+    asked(_.interrupt(2.seconds), plainOn) shouldBe 3
+    asked(_.cancel(2.seconds), opened) shouldBe 3
+
+  /** Runs `next` on a link while `stop`, whose first `lost` cancels stop nothing, waits for its
+    * answer.
+    */
+  private def whileStopping[A](lost: Int, stop: QuackNodeLink => IO[Any])(
+      next: QuackNodeLink => IO[A]
+  ): (InterruptingNode, A) =
+    val t     = new InterruptingNode(lost)
+    val link  = plainOn(t)
+    val asked = IO(t.cancels.size).delayBy(10.millis).iterateUntil(_ > 0)
+    stop(link).start.unsafeRunSync()
+    val answer = (asked *> next(link)).timeout(5.seconds).guarantee(t.stop).unsafeRunSync()
+    (t, answer)
+
+  private val clientCancel: QuackNodeLink => IO[Any] =
+    _.forwardCancel(frame(encodeCancel("CLIENT")).toOption.get)
+
+  "close" should "wait for a stop under way, a client's or the manager's" in:
+    whileStopping(2, clientCancel)(_.close())._1.stoppedAtDisconnect shouldBe Some(true)
+    whileStopping(2, _.interrupt(2.seconds))(_.close())._1.stoppedAtDisconnect shouldBe Some(true)
+
+  it should "disconnect after its bound when the node never stops the statement" in:
+    val (t, _) = whileStopping(Int.MaxValue, clientCancel)(_.close())
+    t.stoppedAtDisconnect shouldBe Some(false)
+
+  "prepare" should "send nothing while a stop is under way on its connection" in:
+    val (t, _) = whileStopping(2, clientCancel)(_.prepare(statement, 8L))
+    t.prepared.toArray.toList shouldBe List(handleSql, "SELECT 42")
+    t.stoppedAtPrepare.toArray.toList shouldBe List(true)
+
+  it should "send nothing at all when the node never stops the statement" in:
+    val (t, out) = whileStopping(Int.MaxValue, clientCancel)(_.prepare(statement, 8L))
+    out shouldBe Left(LinkFailure.HandleFailed(refused = false, QuackNodeLink.StillStopping))
+    t.prepared shouldBe empty
+
+  it should "send nothing after a stop of the manager's that the node never confirmed" in:
+    def next(stop: QuackNodeLink => IO[Unit], open: QuackTransport => QuackNodeLink) =
+      val t    = new InterruptingNode(Int.MaxValue)
+      val link = open(t)
+      stop(link).timeout(5.seconds).unsafeRunSync()
+      val out = link.prepare(statement, 8L).timeout(5.seconds).guarantee(t.stop).unsafeRunSync()
+      (out, t.prepared.toArray.toList)
+    val refused = Left(LinkFailure.HandleFailed(refused = false, QuackNodeLink.StillStopping))
+    next(_.interrupt(300.millis), plainOn) shouldBe ((refused, Nil))
+    next(_.cancel(300.millis), opened) shouldBe ((refused, Nil))
 
   // GHSA-5px6-7m8w-p99q: a computed location's or SUMMARIZE's read-back stops like a statement.
   "collect with an interrupt" should "have the node interrupt the statement once the interrupt completes" in:

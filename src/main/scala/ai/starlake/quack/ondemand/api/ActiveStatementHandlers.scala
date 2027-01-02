@@ -6,9 +6,15 @@ import ai.starlake.quack.edge.{
   StatementHistoryStore,
   StatementRecord
 }
+import ai.starlake.quack.edge.admin.AdminSqlParser
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.state.ControlPlaneStore
-import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
+import ai.starlake.quack.ondemand.telemetry.{
+  AuditActions,
+  AuditRecorder,
+  EventJournal,
+  StatementEvent
+}
 import cats.effect.IO
 import io.circe.Codec
 import io.circe.generic.semiauto.deriveCodec
@@ -65,6 +71,7 @@ object ActiveStatementHandlers:
 final class ActiveStatementHandlers(
     registry: ActiveStatementRegistry,
     history: StatementHistoryStore,
+    journal: EventJournal,
     store: ControlPlaneStore,
     haEnabled: Boolean,
     audit: AuditRecorder = AuditRecorder.noop
@@ -198,16 +205,23 @@ final class ActiveStatementHandlers(
     // (Main: each on a thread of its own), so a node that does not answer its interrupt holds no
     // other statement past its deadline.
     val overdue = registry.takeOverdue(now)
-    overdue.foreach((s, _) => recordEnded(s, "timeout", now))
+    overdue.foreach((s, _) => recordEnded(s, StatementEvent.TimedOut, now))
     overdue.foreach((_, stop) => runStop(stop))
     overdue.size
 
-  private def recordKilled(s: ActiveStatement): Unit = recordEnded(s, "killed", Instant.now())
+  private def recordKilled(s: ActiveStatement): Unit =
+    recordEnded(s, StatementEvent.Killed, Instant.now())
 
-  // A probe (not listed) is stopped like any statement but leaves no history row, as it records
-  // none when it ends by itself.
+  /** The stop's row, in the recent statements and in the stored history. It comes beside the
+    * statement's own row (`ok` once its node answered, else `permanent` with the reason), which
+    * alone counts in usage ([[StatementEvent.StopStatuses]]). A probe (not listed) is stopped like
+    * any statement but leaves no row, as it records none when it ends by itself.
+    */
   private def recordEnded(s: ActiveStatement, status: String, now: Instant): Unit =
     if s.listed then
+      // As on the statement's own row: an admin statement can hold a password.
+      val sql = if AdminSqlParser.claims(s.sql) then AdminSqlParser.RedactedPlaceholder else s.sql
+      val durationMs = math.max(0L, Duration.between(s.startedAt, now).toMillis)
       history.record(
         StatementRecord(
           ts = now,
@@ -215,9 +229,25 @@ final class ActiveStatementHandlers(
           tenant = s.tenant,
           pool = s.pool,
           nodeId = s.nodeId,
-          sql = s.sql,
-          durationMs = math.max(0L, Duration.between(s.startedAt, now).toMillis),
+          sql = sql,
+          durationMs = durationMs,
           status = status,
           error = None
+        )
+      )
+      journal.offerStatement(
+        StatementEvent(
+          ts = now,
+          username = s.user,
+          tenant = s.tenant,
+          pool = s.pool,
+          nodeId = s.nodeId,
+          sql = sql.take(500),
+          durationMs = durationMs,
+          prepareMs = None,
+          status = status,
+          error = None,
+          patId = s.patId,
+          tenantDb = s.tenantDb
         )
       )

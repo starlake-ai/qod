@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.model.{
@@ -52,7 +53,7 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          21700 + n.size,
+          TestPorts.ofSlot(21700, s.nodeId),
           "tok",
           Some(1L),
           None,

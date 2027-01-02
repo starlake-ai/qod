@@ -164,18 +164,30 @@ class NodePublicationFailureSpec extends AnyFlatSpec with Matchers:
       fx.healed(1)
     }
 
-  "a resume whose node rows cannot be written" should
-    "stop the nodes it did not record, and the next pass starts them" in {
+  "a resume whose node row cannot be written" should
+    "stop that node, keep the one it recorded, and the next pass starts the other" in {
       val fx = new Fx
       fx.sup.createPool(fx.key, RoleDistribution(0, 0, 2), startSuspended = true).unsafeRunSync()
       fx.store.failRowOf = Set(fx.id(1))
+      // A wake records each node as soon as it is up: -1 comes up once -2 is recorded.
+      def secondRecorded: IO[Unit] =
+        IO(fx.rowIds.contains(fx.id(2))).ifM(IO.unit, IO.sleep(10.millis) *> secondRecorded)
+      fx.backend.onStart =
+        spec => if spec.nodeId != fx.id(1) then IO.unit else secondRecorded.timeout(10.seconds)
       val answer = fx.sup.resumePool(fx.key, "rest").attempt.unsafeRunSync()
       answer.toOption.flatMap(_.toOption) shouldBe None
       fx.store.failRowOf shouldBe empty
       fx.unrecorded shouldBe empty
-      fx.runningIds shouldBe empty
+      fx.runningIds shouldBe Set(fx.id(2))
+      fx.rowIds shouldBe List(fx.id(2))
+      fx.cacheMatchesRows()
+      fx.backend.onStart = _ => IO.unit
+      // The pass fills the missing slot, numbered above the node that stayed.
       fx.sup.reconcile().unsafeRunSync()
-      fx.healed(2)
+      fx.runningIds shouldBe Set(fx.id(2), fx.id(3))
+      fx.unrecorded shouldBe empty
+      fx.rowIds shouldBe List(fx.id(2), fx.id(3)).sorted
+      fx.cacheMatchesRows()
     }
 
   "a reconcile fill whose node row cannot be written" should

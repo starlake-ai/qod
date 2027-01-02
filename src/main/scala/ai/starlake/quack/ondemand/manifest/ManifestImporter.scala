@@ -20,15 +20,18 @@ import ai.starlake.quack.model.{
   TenantDbKind
 }
 import ai.starlake.quack.ondemand.EncryptionKeyGen
-import ai.starlake.quack.ondemand.auth.{PatLifetime, TenantSignInWrite}
+import ai.starlake.quack.mcp.McpToolCatalog
+import ai.starlake.quack.ondemand.auth.{PatLifetime, TenantSignInWrite, TokenRestriction}
 import ai.starlake.quack.ondemand.branch.BranchNames
 import ai.starlake.quack.ondemand.federation.FederatedSourceRules
 import ai.starlake.quack.ondemand.rbac.PolicyScope
 import ai.starlake.quack.ondemand.state.{
   BuiltinRbac,
   ControlPlaneStore,
+  DeclaredPat,
   EmailPolicy,
   FederatedSourceStore,
+  PatDeclared,
   PoolPermission,
   RbacGroup,
   RbacRole,
@@ -452,6 +455,7 @@ object ManifestImporter extends LazyLogging:
     }
 
     errs ++= platformRoleErrors(m)
+    errs ++= tokenErrors(m)
 
     // Database kinds: apply() would refuse one only after the replace passes ran.
     m.tenants.foreach { t =>
@@ -769,9 +773,10 @@ object ManifestImporter extends LazyLogging:
       .map(_ => ())
 
   /** What a committed import did that its caller must follow up: the OAuth grants of MCP it revoked
-    * (a tenant whose `mcpOAuth` it turned off), whose statements the caller ends and audits.
+    * (a tenant whose `mcpOAuth` it turned off), whose statements the caller ends and audits, and
+    * how many tokens it added.
     */
-  final case class Applied(revokedGrants: List[String])
+  final case class Applied(revokedGrants: List[String], tokensAdded: Int = 0)
 
   /** [[apply]], answering what the caller must follow up. */
   def importManifest(
@@ -787,10 +792,19 @@ object ManifestImporter extends LazyLogging:
       // written before it (the deletes of the replace passes included), so a refused import
       // changes nothing. Errors are thrown out of the transaction to roll it back.
       val revoked = scala.collection.mutable.ListBuffer.empty[String]
+      val tokens  = new TokenPass(patCeilingSec)
       try
         val applied = store.atomically {
           val result =
-            applyValidated(m, store, federatedStore, requireEncryption, tenantFilesRoot, revoked)
+            applyValidated(
+              m,
+              store,
+              federatedStore,
+              requireEncryption,
+              tenantFilesRoot,
+              revoked,
+              tokens
+            )
           result.left.foreach(errs => throw ApplyRefused(errs))
           result
         }
@@ -798,9 +812,101 @@ object ManifestImporter extends LazyLogging:
         defaultDatabasesDropped(m).foreach(line => logger.error(line))
         reservedAliases(m).foreach(line => logger.error(line))
         patValuesAboveCeiling(m, patCeilingSec).foreach(line => logger.error(line))
-        applied.map(_ => Applied(revoked.toList))
+        (tokens.notes.toList ++ unknownTokenTools(m)).foreach(line => logger.error(line))
+        applied.map(_ => Applied(revoked.toList, tokens.added))
       catch case ApplyRefused(errs) => Left(errs)
     }
+
+  private val TokenHash = "[0-9a-f]{64}".r
+
+  /** What validation refuses in `users[].tokens`. A hash is never quoted: a token pasted in its
+    * place would end up in the answer and the log.
+    */
+  private def tokenErrors(m: ConfigManifest): List[String] =
+    val declared = m.users.flatMap(u => u.tokens.getOrElse(Nil).map(u -> _))
+    val each     = declared.flatMap { (u, t) =>
+      val who = s"user '${u.username}' token '${t.name}'"
+      List(
+        Option.when(t.name.trim.isEmpty)(s"user '${u.username}': a token needs a name"),
+        Option.when(!TokenHash.matches(t.tokenHash))(
+          s"$who: tokenHash is not a SHA-256 hash (64 lowercase hex digits), as " +
+            "`qod manifest token` prints it"
+        ),
+        t.verbCeiling
+          .filter(TokenRestriction.covers(_).isEmpty)
+          .map(_ => s"$who: verbCeiling must be one of RO, RW, DDL, ALL"),
+        Option.when(t.stmtTimeoutMs.exists(_ <= 0))(s"$who: stmtTimeoutMs must be positive")
+      ).flatten
+    }
+    val repeated = declared.groupBy(_._2.tokenHash).values.filter(_.size > 1).map { same =>
+      val names = same.map((u, t) => s"'${t.name}' of user '${u.username}'")
+      s"tokens ${names.mkString(" and ")} have the same tokenHash"
+    }
+    each ++ repeated
+
+  /** One line per name on a token's `tools` this release does not know. Such a name allows nothing,
+    * and an export of an older release may hold one, so the token is imported as it is.
+    */
+  private[manifest] def unknownTokenTools(m: ConfigManifest): List[String] =
+    for
+      u <- m.users
+      t <- u.tokens.getOrElse(Nil)
+      unknown = McpToolCatalog.unknown(t.tools.getOrElse(Nil))
+      if unknown.nonEmpty
+    yield s"manifest import: user '${u.username}' token '${t.name}': unknown tool(s) " +
+      s"${unknown.mkString(", ")}, which allow nothing"
+
+  /** The token step of one import: how many it added, and a line for each it left as it was. */
+  private[manifest] final class TokenPass(ceilingSec: Long):
+    var added: Int = 0
+    val notes      = scala.collection.mutable.ListBuffer.empty[String]
+
+    /** Adds the tokens `mu` lists to `userId`, answering what refuses the import. */
+    def apply(store: ControlPlaneStore, userId: String, mu: ManifestUser): List[String] =
+      mu.tokens.getOrElse(Nil).flatMap { t =>
+        val who      = s"user '${mu.username}' token '${t.name.trim}'"
+        val declared = declaredPat(t)
+        store.declarePat(userId, declared, ceilingSec) match
+          case PatDeclared.Added =>
+            added += 1
+            None
+          case PatDeclared.Kept(stored) =>
+            val same = stored.name == declared.name &&
+              stored.restriction.copy(expiresAt = None) ==
+              declared.restriction.copy(expiresAt = None) &&
+              (stored.storedExpiresAt.contains(declared.expiresAt) ||
+                stored.expiresAt.contains(declared.expiresAt))
+            if !same then
+              notes += s"manifest import: $who: already there with other settings, which stay: a " +
+                "token cannot be changed, so declare a new one"
+            None
+          case PatDeclared.Retired =>
+            notes += s"manifest import: $who: revoked or removed earlier, so not added. Take it " +
+              "out of the manifest"
+            None
+          case PatDeclared.OtherUser => Some(s"$who: tokenHash is another user's token")
+      }
+
+  private def declaredPat(t: ManifestToken): DeclaredPat =
+    // As the column keeps it, so an import of the same manifest compares equal.
+    val expiresAt = t.expiresAt.truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    DeclaredPat(
+      name = t.name.trim,
+      tokenHash = t.tokenHash,
+      expiresAt = expiresAt,
+      restriction = TokenRestriction(
+        roles = t.roles.map(_.toSet),
+        databases = t.databases.map(_.toSet),
+        pools = t.pools.map(_.toSet),
+        tools = t.tools.map(_.toSet),
+        verbCeiling = t.verbCeiling.map(_.toUpperCase(Locale.ROOT)),
+        dropAdmin = t.dropAdmin,
+        stmtTimeoutMs = t.stmtTimeoutMs,
+        maxRows = t.maxRows,
+        expiresAt = Some(expiresAt),
+        branchOnly = t.branchOnly
+      )
+    )
 
   /** One line per manifest value above the manager's ceiling: imported as it is, so a backup taken
     * under a higher ceiling restores, and capped at the ceiling when a token is created or used.
@@ -840,6 +946,8 @@ object ManifestImporter extends LazyLogging:
             tenantFilesRoot = None,
             // An RBAC import writes no tenant row, so it revokes no grant.
             revokedGrants = scala.collection.mutable.ListBuffer.empty,
+            // Nor any user.
+            tokens = new TokenPass(0L),
             keepGroupPoolGrants = true,
             rbacOnly = true
           )
@@ -930,6 +1038,7 @@ object ManifestImporter extends LazyLogging:
       tenantFilesRoot: Option[String],
       /** Collects the ids of the OAuth grants of MCP the tenant step revokes. */
       revokedGrants: scala.collection.mutable.ListBuffer[String],
+      tokens: TokenPass,
       keepGroupPoolGrants: Boolean = false,
       rbacOnly: Boolean = false
   ): ValidationResult =
@@ -1604,6 +1713,7 @@ object ManifestImporter extends LazyLogging:
                     email = effEmail
                   )
                 mu.patMaxTtlSec.foreach(v => store.setUserPatMaxTtl(userId, Option.when(v > 0)(v)))
+                errs ++= tokens.apply(store, userId, mu)
 
                 // --- User roles
                 val tenantRoles   = tenantId.map(rolesOf).getOrElse(collection.Map.empty)

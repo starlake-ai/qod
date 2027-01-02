@@ -3,6 +3,7 @@ package ai.starlake.quack.edge
 import java.util.Locale
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.syntax.parallel.*
 import com.google.protobuf.{Any => ProtoAny, ByteString}
 import com.typesafe.scalalogging.LazyLogging
 import org.apache.arrow.flight.*
@@ -169,12 +170,18 @@ final class FlightProducerImpl(
   /** `sql`'s probe when it has `?`: its schema is read with every one NULL, no value being known
     * yet. Only one SELECT takes values.
     */
-  private def probeWithNulls(sql: String, parameters: Int): Either[String, String] =
+  private def probeWithNulls(
+      sql: String,
+      parameters: Int
+  ): Either[String, PrepareStrategy.Probe] =
     BoundStatement
       .bind(sql, Vector.fill(parameters)(BoundStatement.Value.Null))
-      .flatMap(strategyOf(_) match
-        case PrepareStrategy.ProbeWrap(probe) => Right(probe)
-        case _                                => Left("values can only be bound to one SELECT"))
+      .flatMap(bound =>
+        strategyOf(bound) match
+          case wrap: PrepareStrategy.ProbeWrap =>
+            wrap.probe(bound).toRight("values can only be bound to one SELECT")
+          case _ => Left("values can only be bound to one SELECT")
+      )
 
   /** Whether a statement refused with `f` while every `?` was NULL can still run with real values:
     * its schema then comes from the stream. No value cures a syntax error, a missing table, a
@@ -776,19 +783,20 @@ final class FlightProducerImpl(
 
         // recordExecution = false: the operator-visible history row is the matching Execute,
         // which carries the probe's duration via prepareDurationMs.
-        def probeThenPrepare(probeSql: String): Unit =
-          executeWatched(probeSql)(
+        def probeThenPrepare(probe: PrepareStrategy.Probe): Unit =
+          executeWatched(probe.sql)(
             router
               .execute(
                 connId,
                 user,
                 poolKey,
-                probeSql,
+                probe.sql,
                 eff,
                 recordExecution = false,
                 patId = entry.patId,
                 adminDispatch = entry.adminDialect,
-                recordAs = None
+                recordAs = None,
+                schemaOnly = probe.schemaOnly
               )
           ) match
             case scala.util.Success(Right(result)) =>
@@ -812,7 +820,8 @@ final class FlightProducerImpl(
                 s"a statement takes at most ${BoundStatement.MaxParameters} parameters"
               )
             )
-          case PrepareStrategy.ProbeWrap(_) | PrepareStrategy.FullExecute if parameters > 0 =>
+          case PrepareStrategy.ProbeWrap(_) | PrepareStrategy.SchemaOnly |
+              PrepareStrategy.FullExecute if parameters > 0 =>
             probeWithNulls(sql, parameters) match
               case Right(probe) => probeThenPrepare(probe)
               case Left(why)    => listener.onError(badParameters(why))
@@ -833,14 +842,13 @@ final class FlightProducerImpl(
               prepared(Some(adminStatusSchema), None, None)
             else prepared(Some(countSchema), None, None, answered = Some(emptySchemaBytes))
 
-          case PrepareStrategy.Unprobed =>
-            // No node call: running the text to read its schema would run its effects, and the
-            // Execute runs them again (audit F17). The schema is advertised as absent, which
-            // FlightSQL clients read as "take it from the stream".
-            prepared(None, None, None)
-
-          case PrepareStrategy.ProbeWrap(probe) => probeThenPrepare(probe)
-          case PrepareStrategy.FullExecute      => probeThenPrepare(sql)
+          case strategy =>
+            strategy.probe(sql) match
+              case Some(probe) => probeThenPrepare(probe)
+              // Unprobed: running the text to read its schema would run its effects, and the
+              // Execute runs them again (audit F17). The schema is advertised as absent, which
+              // FlightSQL clients read as "take it from the stream".
+              case None => prepared(None, None, None)
       case Left(err) =>
         listener.onError(err)
 
@@ -872,23 +880,22 @@ final class FlightProducerImpl(
       val probe = strategyOf(call.sql) match
         case PrepareStrategy.ProbeWrap(_) if call.exec.parameters > 0 =>
           probeWithNulls(call.sql, call.exec.parameters).toOption
-        case PrepareStrategy.ProbeWrap(probeSql) => Some(probeSql)
-        case PrepareStrategy.FullExecute         => Some(call.sql)
-        case _                                   => None
+        case strategy => strategy.probe(call.sql)
       probe match
-        case Some(probeSql) if call.effectiveSet != call.exec.probedUnder =>
-          executeWatched(probeSql)(
+        case Some(schemaRequest) if call.effectiveSet != call.exec.probedUnder =>
+          executeWatched(schemaRequest.sql)(
             router
               .execute(
                 call.connId,
                 call.user,
                 call.poolKey,
-                probeSql,
+                schemaRequest.sql,
                 call.effectiveSet,
                 recordExecution = false,
                 patId = call.patId,
                 adminDispatch = call.adminDialect,
-                recordAs = None
+                recordAs = None,
+                schemaOnly = schemaRequest.schemaOnly
               )
           ) match
             case scala.util.Success(Right(result)) =>
@@ -1114,8 +1121,8 @@ final class FlightProducerImpl(
     else streamTablesWithSchema(listSql, context, listener)
 
   /** include_schema=true variant of getStreamTables: each row carries the table's Arrow schema as
-    * IPC bytes. Probes each table with LIMIT 0 and emits a locally built root (the per-table-schema
-    * shape isn't expressible as one SQL).
+    * IPC bytes, read with no row ([[tableSchemas]]), and the rows go as one locally built root (the
+    * per-table-schema shape isn't expressible as one SQL).
     */
   private def streamTablesWithSchema(
       listSql: String,
@@ -1146,30 +1153,134 @@ final class FlightProducerImpl(
             listener.error(toFlightException(f))
           case scala.util.Success(Right(listResult)) =>
             val rows = collectRowsAndClose(listResult)
-            // One probe per table: once the client has gone, no further table is probed (the
-            // probe in flight is interrupted on its node) and nothing is sent.
+            // Once the client has gone, no further statement starts (those in flight are
+            // interrupted on their nodes) and nothing is sent.
             scala.util.Using.resource(ClientGoneWatch.ofCurrentCall(watching = true)) { watch =>
-              val withSchemas = rows.iterator
-                .takeWhile(_ => !watch.gone)
-                .map { case (cat, sch, name, typ) =>
-                  val schemaBytes = probeTableSchema(
-                    connId,
-                    user,
-                    poolKey,
-                    cat,
-                    sch,
-                    name,
-                    eff,
-                    entry.patId,
-                    entry.adminDialect
+              // Unrecorded, as the Prepare probe: a refused table is recorded below, once.
+              val read: String => IO[Either[RouterFailure, QueryResult]] = sql =>
+                router.execute(
+                  connId,
+                  user,
+                  poolKey,
+                  sql,
+                  eff,
+                  recordExecution = false,
+                  patId = entry.patId,
+                  adminDispatch = entry.adminDialect,
+                  recordAs = None
+                )
+              val refused: (String, RouterFailure) => Unit = (sql, f) =>
+                router.recordRefusedProbe(user, poolKey, sql, eff, f, patId = entry.patId)
+              val tables =
+                rows.toVector.map((cat, sch, name, _) => TableSchemas.Table(cat, sch, name))
+              scala.util.Try(
+                watch
+                  .cancelling(tableSchemas(tables, read, refused, watch).map(Some(_)), None)
+                  .unsafeRunSync()
+              ) match
+                case scala.util.Success(Some(schemas)) if !watch.gone =>
+                  emitTablesWithSchema(
+                    rows.zip(schemas).map { case ((cat, sch, name, typ), bytes) =>
+                      (cat, sch, name, typ, bytes)
+                    },
+                    listener
                   )
-                  (cat, sch, name, typ, schemaBytes)
-                }
-                .toList
-              if !watch.gone then emitTablesWithSchema(withSchemas, listener)
+                case scala.util.Success(_) => ()
+                case scala.util.Failure(t) =>
+                  listener.error(internalError("streamTablesWithSchema", t))
             }
       case Left(err) =>
         listener.error(err)
+
+  /** Why a statement of a listing gave no answer: the text to log, and the router's failure when it
+    * answered one.
+    */
+  private final case class Unanswered(why: String, failure: Option[RouterFailure])
+
+  /** Each of `tables`' schemas as IPC bytes, in their order: empty for a table its probe could not
+    * read, refused included. Tables are read [[TableSchemas.BatchSize]] to a statement
+    * ([[TableSchemas.batch]]); the tables of a batch that gives no answer, and a table it does not
+    * give whole, are each read with their own probe, as is a lone table. At most
+    * [[TableSchemas.Parallelism]] statements run at once, none starts once the client has gone, and
+    * only a table's own probe, refused, is recorded (`refused`), never a batch.
+    */
+  private def tableSchemas(
+      tables: Vector[TableSchemas.Table],
+      read: String => IO[Either[RouterFailure, QueryResult]],
+      refused: (String, RouterFailure) => Unit,
+      watch: ClientGoneWatch
+  ): IO[Vector[Array[Byte]]] =
+    cats.effect.std.Semaphore[IO](TableSchemas.Parallelism.toLong).flatMap { slots =>
+      // `sql`'s answer given to `use`, then closed, even when the listing is cancelled meanwhile.
+      // None once the client has gone.
+      def statement[A](sql: String)(
+          use: QueryResult => A
+      ): IO[Option[Either[Unanswered, A]]] =
+        slots.permit.surround(
+          IO.delay(watch.gone).flatMap { gone =>
+            if gone then IO.pure(None)
+            else
+              IO.uncancelable { poll =>
+                poll(read(sql)).attempt
+                  .flatMap {
+                    case Right(Right(qr)) =>
+                      IO.blocking {
+                        try Right(use(qr))
+                        catch
+                          case t: Throwable => Left(Unanswered(String.valueOf(t.getMessage), None))
+                        finally qr.close()
+                      }
+                    // Never the failure as a whole: a refusal carries its access record.
+                    case Right(Left(f)) => IO.pure(Left(Unanswered(f.reason, Some(f))))
+                    case Left(t)        => IO.pure(Left(Unanswered(t.toString, None)))
+                  }
+                  .map(Some(_))
+              }
+          }
+        )
+      def probe(table: TableSchemas.Table): IO[Array[Byte]] =
+        val sql = TableSchemas.probe(table)
+        statement(sql) { qr =>
+          // Drain one batch so the IPC schema message is fully parsed.
+          qr.rows.loadNextBatch()
+          serializeSchema(FlightProducerImpl.shownSchema(qr.rows)).toByteArray
+        }.flatMap {
+          case Some(Right(bytes))  => IO.pure(bytes)
+          case None                => IO.pure(Array.emptyByteArray)
+          case Some(Left(missing)) =>
+            IO.blocking {
+              missing.failure.foreach(f => refused(sql, f))
+              logger.warn(s"probe schema for ${table.quoted} failed: ${missing.why}")
+              Array.emptyByteArray
+            }
+        }
+      def batch(group: Vector[TableSchemas.Table]): IO[Vector[Array[Byte]]] =
+        statement(TableSchemas.batch(group, TableSchemas.freshAlias())) { qr =>
+          qr.rows.loadNextBatch()
+          TableSchemas.split(FlightProducerImpl.shownSchema(qr.rows), group.size)
+        }.flatMap {
+          case Some(Right(Some(parts))) =>
+            group.zip(parts).parTraverse { (table, part) =>
+              part.fold(probe(table))(s => IO.pure(serializeSchema(s).toByteArray))
+            }
+          case other =>
+            // Not a warning: a table the caller may not read is enough. Its own probe says which.
+            other.foreach(answer =>
+              logger.debug(
+                s"reading ${group.size} table schemas one by one: " +
+                  answer.fold(_.why, _ => "not the batch's answer")
+              )
+            )
+            group.parTraverse(probe)
+        }
+      tables
+        .grouped(TableSchemas.BatchSize)
+        .toVector
+        .parTraverse(group =>
+          if group.size == 1 then probe(group.head).map(Vector(_)) else batch(group)
+        )
+        .map(_.flatten)
+    }
 
   /** Drain a QueryResult into a List of (catalog, schema, name, type) tuples. */
   private def collectRowsAndClose(
@@ -1199,54 +1310,6 @@ final class FlightProducerImpl(
           i += 1
       buf.toList
     finally result.close()
-
-  /** Probe one table's schema via LIMIT 0; empty bytes on failure so one bad table doesn't break
-    * the whole metadata response.
-    */
-  private def probeTableSchema(
-      connId: String,
-      user: String,
-      poolKey: ai.starlake.quack.model.PoolKey,
-      cat: String,
-      sch: String,
-      name: String,
-      effectiveSet: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet],
-      patId: Option[String],
-      adminDialect: Boolean
-  ): Array[Byte] =
-    val ident = s""""${cat.replace("\"", "\"\"")}"."${sch
-        .replace("\"", "\"\"")}"."${name.replace("\"", "\"\"")}""""
-    val probe = s"SELECT * FROM $ident LIMIT 0"
-    executeWatched(probe)(
-      router.execute(
-        connId,
-        user,
-        poolKey,
-        probe,
-        effectiveSet,
-        patId = patId,
-        adminDispatch = adminDialect,
-        recordAs = None
-      )
-    ) match
-      case scala.util.Success(Right(qr)) =>
-        try
-          // Drain one batch so the IPC schema message is fully parsed.
-          qr.rows.loadNextBatch()
-          serializeSchema(FlightProducerImpl.shownSchema(qr.rows)).toByteArray
-        catch
-          case t: Throwable =>
-            logger.warn(s"probe schema for $ident failed: ${t.getMessage}")
-            Array.emptyByteArray
-        finally qr.close()
-      case other =>
-        // Never the failure as a whole: a refusal carries its access record.
-        val why = other match
-          case scala.util.Success(Left(f)) => f.reason
-          case scala.util.Failure(t)       => t.toString
-          case _                           => ""
-        logger.warn(s"probe schema for $ident failed: $why")
-        Array.emptyByteArray
 
   /** Build a single-batch VectorSchemaRoot conforming to the Flight SQL
     * `GetTables(include_schema=true)` schema, fill it, and stream to listener.
@@ -2121,23 +2184,20 @@ final class FlightProducerImpl(
       case Right(
             (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
           ) =>
-        val probeSqlOpt: Option[String] = strategyOf(sql) match
-          case PrepareStrategy.SkipExecute | PrepareStrategy.Unprobed => None
-          case PrepareStrategy.ProbeWrap(probe)                       => Some(probe)
-          case PrepareStrategy.FullExecute                            => Some(sql)
-        probeSqlOpt.map { probeSql =>
-          executeWatched(probeSql)(
+        strategyOf(sql).probe(sql).map { probe =>
+          executeWatched(probe.sql)(
             router
               .execute(
                 connId,
                 user,
                 poolKey,
-                probeSql,
+                probe.sql,
                 eff,
                 recordExecution = false,
                 patId = entry.patId,
                 adminDispatch = entry.adminDialect,
-                recordAs = None
+                recordAs = None,
+                schemaOnly = probe.schemaOnly
               )
           ) match
             case scala.util.Success(Right(result)) =>

@@ -137,6 +137,28 @@ class RunProfileSpec extends AnyFlatSpec with Matchers:
     first(bound = true) shouldBe "Limit"
   }
 
+  it should "call a grouping with no aggregate call a distinct, what a DISTINCT reads as in the facts" in {
+    def labels(change: OpBody.Aggregate => OpBody.Aggregate) =
+      val facts = Facts.copy(operators =
+        Facts.operators.map(o =>
+          o.body match
+            case a: OpBody.Aggregate => o.copy(body = change(a))
+            case _                   => o
+        )
+      )
+      RunProfile
+        .of(facts, Graph, Tasks, 10L, boundValues = false)
+        .stages
+        .flatMap(_.ops.map(_.label))
+        .filter(l => l.startsWith("Distinct") || l.startsWith("Aggregate"))
+    labels(_.copy(aggregates = Nil)) shouldBe List("Distinct (partial)", "Distinct (final)")
+    // A ROLLUP with no call makes a row per set too.
+    labels(_.copy(aggregates = Nil, sets = List(List(0, 1), List(0)))) shouldBe List(
+      "Aggregate by l_returnflag, l_linestatus (partial)",
+      "Aggregate by l_returnflag, l_linestatus (final)"
+    )
+  }
+
   "RunProfile.json" should "write version 1 with no SQL" in {
     val json = parse(RunProfile.json(Profile)).toOption.get
     json.hcursor.get[Int]("v") shouldBe Right(1)
