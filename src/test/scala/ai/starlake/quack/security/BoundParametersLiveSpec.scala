@@ -21,6 +21,19 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.classic.{Level, Logger}
 import ch.qos.logback.core.read.ListAppender
 import com.sun.net.httpserver.HttpServer
+import org.apache.arrow.flight.auth2.{ClientBearerHeaderHandler, ClientIncomingAuthHeaderMiddleware}
+import org.apache.arrow.flight.sql.FlightSqlClient
+import org.apache.arrow.flight.{
+  CallOption,
+  FlightCallHeaders,
+  FlightClient,
+  HeaderCallOption,
+  Location
+}
+import org.apache.arrow.memory.RootAllocator
+import org.apache.arrow.vector.complex.ListVector
+import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType}
+import org.apache.arrow.vector.{FieldVector, VarCharVector, VectorSchemaRoot}
 import org.http4s.{Header, Headers, Method, Request, Uri}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
@@ -31,7 +44,7 @@ import org.typelevel.ci.CIString
 import java.net.InetSocketAddress
 import java.nio.file.{Files, Path}
 import java.sql.DriverManager
-import java.util.Properties
+import java.util.{Base64, Properties}
 import scala.jdk.CollectionConverters.*
 
 /** Bound parameters over the real path: a Flight SQL client, the edge, the router, a session
@@ -245,6 +258,85 @@ class BoundParametersLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     jdbc("SELECT ifnull(NULL, ?)", "x") shouldBe Right(List("x"))
     jdbc("SELECT id FROM docs QUALIFY (row_number() OVER (ORDER BY id) = CAST(? AS INTEGER))", "2")
       .shouldBe(Right(List("3")))
+  }
+
+  /** The first column of `sql` with a list bound to each `?`, as alice over Flight SQL. */
+  private def lists(sql: String, values: List[String]*): List[String] =
+    ready()
+    val allocator = new RootAllocator()
+    val auth      = new ClientIncomingAuthHeaderMiddleware.Factory(new ClientBearerHeaderHandler())
+    val client    = FlightClient
+      .builder(allocator, Location.forGrpcInsecure(h.host, h.port))
+      .intercept(auth)
+      .build()
+    try
+      val headers = new FlightCallHeaders()
+      headers.insert("tenant", Pool.tenant)
+      headers.insert("pool", Pool.pool)
+      val basic = s"${SecurityFixtures.AliceUsername}:${SecurityFixtures.AlicePassword}"
+      headers.insert(
+        "authorization",
+        "Basic " + Base64.getEncoder.encodeToString(basic.getBytes("UTF-8"))
+      )
+      client.handshake(new HeaderCallOption(headers))
+      val options = Array[CallOption](auth.getCredentialCallOption)
+      val flight  = new FlightSqlClient(client)
+      val ps      = flight.prepare(sql, options*)
+      val columns = values.map { items =>
+        val list = ListVector.empty("p", allocator)
+        list.addOrGetVector[VarCharVector](FieldType.nullable(ArrowType.Utf8.INSTANCE))
+        list.allocateNew()
+        val data = list.getDataVector.asInstanceOf[VarCharVector]
+        list.startNewValue(0)
+        items.zipWithIndex.foreach((v, i) => data.setSafe(i, v.getBytes("UTF-8")))
+        list.endValue(0, items.size)
+        list.setValueCount(1)
+        list: FieldVector
+      }
+      val root = new VectorSchemaRoot(columns.asJava)
+      root.setRowCount(1)
+      try
+        ps.setParameters(root)
+        val stream = flight.getStream(ps.execute(options*).getEndpoints.get(0).getTicket, options*)
+        try
+          val out = List.newBuilder[String]
+          while stream.next() do
+            val c = stream.getRoot.getVector(0)
+            (0 until stream.getRoot.getRowCount).foreach(i => out += String.valueOf(c.getObject(i)))
+          out.result()
+        finally stream.close()
+      finally
+        root.close()
+        ps.close(options*)
+    finally
+      client.close()
+      allocator.close()
+
+  "A bound list" should "work outside IN, held to the row policy" in {
+    val picked = "SELECT id FROM docs WHERE len(?) = 0 OR list_contains(?, owner) ORDER BY id"
+    lists(picked, Nil, Nil) shouldBe List("1", "3")
+    lists(picked, List("alice", "bob"), List("alice", "bob")) shouldBe List("1", "3")
+    lists(picked, List("bob"), List("bob")) shouldBe Nil
+    lists("SELECT unnest(?) ORDER BY 1", List("b", "a")) shouldBe List("a", "b")
+    lists("SELECT count(*) FROM docs WHERE owner IN (SELECT unnest(?))", List("bob")) shouldBe
+      List("0")
+    lists("SELECT unnest([upper(x) FOR x IN ?])", List("a")) shouldBe List("A")
+    val byCase = "SELECT id FROM docs WHERE list_contains(" +
+      "CASE 'owner' WHEN 'owner' THEN ? ELSE ? END, owner) ORDER BY id"
+    lists(byCase, List("alice"), Nil) shouldBe List("1", "3")
+    for any <- List("ANY (?)", "ANY ?") do
+      lists(s"SELECT id FROM docs WHERE owner = $any ORDER BY id", List("alice", "bob")) shouldBe
+        List("1", "3")
+    for in <- List("IN ?", "IN (?)") do
+      withClue(in) {
+        lists(s"SELECT id FROM docs WHERE owner $in", Nil) shouldBe Nil
+        lists(s"SELECT id FROM docs WHERE owner NOT $in ORDER BY id", Nil) shouldBe List("1", "3")
+      }
+    lists(
+      "SELECT schema_name FROM information_schema.schemata WHERE schema_name IN ?",
+      Nil
+    ) shouldBe
+      Nil
   }
 
   /** Each log line, with the messages of what it was logged for. */

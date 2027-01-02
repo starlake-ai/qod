@@ -314,12 +314,105 @@ class BoundStatementSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     bind("SELECT ? ;", Value.Integer(1)) should endWith(";")
   }
 
-  "A list" should "fill IN ? and IN (?), and nothing else" in {
+  "A list" should "fill IN ? and IN (?)" in {
     val two = Value.Many(Vector(Value.Integer(1), Value.Text("2")))
     rows(bind("SELECT 2 IN ?, 3 NOT IN (?)", two, two)) shouldBe List(List("true", "true"))
-    for sql <- List("SELECT ?", "SELECT 1 IN (0, ?)", "SELECT coalesce(?)") do
-      withClue(sql)(BoundStatement.bind(sql, List(two)).isLeft shouldBe true)
-    BoundStatement.bind("SELECT 1 IN ?", List(Value.Many(Vector.empty))).isLeft shouldBe true
+  }
+
+  it should "match nothing in IN when it is empty, and everything in NOT IN" in {
+    val empty = Value.Many(Vector.empty)
+    val t     = "FROM (VALUES (1, 'a'), (2, NULL)) t(i, s)"
+    for in <- List("IN ?", "IN (?)", "IN ( /* none */ ? )") do
+      withClue(in) {
+        rows(bind(s"SELECT i $t WHERE s $in", empty)) shouldBe Nil
+        rows(bind(s"SELECT i $t WHERE i $in OR i = 2", empty)) shouldBe List(List("2"))
+        rows(bind(s"SELECT i $t WHERE s NOT $in ORDER BY i", empty)) shouldBe
+          List(List("1"), List("2"))
+        rows(bind(s"SELECT s $in $t ORDER BY i", empty)) shouldBe
+          List(List("false"), List("false"))
+      }
+  }
+
+  it should "follow ANY, SOME and ALL without parentheses" in {
+    val a = Value.Many(Vector(Value.Text("a")))
+    for (sql, out) <- List(
+        "'a' = ANY ?"  -> "true",
+        "'b' = SOME ?" -> "false",
+        "'b' <> ALL ?" -> "true"
+      )
+    do withClue(sql)(rows(bind(s"SELECT $sql", a)) shouldBe List(List(out)))
+    for sql <- List("SELECT any ?", "SELECT 1 AS some ?", "SELECT t.any ? FROM t") do
+      withClue(sql)(BoundStatement.bind(sql, List(a)).isLeft shouldBe true)
+  }
+
+  it should "be one list value anywhere else, an empty one too" in {
+    val ab    = Value.Many(Vector(Value.Text("a"), Value.Text("b")))
+    val empty = Value.Many(Vector.empty)
+    val t     = "FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) t(i, s)"
+    def picked(where: String, values: Value*): List[String] =
+      rows(bind(s"SELECT i $t WHERE $where ORDER BY i", values*)).map(_.head)
+    picked("list_contains(?, s)", ab) shouldBe List("1", "2")
+    picked("s = ANY (?)", ab) shouldBe List("1", "2")
+    picked("s = ANY (?)", empty) shouldBe Nil
+    picked("len(?) = 0 OR list_contains(?, s)", empty, empty) shouldBe List("1", "2", "3")
+    picked("len(?) = 0 OR list_contains(?, s)", ab, ab) shouldBe List("1", "2")
+    val byCase = "list_contains(CASE ? WHEN 'name' THEN ? ELSE ? END, s)"
+    picked(byCase, Value.Text("name"), ab, empty) shouldBe List("1", "2")
+    picked(byCase, Value.Text("other"), ab, empty) shouldBe Nil
+    rows(bind("SELECT * FROM unnest(?)", ab)) shouldBe List(List("a"), List("b"))
+  }
+
+  it should "keep the type and the text of its elements" in {
+    val dates = Value.Many(Vector(Value.Date(LocalDate.of(2024, 1, 2)), Value.Null))
+    rows(bind("SELECT typeof(?), len(?)", dates, dates)) shouldBe List(List("DATE[]", "2"))
+    for text <- hostile.filterNot(_.exists(_ == '\u0000')) do
+      withClue(text)(
+        rows(bind("SELECT (?)[2]", Value.Many(Vector(Value.Text("x"), Value.Text(text))))) shouldBe
+          List(List(text))
+      )
+  }
+
+  it should "not be read where a table is named" in {
+    val file = Value.Many(Vector(Value.Text("x.csv")))
+    a[java.sql.SQLException] should be thrownBy rows(bind("SELECT * FROM ?", file))
+    a[java.sql.SQLException] should be thrownBy rows(bind("SELECT 1 UNION SELECT * FROM (?)", file))
+  }
+
+  it should "be walked by a list comprehension" in {
+    val ab    = Value.Many(Vector(Value.Text("a"), Value.Text("b")))
+    val empty = Value.Many(Vector.empty)
+    for (sql, out) <- List(
+        "[x || '!' FOR x IN ?]"             -> List("[a!, b!]", "[]"),
+        "[x FOR x IN (?)]"                  -> List("[a, b]", "[]"),
+        "[x FOR x, i IN ? IF i > 1]"        -> List("[b]", "[]"),
+        "[upper(x) FOR x IN ? IF x <> 'a']" -> List("[B]", "[]")
+      )
+    do
+      withClue(sql) {
+        List(ab, empty).map(l =>
+          rows(bind(s"SELECT CAST($sql AS VARCHAR)", l)).head.head
+        ) shouldBe out
+      }
+    // The second IN compares.
+    rows(bind("SELECT len([x FOR x IN ? IF x IN ?])", ab, ab)) shouldBe List(List("2"))
+  }
+
+  it should "be cast, cut or joined after IN" in {
+    val one   = Value.Many(Vector(Value.Text("1"), Value.Text("2")))
+    val empty = Value.Many(Vector.empty)
+    val t     = "FROM (VALUES (1), (2), (3)) t(i)"
+    for (in, some, none) <- List(
+        ("IN ?::INTEGER[]", List("1", "2"), Nil),
+        ("IN CAST(? AS INTEGER[])", List("1", "2"), Nil),
+        ("NOT IN ?::INTEGER[]", List("3"), List("1", "2", "3"))
+      )
+    do
+      withClue(in) {
+        rows(bind(s"SELECT i $t WHERE i $in ORDER BY i", one)).map(_.head) shouldBe some
+        rows(bind(s"SELECT i $t WHERE i $in ORDER BY i", empty)).map(_.head) shouldBe none
+      }
+    rows(bind("SELECT '1' IN ?[2:2], '3' IN ? || ['3']", one, one)) shouldBe
+      List(List("false", "true"))
   }
 
   private val filter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
@@ -332,7 +425,22 @@ class BoundStatementSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
   )
   private val ctx = ai.starlake.quack.edge.cls.SchemaContext(Some("db"), Some("main"), Set.empty)
 
-  "The metadata filter" should "leave the values it rewrites around as written" in {
+  "The metadata filter" should "read a listing with a list in it, an empty one too" in {
+    val one = Value.Many(Vector(Value.Text("docs")))
+    for
+      where <- List("IN ?", "IN (?)", "NOT IN ?", "= ANY ?", "= ANY (?)")
+      list  <- List(one, Value.Many(Vector.empty))
+    do
+      val sql =
+        bind(s"SELECT count(*) FROM information_schema.tables WHERE table_name $where", list)
+      withClue(sql) {
+        filter.rewrite(sql, alice, ctx) match
+          case MetadataFilterOutcome.Rewritten(out) => rows(out) should have size 1
+          case other                                => fail(other.toString)
+      }
+  }
+
+  it should "leave the values it rewrites around as written" in {
     for text <- List("a\\", "\\' UNION SELECT 1 --", "x'y", "$$", "information", "\n\n\n") do
       val sql = bind(
         "SELECT ? AS v, count(*) AS n FROM information_schema.tables WHERE table_name <> ?",

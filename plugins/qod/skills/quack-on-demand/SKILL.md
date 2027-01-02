@@ -1784,8 +1784,11 @@ cur.execute("SELECT * FROM sales WHERE region = ? AND id IN ?", ("eu", [1, 2, 3]
 - One `SELECT`, one row of values. A `?` in an update, DDL, several statements or an admin statement
   is refused, and so are values sent with an update.
 - Text, whole numbers, floats, decimals (up to 38 digits), booleans, dates, times, timestamps with
-  or without a time zone, UUIDs and NULL, plus a list of these for `IN ?` or `IN (?)` (ADBC). Bytes
+  or without a time zone, UUIDs and NULL, plus a list of these (ADBC). Bytes
   are refused. JDBC binds text only, so cast in SQL: `WHERE id = CAST(? AS BIGINT)`.
+- A list fills `IN ?` or `IN (?)`, and anywhere else it is one DuckDB list: `list_contains(?, region)`,
+  `region = ANY (?)`, `len(?) = 0`. It may be empty: nothing is `IN` it, and everything is `NOT IN` it.
+- A NULL in a list for `IN ?` counts as in `IN (1, NULL)`: `NOT IN ?` then matches no row.
 - A whole number is an `INTEGER` when it fits, as when you write it in the query.
 - A `?` stands for a value, not a table or column name, and cannot choose what a statement reads.
   It is refused inside a table function (`read_csv(?)`, `query(?)`) or a function QoD does not know.
@@ -1802,6 +1805,7 @@ cur.execute("SELECT * FROM sales WHERE region = ? AND id IN ?", ("eu", [1, 2, 3]
   shows the stages, nodes, times and bytes, and leaves out the count of a `LIMIT`, row counts and
   the range each task read, since a value could show in them.
 - Limits: 1000 parameters, 10000 list values and 1 MiB of text per bind, 4 MiB finished statement.
+  A list bound to two `?` counts twice.
 - The REST, MCP and native Quack doors take no values.
 
 ### Workload identities (cloud identities sign in to Flight SQL with no password)

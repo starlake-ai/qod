@@ -241,6 +241,15 @@ class FlightBoundParametersSpec extends AnyFlatSpec with Matchers with BeforeAnd
     )
   }
 
+  it should "take a list as one value anywhere else, an empty one too" in {
+    bound("SELECT a FROM t WHERE list_contains(?, a)", ints(1, 2)) should include(
+      "([(CAST('1' AS INTEGER)), (CAST('2' AS INTEGER))])"
+    )
+    bound("SELECT a FROM t WHERE len(?) = 0", ints()) should include("([])")
+    bound("SELECT a FROM t WHERE a IN ?", ints()) should include("IN  []")
+    bound("SELECT a FROM t WHERE a IN (?)", ints()) should include("IN ( SELECT NULL WHERE false )")
+  }
+
   it should "stay out of history, which keeps the ?" in {
     val statement = "SELECT a FROM t WHERE b = ?"
     bound(statement, text("hidden-value-1"))
@@ -487,15 +496,7 @@ class FlightBoundParametersSpec extends AnyFlatSpec with Matchers with BeforeAnd
       sent.clear()
       refusalOf(read(info)) should include("takes 1 parameters, none are bound")
       bind(2, int(1)) should include("one row of values is supported, got 2")
-      bind(1, ints(1)) should include("a list is only supported")
       sent.asScala shouldBe empty
-    }
-    prepared("SELECT a FROM t WHERE a IN ?") { ps =>
-      val root = batch(1, ints())
-      try
-        ps.setParameters(root)
-        refusalOf(run(ps)) should include("an empty list cannot be bound")
-      finally root.close()
     }
     prepared("SELECT a FROM t WHERE a = ?") { ps =>
       val root = batch(1, int(1), int(2))

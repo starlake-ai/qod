@@ -204,9 +204,12 @@ object BoundStatement:
       i += 1
     found
 
-  /** Where a `?` sits: `in ?`, `in (?)` or anywhere else. Only the first two take a list. */
+  /** Where a `?` sits: `in ?`, `in (?)`, `in ?` with more to its expression (`in ?::DATE[]`) or
+    * anywhere else. A list fills the first two with its elements, and is one list value (`[1, 2]`)
+    * in the others.
+    */
   private enum Place:
-    case InBare, InList, Scalar
+    case InBare, InList, InExpression, Scalar
 
   private final case class Mark(token: Token, place: Place)
 
@@ -244,12 +247,29 @@ object BoundStatement:
             case Kind.Punct    => Set("(", ",", "[", ":", "{")(text(i - 1))
             case Kind.Word     =>
               WordsBefore(text(i - 1)) ||
-              (text(i - 1) == "zone" && isSyntax(view, solid, i - 1))
+              (text(i - 1) == "zone" && isSyntax(view, solid, i - 1)) ||
+              // `= ANY ?`, where `ALL` is one of the words above.
+              (Set("any", "some")(text(i - 1)) &&
+                solid.lift(i - 2).exists(_.kind == Kind.Operator))
             case _ => false
         ) && !solid
           .lift(i + 1)
           .exists(a => a.kind == Kind.Literal || a.kind == Kind.Number || mark(i + 1))
         Option.unless(fits)("a ? is where DuckDB takes no parameter")
+    // `[x FOR x IN ?]` or `[x FOR x, i IN ?]`: this `in` walks a list and compares nothing.
+    def comprehension(in: Int): Boolean =
+      val names = if text(in - 2) == "," then 3 else 1
+      text(in - names - 1) == "for" && {
+        var depth = 0
+        var j     = in - 1
+        while j >= 0 && depth >= 0 do
+          text(j) match
+            case ")" | "]" | "}" => depth += 1
+            case "(" | "[" | "{" => depth -= 1
+            case _               =>
+          j -= 1
+        depth < 0 && text(j + 1) == "["
+      }
     if found.isEmpty then Right(Vector.empty)
     else if all.exists(SqlLexer.unterminated(sql, _)) then
       Left("the statement has an unclosed quote or comment")
@@ -259,9 +279,11 @@ object BoundStatement:
         case None      =>
           Right(found.map { i =>
             val place =
-              if text(i - 1) == "in" then Place.InBare
-              else if text(i - 1) == "(" && text(i - 2) == "in" && text(i + 1) == ")" then
-                Place.InList
+              if text(i - 1) == "in" && !comprehension(i - 1) then
+                if Set("::", "[", "||")(text(i + 1)) then Place.InExpression else Place.InBare
+              else if text(i - 1) == "(" && text(i - 2) == "in" && text(i + 1) == ")" &&
+                !comprehension(i - 2)
+              then Place.InList
               else Place.Scalar
             Mark(solid(i), place)
           })
@@ -298,11 +320,18 @@ object BoundStatement:
     case Value.Timestamp(t) =>
       if t.getNano % 1000 != 0 then Left("a timestamp value is finer than a microsecond")
       else inRange(t.toLocalDate).map(_ => s"(CAST('${Micros.format(t)}' AS TIMESTAMP))")
-    case Value.Many(_) => Left("a list is only supported as the whole of IN ? or IN (?)")
+    case Value.Many(values) => list(values).map(l => s"($l)")
+
+  private def list(values: Vector[Value]): Either[String, String] =
+    traverse(values)(literal).map(_.mkString("[", ", ", "]"))
 
   private def written(mark: Mark, value: Value): Either[String, String] = value match
-    case Value.Many(values) if mark.place != Place.Scalar =>
-      if values.isEmpty then Left("an empty list cannot be bound")
+    // In parentheses, `IN ([1])::INTEGER[]` would compare first and cast the answer.
+    case Value.Many(values) if mark.place == Place.InExpression => list(values)
+    case Value.Many(values) if mark.place != Place.Scalar       =>
+      // `NULL IN ()` is NULL. Here it is false, as when DuckDB binds an empty list to `IN ?`.
+      if values.isEmpty then
+        Right(if mark.place == Place.InBare then "[]" else "SELECT NULL WHERE false")
       else
         traverse(values)(literal).map { all =>
           val items = all.mkString(", ")

@@ -45,6 +45,10 @@
   file: until then a node keeps reading the old one on a local disk, and its queries fail on S3.
   Upgrade every manager replica, `qod fleet join` server and node image before you use it: an older
   one ignores the option and opens the file for writing.
+- **A bound list can be used outside `IN`, and may be empty.** `list_contains(?, region)`,
+  `region = ANY (?)`, `len(?) = 0`, `[upper(x) FOR x IN ?]` or a branch of a `CASE` take it as one
+  DuckDB list. An empty list for `IN ?` or `IN (?)` matches nothing, and everything with `NOT IN`.
+  All of these failed before, as did a cast after `IN` (`id IN ?::INTEGER[]`).
 - **A manager says so when another one uses its control plane with HA off.** With local nodes, two
   such managers restart each other's nodes and queries fail, and the default log did not tell why.
   Each one now logs an ERROR when it finds that the other replaced its node. Nothing else changes:
