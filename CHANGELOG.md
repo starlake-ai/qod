@@ -49,6 +49,8 @@
   such managers restart each other's nodes and queries fail, and the default log did not tell why.
   Each one now logs an ERROR when it finds that the other replaced its node. Nothing else changes:
   this set-up stays unsupported. It is not reported with `QOD_RECONCILE_INTERVAL_SEC=0`.
+- **The console shows comments.** The catalog's table and column views show the `COMMENT ON` text the
+  catalog routes already return.
 - **A manifest can declare a user's personal access tokens.** `users[].tokens` takes a name, the
   token's SHA-256 hash, an expiry and the scope fields of `qod auth pat create`. The same token then
   works on every manager set up from that manifest. `qod manifest token` makes a token and prints it
@@ -361,10 +363,10 @@
   `CancelQuery`, answered `UNIMPLEMENTED`. They now stop the read on its node, or while it waits for
   a suspended pool, and its stream ends with `CANCELLED`. A session can cancel only its own
   statements, and two runs of the same SQL at once in one session both stop. Connections that send
-  the same token on every call share one session. A write or a request of several statements is not
-  stopped and answers `NOT_CANCELLABLE`, as does a metadata call. A statement the session is not
-  running answers `NOT_FOUND`, as does a read sent over DoPut. `GetSqlInfo` now says that the server
-  supports cancelling.
+  the same token as their bearer on every call, for the same pool, share one session. A write or a
+  request of several statements is not stopped and answers `NOT_CANCELLABLE`, as does a metadata
+  call. A statement the session is not running answers `NOT_FOUND`, as does a read sent over DoPut.
+  `GetSqlInfo` now says that the server supports cancelling.
 - **Statement history can record why each statement was allowed or refused.** Switch it on per
   tenant with `qod tenant set-access-decisions <tenant> --mode on|off|default`
   (`POST /api/tenant/setAccessDecisions`, manifest `tenants[].accessDecisions`). `default` follows

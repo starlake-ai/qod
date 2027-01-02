@@ -4233,6 +4233,26 @@ abstract class AuthzEndToEndCases(
 
   "an OPA tenant's statements" should "be decided by its policy on the node, fail closed" in {
     ready()
+    feedRange // feed_a, which fran and tess read with no policy on it
+    admin("lake", s"COMMENT ON TABLE $lake.main.feed_a IS 'opa_table'")
+    admin("lake", s"COMMENT ON COLUMN $lake.main.feed_a.v IS 'opa_column'")
+    // Both are read through the manager's metadata filter, as `Main` builds it (#494).
+    def comments(user: String, table: String, column: String): Unit =
+      allowed(
+        user,
+        "lake",
+        "SELECT coalesce(comment, '-') FROM duckdb_tables() " +
+          s"WHERE database_name = '$lake' AND table_name = 'feed_a'",
+        Some(List(table))
+      )
+      allowed(
+        user,
+        "lake",
+        "SELECT coalesce(COLUMN_COMMENT, '-') FROM information_schema.columns " +
+          s"WHERE table_catalog = '$lake' AND table_name = 'feed_a' AND column_name = 'v'",
+        Some(List(column))
+      )
+    comments("fran", "opa_table", "opa_column")
     val opa = new FakeOpa(denyTable = "secret")
     opa.start()
     def setAcl(fields: (String, Json)*): Unit =
@@ -4247,6 +4267,9 @@ abstract class AuthzEndToEndCases(
         s"SELECT min(x) FROM $lake.main.secret",
         node = "denied by policy"
       )
+      // A member reads no comment, the tenant's admin reads them all.
+      comments("fran", "-", "-")
+      comments("tess", "opa_table", "opa_column")
       // A local rule refuses before OPA is asked.
       val asked = opa.statementCalls
       refused("alice", "lake", "SELECT current_setting('TimeZone')", node = "current_setting")
@@ -4266,10 +4289,12 @@ abstract class AuthzEndToEndCases(
     finally
       try setAcl("mode" -> s("qod"))
       finally opa.stop()
+    admin("lake", s"COMMENT ON TABLE $lake.main.feed_a IS NULL")
+    admin("lake", s"COMMENT ON COLUMN $lake.main.feed_a.v IS NULL")
     allowed("alice", "lake", s"SELECT count(*) FROM $lake.main.orders", Some(List("10")))
   }
 
-  // Last, so that no earlier case reads feed_a's comments.
+  // Last: it leaves its comments on feed_a. The OPA case above sets its own and clears them.
   "a column comment" should "read as none to a holder of a policy on its column (#494)" in {
     ready()
     feedRange // feed_a (id, v, email), whose email column mona reads masked

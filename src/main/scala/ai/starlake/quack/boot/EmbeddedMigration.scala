@@ -182,6 +182,9 @@ private final class EmbeddedMigration(
   )
 
   def migrate(): Outcome =
+    WindowsRuntime.refusal().fold(migrateHere())(Outcome.Refused(_))
+
+  private def migrateHere(): Outcome =
     EmbeddedControlPlane.livePostmaster(pgData) match
       case Some(pid) =>
         Outcome.Refused(

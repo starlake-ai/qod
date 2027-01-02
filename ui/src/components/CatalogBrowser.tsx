@@ -10,6 +10,7 @@ import type {
   TenantDbKind,
 } from '../api/types';
 import { catalogTablePath } from '../nav/links';
+import CatalogComment from './CatalogComment';
 import PreviewTable from './PreviewTable';
 import Tabs from './Tabs';
 
@@ -238,6 +239,7 @@ function TableDetail({
           </Link>
         )}
       </header>
+      <CatalogComment of={entry} />
       <dl className="catalog-facts">
         <div>
           <dt>Rows</dt>
@@ -281,6 +283,7 @@ function TableDetail({
                       <th>Type</th>
                       <th>Nullable</th>
                       <th>Key</th>
+                      <th>Comment</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -291,6 +294,7 @@ function TableDetail({
                         <td><code className="catalog-type">{c.typeName}</code></td>
                         <td className="subtle">{c.nullable ? 'yes' : 'no'}</td>
                         <td>{c.isPrimaryKey && <span className="badge warn">primary</span>}</td>
+                        <td><CatalogComment of={c} /></td>
                       </tr>
                     ))}
                   </tbody>

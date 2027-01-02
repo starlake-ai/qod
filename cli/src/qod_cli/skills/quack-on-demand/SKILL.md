@@ -2877,11 +2877,11 @@ qod node active-statements
 qod statement kill <statement-id>
 
 # A FlightSQL client can stop its own running read with the CancelFlightInfo action (or the older
-# CancelQuery), in the session that runs it (connections that send the same token share one session):
-# the stream ends with CANCELLED. A write or a request of several statements answers NOT_CANCELLABLE
-# (an admin can kill it), as does a metadata call. A statement that session is not running answers
-# NOT_FOUND, as does a read sent over DoPut. Under HA the action must reach the replica that runs the
-# statement.
+# CancelQuery), in the session that runs it: the stream ends with CANCELLED. Connections that send
+# the same token as their bearer on every call, for the same pool, share one session. A write or a
+# request of several statements answers NOT_CANCELLABLE (an admin can kill it), as does a metadata
+# call. A statement that session is not running answers NOT_FOUND, as does a read sent over DoPut.
+# Under HA the action must reach the replica that runs the statement.
 # A read whose client cancelled or left part way shows "ok" and then "cancelled" in `qod node statements`.
 
 # Statement time limit: QOD_STATEMENT_TIMEOUT_SEC (default 3600 s, 0 = none) stops any statement
@@ -3994,6 +3994,7 @@ The audit reads the answering replica's configuration and the shared control pla
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| On Windows, `qod serve` or the demo stops with `the embedded PostgreSQL needs the Microsoft Visual C++ runtime (x64)`, or, on an earlier release, with `embedded Postgres failed to start ... initdb.exe ... failed` | The bundled PostgreSQL needs `vcruntime140.dll`, `vcruntime140_1.dll` and `msvcp140.dll`, which a fresh Windows does not have | Install https://aka.ms/vs/17/release/vc_redist.x64.exe (the x64 one on Windows on ARM too), open a new terminal and run the same command again |
 | `/api/*` returns 401 (the CLI adds "run qod login, or set QOD_TOKEN to a personal access token") | No valid credential on the call: none sent, an expired or revoked session or PAT, or a former static API key | `qod login`, or set `QOD_TOKEN` to a personal access token (`X-API-Key: <token>` on raw REST calls) |
 | REST data edge (`/data/v1`) returns 401 on every call | Not a live PAT of a tenant user: static key, session, superuser-owned or revoked token | Mint a PAT as the tenant user (`qod auth pat create --tool rest ...`) and send `Authorization: Bearer qod_pat_...` |
 | REST data edge returns 403 `forbidden` | Path tenant is not the token's tenant, or the token's `tools` axis lacks `rest` | Fix the URL's tenant, or mint a token with `--tool rest` (or no `--tool` at all) |
