@@ -249,6 +249,14 @@ dropped. A bare name in a `query()` / `query_table()` literal or under an `AT` c
 is stored as written, and views made before 0.20.0 are left as they are (owner ruling 2026-12-25).
 A plain view still runs with its reader's rights.
 
+**A view under `AT`.** DuckDB binds the definition the view had at that snapshot and reads all of it
+as of then, and a plain view leaves nothing of itself in the plan. The name walk judges a view by its
+definition now, so for a non-superuser it refuses `AT` on any name that was a view at that snapshot
+(`CallNames::RefuseViewAt`: `a time-travel (AT) read of a view or of a missing table`, one text for
+both), and in an `AT` clause a volatile function, which could name one snapshot to DuckDB and another
+to the walk, and a `PREPARE`'s parameter, whose value the walk does not have. A door's bound values are
+literals by then (`BoundStatement.bind`), so they are not concerned.
+
 **One session path.** A pool's unqualified table names resolve in one place,
 `FlightSqlRouter.sessionPath`: `<catalog alias>.<schema>`, the alias being `TenantDb.catalogAlias` of
 the resolved metastore (`catalogAlias`, else `dbName`, which `effectiveMetastoreFor` fills with the
@@ -285,7 +293,11 @@ name (inside a built-in macro's body too), is refused until classified or called
 plain view or stored expression (generated column, default, CHECK, trigger) that calls a user macro, an
 unclassified or (outside a secure view) superuser-class function, the `histogram(<table>, <column>)`
 table macro, or a `query()` that is not a literal query, or views nested past 16, makes its view or
-table unreadable or unwritable; secure views follow the definition and session rules above; DESCRIBE
+table unreadable or unwritable; secure views follow the definition and session rules above; a name
+that was a view at the snapshot an `AT (...)` clause names is refused (a catalog preview of one, and a
+CTE of that name, included), and so is a volatile function or a SQL `PREPARE` parameter in an `AT`
+clause (`CallNames::RefuseViewAt`): the node judges a view by its definition now, while DuckDB runs
+the one it had then (owner ruling 2027-01-02); DESCRIBE
 `key` / table_info `pk` are NULL; for an OPA tenant's user with no read-covering QoD grant, DESCRIBE and
 SHOW TABLES are empty and SUMMARIZE is refused (the listings follow QoD grants, which OPA does not narrow);
 `*.*.*` never covers a federated catalog (grant it by its alias). It does cover DuckDB's

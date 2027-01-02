@@ -3827,6 +3827,54 @@ abstract class AuthzEndToEndCases(
     refused("alice", "lake", s"SELECT * FROM $lake.main.m_dict()")
   }
 
+  it should "be refused in a view read at another snapshot, whatever the view is now" in {
+    ready()
+    val view                          = s"$lake.main.v_dict_then"
+    val travels                       = "a time-travel (AT) read of a view"
+    def refusedThen(at: String): Unit =
+      List("alice", "bob").foreach { user =>
+        refused(user, "lake", s"SELECT * FROM $view AT (VERSION => $at)", node = travels)
+      }
+    admin("lake", s"CREATE OR REPLACE VIEW $view AS SELECT table_name FROM duckdb_tables()")
+    grant(lake, "main", "v_dict_then", "RO")
+    val at = admin("lake", s"SELECT max(snapshot_id) FROM ducklake_snapshots('$lake')").head
+    refusedThen(at)
+    admin("lake", s"CREATE OR REPLACE VIEW $view AS SELECT 1 AS a")
+    refusedThen(at)
+    doors.foreach(d => as(d, "alice", "lake", s"SELECT * FROM $view") shouldBe Right(List("1")))
+    admin("lake", s"DROP VIEW $view")
+    refusedThen(at)
+  }
+
+  it should "be refused in a view read as it was before it was renamed or dropped" in {
+    ready()
+    val views = List(
+      "v_then_tables" -> "SELECT table_name FROM duckdb_tables()",
+      // Superuser-only functions. The second is a macro: its call is gone from the plan.
+      "v_then_secrets" -> "SELECT name FROM duckdb_secrets()",
+      "v_then_viewdef" -> "SELECT pg_get_viewdef(1) AS d"
+    )
+    views.foreach { (name, body) =>
+      admin("lake", s"CREATE OR REPLACE VIEW $lake.main.$name AS $body")
+      grant(lake, "main", name, "RO")
+    }
+    val at = admin("lake", s"SELECT max(snapshot_id) FROM ducklake_snapshots('$lake')").head
+    admin("lake", s"ALTER VIEW $lake.main.v_then_tables RENAME TO v_then_renamed")
+    admin("lake", s"DROP VIEW $lake.main.v_then_secrets")
+    admin("lake", s"DROP VIEW $lake.main.v_then_viewdef")
+    for
+      (name, _) <- views
+      user      <- List("alice", "bob")
+    do
+      refused(
+        user,
+        "lake",
+        s"SELECT * FROM $lake.main.$name AT (VERSION => $at)",
+        node = "a time-travel (AT) read of a view"
+      )
+    admin("lake", s"DROP VIEW $lake.main.v_then_renamed")
+  }
+
   it should "be refused when a user creates the view, the filtered information_schema views included" in {
     ready()
     // bob holds `*.*.* ALL` and no policy, so the gateway rewrites none of these.

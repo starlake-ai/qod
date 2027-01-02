@@ -1970,6 +1970,7 @@ to recover that drop; the name alone recovers the newest.
 - a dropped table read `AT (TIMESTAMP => ...)` can be refused when the node cannot pin the
   timestamp to the same snapshot DuckLake reads (sub-microsecond rounding, a session TimeZone it
   cannot apply): read it `AT (VERSION => n)` instead, which is never affected.
+- a view is read as it is now: `AT (...)` on one is refused to everyone but a superuser.
 
 ## Federation - external catalogs via DuckDB extensions
 
