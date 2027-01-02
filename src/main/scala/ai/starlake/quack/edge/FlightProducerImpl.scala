@@ -721,8 +721,8 @@ final class FlightProducerImpl(
           finally ended(Some(f))
         case scala.util.Failure(t) =>
           watch.close()
-          ended(None)
-          failed(t)
+          try failed(t)
+          finally ended(None)
     val watched = watch.cancelling(execution, Left(watch.failure))
     if later then watched.unsafeToFuture().onComplete(answer)(using answerThreads)
     else answer(scala.util.Try(watched.unsafeRunSync()))

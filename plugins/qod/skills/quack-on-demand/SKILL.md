@@ -2875,11 +2875,11 @@ qod node active-statements
 qod statement kill <statement-id>
 
 # A FlightSQL client can stop its own running read with the CancelFlightInfo action (or the older
-# CancelQuery), in the session that runs it (connections that send the same token share one session):
-# the stream ends with CANCELLED. A write or a request of several statements answers NOT_CANCELLABLE
-# (an admin can kill it), as does a metadata call. A statement that session is not running answers
-# NOT_FOUND, as does a read sent over DoPut. Under HA the action must reach the replica that runs the
-# statement.
+# CancelQuery), in the session that runs it: the stream ends with CANCELLED. Connections that send
+# the same token as their bearer on every call, for the same pool, share one session. A write or a
+# request of several statements answers NOT_CANCELLABLE (an admin can kill it), as does a metadata
+# call. A statement that session is not running answers NOT_FOUND, as does a read sent over DoPut.
+# Under HA the action must reach the replica that runs the statement.
 # A read whose client cancelled or left part way shows "ok" and then "cancelled" in `qod node statements`.
 
 # Statement time limit: QOD_STATEMENT_TIMEOUT_SEC (default 3600 s, 0 = none) stops any statement
