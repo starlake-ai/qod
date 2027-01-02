@@ -40,7 +40,11 @@ object ConnectionContext:
         */
       patLease: Option[PatLease],
       /** The workload mapping the session was opened through, if any. */
-      workloadMappingId: Option[String]
+      workloadMappingId: Option[String],
+      /** The client opened the session with `schema-probe=false`: a read's schema is left to its
+        * stream, and only a GetSchema call runs a probe for it.
+        */
+      skipSchemaProbe: Boolean
   ):
     /** The personal access token the session was opened with, if any. */
     def patId: Option[String] = patLease.map(_.patId)
@@ -113,7 +117,8 @@ object ConnectionContext:
       ttlSec: Long = DefaultTtlSec,
       pat: Option[BoundPat],
       notAfter: Option[Instant] = None,
-      workloadMappingId: Option[String]
+      workloadMappingId: Option[String],
+      skipSchemaProbe: Boolean = false
   ): Unit =
     val ttlEnd = Instant.now().plusSeconds(ttlSec)
     val exp    = notAfter.filter(_.isBefore(ttlEnd)).getOrElse(ttlEnd)
@@ -121,7 +126,7 @@ object ConnectionContext:
     val lease = pat.map(p => new PatLease(p.id, p.read, exp, p.clock(), p.clock))
     byPeer.put(
       peer,
-      Entry(key, connectionId, user, grants, exp, lease, workloadMappingId)
+      Entry(key, connectionId, user, grants, exp, lease, workloadMappingId, skipSchemaProbe)
     ); ()
 
   /** Return the entry if present AND not expired. Expired entries are evicted lazily on access so a

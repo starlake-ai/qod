@@ -324,6 +324,11 @@ final class FlightEdgeServer(
         val superuserHdr = Option(headers.get("superuser"))
           .orElse(Option(headers.get("x-qod-superuser")))
           .exists(_.equalsIgnoreCase("true"))
+        // `schema-probe=false` (or `x-qod-schema-probe`): the client reads a result's schema from
+        // its stream, so a read is not run a first time to learn it. ODBC and JDBC need the probe.
+        val skipProbeHdr = Option(headers.get("schema-probe"))
+          .orElse(Option(headers.get("x-qod-schema-probe")))
+          .exists(_.trim.equalsIgnoreCase("false"))
 
         // Fast path: client is presenting a Bearer that's an already-known
         // session peerId from a prior handshake. Skip TenantSelector and
@@ -397,7 +402,8 @@ final class FlightEdgeServer(
                         ConnectionContext.BoundPat(id, patRecheck, leaseClock)
                       ),
                       notAfter = bound.notAfter,
-                      workloadMappingId = bound.workloadMappingId
+                      workloadMappingId = bound.workloadMappingId,
+                      skipSchemaProbe = skipProbeHdr
                     )
                     peerId
                   bearer match
@@ -411,7 +417,8 @@ final class FlightEdgeServer(
                         tenantHdr,
                         poolHdr,
                         superuserHdr,
-                        branchHdr
+                        branchHdr,
+                        skipProbeHdr
                       )
                       val peer = bearerSessions
                         .asMap()
@@ -604,14 +611,16 @@ object FlightEdgeServer:
       tenant: Option[String],
       pool: Option[String],
       superuser: Boolean,
-      branch: Option[String]
+      branch: Option[String],
+      skipSchemaProbe: Boolean = false
   ): String =
     val parts = List(
       bearer,
       tenant.getOrElse(""),
       pool.getOrElse(""),
       superuser.toString,
-      branch.getOrElse("")
+      branch.getOrElse(""),
+      skipSchemaProbe.toString
     )
     val digest = MessageDigest
       .getInstance("SHA-256")
