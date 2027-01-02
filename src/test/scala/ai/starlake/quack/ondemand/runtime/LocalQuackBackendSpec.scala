@@ -494,7 +494,7 @@ class LocalQuackBackendSpec extends AnyFlatSpec with Matchers with org.scalatest
 
   it should "hand the node its pool's cpu and memory as the resourceSql SETs" in:
     resourceSqlSeen("node-resources", 23120, Some("2"), Some("4Gi")) shouldBe
-      "SET threads = 2;\nSET memory_limit = '4096MiB';\n"
+      "SET threads = 2;\nSET async_threads = 16;\nSET memory_limit = '4096MiB';\n"
 
   it should "hand the node an empty resourceSql when its pool sets neither cpu nor memory" in:
     resourceSqlSeen("node-no-resources", 23122, None, None) shouldBe ""

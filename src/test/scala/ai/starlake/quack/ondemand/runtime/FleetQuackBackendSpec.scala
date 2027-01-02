@@ -191,7 +191,8 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
     val n = withAgent(big)(backend.start(sized))
     n.serverName shouldBe Some("big")
     val a = store.get("big").get.assignment.get
-    a.resourceSql shouldBe "SET threads = 2;\nSET memory_limit = '1024MiB';\n"
+    a.resourceSql shouldBe
+      "SET threads = 2;\nSET async_threads = 16;\nSET memory_limit = '1024MiB';\n"
     (a.tenantDbInitSql, a.tenantDbInitTrusted) shouldBe ("SET threads = 8;", false)
     (a.tenantPoolInitSql, a.tenantPoolInitTrusted) shouldBe ("SET threads = 4;", true)
   }

@@ -110,6 +110,11 @@
   identity provider names still grants nothing. An access token made there keeps working after the
   user leaves the identity provider: disable the QoD user too, or limit how long tokens live with
   `qod tenant set-pat-max-ttl`.
+- **A node gets 8 storage threads per CPU of its pool.** DuckDB reads s3 and http files on separate
+  threads (`async_threads`), 4 per core by default. That was few for a small pod, and on a shared
+  host each node took 4 per core of the whole host. With no CPU set on the pool and no CPU limit on
+  the container, DuckDB's default stays. A superuser can set another number in `initSql`. A node
+  picks this up when it restarts, on Kubernetes with this release's node image.
 - **A `QOD_BOOTSTRAP_YAML` file that cannot be loaded stops the start.** The manager used to start
   empty and answer `/ready` with 200, and the default log said nothing. While the control plane has
   no tenants, a file that is missing, is not valid, is refused by the import or holds nothing (a

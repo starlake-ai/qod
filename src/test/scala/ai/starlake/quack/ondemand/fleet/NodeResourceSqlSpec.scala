@@ -8,9 +8,11 @@ class NodeResourceSqlSpec extends AnyFlatSpec with Matchers:
     NodeResourceSql.render(None, None) shouldBe ""
   }
   it should "round cpu up to whole threads with a floor of 1" in {
-    NodeResourceSql.render(Some("500m"), None) shouldBe "SET threads = 1;\n"
-    NodeResourceSql.render(Some("1.5"), None) shouldBe "SET threads = 2;\n"
-    NodeResourceSql.render(Some("4"), None) shouldBe "SET threads = 4;\n"
+    NodeResourceSql.render(Some("500m"), None) shouldBe "SET threads = 1;\nSET async_threads = 8;\n"
+    NodeResourceSql.render(Some("1.5"), None) shouldBe "SET threads = 2;\nSET async_threads = 16;\n"
+    NodeResourceSql.render(Some("4"), None) shouldBe "SET threads = 4;\nSET async_threads = 32;\n"
+    NodeResourceSql.render(Some("64"), None) shouldBe
+      "SET threads = 64;\nSET async_threads = 256;\n"
   }
   it should "convert memory to whole MiB with a floor of 64" in {
     NodeResourceSql.render(None, Some("4Gi")) shouldBe "SET memory_limit = '4096MiB';\n"
@@ -21,7 +23,7 @@ class NodeResourceSqlSpec extends AnyFlatSpec with Matchers:
     NodeResourceSql.render(
       Some("2"),
       Some("512Mi")
-    ) shouldBe "SET threads = 2;\nSET memory_limit = '512MiB';\n"
+    ) shouldBe "SET threads = 2;\nSET async_threads = 16;\nSET memory_limit = '512MiB';\n"
   }
   it should "skip an absurd quantity instead of wrapping it around" in {
     NodeResourceSql.render(Some("1e10"), None) shouldBe ""

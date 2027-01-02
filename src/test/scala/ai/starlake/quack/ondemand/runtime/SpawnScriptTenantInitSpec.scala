@@ -22,12 +22,19 @@ class SpawnScriptTenantInitSpec extends AnyFlatSpec with Matchers with SpawnScri
 
   /** (exit code, output lines) of a dry run for a `memory` node with `secrets` and `env`. */
   private def run(secrets: Map[String, String], env: (String, String)*): (Int, Vector[String]) =
+    runScript(script, secrets, env*)
+
+  private def runScript(
+      path: String,
+      secrets: Map[String, String],
+      env: (String, String)*
+  ): (Int, Vector[String]) =
     val dir = NodeSecretFiles.writePrivateDir(
       Map(NodeSecretFiles.TokenKey -> "tok-tenant-init", NodeSecretFiles.AuthzKey -> ("ab" * 32)) ++
         secrets,
       Some(tempDir)
     )
-    val pb = new java.lang.ProcessBuilder("bash", script, "23361")
+    val pb = new java.lang.ProcessBuilder("bash", path, "23361")
       .directory(Files.createDirectories(tempDir.resolve("start")).toFile)
       .redirectErrorStream(true)
     // Only what a case names: this JVM holds the manager's store keys for a spec that needs a store.
@@ -187,4 +194,44 @@ class SpawnScriptTenantInitSpec extends AnyFlatSpec with Matchers with SpawnScri
     initSql(
       Map(NodeSecretFiles.TenantDbInitTrustedKey -> "SET threads = 2")
     ).count(_ == ";") shouldBe 1
+  }
+
+  /** The `SET` lines a copy of the script writes when `/sys/fs/cgroup` holds only `files`. */
+  private def cpuSettings(name: String, files: (String, String)*): Vector[String] =
+    val cgroup = Files.createDirectories(tempDir.resolve(s"cgroup-$name"))
+    files.foreach { case (file, text) =>
+      val at = cgroup.resolve(file)
+      Files.createDirectories(at.getParent)
+      Files.writeString(at, text + "\n")
+    }
+    val copy = tempDir.resolve(s"spawn-$name.sh")
+    Files.writeString(
+      copy,
+      Files.readString(Paths.get(script)).replace("/sys/fs/cgroup", cgroup.toString)
+    )
+    val (rc, lines) = runScript(copy.toString, Map(NodeSecretFiles.InitNonceKey -> Nonce))
+    withClue(lines.mkString("\n"))(rc shouldBe 0)
+    lines.filter(l => l.startsWith("SET threads") || l.startsWith("SET async_threads"))
+
+  "a container's CPU limit" should "set threads, and 8 async threads for each" in {
+    def set(threads: Int, async: Int) =
+      Vector(s"SET threads = $threads;", s"SET async_threads = $async;")
+    cpuSettings("two", "cpu.max" -> "200000 100000") shouldBe set(2, 16)
+    cpuSettings("part", "cpu.max" -> "150000 100000") shouldBe set(2, 16)
+    cpuSettings("many", "cpu.max" -> "6400000 100000") shouldBe set(64, 256)
+    cpuSettings(
+      "v1",
+      "cpu/cpu.cfs_quota_us"  -> "300000",
+      "cpu/cpu.cfs_period_us" -> "100000"
+    ) shouldBe set(3, 24)
+  }
+
+  it should "leave DuckDB's defaults when there is none" in {
+    cpuSettings("max", "cpu.max" -> "max 100000") shouldBe empty
+    cpuSettings(
+      "v1-none",
+      "cpu/cpu.cfs_quota_us"  -> "-1",
+      "cpu/cpu.cfs_period_us" -> "100000"
+    ) shouldBe empty
+    cpuSettings("no-files") shouldBe empty
   }
