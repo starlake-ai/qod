@@ -10,6 +10,7 @@ paths:
   - "src/main/scala/ai/starlake/quack/ondemand/bootstrap/**"
   - "src/main/scala/ai/starlake/quack/ondemand/demo/**"
   - "src/main/scala/ai/starlake/quack/boot/Embedded*.scala"
+  - "src/main/scala/ai/starlake/quack/boot/WindowsRuntime.scala"
   - "src/main/scala/ai/starlake/quack/cli/EmbeddedMigrateCli.scala"
 ---
 
@@ -18,6 +19,16 @@ paths:
 ## The embedded control plane's data folder (`qod serve`)
 
 `EmbeddedControlPlane` keeps the control plane and every DuckLake catalog in `<root>/pgdata` (`QOD_PG_EMBEDDED_DATA_DIR`, else `<user data dir>/pg`), and a PostgreSQL server opens only a folder of its own major version. The jar bundles 18 (`Versions.embeddedPostgresBinaries`, stamped as `/postgres/VERSION`; a jar without it bundles 14). `EmbeddedDataFolder.state` is the one place that reads the folder: `pgdata`, `pgdata-18.partial` (a copy being written, never trusted), `pgdata-18.ready` (finished, only the last rename missing), `pgdata-14` (the backup, then `-14-2`, ...). `qod serve` runs `java -jar qod.jar embedded-postgres migrate` (`EmbeddedMigrateCli`, exit 0 ready, 1 refused, 2 failed and undone) before it reads `first_boot`, and only when `embedded_pg.prepare` sees something other than a folder of the jar's major; `EmbeddedControlPlane.start` refuses such a folder and never moves it. `EmbeddedMigration` runs the 14 server on `pgdata` (read-only transactions, random loopback port) beside an 18 one on `.partial` with `fsync` on, copies the roles, then each database through `pg_dump | psql --single-transaction`, compares rows, sequences and object counts (`DatabaseContents`), and ends with three renames, so whatever fails before them leaves the 14 folder in use. **One transaction per database is load-bearing:** `DuckLakeCatalogReader.ScheduledSnapshotSql` pairs rows by equal `xmin`. zonky's packages hold no `pg_dump`, so the CLI downloads a complete PostgreSQL 14.25 (`launcher.ensure_postgres14`, a sha256 per platform, Linux needs glibc 2.34) only when it finds a 14 folder, and deletes it after the move; `QOD_PG14_BIN` names a folder of the user's own instead and is never deleted. An older release is refused on a moved folder by the CLI alone, as its jar would boot a manager on that command line. `EmbeddedMigrationSpec` needs `QOD_PG14_BIN` with `initdb` (nightly.yml sets it) and is cancelled without. A next major needs a move from every major released before it. Design: docs/superpowers/specs/2026-12-25-embedded-postgres-18-design.md.
+
+## The Visual C++ runtime on Windows (`WindowsRuntime`)
+
+The bundled Windows PostgreSQL links to `vcruntime140.dll`, `vcruntime140_1.dll` and `msvcp140.dll` and
+carries none of them; a fresh Windows lacks them, and `initdb.exe` then fails with no output.
+`WindowsRuntime.refusal` looks in System32, the Windows folder and PATH (a host that finds them beside a
+JDK works, so it is not refused) and is asked before every start of the bundled server: by `Main` for the
+demo and in `withEmbeddedControlPlane` (one line on stderr, exit 1), and by `EmbeddedMigration.migrate`
+(`Refused`). A manager on an external Postgres is never asked. `WindowsRuntimeSpec` pins it. A bump of
+the bundled PostgreSQL re-checks the three names against what its `.exe` and ICU files import.
 
 ## `qod serve` boot provisioning (`ServeProvisionHook`)
 

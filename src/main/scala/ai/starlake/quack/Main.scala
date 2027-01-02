@@ -227,7 +227,11 @@ object Main extends IOApp with LazyLogging:
         IO.blocking(ai.starlake.quack.cli.EmbeddedMigrateCli.run(rest, System.out, System.err))
           .map(ExitCode(_))
       case "demo" :: rest =>
-        onSupportedHost()(exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)))
+        onSupportedHost()(
+          onSupportedHost(ai.starlake.quack.boot.WindowsRuntime.refusal())(
+            exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest))
+          )
+        )
       case _ =>
         onSupportedHost()(exitOnRefusal(normalManagerRun))
 
@@ -275,31 +279,37 @@ object Main extends IOApp with LazyLogging:
     * This is deliberately NOT `DemoConfig.overlay`: it does not touch `runtimeType`, TLS, or ACL,
     * so a persistent embedded install keeps the normal secure posture. `DemoConfig.overlay` remains
     * reachable only from `DemoRunner.runDemo`.
+    *
+    * `runtimeRefusal` is asked before the server starts: a Windows without the Visual C++ runtime
+    * cannot run it ([[ai.starlake.quack.boot.WindowsRuntime]]).
     */
   private[quack] def withEmbeddedControlPlane(
       mgrCfg: ManagerConfig,
       authCfg: AuthenticationConfig,
-      env: String => Option[String] = sys.env.get
+      env: String => Option[String] = sys.env.get,
+      runtimeRefusal: => Option[String] = ai.starlake.quack.boot.WindowsRuntime.refusal()
   )(boot: (ManagerConfig, AuthenticationConfig) => IO[ExitCode]): IO[ExitCode] =
     if !mgrCfg.embeddedPostgres.enabled then boot(mgrCfg, authCfg)
     else
-      IO.blocking(ai.starlake.quack.boot.EmbeddedControlPlane.start(mgrCfg.embeddedPostgres))
-        .flatMap { cp =>
-          // Deferred: `bootManager` runs its refusals (sys.error) while it builds its IO, and an
-          // eager call would throw before `guarantee` is attached, leaving the server running.
-          (IO.blocking(cp.ensureDatabase(mgrCfg.defaultMetastore.dbName)) *>
-            IO.defer(
-              boot(
-                ai.starlake.quack.boot.EmbeddedControlPlane.applyCoordinates(mgrCfg, cp),
-                ai.starlake.quack.boot.EmbeddedControlPlane.applyAuthCoordinates(
-                  authCfg,
-                  cp,
-                  mgrCfg.defaultMetastore.dbName,
-                  env
+      onSupportedHost(runtimeRefusal)(
+        IO.blocking(ai.starlake.quack.boot.EmbeddedControlPlane.start(mgrCfg.embeddedPostgres))
+          .flatMap { cp =>
+            // Deferred: `bootManager` runs its refusals (sys.error) while it builds its IO, and an
+            // eager call would throw before `guarantee` is attached, leaving the server running.
+            (IO.blocking(cp.ensureDatabase(mgrCfg.defaultMetastore.dbName)) *>
+              IO.defer(
+                boot(
+                  ai.starlake.quack.boot.EmbeddedControlPlane.applyCoordinates(mgrCfg, cp),
+                  ai.starlake.quack.boot.EmbeddedControlPlane.applyAuthCoordinates(
+                    authCfg,
+                    cp,
+                    mgrCfg.defaultMetastore.dbName,
+                    env
+                  )
                 )
-              )
-            )).guarantee(IO.blocking(cp.stop()))
-        }
+              )).guarantee(IO.blocking(cp.stop()))
+          }
+      )
 
   private def normalManagerRun: IO[ExitCode] =
     val source   = ConfigSource.default
