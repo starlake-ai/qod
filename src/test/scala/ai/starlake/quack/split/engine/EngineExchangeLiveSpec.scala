@@ -186,8 +186,10 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
           .unsafeRunSync() shouldBe a[SystemRows.Answered]
       }
 
-  /** `ports` are the exchange ports the run names, the nodes' own unless a case says otherwise. */
-  private def prepared(statement: String, ports: Vector[Int] = exchange): Prepared =
+  /** `ports` are the exchange ports the run names, the nodes' own unless a case says otherwise.
+    * They are read after [[live]], which skips the case when there are no nodes.
+    */
+  private def prepared(statement: String, ports: => Vector[Int] = exchange): Prepared =
     val coordinator = live.head
     val text        = adapter
       .factsCall(coordinator.node, Some("USE memory.main"), statement, Alice, 30.seconds, _ => ())

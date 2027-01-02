@@ -217,6 +217,16 @@
   the manager that stopped the statement. A load that was killed could read `ok` there. The stored
   history, and the audit sink when one is set, now get it too, beside the statement's own row. Usage
   is unchanged: it counts a stopped statement once, by its own row (#630).
+- **On the native Quack front door, a kill or a time limit ends the client's transaction at once.**
+  A kill from another replica, the statement time limit, or a node slow to answer the interrupt
+  left a gap in which the client's next statements still ran in the transaction and could be
+  committed. The session is now fenced before the statement is recorded `killed` or `timeout`. A
+  client's `COMMIT` on its way to the node is left to finish: it is not recorded, and a kill
+  answers `already-completed`. One case is left as it was: a statement stopped just as the node has
+  worked out a computed file location can leave the transaction open, and its `COMMIT` goes through.
+  A batch that holds a `COMMIT` or a `ROLLBACK` (`COMMIT; SELECT ...`) and is stopped inside a
+  transaction may have been kept in part. The client now reads that the outcome is unknown, and
+  every later statement is refused until it sends a `ROLLBACK`.
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
 - **A UNION value that is a list, a struct, a map or a decimal is answered as it is.** On the REST
@@ -280,6 +290,11 @@
   superuser. The same calls inside a `query('...')` string are refused too: holders of `*.*.* ALL`
   with no policy could run them until now. Creating a view over `information_schema` is refused as
   well, as reading one already was. Secure views are not affected: they run with their owner's rights.
+- **A view can no longer be read at another snapshot, but by a superuser.** `SELECT ... FROM <view>
+  AT (...)` runs the definition the view had then, while the node checked the one it has now. So a
+  view replaced or dropped since could still list the whole catalog. A catalog preview of a view at a
+  snapshot is refused too. Tables read `AT (...)` as before, but the version or timestamp can no longer
+  be a parameter of a SQL `PREPARE` or call a volatile function such as `random()`.
 - **A kill or a time limit now stops a request that goes on after a COMMIT.** DuckDB ignores
   interrupts from a COMMIT to the end of the request that holds it. So when `BEGIN; COMMIT; SELECT
   ...` was sent as one request, a kill or the time limit gave the client its error, but the SELECT

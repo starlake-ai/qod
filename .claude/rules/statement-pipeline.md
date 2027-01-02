@@ -14,7 +14,11 @@ the node keeps running a statement while a FETCH of its result waits. Every stat
 is registered in `ActiveStatementRegistry` (probes and internal calls unlisted, `listed = false`)
 with a cancel handle and a deadline. Before the handle runs, `kill` and `takeOverdue` run the entry's
 fence, which never blocks: it marks the answer stopped and disarms a stamped write's COMMIT. A
-COMMIT already taken leaves the statement registered, neither killed nor timed out. A kill
+COMMIT already taken leaves the statement registered, neither killed nor timed out. The native front
+door gives each statement a guard that stays with its entry (`QuackStop`, handed to `executeWith` as
+`callerStop`): it also ends the client transaction in the session at once (`txLink`, `txAborted`,
+the router's pin), and takes a client's own COMMIT once sent. Its cancel holds its own reference to
+the link, so a statement finished meanwhile does not use it up. A kill
 (`POST /api/statement/kill`, a revoked token's kill) or
 the deadline sweep (`ActiveStatementHandlers.expireOverdue`, every second from `Main`: it takes and
 records every overdue entry first, `ActiveStatementRegistry.takeOverdue`, then runs each stop on a
@@ -36,7 +40,7 @@ statement's uuid. Once a stop went unconfirmed, the link sends no PREPARE at all
 reader's own close asks one as soon as a stop's first cancel ends the FETCH it waits on), and its
 close waits for it before the DISCONNECT (`Connection.interrupt`). A node that does not confirm within
 2 s is logged at ERROR, once per connection. On the
-native front door, the kill handle interrupts a live
+native front door, the cancel handle (`QuackStop.release`) interrupts a live
 statement, in a client transaction too, before it disconnects, and so does whatever else ends one
 that still produces (`finishStatement`'s `stop`): a client DISCONNECT, an expired session, `closeAll`,
 a FETCH the node answered with an error, and the client's next statement, in a transaction too, which
