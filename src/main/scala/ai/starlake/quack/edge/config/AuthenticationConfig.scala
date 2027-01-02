@@ -215,7 +215,8 @@ case class AuthenticationConfig(
       envVar = "QOD_AUTH_PRIVATE_ISSUER_HOSTS",
       description = "Comma-separated host names (no scheme or port) a tenant's identity provider " +
         "may use although they resolve to a non-public address, such as an internal Keycloak. " +
-        "Empty by default: a tenant's issuer must resolve to public addresses only. The " +
+        "Empty by default: a tenant's issuer, an oidc workload issuer included, must resolve to " +
+        "public addresses only. The " +
         "manager-wide providers are not limited by it."
     )
     privateIssuerHosts: String = ""

@@ -2,7 +2,8 @@
 
 A proof is the value of ADBC's authorization option: `Bearer qod_wi_v1_<kind>_<token>`. The
 provider SDKs are optional extras, imported only for their kind (`pip install 'qod[aws]'` or
-`'qod[azure]'` or `'qod[gcp]'`).
+`'qod[azure]'` or `'qod[gcp]'`). An `oidc` proof needs no SDK: it is the projected service account
+token kubelet keeps at `QOD_WORKLOAD_TOKEN_FILE`.
 
 A proof holds the caller's session token and a signature: anyone holding it signs in as that
 workload until it expires. Nothing here prints, logs or quotes one, and no error names a key.
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import os
 from urllib.parse import urlsplit
 
@@ -46,9 +48,9 @@ def may_carry_proofs(url: str) -> bool:
 
 
 def audience_for(kind: str, configured: str, edge_host: str) -> str:
-    """The audience a proof of `kind` names: the configured one, else for AWS and Google Cloud the
-    Flight SQL host. An Azure token names the app registration the issuer trusts, which no host can
-    stand for."""
+    """The audience a proof of `kind` names: the configured one, else for AWS, Google Cloud and oidc
+    the Flight SQL host. An Azure token names the app registration the issuer trusts, which no host
+    can stand for."""
     if configured:
         return configured
     if kind == "azure":
@@ -61,7 +63,13 @@ def audience_for(kind: str, configured: str, edge_host: str) -> str:
 
 
 def authorization(
-    kind: str, *, audience: str, aws_region: str = "", session=None, credential=None
+    kind: str,
+    *,
+    audience: str,
+    aws_region: str = "",
+    session=None,
+    credential=None,
+    token_file: str = "",
 ) -> str:
     """The `Bearer ...` value proving this process's cloud identity to the edge `audience`."""
     signer = _SIGNERS.get(kind)
@@ -70,7 +78,11 @@ def authorization(
     if not audience:
         raise ValueError("a workload proof needs an audience: set QOD_WORKLOAD_AUDIENCE")
     return "Bearer " + signer(
-        audience=audience, aws_region=aws_region, session=session, credential=credential
+        audience=audience,
+        aws_region=aws_region,
+        session=session,
+        credential=credential,
+        token_file=token_file,
     )
 
 
@@ -163,6 +175,73 @@ def gcp_proof(*, audience: str, credential=None) -> str:
     return _jwt_proof(token)
 
 
+def oidc_proof(*, audience: str, token_file: str) -> str:
+    """The token at `token_file`: a Kubernetes projected service account token (or any OIDC token
+    a workload holds in a file), read afresh on every call since kubelet rotates it. Its `aud` must
+    be `audience` alone, checked here before anything is sent: the default service account token is
+    for the Kubernetes API server, and sending it would hand the manager a token valid there; the
+    manager refuses one that names another audience too. Never
+    read from an environment variable, never printed."""
+    if not token_file:
+        raise ValueError(
+            "an oidc proof is read from a token file: set QOD_WORKLOAD_TOKEN_FILE (or the "
+            "profile's workload_token_file) to the path of a projected service account token"
+        )
+    try:
+        # A file past the limit cannot hold a proof's token: read one character past it at most.
+        with open(token_file, encoding="ascii") as f:
+            text = f.read(MAX_JWT_PROOF_CHARS + 1)
+    except OSError as exc:
+        reason = f": {exc.strerror}" if exc.strerror else ""
+        raise RuntimeError(f"cannot read the token file {token_file}{reason}") from None
+    except UnicodeDecodeError:
+        raise RuntimeError(f"cannot read the token file {token_file}") from None
+    if len(text) > MAX_JWT_PROOF_CHARS:
+        raise ValueError(
+            f"the token file {token_file} holds more than the {MAX_JWT_PROOF_CHARS} characters a "
+            "proof may hold"
+        )
+    token = text.strip()
+    audiences = _audiences(token)
+    if audiences is None:
+        raise ValueError(f"{token_file} holds no JWT")
+    if audience not in audiences:
+        raise ValueError(
+            f"the token in {token_file} is for {', '.join(audiences) or 'no audience'}, not "
+            f"{audience}: mount a projected service account token for that audience "
+            "(serviceAccountToken.audience in the pod's projected volume), never the default "
+            "service account token"
+        )
+    others = [a for a in audiences if a != audience]
+    if others:
+        raise ValueError(
+            f"the token in {token_file} is for {', '.join(others)} as well as {audience}: "
+            "whoever runs that service could sign in with it, so the manager refuses it. Mount a "
+            f"token for {audience} alone"
+        )
+    return _jwt_proof(token)
+
+
+def _audiences(token: str) -> list[str] | None:
+    """The `aud` of a compact JWT, read without checking its signature (the manager checks it),
+    as a list; None when `token` is no JWT."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    aud = payload.get("aud")
+    if isinstance(aud, str):
+        return [aud]
+    if isinstance(aud, list):
+        return [a for a in aud if isinstance(a, str)]
+    return []
+
+
 def _jwt_proof(token: str) -> str:
     proof = PREFIX + "jwt_" + token
     if len(proof) > MAX_JWT_PROOF_CHARS:
@@ -173,17 +252,21 @@ def _jwt_proof(token: str) -> str:
     return proof
 
 
-def _aws(*, audience, aws_region, session, credential):
+def _aws(*, audience, aws_region, session, credential, token_file):
     return aws_proof(audience=audience, region=aws_region, session=session)
 
 
-def _azure(*, audience, aws_region, session, credential):
+def _azure(*, audience, aws_region, session, credential, token_file):
     return azure_proof(audience=audience, credential=credential)
 
 
-def _gcp(*, audience, aws_region, session, credential):
+def _gcp(*, audience, aws_region, session, credential, token_file):
     return gcp_proof(audience=audience, credential=credential)
 
 
-_SIGNERS = {"aws": _aws, "azure": _azure, "gcp": _gcp}
+def _oidc(*, audience, aws_region, session, credential, token_file):
+    return oidc_proof(audience=audience, token_file=token_file)
+
+
+_SIGNERS = {"aws": _aws, "azure": _azure, "gcp": _gcp, "oidc": _oidc}
 KINDS = tuple(_SIGNERS)

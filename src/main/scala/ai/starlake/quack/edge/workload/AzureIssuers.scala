@@ -12,6 +12,8 @@ object AzureIssuers extends JwtKind:
 
   val kind: WorkloadKind = WorkloadKind.Azure
 
+  val soleAudience: Boolean = false
+
   private val Host = "https://login.microsoftonline.com"
   private val V2   = s"https://login\\.microsoftonline\\.com/(${WorkloadRules.GuidText})/v2\\.0".r
   private val V1   = s"https://sts\\.windows\\.net/(${WorkloadRules.GuidText})/".r
@@ -28,7 +30,11 @@ object AzureIssuers extends JwtKind:
   def tenantOf(issuer: WorkloadIssuer): String =
     issuer.issuerKey.stripPrefix(WorkloadRules.AzureKeyPrefix)
 
-  def keysUrl(issuer: WorkloadIssuer): String = s"$Host/${tenantOf(issuer)}/discovery/v2.0/keys"
+  /** The key pins the Entra tenant; both token versions name it. */
+  def issuerMatches(issuer: WorkloadIssuer, iss: String): Boolean = true
+
+  def keysAt(issuer: WorkloadIssuer): KeysAt =
+    KeysAt.Fixed(s"$Host/${tenantOf(issuer)}/discovery/v2.0/keys")
 
   /** The object id (`oid`) as the subject, once the token's tenant (`tid`) is the issuer's; the
     * caller is the client application (`azp` in v2, `appid` in v1), else the object id.

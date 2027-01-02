@@ -100,6 +100,22 @@
   `qod export download`, writes an `export.open` row. It does not say that the file arrived: the
   bucket's access logs do. A link from `qod export link` or `get_export` on a destination with links
   that anyone may use writes none.
+- **Workload identity for Kubernetes.** A pod signs in to Flight SQL over ADBC with a projected
+  service account token for the deployment's audience: a tenant admin adds an oidc issuer naming the
+  cluster's service account issuer URL (`qod tenant workload issuer add ... --kind oidc --issuer-url
+  <url>`, or a Kubernetes preset in the console: EKS, GKE, AKS, another cluster) and maps each
+  service account as `system:serviceaccount:<namespace>:<name>`. The keys come from the cluster's
+  discovery document, or, for a cluster the manager cannot reach, from the key set the issuer holds
+  (`--jwks-file`, `kubectl get --raw /openid/v1/jwks`), replaced when the cluster rotates its
+  signing key. The console's Edit on an oidc issuer changes its keys and its URL (the host's case, a
+  trailing `/`), and an empty Signing keys field returns it to the discovery document. `qod sql
+  --workload oidc` reads the token from the file `QOD_WORKLOAD_TOKEN_FILE` names and refuses to send
+  one whose `aud` is not the deployment's audience alone, as the manager does. The manager reads a
+  cluster's keys only from hosts on public addresses or listed in `QOD_AUTH_PRIVATE_ISSUER_HOSTS`. Any OIDC issuer can be trusted the same way. A
+  check of a token whose `iss` is not the oidc issuer's URL exactly (a trailing `/`, the case of its
+  host) says `issuer_mismatch`. A tenant admin chooses an oidc issuer's host, and one that hangs can
+  stall Flight SQL sign-ins for every tenant: read the guide's Security section before upgrading.
+  See examples/python/WORKLOAD_IDENTITY.md.
 
 ### Changed
 
@@ -166,6 +182,11 @@
 
 ### Fixed
 
+- **A workload identity mapped again signs in at once.** After a mapping was removed and added again
+  (or its issuer was), a client sending the same Azure or Google Cloud token was let in and then
+  refused at its first statement (`no longer mapped to this user; reconnect`) until the token was
+  renewed or the old session ended, an hour by default: the edge gave it back the session of the
+  removed mapping.
 - **The native Quack front door follows your transaction through every statement of a batch.** When
   you sent several statements at once, it read only the first word. After `ROLLBACK; BEGIN` or
   `COMMIT; BEGIN` the next statements committed one by one, and inside a transaction, after

@@ -7,19 +7,24 @@ import {
   checkLine,
   issuerConfigText,
   issuerCreateRequest,
+  issuerEditForm,
+  issuerEditRequest,
   issuerFormReady,
   issuerPresets,
   mappableUsers,
   mayCarryProofs,
   subjectHint,
+  type IssuerEdit,
   type IssuerForm,
+  type IssuerPreset,
 } from '../api/workloadIdentity';
 import { DeleteIcon } from './Icons';
 import { Modal } from './Modal';
 
 /** The issuer form's fields that depend on its kind: the Entra tenant for azure, the regions for
-  * aws, and for gcp, whose config is empty, a note. */
-export function IssuerKindFields({ form, onChange }: { form: IssuerForm; onChange: (form: IssuerForm) => void }) {
+  * aws, for gcp, whose config is empty, a note, and for oidc the issuer URL, the preset's `note` on
+  * where to find it, and the optional key set. */
+export function IssuerKindFields({ form, onChange, note }: { form: IssuerForm; onChange: (form: IssuerForm) => void; note?: string }) {
   return (
     <>
       {form.kind === 'azure' && (
@@ -44,7 +49,156 @@ export function IssuerKindFields({ form, onChange }: { form: IssuerForm; onChang
           account by its unique id. A tenant holds one.
         </p>
       )}
+      {form.kind === 'oidc' && (
+        <>
+          <label>
+            Issuer URL
+            <input
+              value={form.issuerUrl}
+              onChange={ev => onChange({ ...form, issuerUrl: ev.target.value })}
+              placeholder="https://..., exactly the iss of its tokens"
+            />
+          </label>
+          {/* A preset's note quotes a URL with no break opportunity: let it wrap anywhere. */}
+          {note && <p className="subtle" style={{ overflowWrap: 'anywhere' }}>{note}</p>}
+          <label>
+            Signing keys (optional)
+            <textarea
+              value={form.jwks}
+              onChange={ev => onChange({ ...form, jwks: ev.target.value })}
+              rows={8}
+              placeholder='{"keys": [...]}'
+              spellCheck={false}
+            />
+          </label>
+          <p className="subtle">
+            Left empty, the keys are read from the issuer's discovery document, which the manager must reach over
+            HTTPS with a certificate it trusts. Each pod mounts a projected token for this issuer's audience
+            (serviceAccountToken.audience); map each service account as
+            system:serviceaccount:&lt;namespace&gt;:&lt;name&gt;.
+          </p>
+        </>
+      )}
     </>
+  );
+}
+
+const nowrap = { whiteSpace: 'nowrap' } as const;
+
+/** An issuer row's actions, on one line: Edit for an oidc issuer (its URL and keys; the other kinds
+  * have nothing to edit here), then remove. */
+export function IssuerRowActions({ issuer, onEdit, onRemove }: { issuer: WorkloadIssuer; onEdit: () => void; onRemove: () => void }) {
+  return (
+    <div style={{ display: 'inline-flex', gap: '.5rem', alignItems: 'center', whiteSpace: 'nowrap' }}>
+      {issuer.kind === 'oidc' && (
+        <button type="button" className="secondary" style={{ padding: '.35rem .75rem' }} aria-label={`Edit ${issuer.name}`} onClick={onEdit}>
+          Edit
+        </button>
+      )}
+      <button type="button" className="icon-btn" title="Remove" aria-label={`Remove ${issuer.name}`} onClick={onRemove}>
+        <DeleteIcon />
+      </button>
+    </div>
+  );
+}
+
+/** One row of the issuers table. The name and the audience stay whole (they hold `-` and `.`, where
+  * a browser may break), so the long Trusts column is the one that wraps, anywhere, as a URL may
+  * hold no break point at all; it keeps a minimum width so that a long audience does not squeeze
+  * it to a letter per line. The no-audience warning is prose and wraps. */
+export function IssuerRow({ issuer, onEdit, onRemove }: { issuer: WorkloadIssuer; onEdit: () => void; onRemove: () => void }) {
+  const note = audienceNote(issuer);
+  return (
+    <tr>
+      <td style={nowrap}>{issuer.name}</td>
+      <td>{issuer.kind}</td>
+      <td style={{ minWidth: '10rem' }}><code style={{ overflowWrap: 'anywhere' }}>{issuerConfigText(issuer)}</code></td>
+      <td>
+        {issuer.effectiveAudience ? <code style={nowrap}>{issuer.effectiveAudience}</code> : null}
+        {note && <div className="login-err">{note}</div>}
+      </td>
+      <td className="actions">
+        <IssuerRowActions issuer={issuer} onEdit={onEdit} onRemove={onRemove} />
+      </td>
+    </tr>
+  );
+}
+
+/** The fields of an oidc issuer's Edit: its URL, of which only the host's case and one trailing
+  * '/' may change (the server refuses any other change, `issuer_key_fixed`), and its key set. */
+export function IssuerEditFields({ edit, onChange }: { edit: IssuerEdit; onChange: (edit: IssuerEdit) => void }) {
+  return (
+    <>
+      <label>
+        Issuer URL
+        <input value={edit.issuerUrl} onChange={ev => onChange({ ...edit, issuerUrl: ev.target.value })} spellCheck={false} autoFocus />
+      </label>
+      <p className="subtle">
+        Exactly the iss of its tokens: only the host's case and one trailing <code>/</code> may change; another URL
+        is another issuer, so add it instead.
+      </p>
+      <label>
+        Signing keys
+        <textarea
+          value={edit.jwks}
+          onChange={ev => onChange({ ...edit, jwks: ev.target.value })}
+          rows={8}
+          placeholder='{"keys": [...]}'
+          spellCheck={false}
+        />
+      </label>
+      <p className="subtle">
+        The cluster's current key set (kubectl get --raw /openid/v1/jwks): tokens signed with a key it no longer
+        holds stop signing in. Or leave it empty to read the keys from the cluster's discovery document.
+      </p>
+    </>
+  );
+}
+
+/** The issuers table. When the columns kept whole are wider than the card (a long audience on a
+  * narrow window), it scrolls inside the card rather than pushing the page sideways. */
+export function IssuersTable({ issuers, onEdit, onRemove }: {
+  issuers: WorkloadIssuer[];
+  onEdit: (issuer: WorkloadIssuer) => void;
+  onRemove: (issuer: WorkloadIssuer) => void;
+}) {
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <table>
+        <thead>
+          <tr>
+            <th style={{ textAlign: 'left' }}>Name</th>
+            <th style={{ textAlign: 'left' }}>Kind</th>
+            <th style={{ textAlign: 'left' }}>Trusts</th>
+            <th style={{ textAlign: 'left' }}>Audience</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {issuers.map(i => (
+            <IssuerRow key={i.name} issuer={i} onEdit={() => onEdit(i)} onRemove={() => onRemove(i)} />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** What the check card says, with each CLI flag kept whole: a line breaks after a hyphen, which
+  * would leave a flag's `--` at a line's end. */
+export function CheckCommandText({ tenant }: { tenant: string }) {
+  return (
+    <p className="subtle">
+      Paste a proof (the <code>Bearer qod_wi_v1_...</code> value a workload sends, which{' '}
+      <code>qod_cli.workload.authorization</code> makes) to see which user it signs in as, or why it is refused.
+      Nothing opens and the proof is not kept. On the workload itself,{' '}
+      <code>qod tenant workload check {tenant} <span style={nowrap}>--workload aws</span></code> (or{' '}
+      <code><span style={nowrap}>--workload gcp</span></code> where a service account's credentials are,{' '}
+      <code><span style={nowrap}>--workload oidc</span> <span style={nowrap}>--token-file &lt;the projected token&gt;</span></code>{' '}
+      in a pod, or{' '}
+      <code><span style={nowrap}>--workload azure</span> <span style={nowrap}>--audience &lt;the issuer's audience&gt;</span></code>{' '}
+      for an Azure workload) checks one without pasting it.
+    </p>
   );
 }
 
@@ -59,6 +213,8 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
   const [users, setUsers] = useState<UserResponse[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [issuerForm, setIssuerForm] = useState<IssuerForm | null>(null);
+  const [issuerNote, setIssuerNote] = useState<string | undefined>(undefined);
+  const [editForm, setEditForm] = useState<{ issuer: WorkloadIssuer; edit: IssuerEdit } | null>(null);
   const [mappingForm, setMappingForm] = useState<{ issuer: string; subject: string; user: string } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   // The proof signs in until it expires: it lives in this state only, goes out in the check's
@@ -92,15 +248,49 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
 
   function closeForms() {
     setIssuerForm(null);
+    setIssuerNote(undefined);
     setMappingForm(null);
+    setEditForm(null);
+    setFormError(null);
+  }
+
+  // Each form starts with no refusal: an earlier one was about another form or another preset.
+  function startIssuer(p: IssuerPreset) {
+    setIssuerForm(p.form);
+    setIssuerNote(p.note);
+    setFormError(null);
+  }
+
+  function startEdit(i: WorkloadIssuer) {
+    setEditForm({ issuer: i, edit: issuerEditForm(i) });
+    setFormError(null);
+  }
+
+  function startMapping(first: WorkloadIssuer) {
+    setMappingForm({ issuer: first.name, subject: '', user: users[0]?.username ?? '' });
     setFormError(null);
   }
 
   async function addIssuer(ev: React.FormEvent) {
     ev.preventDefault();
-    if (!issuerForm) return;
+    // An unreadable key set would be sent as none: the issuer would read discovery instead.
+    if (!issuerForm || !issuerFormReady(issuerForm)) return;
     try {
       await api.createWorkloadIssuer(issuerCreateRequest(tenant, issuerForm));
+      closeForms();
+      await reload();
+    } catch (e) {
+      setFormError(errorMessage(e));
+    }
+  }
+
+  async function saveEdit(ev: React.FormEvent) {
+    ev.preventDefault();
+    if (!editForm) return;
+    const request = issuerEditRequest(tenant, editForm.issuer, editForm.edit);
+    if (!request) return;
+    try {
+      await api.updateWorkloadIssuer(request);
       closeForms();
       await reload();
     } catch (e) {
@@ -173,58 +363,26 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
           <div className="card-title" style={{ margin: 0 }}>Issuers</div>
           {defaults && !issuerForm && (
-            <button onClick={() => setIssuerForm(issuerPresets(defaults)[0].form)}>Add issuer</button>
+            <button onClick={() => startIssuer(issuerPresets(defaults)[0])}>Add issuer</button>
           )}
         </div>
         <p className="subtle">
           The cloud accounts this tenant trusts: for AWS, the regions whose STS may vouch for a caller; for Azure, the
           Entra tenant whose tokens it accepts; for Google Cloud, Google-signed ID tokens, the mappings naming which
-          service accounts sign in.
+          service accounts sign in; for Kubernetes (or any OIDC issuer), a cluster's service account issuer.
         </p>
         {issuers === null
           ? <div className="loading">Loading...</div>
           : issuers.length === 0
             ? <p className="subtle">No issuer.</p>
-            : (
-              <table>
-                <thead>
-                  <tr>
-                    <th style={{ textAlign: 'left' }}>Name</th>
-                    <th style={{ textAlign: 'left' }}>Kind</th>
-                    <th style={{ textAlign: 'left' }}>Trusts</th>
-                    <th style={{ textAlign: 'left' }}>Audience</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {issuers.map(i => (
-                    <tr key={i.name}>
-                      <td>{i.name}</td>
-                      <td>{i.kind}</td>
-                      <td><code>{issuerConfigText(i)}</code></td>
-                      <td>
-                        {i.effectiveAudience ? <code>{i.effectiveAudience}</code> : null}
-                        {audienceNote(i) && <div className="login-err">{audienceNote(i)}</div>}
-                      </td>
-                      <td>
-                        <button className="icon-btn" title="Remove" aria-label={`Remove ${i.name}`} onClick={() => { void removeIssuer(i); }}>
-                          <DeleteIcon />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+            : <IssuersTable issuers={issuers} onEdit={startEdit} onRemove={i => { void removeIssuer(i); }} />}
       </div>
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
           <div className="card-title" style={{ margin: 0 }}>Mappings</div>
           {issuers && issuers.length > 0 && !mappingForm && (
-            <button onClick={() => setMappingForm({ issuer: issuers[0].name, subject: '', user: users[0]?.username ?? '' })}>
-              Add mapping
-            </button>
+            <button onClick={() => startMapping(issuers[0])}>Add mapping</button>
           )}
         </div>
         <p className="subtle">Which cloud identity signs in as which user. The user's roles and pool grants apply as for a password sign-in.</p>
@@ -262,15 +420,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
 
       <div className="card">
         <div className="card-title">Check a proof</div>
-        <p className="subtle">
-          Paste a proof (the <code>Bearer qod_wi_v1_...</code> value a workload sends, which{' '}
-          <code>qod_cli.workload.authorization</code> makes) to see which user it signs in as, or why it is refused.
-          Nothing opens and the proof is not kept. On the workload itself,{' '}
-          <code>qod tenant workload check {tenant} --workload aws</code> (or{' '}
-          <code>--workload gcp</code> where a service account's credentials are, or{' '}
-          <code>--workload azure --audience &lt;the issuer's audience&gt;</code> for an Azure workload) checks one
-          without pasting it.
-        </p>
+        <CheckCommandText tenant={tenant} />
         {!proofsTravelSafely && (
           <div className="login-err">
             This console is open over plain HTTP: a proof pasted here would cross the network in the clear, and it
@@ -299,12 +449,12 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
       </div>
 
       {issuerForm && defaults && (
-        <Modal maxWidth={560} onClose={closeForms}>
+        <Modal maxWidth={560} scrollBackdrop onClose={closeForms}>
           <div className="card-title">Add an issuer</div>
           <form onSubmit={addIssuer}>
             <label>
               Start from
-              <select onChange={ev => setIssuerForm(issuerPresets(defaults)[Number(ev.target.value)].form)}>
+              <select onChange={ev => startIssuer(issuerPresets(defaults)[Number(ev.target.value)])}>
                 {issuerPresets(defaults).map((p, n) => <option key={n} value={n}>{p.label}</option>)}
               </select>
             </label>
@@ -312,7 +462,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
               Name
               <input value={issuerForm.name} onChange={ev => setIssuerForm({ ...issuerForm, name: ev.target.value })} autoFocus />
             </label>
-            <IssuerKindFields form={issuerForm} onChange={setIssuerForm} />
+            <IssuerKindFields form={issuerForm} onChange={setIssuerForm} note={issuerNote} />
             <label>
               Audience
               <input
@@ -336,7 +486,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
       )}
 
       {mappingForm && issuers && (
-        <Modal maxWidth={560} onClose={closeForms}>
+        <Modal maxWidth={560} scrollBackdrop onClose={closeForms}>
           <div className="card-title">Add a mapping</div>
           <form onSubmit={addMapping}>
             <label>
@@ -368,6 +518,22 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
             <div className="row" style={{ gap: 8, marginTop: '1rem', justifyContent: 'flex-end' }}>
               <button type="button" className="cancel-button" style={{ minWidth: '7rem' }} onClick={closeForms}>Cancel</button>
               <button type="submit" style={{ minWidth: '7rem' }} disabled={!mappingForm.subject.trim() || !mappingForm.user}>Add</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {editForm && (
+        <Modal maxWidth={560} scrollBackdrop onClose={closeForms}>
+          <div className="card-title">Edit issuer {editForm.issuer.name}</div>
+          <form onSubmit={saveEdit}>
+            <IssuerEditFields edit={editForm.edit} onChange={edit => setEditForm({ ...editForm, edit })} />
+            {formError && <div className="login-err">Error: {formError}</div>}
+            <div className="row" style={{ gap: 8, marginTop: '1rem', justifyContent: 'flex-end' }}>
+              <button type="button" className="cancel-button" style={{ minWidth: '7rem' }} onClick={closeForms}>Cancel</button>
+              <button type="submit" style={{ minWidth: '7rem' }} disabled={issuerEditRequest(tenant, editForm.issuer, editForm.edit) === null}>
+                Save
+              </button>
             </div>
           </form>
         </Modal>

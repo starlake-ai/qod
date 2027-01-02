@@ -87,6 +87,20 @@ class WorkloadIdentityConfigSpec extends AnyFlatSpec with Matchers:
     refusal should include("invalid_config")
   }
 
+  it should "read an oidc preset's issuer URL, and refuse one that is not https" in {
+    val eks = "https://oidc.eks.eu-west-3.amazonaws.com/id/ABC123"
+    val c   = load(
+      s"""quack-flightsql.workloadIdentity.presets = [{ name = "corp-eks", kind = "oidc", config { issuerUrl = "$eks" } }]"""
+    ).toOption.get
+    c.presets.map(p => (p.name, p.kind, p.configJson)) shouldBe
+      List(("corp-eks", "oidc", Json.obj("issuerUrl" -> Json.fromString(eks))))
+    val refusal = load(
+      """quack-flightsql.workloadIdentity.presets = [{ name = "corp-k8s", kind = "oidc", config { issuerUrl = "http://k8s.example.com" } }]"""
+    ).left.toOption.get
+    refusal should include("presets[0]")
+    refusal should include("invalid_config")
+  }
+
   it should "refuse a bad audience, an unknown region and a bad preset, naming the setting" in {
     load("""quack-flightsql.workloadIdentity.audience = "a b"""").left.toOption.get should include(
       "QOD_WORKLOAD_AUDIENCE"

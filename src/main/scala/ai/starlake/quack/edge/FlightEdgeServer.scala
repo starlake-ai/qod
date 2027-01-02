@@ -403,8 +403,10 @@ final class FlightEdgeServer(
                   bearer match
                     case None    => authResult(bindNew())
                     case Some(b) =>
-                      // The session this bearer bound, while it lives and names the same user
-                      // and pool; else a new one. Atomic per key, so calls racing on a first
+                      // The session this bearer bound, while it lives and names the same user,
+                      // pool and workload mapping (a session of a mapping removed since is
+                      // refused for good, and a pod sends one token for up to its whole life);
+                      // else a new one. Atomic per key, so calls racing on a first
                       // connection share one session.
                       val key = FlightEdgeServer.bearerSessionKey(
                         b,
@@ -421,7 +423,10 @@ final class FlightEdgeServer(
                             val live = Option(old).filter(p =>
                               ConnectionContext
                                 .entry(p)
-                                .exists(e => e.user == bound.user && e.poolKey == targetKey)
+                                .exists(e =>
+                                  e.user == bound.user && e.poolKey == targetKey &&
+                                    e.workloadMappingId == bound.workloadMappingId
+                                )
                             )
                             live.getOrElse(bindNew())
                         )

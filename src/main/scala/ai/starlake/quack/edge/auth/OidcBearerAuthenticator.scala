@@ -179,6 +179,13 @@ object OidcBearerAuthenticator extends LazyLogging:
     */
   private[edge] val JwksUnavailable = "JWKS unavailable"
 
+  /** What the retriever throws when no exchange with identity providers is free
+    * ([[BoundedHttp.Busy]]). Its message is [[JwksUnavailable]], as for any other failure, so every
+    * caller reads it as one; a reader that remembers failures tells it apart by its type and does
+    * not remember it, as it says nothing of the issuer (`OidcDiscovery`'s rule).
+    */
+  private[edge] final class JwksBusy extends IOException(JwksUnavailable)
+
   /** The shape of [[BoundedHttp.send]], so that a spec can see what the retriever asks of it. */
   private[auth] type Send =
     (HttpRequest, Int, Long, String, BoundedHttp.Exchanges, HttpClient.Redirect) => Either[
@@ -218,7 +225,7 @@ object OidcBearerAuthenticator extends LazyLogging:
       case Left(BoundedHttp.Busy) =>
         // Below WARN: a refusal is the cheapest thing an anonymous caller can ask for.
         logger.debug(s"JWKS read refused: ${BoundedHttp.Busy}")
-        throw new IOException(JwksUnavailable)
+        throw new JwksBusy()
       case Left(why) =>
         logger.warn(s"JWKS read failed: $why")
         throw new IOException(JwksUnavailable)

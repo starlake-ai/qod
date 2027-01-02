@@ -177,7 +177,7 @@ class ManifestWorkloadIssuerSpec extends AnyFlatSpec with Matchers:
     refused(
       issuer(ManifestWorkloadMapping(Reader, "alice")).copy(kind = "gcp", config = Json.obj())
     ) should include("invalid_subject")
-    refused(issuer().copy(kind = "oidc")) should include("unsupported_kind")
+    refused(issuer().copy(kind = "oidc")) should include("invalid_config")
     refused(issuer().copy(kind = "ldap")) should include("invalid_kind")
     refused(issuer().copy(name = "9lives")) should include("invalid_name")
     refused(issuer().copy(audience = Some("not an audience"))) should include("invalid_audience")
@@ -247,6 +247,30 @@ class ManifestWorkloadIssuerSpec extends AnyFlatSpec with Matchers:
       .workloadIssuers
       .get
       .find(_.name == "corp-gcp") shouldBe Some(gcp)
+  }
+
+  it should "round-trip an oidc issuer holding its keys, and its service account mappings" in {
+    val (store, _) = seeded()
+    val url        = "https://k8s.example.com"
+    val keys       = ai.starlake.quack.edge.workload.JwtWorkloadVerifierSpec
+      .jwksJson(ai.starlake.quack.edge.workload.JwtWorkloadVerifierSpec.Key)
+    val k8s = ManifestWorkloadIssuer(
+      "corp-k8s",
+      "oidc",
+      Json.obj("issuerUrl" -> Json.fromString(url), "jwks" -> keys),
+      None,
+      List(ManifestWorkloadMapping(" system:serviceaccount:etl:loader ", "bob"))
+    )
+    val both = Some(List(issuer(ManifestWorkloadMapping(Reader, "alice")), k8s))
+    run(withIssuers(exported(store), both), store) shouldBe Right(())
+    val stored = store.listWorkloadIssuers("acme").find(_.name == "corp-k8s").get
+    (stored.kind, stored.issuerKey, stored.oidcIssuerUrl, stored.oidcJwks.isDefined) shouldBe
+      ((WorkloadKind.Oidc, s"oidc:$url", url, true))
+    store.listWorkloadMappings("acme").map(_.mapping.subject) should
+      contain("system:serviceaccount:etl:loader")
+    val before = store.listWorkloadIssuers("acme").map(i => (i.id, i.updatedAt))
+    run(exported(store), store) shouldBe Right(())
+    store.listWorkloadIssuers("acme").map(i => (i.id, i.updatedAt)) shouldBe before
   }
 
   it should "map only a user of the issuer's own tenant, never another tenant's or a tenant-less row" in {

@@ -313,6 +313,28 @@ class OidcBearerAuthenticatorJwksSpec extends AnyFlatSpec with Matchers with Bef
       )
   }
 
+  // A reader that remembers failures (the workload oidc discovery) must not remember a full
+  // exchange pool, which says nothing of the issuer: it is the one failure of its own type, its
+  // message the fixed text every other caller reads.
+  it should "throw JwksBusy for a full exchange pool only, with the fixed text either way" in {
+    def thrownFor(answer: Either[String, (Int, String)]): IOException =
+      intercept[IOException](
+        OidcBearerAuthenticator
+          .retrieverOver((_, _, _, _, _, _) => answer)
+          .retrieveResource(new java.net.URL("https://idp.example/jwks"))
+      )
+    val busy = thrownFor(Left(BoundedHttp.Busy))
+    busy shouldBe a[OidcBearerAuthenticator.JwksBusy]
+    busy.getMessage shouldBe "JWKS unavailable"
+    List(Left("connect timed out"), Right((500, "down"))).foreach { answer =>
+      withClue(answer) {
+        val failed = thrownFor(answer)
+        failed should not be a[OidcBearerAuthenticator.JwksBusy]
+        failed.getMessage shouldBe "JWKS unavailable"
+      }
+    }
+  }
+
   // The read of a key set is one of the exchanges with identity providers that run at most 128 at
   // once. With none free it answers the same fixed text as for any other failure, and asks nobody.
   it should "answer the fixed text, asking nobody, while every identity provider exchange is taken" in {

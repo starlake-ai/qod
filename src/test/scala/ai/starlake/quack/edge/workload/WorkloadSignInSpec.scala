@@ -19,6 +19,7 @@ import org.scalatest.matchers.should.Matchers
 import java.net.http.HttpRequest
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
+import scala.jdk.CollectionConverters.*
 
 class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
   import AwsWorkloadVerifierSpec.*
@@ -51,6 +52,15 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
     Dir(issuerRows = List(Issuer, GcpIssuer), mappingRows = mappings)
   private def gcpProof(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.gcpClaims(aud = List(Audience))) =
     Jwt.proof(c)
+
+  // No audience of its own: a projected token names the deployment's.
+  private val OidcIssuer  = Jwt.oidcIssuer()
+  private val OidcMapping = WorkloadMapping("6" * 32, OidcIssuer.id, Alice.id, Jwt.K8sSubject, 0L)
+  private def oidcDir(mappings: List[WorkloadMapping] = List(Mapping, OidcMapping)) =
+    Dir(issuerRows = List(Issuer, OidcIssuer), mappingRows = mappings)
+  private def oidcProof(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.k8sClaims(aud = List(Audience))) =
+    Jwt.proof(c)
+  private def oidcKeys() = new Jwt.Keys(documents = Map(Jwt.K8sDiscovery -> Jwt.discovery()))
 
   private final class Dir(
       issuerRows: List[WorkloadIssuer] = List(Issuer),
@@ -373,6 +383,28 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
       Some(WorkloadCategory.StsUnavailable)
   }
 
+  it should "name the issuer it resolved when the cloud does not answer" in {
+    // STS down: the aws issuer was found before STS was asked.
+    signIn(sts = _ => Left("down")).check("acme", proof()) shouldBe
+      WorkloadCheck(
+        Some(WorkloadCategory.StsUnavailable),
+        Some("corp-aws"),
+        None,
+        None,
+        None,
+        None
+      )
+    // Keys not fetched: the azure and oidc issuers were found before their keys were read.
+    val down = new Jwt.Keys()
+    down.up = false
+    val azure = signIn(dir = azureDir(), keys = down).check("acme", Jwt.proof())
+    (azure.category, azure.issuer) shouldBe
+      ((Some(WorkloadCategory.KeysUnavailable), Some(AzureIssuer.name)))
+    val oidc = signIn(dir = oidcDir(), keys = down).check("acme", oidcProof())
+    (oidc.category, oidc.issuer, oidc.subject, oidc.user) shouldBe
+      ((Some(WorkloadCategory.KeysUnavailable), Some(OidcIssuer.name), None, None))
+  }
+
   "stillMaps" should "follow the directory" in {
     val s = signIn()
     s.stillMaps(Mapping.id, Alice.id) shouldBe true
@@ -556,6 +588,83 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
         signIn(dir = gcpDir()),
         signIn(dir = gcpDir(mappings = List(Mapping))),
         signIn(dir = gcpDir(), keys = down)
+      ).flatMap(s =>
+        List(
+          s.signIn(secret.head, Some("acme"), Some("sales"), superuser = false).toString,
+          s.check("acme", "Bearer " + secret.head).toString
+        )
+      )
+    }
+    log should not be empty
+    for
+      text <- answers ++ log.map(_.getFormattedMessage)
+      s    <- secret
+    do withClue(s"${s.take(20)} in $text")(text should not include s)
+  }
+
+  "a Kubernetes service account token" should "sign in its mapped user, its sub the caller" in {
+    val keys = oidcKeys()
+    signIn(dir = oidcDir(), keys = keys)
+      .signIn(oidcProof(), Some("acme"), Some("sales"), superuser = false) match
+      case Right((id, pool)) =>
+        (id.issuer.name, id.subject, id.caller, id.user.username, pool) shouldBe
+          (("corp-k8s", Jwt.K8sSubject, Jwt.K8sSubject, "alice", "sales"))
+      case other => fail(other.toString)
+    keys.urls.asScala.toList shouldBe List(Jwt.K8sDiscovery, Jwt.K8sKeysUrl)
+  }
+
+  it should "be refused with its category, fetching nothing for an issuer it does not match" in {
+    val keys = oidcKeys()
+    val s    = signIn(dir = oidcDir(), keys = keys)
+    category(
+      s,
+      oidcProof(Jwt.k8sClaims(iss = "https://other.example.com", aud = List(Audience)))
+    ) shouldBe
+      WorkloadCategory.UnknownIssuer
+    category(s, oidcProof(Jwt.k8sClaims(iss = Jwt.K8sIssuer + "/", aud = List(Audience)))) shouldBe
+      WorkloadCategory.IssuerMismatch
+    keys.fetches.get() shouldBe 0
+    val fetched = signIn(dir = oidcDir(), keys = oidcKeys())
+    category(
+      fetched,
+      oidcProof(Jwt.k8sClaims(aud = List("https://kubernetes.default.svc")))
+    ) shouldBe
+      WorkloadCategory.WrongAudience
+    category(fetched, oidcProof(Jwt.k8sClaims(aud = List(Audience), sub = None))) shouldBe
+      WorkloadCategory.MissingClaim
+    category(
+      signIn(dir = oidcDir(mappings = List(Mapping)), keys = oidcKeys()),
+      oidcProof()
+    ) shouldBe
+      WorkloadCategory.NoMapping
+  }
+
+  it should "be answered unavailable when the cluster's discovery cannot be read, and explained" in {
+    val down = new Jwt.Keys()
+    down.up = false
+    signIn(dir = oidcDir(), keys = down)
+      .signIn(oidcProof(), Some("acme"), Some("sales"), superuser = false) shouldBe
+      Left(WorkloadRefusal.Unavailable(WorkloadSignIn.UnavailableMessage))
+    signIn(dir = oidcDir(), keys = down).check("acme", oidcProof()).category shouldBe
+      Some(WorkloadCategory.KeysUnavailable)
+    val ok = signIn(dir = oidcDir(), keys = oidcKeys()).check("acme", s"Bearer ${oidcProof()}")
+    (ok.category, ok.issuer, ok.subject, ok.caller, ok.user) shouldBe
+      ((None, Some("corp-k8s"), Some(Jwt.K8sSubject), Some(Jwt.K8sSubject), Some("alice")))
+    WorkloadCategory.explain(WorkloadCategory.IssuerMismatch) should include("trailing '/'")
+    WorkloadCategory.explain(WorkloadCategory.KeysUnavailable) should include("--jwks-file")
+    WorkloadCategory.explain(WorkloadCategory.WrongAudience) should include("serviceAccountToken")
+  }
+
+  it should "never log or answer its token or signature" in {
+    val token  = Jwt.signed(Jwt.k8sClaims(aud = List(Audience)))
+    val secret = List(JwtWorkloadVerifier.Prefix + token, token, token.split('.')(2))
+    val down   = new Jwt.Keys()
+    down.up = false
+    val (answers, log) = LogCapture.logged(LoggerName) {
+      List(
+        signIn(dir = oidcDir(), keys = oidcKeys()),
+        signIn(dir = oidcDir(mappings = List(Mapping)), keys = oidcKeys()),
+        signIn(dir = oidcDir(), keys = down)
       ).flatMap(s =>
         List(
           s.signIn(secret.head, Some("acme"), Some("sales"), superuser = false).toString,
