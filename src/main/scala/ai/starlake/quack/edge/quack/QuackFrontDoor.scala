@@ -1293,8 +1293,16 @@ final class QuackFrontDoor(
     */
   private def commitPending(s: QuackSession, st: QuackStatement): IO[Option[String]] =
     IO.uncancelable { poll =>
+      // Nothing is claimed for a COMMIT already called off, or a kill would read as too late.
+      if st.commit.calledOff then
+        IO.pure(
+          Some(
+            if st.stop.exists(_.failure.isDefined) then QuackFrontDoor.StoppedWriteMessage
+            else QuackFrontDoor.CalledOffWriteMessage
+          )
+        )
       // The COMMIT is claimed from the stop first: a stop that lost leaves the statement registered.
-      if st.commit.notKept && st.stop.exists(!_.take()) then
+      else if st.commit.notKept && st.stop.exists(!_.take()) then
         IO.pure(Some(QuackFrontDoor.StoppedWriteMessage))
       else if st.commit.take() then
         poll(st.link.runDiscard("COMMIT", st.clientQueryId))

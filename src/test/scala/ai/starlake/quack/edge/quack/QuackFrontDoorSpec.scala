@@ -1705,6 +1705,46 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         fx.router.registry.list() shouldBe empty
       }
 
+  it should "not answer a kill committing while the node stops it" in:
+    import java.util.concurrent.{CountDownLatch, TimeUnit}
+    import java.util.concurrent.atomic.AtomicBoolean
+    val fx = setup(stamping = true)
+    fx.transport.prepareNeedsMore = true
+    fx.transport.fetchChunksBeforeEnd = 0
+    val connId = connect(fx)
+    prepare(fx, connId, StampedWrite)
+    val id       = fx.router.registry.list().head.id
+    val handlers = new ActiveStatementHandlers(
+      fx.router.registry,
+      fx.router.history,
+      fx.journal,
+      new InMemoryControlPlaneStore(),
+      haEnabled = false
+    )
+    val stopping = new CountDownLatch(1)
+    val go       = new CountDownLatch(1)
+    val first    = new AtomicBoolean(true)
+    fx.transport.onCancel = () =>
+      if first.getAndSet(false) then
+        stopping.countDown(); go.await(5, TimeUnit.SECONDS); ()
+    var leaving = Option.empty[cats.effect.FiberIO[Array[Byte]]]
+    fx.transport.duringFetch = Some { () =>
+      leaving = Some(fx.door.handle(encodeDisconnect(connId)).start.unsafeRunSync())
+      stopping.await(5, TimeUnit.SECONDS)
+      ()
+    }
+    // The node answered this FETCH with the end, after the client left.
+    try
+      errorText(fetch(fx, connId)) shouldBe QuackFrontDoor.CalledOffWriteMessage
+      fx.router.registry.list().map(_.id) shouldBe List(id)
+      handlers
+        .kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
+        .unsafeRunSync() shouldBe Right(KillStatementResponse("accepted"))
+    finally go.countDown()
+    leaving.foreach(_.joinWithNever.timeout(5.seconds).unsafeRunSync())
+    commits(fx) shouldBe 0
+    fx.router.registry.list() shouldBe empty
+
   "a stamped write whose client moves on during its COMMIT" should "stay listed, uninterrupted, until the COMMIT ends" in:
     for leaves <- List(false, true); refused <- List(false, true) do
       val fx = setup(stamping = true)
@@ -3785,6 +3825,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       withClue("statements recorded as stopped: ")(found shouldBe 0)
       end shouldBe fetchResp(false)
       fx.router.registry.list() shouldBe Nil
+      // The refused stop left no mark: a late FETCH of the kept write does not read as stopped.
+      fx.sessions.get(connId).get.current.get().flatMap(_.stopped) shouldBe None
+      messageType(fetch(fx, connId)) should not be Type.ErrorResponse
 
     it should "record that COMMIT when the node refuses it" in:
       val conflict = "Transaction conflict: catalog was modified by a concurrent transaction"
