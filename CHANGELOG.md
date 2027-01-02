@@ -49,6 +49,8 @@
   such managers restart each other's nodes and queries fail, and the default log did not tell why.
   Each one now logs an ERROR when it finds that the other replaced its node. Nothing else changes:
   this set-up stays unsupported. It is not reported with `QOD_RECONCILE_INTERVAL_SEC=0`.
+- **The console shows comments.** The catalog's table and column views show the `COMMENT ON` text the
+  catalog routes already return.
 - **A manifest can declare a user's personal access tokens.** `users[].tokens` takes a name, the
   token's SHA-256 hash, an expiry and the scope fields of `qod auth pat create`. The same token then
   works on every manager set up from that manifest. `qod manifest token` makes a token and prints it

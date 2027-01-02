@@ -14,6 +14,7 @@ import SnapshotPicker, { parseSnapshotSelector, type SnapshotSelectorValue } fro
 import Tabs from '../components/Tabs';
 import CatalogHistoryPanel from '../components/CatalogHistoryPanel';
 import RestoreDialog from '../components/RestoreDialog';
+import CatalogComment from '../components/CatalogComment';
 import PreviewTable from '../components/PreviewTable';
 import { catalogPath, dashboardPath, tenantHome } from '../nav/links';
 
@@ -349,6 +350,12 @@ export default function CatalogTableDetail() {
             <h3 style={{ marginTop: 0 }}>Summary</h3>
             <table style={{ borderCollapse: 'collapse' }}>
               <tbody>
+                {detail.table.comment && (
+                  <tr>
+                    <td style={{ paddingRight: 16, color: '#555', verticalAlign: 'top' }}>Comment</td>
+                    <td><CatalogComment of={detail.table} /></td>
+                  </tr>
+                )}
                 <tr>
                   <td style={{ paddingRight: 16, color: '#555' }}>Rows</td>
                   <td>
@@ -459,6 +466,7 @@ export default function CatalogTableDetail() {
                           <th align="left">Type</th>
                           <th align="left">Nullable</th>
                           <th align="left">PK</th>
+                          <th align="left">Comment</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -469,6 +477,7 @@ export default function CatalogTableDetail() {
                             <td><code>{c.typeName}</code></td>
                             <td>{c.nullable ? 'yes' : 'no'}</td>
                             <td>{c.isPrimaryKey ? 'yes' : ''}</td>
+                            <td><CatalogComment of={c} /></td>
                           </tr>
                         ))}
                       </tbody>
