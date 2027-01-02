@@ -53,9 +53,10 @@ def test_oidc_proof_refuses_a_token_for_another_audience_without_printing_it(tok
     with pytest.raises(ValueError) as refused:
         workload.authorization("oidc", audience="wh.example.com", token_file=path)
     text = str(refused.value)
-    assert "https://kubernetes.default.svc.cluster.local" in text
+    assert text.startswith(
+        f"the token in {path} is for https://kubernetes.default.svc.cluster.local, not wh.example.com:"
+    )
     assert "serviceAccountToken" in text
-    assert path in text
     assert SIGNATURE not in text
 
 
@@ -77,7 +78,9 @@ def test_oidc_proof_refuses_an_unreadable_file_or_one_without_a_jwt(tmp_path):
     missing = "cannot read the token file .*: No such file or directory"
     with pytest.raises(RuntimeError, match=missing):
         workload.authorization("oidc", audience="a", token_file=str(tmp_path / "missing"))
-    with pytest.raises(RuntimeError, match="cannot read the token file .*: Is a directory"):
+    # Windows says "Permission denied" of a directory.
+    a_directory = "cannot read the token file .*: (Is a directory|Permission denied)"
+    with pytest.raises(RuntimeError, match=a_directory):
         workload.authorization("oidc", audience="a", token_file=str(tmp_path))
     garbage = tmp_path / "garbage"
     garbage.write_text("not a token", encoding="ascii")
