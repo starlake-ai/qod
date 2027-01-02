@@ -23,7 +23,7 @@ object NodeInterrupt:
     */
   val Every: FiniteDuration = 200.millis
 
-  /** The bound on one cancel request. */
+  /** The bound on one stop: a cancel, and the ones that follow it ([[untilStopped]]). */
   val Within: FiniteDuration = 2.seconds
 
   /** What a call answers when its interrupt completed before the statement left: nothing sent. */
@@ -31,10 +31,28 @@ object NodeInterrupt:
 
   /** `call`, during which `cancel` goes to the node once `interrupt` completes, and again every
     * [[Every]] until `call` ends. `cancel` must be bounded and never fail; `call` is neither
-    * cancelled nor changed: it ends with the node's answer.
+    * cancelled nor changed: it ends with the node's answer, once a `cancel` under way has ended, as
+    * a node can answer the statement's request before the statement stopped.
     */
   def around[A](interrupt: DeferredSource[IO, Unit], cancel: IO[Unit])(call: IO[A]): IO[A] =
-    (interrupt.get *> (cancel *> IO.sleep(Every)).foreverM).background.surround(call)
+    (interrupt.get *> (cancel.uncancelable *> IO.sleep(Every)).foreverM).background.surround(call)
+
+  /** `cancel`, one CANCEL_REQUEST, and another every [[Every]] until the first is answered, with
+    * its answer. A node answers a connection's first cancel once the statement stopped and the next
+    * ones at once, so while the first waits, the interrupt may have been lost: DuckDB drops one
+    * that lands as a COMMIT in the statement's own request ends. What becomes of the next ones does
+    * not matter. The caller bounds it, and runs nothing more on the connection, which a late cancel
+    * would interrupt.
+    */
+  def untilStopped[A](cancel: IO[A]): IO[A] =
+    IO.race(cancel, (IO.sleep(Every) *> cancel.attempt).foreverM).map(_.merge)
+
+  /** Logged, once per connection, when a node answered no cancel within the bound: it may still run
+    * the statement, which nothing in QoD can stop once its connection is gone.
+    */
+  def notStopped(node: String, connectionId: String, within: FiniteDuration): String =
+    s"node $node did not confirm within ${within.toSeconds} s that it stopped a statement " +
+      s"(connection ${connectionId.take(8)}): if its CPU stays busy, restart it"
 
   /** An interrupt that completes once `a` or `b` does: a caller's interrupt and the call's own
     * cancel ([[QuackHttpClient]]), so either has the node interrupt the statement.

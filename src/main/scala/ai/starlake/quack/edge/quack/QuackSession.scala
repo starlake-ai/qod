@@ -69,10 +69,11 @@ object OwedCommit:
   * a statement served in full (its kill handle and its deadline) and leaves the link open for the
   * drain grace: a kill or a time limit then has nothing to stop, and must not end a client
   * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q). `failed` tells the router of
-  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]). `sentOutside`: it was sent
-  * outside a transaction, though a BEGIN further on may open one on its link.
+  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]). `uuid` is the one its
+  * PREPARE gave the node, which every FETCH of its result names.
   */
 final case class QuackStatement(
+    uuid: QuackWire.Hugeint,
     link: QuackNodeLink,
     nodeId: String,
     kind: StatementKind,
@@ -82,8 +83,7 @@ final case class QuackStatement(
     commit: OwedCommit,
     retire: () => Unit = () => (),
     failed: QuackError => Option[RouterFailure] = _ => None,
-    tx: FlightSqlRouter.TransactionControl = FlightSqlRouter.TransactionControl(false, None),
-    sentOutside: Boolean = false
+    tx: FlightSqlRouter.TransactionControl = FlightSqlRouter.TransactionControl(false, None)
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
   val closed: AtomicBoolean                       = new AtomicBoolean(false)

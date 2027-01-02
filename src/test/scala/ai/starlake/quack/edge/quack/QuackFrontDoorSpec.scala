@@ -187,7 +187,24 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         } *> IO.uncancelable(_ => answered.get)
       }
 
-    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+    /** The first of these CANCEL_REQUESTs stop nothing: the very first is answered once the
+      * statement stopped, the others at once, as a node answers them.
+      */
+    @volatile var losesCancels: Int = 0
+    private val stoppedAtLast       = cats.effect.Deferred.unsafe[IO, Unit]
+
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      if losesCancels > 0 && frame(body).exists(_.header.msgType == Type.CancelRequest) then
+        IO(posted.synchronized {
+          posted += frame(body).toOption.get
+          posted.count(_.header.msgType == Type.CancelRequest)
+        }).flatMap { n =>
+          if n > losesCancels then stoppedAtLast.complete(()).void
+          else IO.whenA(n == 1)(stoppedAtLast.get)
+        }.as(success)
+      else taken(uri, body)
+
+    private def taken(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
       val sent = frame(body).toOption
       val kept = sent
         .filter(_.header.msgType == Type.PrepareRequest)
@@ -468,13 +485,32 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     messageType(resp) shouldBe Type.ConnectionResponse
     decodeConnectionResponse(resp).toOption.get._1
 
-  private def prepare(fx: Fixture, connId: String, sql: String): Array[Byte] =
+  /** The uuid of every result the scripted node answers, so the one a client's PREPARE gives. */
+  private val ResultUuid = Hugeint(0L, 5L)
+
+  private def prepare(
+      fx: Fixture,
+      connId: String,
+      sql: String,
+      uuid: Hugeint = ResultUuid
+  ): Array[Byte] =
     fx.door
-      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(sql, None, None)))
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(sql, Some(uuid), None)))
       .unsafeRunSync()
 
   private def fetch(fx: Fixture, connId: String): Array[Byte] =
-    fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)).unsafeRunSync()
+    fx.door.handle(encodeFetchRequest(connId, 3L, ResultUuid, 1L)).unsafeRunSync()
+
+  /** A FETCH_REQUEST with these body fields, as a client that writes its own messages sends it. */
+  private def fetchOf(connId: String, fields: Array[Byte]*): Array[Byte] =
+    encodeHeader(Header(Type.FetchRequest, connId, 3L)) ++ fields.flatten ++ Array[Byte](-1, -1)
+
+  /** The fields of a FETCH of batch 1 of [[ResultUuid]]'s result, each as a client writes it. */
+  private val (uuidField, batchField, ackField) =
+    val whole        = frame(encodeFetchRequest("C", 3L, ResultUuid, 1L)).toOption.get
+    val body         = whole.bytes.drop(whole.bodyStart).dropRight(2)
+    val (uuid, rest) = body.splitAt(body.length - 6)
+    (uuid, rest.take(3), rest.drop(3))
 
   private def bare(msgType: Int, connId: String): Array[Byte] =
     encodeHeader(Header(msgType, connId, InvalidIndex)) ++ Array[Byte](-1, -1)
@@ -1186,6 +1222,81 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fetch(fx, connId)
     outcomes(fx) shouldBe List("ok" -> None)
 
+  // ---- a FETCH that asks nothing of the running statement ----
+
+  /** A session with a client transaction whose statement still produces on its node. */
+  private def runningInTransaction(limitSec: Option[Int] = None): (Fixture, String) =
+    val fx = setup()
+    fx.router.supervisor
+      .setPoolStatementTimeout(poolKey, limitSec, bySuperuser = true)
+      .unsafeRunSync()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    (fx, connId)
+
+  "a FETCH that asks nothing of the running statement" should "leave it within reach of a kill" in:
+    val zero  = Array[Byte](2, 0, 0)
+    val cases = List[(String, String => Array[Byte], String)](
+      ("another uuid", encodeFetchRequest(_, 3L, Hugeint(0L, 6L), 1L), "Result has been closed"),
+      ("batch 0", fetchOf(_, uuidField, zero), "missing its batch index"),
+      ("no batch", fetchOf(_, uuidField), "missing its batch index"),
+      ("no uuid", fetchOf(_, batchField), "malformed FETCH_REQUEST"),
+      ("an unknown field", fetchOf(_, uuidField, Array[Byte](9, 0, 1)), "malformed FETCH_REQUEST")
+    )
+    for
+      (what, bad, answer) <- cases
+      inTransaction       <- List(false, true)
+    do
+      withClue(s"$what, in a transaction: $inTransaction: ") {
+        val (fx, connId) = if inTransaction then runningInTransaction() else answering("SELECT 1")
+        val before       = fx.transport.posted.size
+        errorText(fx.door.handle(bad(connId)).unsafeRunSync()) should include(answer)
+        fx.transport.posted should have size before
+        fx.router.registry.list() should have size 1
+        outcomes(fx).last shouldBe ("ok" -> None)
+        fx.router.registry.kill(fx.router.registry.list().head.id) should not be empty
+        fx.transport.types.drop(before) shouldBe List(Type.CancelRequest, Type.Disconnect)
+      }
+
+  it should "leave it within reach of its time limit" in:
+    val (fx, connId) = runningInTransaction(limitSec = Some(60))
+    // What a node answers such a FETCH, were it sent there.
+    fx.transport.fetchReply = Some(encodeError("Result has been closed"))
+    fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 6L), 1L)).unsafeRunSync()
+    fx.router.registry.expire(Instant.now().plusSeconds(86400)) should have size 1
+    fx.transport.types.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+
+  "a late FETCH" should "not end the statement that came after its own" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(true)
+    prepare(fx, connId, "SELECT 2", Hugeint(0L, 6L)) shouldBe prepareResp(true)
+    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+    fx.router.registry.list().map(_.sql) shouldBe List("SELECT 2")
+
+  "a client's FETCH" should "be written again for the node, which reads its fields in one order" in:
+    val (fx, connId) = answering("SELECT * FROM big")
+    val third        = Array[Byte](2, 0, 3)
+    val acked        = Array[Byte](3, 0, 1)
+    fx.door.handle(fetchOf(connId, acked, third, uuidField, uuidField)).unsafeRunSync()
+    val sent = fx.transport.posted.last
+    sent.header.clientQueryId shouldBe 3L
+    decodeFetchRequest(sent) shouldBe Right(FetchRequest(ResultUuid, 3L, 1L))
+    sent.bytes.drop(sent.bodyStart).toList shouldBe
+      (uuidField ++ third ++ acked ++ Array[Byte](-1, -1)).toList
+
+  "a FETCH the node answers with an error" should "have the statement stopped on its node, in a transaction too" in:
+    for inTransaction <- List(false, true) do
+      val (fx, connId) = if inTransaction then runningInTransaction() else answering("SELECT 1")
+      fx.transport.fetchReply = Some(encodeError("Out of Memory Error: could not allocate"))
+      val before = fx.transport.posted.size
+      errorText(fetch(fx, connId)) should include("could not allocate")
+      fx.router.registry.list() shouldBe Nil
+      fx.transport.types.drop(before).take(2) shouldBe List(Type.FetchRequest, Type.CancelRequest)
+
   // ---- author stamping: the DuckLake pools' writes (BEGIN, stamp, statement, COMMIT) ----
 
   private val StampedWrite = "INSERT INTO t VALUES (1)"
@@ -1361,11 +1472,13 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
   it should "answer an error, not a count of rows that are not kept, to a FETCH it cannot read" in:
     val (fx, connId) = fed()
     // A field this manager does not know, ahead of the message's terminator.
-    val known   = encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)
-    val unknown = known.dropRight(2) ++ Array[Byte](9, 0, 1) ++ known.takeRight(2)
-    errorText(fx.door.handle(unknown).unsafeRunSync()) should include("the rows were not kept")
+    val unknown = fetchOf(connId, uuidField, batchField, ackField, Array[Byte](9, 0, 1))
+    errorText(fx.door.handle(unknown).unsafeRunSync()) should include("malformed FETCH_REQUEST")
     commits(fx) shouldBe 0
-    outcomes(fx).map(_._1) shouldBe List("ok", "permanent")
+    // The write waits as it did, for a FETCH that reads its count or for the client to go.
+    fx.router.registry.list() should have size 1
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 1
 
   it should "leave its COMMIT to the client inside a transaction" in:
     val fx     = setup(stamping = true)
@@ -1719,6 +1832,59 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.door.handle(bare(Type.Acknowledgement, connId)).unsafeRunSync() shouldBe success
     fx.transport.typesSinceHandshake shouldBe Nil
 
+  "a client's CANCEL_REQUEST" should "be asked again until the node stopped, though the client gives up" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    val cancel = fx.door
+      .handle(bare(Type.CancelRequest, connId))
+      .timeoutTo(50.millis, IO.pure(success))
+    scala.concurrent.Await.result(cancel.unsafeToFuture(), 5.seconds)
+    fx.transport.types.count(_ == Type.CancelRequest) shouldBe 3
+
+  it should "keep the node connection until the node stopped, though a FETCH ended the statement" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    fx.transport.fetchReply = Some(encodeError("INTERRUPT Error: Interrupted: query was cancelled"))
+    val cancel = fx.door.handle(bare(Type.CancelRequest, connId)).unsafeToFuture()
+    IO(fx.transport.types.count(_ == Type.CancelRequest))
+      .delayBy(10.millis)
+      .iterateUntil(_ > 0)
+      .timeout(3.seconds)
+      .unsafeRunSync()
+    messageType(fetch(fx, connId)) shouldBe Type.ErrorResponse
+    scala.concurrent.Await.result(cancel, 5.seconds)
+    fx.transport.typesSinceHandshake
+      .filter(Set(Type.CancelRequest, Type.Disconnect)) shouldBe
+      List(Type.CancelRequest, Type.CancelRequest, Type.CancelRequest, Type.Disconnect)
+
+  it should "hold back the next statement of its transaction until the node stopped" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "BEGIN; COMMIT; SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    fx.transport.fetchReply = Some(encodeError("INTERRUPT Error: Interrupted: query was cancelled"))
+    val cancel = fx.door.handle(bare(Type.CancelRequest, connId)).unsafeToFuture()
+    IO(fx.transport.types.count(_ == Type.CancelRequest))
+      .delayBy(10.millis)
+      .iterateUntil(_ > 0)
+      .timeout(3.seconds)
+      .unsafeRunSync()
+    messageType(fetch(fx, connId)) shouldBe Type.ErrorResponse
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(false)
+    scala.concurrent.Await.result(cancel, 5.seconds)
+    fx.transport.typesSinceHandshake
+      .dropWhile(_ != Type.CancelRequest)
+      .filter(Set(Type.CancelRequest, Type.PrepareRequest)) shouldBe
+      List.fill(3)(Type.CancelRequest) :+ Type.PrepareRequest
+
   "DISCONNECT_MESSAGE" should "release the statement, unbind, and refuse a second disconnect" in:
     val fx = setup()
     fx.transport.prepareNeedsMore = true
@@ -1839,17 +2005,41 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.transport.typesSinceHandshake.drop(before).take(2) shouldBe
       List(Type.CancelRequest, Type.Disconnect)
 
-  it should "leave a client transaction's statement to the node, never interrupting it" in:
-    val fx     = setup()
-    val connId = connect(fx)
-    prepare(fx, connId, "BEGIN")
-    fx.transport.prepareNeedsMore = true
-    prepare(fx, connId, "SELECT 1")
+  it should "interrupt a client transaction's statement on the connection they share" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
     fx.transport.prepareNeedsMore = false
     prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
-    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.transport.typesSinceHandshake.drop(before) shouldBe
+      List(Type.CancelRequest, Type.PrepareRequest)
     fx.sessions.get(connId).get.txLink.get().isDefined shouldBe true
     fx.sessions.get(connId).get.txAborted.get() shouldBe None
+
+  it should "wait, in a client transaction, until the node stopped the one it replaces" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
+    fx.transport.losesCancels = 2
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+    fx.transport.typesSinceHandshake.drop(before) shouldBe
+      List.fill(3)(Type.CancelRequest) :+ Type.PrepareRequest
+
+  it should "end the client transaction when the node never confirms it stopped the one it replaces" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
+    fx.transport.losesCancels = Int.MaxValue
+    fx.transport.prepareNeedsMore = false
+    val answer = prepare(fx, connId, "SELECT 2")
+    messageType(answer) shouldBe Type.ErrorResponse
+    fx.transport.typesSinceHandshake.drop(before) should not contain Type.PrepareRequest
+    fx.sessions.get(connId).get.txAborted.get() should not be empty
+
+  it should "have the one it replaces stopped, though it never reaches the node itself" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
+    errorText(prepare(fx, connId, "UNDROP TABLE t")) should include("inside a transaction")
+    fx.transport.typesSinceHandshake.drop(before) shouldBe List(Type.CancelRequest)
+    fx.router.registry.list() shouldBe Nil
 
   "a statement served in full" should "leave the registry, so a kill or a time limit ends no transaction" in:
     val fx     = setup()
@@ -2050,7 +2240,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
     shouldHoldNone(fx, connId)
 
-  it should "be interrupted when superseded, unless it was sent inside a transaction" in:
+  // The node aborts it all the same once the next statement arrives, which may never reach it.
+  it should "be interrupted when superseded, sent inside a transaction or not" in:
     for (inside, sql) <- List(
         false -> "SELECT * FROM big; BEGIN",
         true  -> "SELECT * FROM big; COMMIT; BEGIN"
@@ -2061,7 +2252,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       prepareLong(fx, connId, sql)
       prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
       withClue(s"$sql: ") {
-        fx.transport.typesSinceHandshake.contains(Type.CancelRequest) shouldBe !inside
+        fx.transport.typesSinceHandshake should contain(Type.CancelRequest)
         sentOn(fx, "SELECT 2") shouldBe List(shouldHoldTransaction(fx, connId))
       }
 

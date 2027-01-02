@@ -66,7 +66,13 @@ object QuackWire:
       heartbeatTimeoutSec: Long
   )
 
-  final case class PrepareRequest(sql: String, queryUuid: Option[Hugeint], inlineRows: Option[Long])
+  final case class PrepareRequest(
+      sql: String,
+      queryUuid: Option[Hugeint],
+      inlineRows: Option[Long]
+  ):
+    /** The uuid the node knows the result by: a PREPARE without one goes out with 0. */
+    def resultUuid: Hugeint = queryUuid.getOrElse(Hugeint(0L, 0L))
 
   /** `batchIndex` is the 1-based batch asked for, `ackIndex` the last batch the client holds; both
     * default to 0 when absent.
@@ -331,8 +337,9 @@ object QuackWire:
       PrepareRequest(sql, uuid, inline)
     }
 
-  /** Reads a FETCH_REQUEST: the uuid (field 1), the batch index (2) and the ack index (3). A
-    * forwarded FETCH keeps its original body bytes regardless.
+  /** Reads a FETCH_REQUEST: the uuid (field 1), the batch index (2) and the ack index (3), in any
+    * order, where a node refuses any other than that one. So a client's FETCH is written again
+    * before it goes to a node ([[QuackNodeLink.fetch]]).
     */
   def decodeFetchRequest(f: Frame): Either[DecodeError, FetchRequest] =
     attempt("FETCH_REQUEST") {
@@ -512,7 +519,7 @@ object QuackWire:
     val w = header(new Writer, Header(Type.PrepareRequest, connectionId, clientQueryId))
     if r.sql.nonEmpty then w.u16(1).string(r.sql)
     // `WriteProperty` upstream: always present, and a v3 node refuses a PREPARE without it.
-    w.u16(2).hugeint(r.queryUuid.getOrElse(Hugeint(0L, 0L)))
+    w.u16(2).hugeint(r.resultUuid)
     r.inlineRows.foreach(n => w.u16(3).varintU(n))
     w.end().bytes
 
@@ -522,14 +529,17 @@ object QuackWire:
       uuid: Hugeint,
       batchIndex: Long
   ): Array[Byte] =
-    // Quack v3: field 2 is the 1-based batch index, field 3 the ack (every batch before it).
+    // Quack v3 acks every batch before the one it asks for.
+    encodeFetchRequest(connectionId, clientQueryId, FetchRequest(uuid, batchIndex, batchIndex - 1))
+
+  def encodeFetchRequest(connectionId: String, clientQueryId: Long, r: FetchRequest): Array[Byte] =
     header(new Writer, Header(Type.FetchRequest, connectionId, clientQueryId))
       .u16(1)
-      .hugeint(uuid)
+      .hugeint(r.uuid)
       .u16(2)
-      .varintU(batchIndex)
+      .varintU(r.batchIndex)
       .u16(3)
-      .varintU(batchIndex - 1)
+      .varintU(r.ackIndex)
       .end()
       .bytes
 

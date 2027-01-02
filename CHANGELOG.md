@@ -280,6 +280,20 @@
   superuser. The same calls inside a `query('...')` string are refused too: holders of `*.*.* ALL`
   with no policy could run them until now. Creating a view over `information_schema` is refused as
   well, as reading one already was. Secure views are not affected: they run with their owner's rights.
+- **A kill or a time limit now stops a request that goes on after a COMMIT.** DuckDB ignores
+  interrupts from a COMMIT to the end of the request that holds it. So when `BEGIN; COMMIT; SELECT
+  ...` was sent as one request, a kill or the time limit gave the client its error, but the SELECT
+  kept a core of the node busy. The node now takes interrupts again after each COMMIT, and the
+  manager asks again until the node says that the statement stopped. If a node does not confirm that
+  within 2 seconds, the manager logs an ERROR that names the node. On the native Quack front door, a
+  client transaction whose statement was stopped that way then ends, as the statement may still run
+  on its connection.
+- **On the native Quack front door, a client can no longer take its own statement out of reach of a
+  kill and of its time limit.** A FETCH that named another statement, or that the node could not
+  read, removed the running statement from the list of active ones while the node went on with it. So
+  did a statement refused before it reached the node, sent in the same transaction. The front door
+  now refuses such a FETCH and leaves the statement in the list. When it ends a statement that may
+  still run, it has the node stop it.
 
 ### Upgrading
 

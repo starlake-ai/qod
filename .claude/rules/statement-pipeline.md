@@ -22,10 +22,33 @@ fiber of its own, `ActiveStatementHandlers.stopApart`, so a node that does not a
 other) fires the handle, which has the node interrupt the statement: while the call runs, `QuackHttpClient.query`'s
 `interrupt` sends a CANCEL_REQUEST on its own connection (`NodeInterrupt.around`, again every 200
 ms until the call ends), and once the answer is handed out, closing it unread sends one before the
-DISCONNECT (`ChainedQuackArrowReader.close`); the native front door's kill handle interrupts a live
-statement, in a client transaction too, before it disconnects, and so do a client DISCONNECT, an
-expired session, `closeAll` and a statement that supersedes one outside a transaction
-(`QuackFrontDoor.StopRunning`). A PREPARE holds the session's lock while its node works on it, so
+DISCONNECT (`ChainedQuackArrowReader.close`). DuckDB ignores interrupts from a COMMIT to the end of
+the request that holds it, so qod-node takes them again after each COMMIT (`SessionState::QueryEnd`)
+and keeps one that arrived while the transaction committed. One that lands between the two is lost,
+so a stop asks again every 200 ms, for at most 2 s, until the node answers the first
+(`NodeInterrupt.untilStopped`): a node answers a connection's first CANCEL_REQUEST once the statement
+stopped and the next ones at once. A client's own CANCEL_REQUEST on the native front door is asked
+again too. While a stop is under way on a node connection, `QuackNodeLink` neither closes it nor sends
+a PREPARE on it (`stopsAnswered`, 2 s at most): the next cancels would find no connection, or another
+statement's uuid. Once a stop went unconfirmed, the link sends no PREPARE at all (`HandleFailed`,
+`StillStopping`), so a client transaction on it ends. The same holds for a connection of
+`QuackHttpClient`: an interrupt asked while one is under way waits for it and sends nothing (the
+reader's own close asks one as soon as a stop's first cancel ends the FETCH it waits on), and its
+close waits for it before the DISCONNECT (`Connection.interrupt`). A node that does not confirm within
+2 s is logged at ERROR, once per connection. On the
+native front door, the kill handle interrupts a live
+statement, in a client transaction too, before it disconnects, and so does whatever else ends one
+that still produces (`finishStatement`'s `stop`): a client DISCONNECT, an expired session, `closeAll`,
+a FETCH the node answered with an error, and the client's next statement, in a transaction too, which
+the node would abort all the same and which the new statement may never reach. Once ended there, a
+statement is out of reach of a kill and of its time limit, so `stop` is false only for one that is over
+(served in full, its COMMIT refused after that, a stamped write to commit now). A stamped write whose
+COMMIT was taken is not stopped either, whatever ends the statement: it stays registered until that
+COMMIT ends, a kill answers `committing`, and the FETCH that sent it closes the link. A FETCH that names
+another statement or no batch, or that cannot be read, is answered by the door and leaves the
+statement as it is (`askedOf`): a node answers it with an error while the statement runs on. The
+others are written again for the node, which reads their fields in one order only. A PREPARE holds
+the session's lock while its node works on it, so
 the sweep of a client whose lease lapsed, and `closeAll`, first complete `QuackSession.left`, which
 cancels a lone read that runs; a write runs to its end, and so does a read whose session is past its
 TTL alone. The sweep ends each session on a fiber of its own and leaves one still busy to that fiber
