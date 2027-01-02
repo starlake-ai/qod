@@ -560,3 +560,20 @@ class CatalogUndropHandlersSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.map(e => (e._1, e._2.error)) shouldBe
       Some((StatusCode.Unauthorized, "unauthorized"))
     seenCallers shouldBe Nil
+
+  "undrop and its listing" should "name a schema by its path, and refuse a nested one (#363)" in new Stubs:
+    val h = handlers(
+      stubReader(dropped = List(DroppedTableEntry("a.main", "doomed", 40L, 39L, None, true)))
+    )
+    val listed =
+      h.recoverable("acme", "acme_tpch1", None, RootKey)(SuperuserScope)
+        .unsafeRunSync()
+        .toOption
+        .get
+    listed.tables.map(_.schema) shouldBe List("\"a.main\"")
+    // What the listing says is what the undrop takes; unquoted, it is the nested `main` of `a`.
+    val nested = undrop(h, schema = "a.main")
+    nested.left.toOption.get._2.error shouldBe "nested_schema_unsupported"
+    seenSql shouldBe None
+    undrop(h, schema = "\"a.main\"").map(_.schema) shouldBe Right("\"a.main\"")
+    seenSql.get should startWith("CREATE TABLE \"a.main\".\"doomed\" AS")

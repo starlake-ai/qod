@@ -136,7 +136,7 @@ def snapshots(
     db: str = DB,
     limit: int = typer.Option(None, "--limit"),
     before: int = typer.Option(None, "--before", help="Keyset pagination: snapshot id."),
-    table: str = typer.Option(None, "--table", help="schema.table filter."),
+    table: str = typer.Option(None, "--table", help="schema.table filter (a.b.table for schema b nested in a)."),
 ):
     call(ctx, "GET", f"{_base(tenant, db)}/snapshots", params={"limit": limit, "before": before, "table": table})
 

@@ -6,6 +6,7 @@ import type {
   MaintenancePolicyUpsertRequest,
   MaintenanceRunEntry,
 } from '../api/types';
+import { maintenanceSchemas } from '../nav/schemaPath';
 
 const RUNS_PAGE = 20;
 
@@ -113,7 +114,7 @@ export default function MaintenancePanel({ tenant, tenantDb }: {
     if (runScopeKind !== 'table') return;
     let cancelled = false;
     api.listCatalogSchemas(tenant, tenantDb)
-      .then(r => { if (!cancelled) setRunSchemas(r.map(s => s.name)); })
+      .then(r => { if (!cancelled) setRunSchemas(maintenanceSchemas(r.map(s => s.name))); })
       .catch(() => { if (!cancelled) setRunSchemas([]); });
     return () => { cancelled = true; };
   }, [tenant, tenantDb, runScopeKind]);

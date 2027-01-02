@@ -6,7 +6,7 @@ import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.model.TenantDbKind
-import ai.starlake.quack.ondemand.catalog.{DuckLakeCatalogReader, NodeCatalog}
+import ai.starlake.quack.ondemand.catalog.{DuckLakeCatalogReader, NodeCatalog, SchemaPath}
 import ai.starlake.quack.ondemand.state.ControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
@@ -147,6 +147,10 @@ final class CatalogPreviewHandlers(
       e: SnapshotSelector.SelectorError
   ): (StatusCode, String, String) = SnapshotSelector.httpError(e)
 
+  private def refused(e: SnapshotSelector.SelectorError): (StatusCode, ErrorResponse) =
+    val (sc, code, msg) = selectorError(e)
+    (sc, ErrorResponse(code, msg))
+
   /** Parse one `from`/`to` bound: all-digits is a snapshot id (`asOf`), anything else is a tag name
     * (`asOfTag`). Fed into [[SnapshotSelector.resolve]] per bound so each side gets the same
     * expired/beyond-max/tag-not-found/empty-catalog semantics as [[preview]]'s single selector.
@@ -229,26 +233,26 @@ final class CatalogPreviewHandlers(
 
         val resolved =
           for
-            fromId <- resolveBound(from, reader, tid, db)
-            toId   <- resolveBound(to, reader, tid, db)
-          yield (fromId, toId)
+            path   <- SchemaArg.path(schema)
+            fromId <- resolveBound(from, reader, tid, db).left.map(refused)
+            toId   <- resolveBound(to, reader, tid, db).left.map(refused)
+          yield (path, fromId, toId)
 
         resolved match
-          case Left(se) =>
-            val (sc, code, msg) = selectorError(se)
+          case Left(e) =>
             denyAudit()
-            IO.pure(err(sc, code, msg))
-          case Right((fromId, toId)) =>
+            IO.pure(Left(e))
+          case Right((path, fromId, toId)) =>
             val bounds = Map("from" -> fromId.toString, "to" -> toId.toString)
-            if !(reader.tableExistsAt(schema, table, toId) ||
-                reader.tableExistsAt(schema, table, fromId)) || hidden(schema, table)
+            if !(reader.tableExistsAt(path, table, toId) ||
+                reader.tableExistsAt(path, table, fromId)) || hidden(path, table)
             then
               denyAudit(bounds)
               IO.pure(
                 err(StatusCode.NotFound, "not_found", s"table '$schema.$table' not found")
               )
             else
-              val diff     = reader.schemaDiff(schema, table, fromId, toId)
+              val diff     = reader.schemaDiff(path, table, fromId, toId)
               val response = SchemaDiffResponse(
                 from = fromId,
                 to = toId,
@@ -317,8 +321,15 @@ final class CatalogPreviewHandlers(
               )
               .left
               .map(selectorError)
-        selectorRes match
-          case Left((sc, code, msg)) =>
+        val request = SchemaArg
+          .topLevel(schema)
+          .flatMap(name =>
+            selectorRes.left
+              .map((sc, code, msg) => (sc, ErrorResponse(code, msg)))
+              .map(name -> _)
+          )
+        request match
+          case Left(e) =>
             audit.rest(
               apiKey,
               "control-plane",
@@ -327,8 +338,8 @@ final class CatalogPreviewHandlers(
               tenant = Some(tid),
               target = Some(s"$db/$schema/$table")
             )
-            IO.pure(err(sc, code, msg))
-          case Right(resolution) =>
+            IO.pure(Left(e))
+          case Right((name, resolution)) =>
             firstPoolKey(tid, db) match
               case None =>
                 audit.rest(
@@ -370,7 +381,7 @@ final class CatalogPreviewHandlers(
                       db,
                       schema,
                       table,
-                      targetOf(tid, db, kind, schema, table),
+                      targetOf(tid, db, kind, name, table),
                       resolution,
                       limit,
                       poolKey,
@@ -505,124 +516,127 @@ final class CatalogPreviewHandlers(
           )
           err(sc, code, msg)
 
-        typesFor(changeType) match
-          case Left(_) =>
-            IO.pure(
-              denied(
-                StatusCode.BadRequest,
-                "invalid_filter",
-                "changeType must be one of insert, delete, update"
-              )
-            )
-          case Right(types) =>
-            cursor.map(c => (c, parseCursor(c))) match
-              case Some((raw, None)) =>
+        SchemaArg.topLevel(schema).flatMap(name => SchemaArg.path(schema).map(name -> _)) match
+          case Left((sc, e))       => IO.pure(denied(sc, e.error, e.message))
+          case Right((name, path)) =>
+            typesFor(changeType) match
+              case Left(_) =>
                 IO.pure(
                   denied(
                     StatusCode.BadRequest,
-                    "invalid_cursor",
-                    s"cursor '$raw' is not <snapshotId>:<rowid>"
+                    "invalid_filter",
+                    "changeType must be one of insert, delete, update"
                   )
                 )
-              case parsedCursor =>
-                val cur      = parsedCursor.flatMap(_._2)
-                val reader   = resolveReader(tid, db)
-                val resolved =
-                  for
-                    fromId <- resolveBound(from, reader, tid, db)
-                    toId   <- resolveBound(to, reader, tid, db)
-                  yield (fromId, toId)
-                resolved match
-                  case Left(se) =>
-                    val (sc, code, msg) = selectorError(se)
-                    IO.pure(denied(sc, code, msg))
-                  case Right((fromId, toId)) if fromId > toId =>
+              case Right(types) =>
+                cursor.map(c => (c, parseCursor(c))) match
+                  case Some((raw, None)) =>
                     IO.pure(
                       denied(
                         StatusCode.BadRequest,
-                        "invalid_bounds",
-                        s"from snapshot $fromId is after to snapshot $toId"
+                        "invalid_cursor",
+                        s"cursor '$raw' is not <snapshotId>:<rowid>"
                       )
                     )
-                  case Right((fromId, toId)) if fromId == toId =>
-                    // Empty diff by definition; also load-bearing: the (from + 1, to) call would
-                    // name snapshot to + 1, which the engine rejects as an error when it does not
-                    // exist (verified live), not as an empty result. The table probe still runs so
-                    // from == to and from < to agree on the 404 for an unknown table.
-                    if !reader.tableExistsAt(schema, table, toId) || hidden(schema, table) then
-                      IO.pure(
-                        denied(
-                          StatusCode.NotFound,
-                          "not_found",
-                          s"table '$schema.$table' not found"
-                        )
-                      )
-                    else
-                      audit.rest(
-                        apiKey,
-                        "control-plane",
-                        AuditActions.CatalogDataDiffRead,
-                        "ok",
-                        tenant = Some(tid),
-                        target = target,
-                        detail = Map(
-                          "from"         -> fromId.toString,
-                          "to"           -> toId.toString,
-                          "rowsReturned" -> "0"
-                        )
-                      )
-                      IO.pure(
-                        Right(
-                          DataDiffResponse(
-                            schema,
-                            table,
-                            fromId,
-                            toId,
-                            DataDiffSummary(0, 0, 0),
-                            Nil,
-                            Nil,
-                            None,
-                            truncated = false
+                  case parsedCursor =>
+                    val cur      = parsedCursor.flatMap(_._2)
+                    val reader   = resolveReader(tid, db)
+                    val resolved =
+                      for
+                        fromId <- resolveBound(from, reader, tid, db)
+                        toId   <- resolveBound(to, reader, tid, db)
+                      yield (fromId, toId)
+                    resolved match
+                      case Left(se) =>
+                        val (sc, code, msg) = selectorError(se)
+                        IO.pure(denied(sc, code, msg))
+                      case Right((fromId, toId)) if fromId > toId =>
+                        IO.pure(
+                          denied(
+                            StatusCode.BadRequest,
+                            "invalid_bounds",
+                            s"from snapshot $fromId is after to snapshot $toId"
                           )
                         )
-                      )
-                  case Right((fromId, toId)) =>
-                    if !(reader.tableExistsAt(schema, table, toId) ||
-                        reader.tableExistsAt(schema, table, fromId)) || hidden(schema, table)
-                    then
-                      IO.pure(
-                        denied(
-                          StatusCode.NotFound,
-                          "not_found",
-                          s"table '$schema.$table' not found"
-                        )
-                      )
-                    else
-                      firstPoolKey(tid, db) match
-                        case None =>
+                      case Right((fromId, toId)) if fromId == toId =>
+                        // Empty diff by definition; also load-bearing: the (from + 1, to) call would
+                        // name snapshot to + 1, which the engine rejects as an error when it does not
+                        // exist (verified live), not as an empty result. The table probe still runs so
+                        // from == to and from < to agree on the 404 for an unknown table.
+                        if !reader.tableExistsAt(path, table, toId) || hidden(path, table) then
                           IO.pure(
                             denied(
                               StatusCode.NotFound,
-                              "no_pool",
-                              s"tenant-db '$db' has no running pool; data diff needs at least " +
-                                "one pool with a live ReadOnly/Dual node"
+                              "not_found",
+                              s"table '$schema.$table' not found"
                             )
                           )
-                        case Some(poolKey) =>
-                          runDiff(
-                            tid,
-                            db,
-                            schema,
-                            table,
-                            fromId,
-                            toId,
-                            limit,
-                            cur,
-                            types,
-                            poolKey,
+                        else
+                          audit.rest(
                             apiKey,
-                            denied
+                            "control-plane",
+                            AuditActions.CatalogDataDiffRead,
+                            "ok",
+                            tenant = Some(tid),
+                            target = target,
+                            detail = Map(
+                              "from"         -> fromId.toString,
+                              "to"           -> toId.toString,
+                              "rowsReturned" -> "0"
+                            )
                           )
+                          IO.pure(
+                            Right(
+                              DataDiffResponse(
+                                path,
+                                table,
+                                fromId,
+                                toId,
+                                DataDiffSummary(0, 0, 0),
+                                Nil,
+                                Nil,
+                                None,
+                                truncated = false
+                              )
+                            )
+                          )
+                      case Right((fromId, toId)) =>
+                        if !(reader.tableExistsAt(path, table, toId) ||
+                            reader.tableExistsAt(path, table, fromId)) || hidden(path, table)
+                        then
+                          IO.pure(
+                            denied(
+                              StatusCode.NotFound,
+                              "not_found",
+                              s"table '$schema.$table' not found"
+                            )
+                          )
+                        else
+                          firstPoolKey(tid, db) match
+                            case None =>
+                              IO.pure(
+                                denied(
+                                  StatusCode.NotFound,
+                                  "no_pool",
+                                  s"tenant-db '$db' has no running pool; data diff needs at least " +
+                                    "one pool with a live ReadOnly/Dual node"
+                                )
+                              )
+                            case Some(poolKey) =>
+                              runDiff(
+                                tid,
+                                db,
+                                name,
+                                table,
+                                fromId,
+                                toId,
+                                limit,
+                                cur,
+                                types,
+                                poolKey,
+                                apiKey,
+                                denied
+                              )
 
   private def runDiff(
       tid: String,
@@ -811,7 +825,7 @@ final class CatalogPreviewHandlers(
                     )
                     Right(
                       DataDiffResponse(
-                        schema,
+                        SchemaPath.top(schema),
                         table,
                         fromId,
                         toId,

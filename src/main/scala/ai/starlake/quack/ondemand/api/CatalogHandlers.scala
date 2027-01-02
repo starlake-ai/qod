@@ -3,7 +3,12 @@ package ai.starlake.quack.ondemand.api
 import ai.starlake.quack.model.TenantDbKind
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
-import ai.starlake.quack.ondemand.catalog.{DuckLakeCatalogReader, NodeCatalog, NodeCatalogFailure}
+import ai.starlake.quack.ondemand.catalog.{
+  DuckLakeCatalogReader,
+  NodeCatalog,
+  NodeCatalogFailure,
+  SchemaPath
+}
 import ai.starlake.quack.ondemand.state.ControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import sttp.model.StatusCode
@@ -20,6 +25,9 @@ import sttp.model.StatusCode
   * schema, table and column reads to `nodeCatalog`, which asks a node of the database's pool
   * (waking a suspended one). Snapshots stay empty for those kinds and a time-travel selector is a
   * 400: they have no snapshot history. Without a `nodeCatalog` the reads keep the empty-result UX.
+  *
+  * A schema is named by its path text ([[SchemaPath]]), in requests and answers alike. A node-held
+  * catalog lists top-level names only, written the same way.
   *
   * When `auditReads` is on, each gated read emits one
   * [[ai.starlake.quack.ondemand.telemetry.AuditActions.CatalogRead AuditActions.CatalogRead]] event
@@ -95,16 +103,26 @@ final class CatalogHandlers(
   ): Res[List[CatalogSchemaEntry]] =
     gated("schemas", tenant, tenantDb, apiKey)(scopeOf) { (tid, db) =>
       if isDuckLake(tid, db) then Right(resolveReader(tid, db).listSchemas())
-      else fromNode(List.empty[CatalogSchemaEntry])(_.listSchemas(tid, db))
+      else
+        fromNode(List.empty[CatalogSchemaEntry])(_.listSchemas(tid, db))
+          .map(_.map(s => s.copy(name = SchemaPath.top(s.name))))
     }
 
   def listTables(tenant: String, tenantDb: String, schema: String, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Res[List[CatalogTableEntry]] =
     gated("tables", tenant, tenantDb, apiKey)(scopeOf) { (tid, db) =>
-      if isDuckLake(tid, db) then Right(resolveReader(tid, db).listTables(schema))
-      else fromNode(List.empty[CatalogTableEntry])(_.listTables(tid, db, schema))
+      if isDuckLake(tid, db) then SchemaArg.path(schema).map(resolveReader(tid, db).listTables(_))
+      else
+        SchemaArg
+          .topLevel(schema)
+          .flatMap(s => fromNode(List.empty[CatalogTableEntry])(_.listTables(tid, db, s)))
+          .map(_.map(withPath))
     }.map(ts => if scopeOf(apiKey).superuser then ts else ts.map(shownToTenant))
+
+  /** A node-held table with its schema's raw name written as a path text. */
+  private def withPath(t: CatalogTableEntry): CatalogTableEntry =
+    t.copy(schema = SchemaPath.top(t.schema))
 
   /** A table's folder as a caller who is not a superuser reads it: never the managed bucket. */
   private def shownToTenant(t: CatalogTableEntry): CatalogTableEntry =
@@ -128,18 +146,21 @@ final class CatalogHandlers(
       apiKey: Option[String]
   )(scopeOf: SessionScope.Resolver): Res[List[CatalogSnapshotEntry]] =
     gated("snapshots", tenant, tenantDb, apiKey)(scopeOf) { (tid, db) =>
-      Right(
-        if !isDuckLake(tid, db) then Nil
-        else
-          val effectiveLimit = limit.getOrElse(200).max(1).min(1000)
-          val parsedTable    = table.flatMap { raw =>
-            val dotIdx = raw.indexOf('.')
-            if dotIdx > 0 && dotIdx < raw.length - 1 then
-              Some((raw.substring(0, dotIdx), raw.substring(dotIdx + 1)))
-            else None
-          }
-          resolveReader(tid, db).listSnapshots(effectiveLimit, before, parsedTable)
-      )
+      if !isDuckLake(tid, db) then Right(Nil)
+      else
+        val effectiveLimit = limit.getOrElse(200).max(1).min(1000)
+        table.map(raw => raw -> SchemaPath.parseTable(raw)) match
+          case Some((raw, None)) =>
+            err(
+              StatusCode.BadRequest,
+              "invalid_filter",
+              s"table '$raw' is not <schema>.<table>: write a name holding a dot or a double " +
+                "quote in double quotes"
+            )
+          case parsed =>
+            Right(
+              resolveReader(tid, db).listSnapshots(effectiveLimit, before, parsed.flatMap(_._2))
+            )
     }
 
   /** The MCP `list_snapshots` read of a plain member
@@ -212,9 +233,13 @@ final class CatalogHandlers(
             "time travel (asOf / asOfTag / asOfTs) requires a ducklake tenant-db"
           )
         else
-          fromNode(Option.empty[CatalogTableDetailResponse])(_.getTable(tid, db, schema, table))
+          SchemaArg
+            .topLevel(schema)
+            .flatMap(s =>
+              fromNode(Option.empty[CatalogTableDetailResponse])(_.getTable(tid, db, s, table))
+            )
             .flatMap {
-              case Some(d) => Right(d)
+              case Some(d) => Right(d.copy(table = withPath(d.table)))
               case None => err(StatusCode.NotFound, "not_found", s"table $schema.$table not found")
             }
       else
@@ -231,14 +256,16 @@ final class CatalogHandlers(
               .flatMap(td => store.findSnapshotTag(tid, td.name, tag).map(_.snapshotId)),
           exists = (id: Long) => reader.snapshotExists(id)
         )
-        selectorRes match
-          case Left(e) =>
-            val (sc, errCode, msg) = SnapshotSelector.httpError(e)
-            err(sc, errCode, msg)
-          case Right(res) =>
+        val selected = selectorRes.left.map { e =>
+          val (sc, errCode, msg) = SnapshotSelector.httpError(e)
+          (sc, ErrorResponse(errCode, msg))
+        }
+        selected.flatMap(res => SchemaArg.path(schema).map(res -> _)) match
+          case Left(e)            => Left(e)
+          case Right((res, path)) =>
             res match
               case SnapshotSelector.Resolution.Current =>
-                val detail = reader.getTable(schema, table, None)
+                val detail = reader.getTable(path, table, None)
                 detail match
                   case Some(d) => Right(d)
                   case None    =>
@@ -248,7 +275,7 @@ final class CatalogHandlers(
                       s"table $schema.$table not found"
                     )
               case SnapshotSelector.Resolution.At(snapshotId, committedAt) =>
-                val detail = reader.getTable(schema, table, Some(snapshotId))
+                val detail = reader.getTable(path, table, Some(snapshotId))
                 detail match
                   case Some(d) =>
                     Right(d.copy(resolvedSnapshot = Some(snapshotId), resolvedAt = committedAt))

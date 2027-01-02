@@ -2,6 +2,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.edge.policy.CommentView
 import ai.starlake.quack.model.TenantDb
+import ai.starlake.quack.ondemand.catalog.SchemaPath
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   BranchHandlers,
@@ -83,7 +84,7 @@ private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionSc
       connectable(caller, tid, db).map { eff =>
         Reach(
           decided(tid),
-          Some(BranchHandlers.seenBy(eff, alias)),
+          Some(BranchHandlers.seenByPath(eff, alias)),
           // Fail closed: any row policy withholds counts on every table, rather than matching
           // each policy's table (wildcards, name folding) here a second time.
           countsRows = eff.rowPolicies.isEmpty,
@@ -187,8 +188,9 @@ object McpCatalogReach:
 
     /** `c` of table `t`, its comment withheld when the member may not read it. */
     private def column(t: CatalogTableEntry)(c: CatalogColumnEntry): CatalogColumnEntry =
-      if comments.hidesColumn(catalog, t.schema, t.name, c.name) then
-        c.copy(comment = None, commentTruncated = false)
+      // Policies name a schema raw; a nested one has no name for them, so its comment is withheld.
+      if SchemaPath.topLevelOf(t.schema).forall(comments.hidesColumn(catalog, _, t.name, c.name))
+      then c.copy(comment = None, commentTruncated = false)
       else c
 
     def tables(ts: List[CatalogTableEntry]): List[CatalogTableEntry] =

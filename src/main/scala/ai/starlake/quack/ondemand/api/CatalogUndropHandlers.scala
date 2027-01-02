@@ -7,7 +7,7 @@ import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.branch.MergeDecision
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
-import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
+import ai.starlake.quack.ondemand.catalog.{DuckLakeCatalogReader, SchemaPath}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
 import sttp.model.StatusCode
@@ -104,7 +104,7 @@ final class CatalogUndropHandlers(
 
   private def entryOf(e: ai.starlake.quack.ondemand.catalog.DroppedTableEntry) =
     RecoverableTableEntry(
-      e.schema,
+      SchemaPath.top(e.schema),
       e.table,
       e.droppedAtSnapshot,
       e.lastLiveSnapshot,
@@ -153,16 +153,18 @@ final class CatalogUndropHandlers(
                 executor(caller.copy(commitMessage = Some(message)), k, sql)
               )
           }
-        recover(
-          tid,
-          db,
-          req.schema,
-          req.table,
-          req.asName,
-          req.fromSnapshot,
-          req.tableId,
-          pool,
-          run
+        recoverNamed(req.schema)(
+          recover(
+            tid,
+            db,
+            _,
+            req.table,
+            req.asName,
+            req.fromSnapshot,
+            req.tableId,
+            pool,
+            run
+          )
         ).map { outcome =>
           auditUndrop(outcome, tid, db, req.schema, req.table) { (tag, target, detail) =>
             audit.rest(
@@ -316,17 +318,19 @@ final class CatalogUndropHandlers(
         audit.rest(apiKey, "control-plane", AuditActions.CatalogUndrop, "denied")
         IO.pure(Left(e))
       case Right((tid, td, caller, poolKey)) =>
-        recover(
-          tid,
-          td.name,
-          req.schema,
-          req.table,
-          req.asName,
-          None,
-          req.tableId,
-          Some(poolKey),
-          Right((k: PoolKey, sql: String, message: String) =>
-            executor(caller.copy(commitMessage = Some(message)), k, sql)
+        recoverNamed(req.schema)(
+          recover(
+            tid,
+            td.name,
+            _,
+            req.table,
+            req.asName,
+            None,
+            req.tableId,
+            Some(poolKey),
+            Right((k: PoolKey, sql: String, message: String) =>
+              executor(caller.copy(commitMessage = Some(message)), k, sql)
+            )
           )
         ).map { outcome =>
           auditUndrop(outcome, tid, td.name, req.schema, req.table) { (tag, target, detail) =>
@@ -437,6 +441,17 @@ final class CatalogUndropHandlers(
         RouterFailure.Unavailable(err.message)
       case _ => RouterFailure.Internal(err.message)
 
+  /** A recovery asked for over REST or MCP, where a schema is named by its path text, as the
+    * listings give it: `run` takes the raw name, the answer carries the path text again, and a
+    * nested schema is refused.
+    */
+  private def recoverNamed(schema: String)(
+      run: String => Out[UndropResponse]
+  ): Out[UndropResponse] =
+    SchemaArg.topLevel(schema) match
+      case Left(e)     => IO.pure(Left(e))
+      case Right(name) => run(name).map(_.map(r => r.copy(schema = SchemaPath.top(r.schema))))
+
   /** Audits one recovery: ok with its detail, or denied. */
   private def auditUndrop(
       outcome: Either[(StatusCode, ErrorResponse), UndropResponse],
@@ -459,7 +474,8 @@ final class CatalogUndropHandlers(
         )
       case Left(_) => write("denied", s"$db/$schema.$table", Map.empty)
 
-  /** The recovery itself, shared by the REST endpoint, the MCP tool and `UNDROP TABLE`: name
+  /** The recovery itself, shared by the REST endpoint, the MCP tool and `UNDROP TABLE`. `schema` is
+    * the raw name of a top-level schema ([[recoverNamed]] reads the others' path text). Name
     * screen, the dropped table's last live snapshot (looked up without case, as DuckDB resolves
     * names: the CTAS then names the table as stored), the target name's check (no live table or
     * view holds it, without case), then `CREATE TABLE <target> AS SELECT * FROM <table> AT (VERSION
@@ -580,7 +596,9 @@ final class CatalogUndropHandlers(
                               .Try(
                                 reader
                                   .maxSnapshotId()
-                                  .exists(m => reader.tableExistsAt(entry.schema, target, m))
+                                  .exists(m =>
+                                    reader.tableExistsAt(SchemaPath.top(entry.schema), target, m)
+                                  )
                               )
                               .getOrElse(false) =>
                           err(

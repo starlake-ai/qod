@@ -17,6 +17,7 @@ import RestoreDialog from '../components/RestoreDialog';
 import CatalogComment from '../components/CatalogComment';
 import PreviewTable from '../components/PreviewTable';
 import { catalogPath, dashboardPath, tenantHome } from '../nav/links';
+import { NESTED_SCHEMA_NOTE, isNestedSchema } from '../nav/schemaPath';
 
 function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -64,6 +65,8 @@ export default function CatalogTableDetail() {
   }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const selector = selectorFromSearchParams(searchParams);
+  // Every read of the catalog works on a nested schema; what runs a statement on a node does not.
+  const nested = isNestedSchema(schema ?? '');
   const [detail, setDetail] = useState<CatalogTableDetailResponse | null>(null);
   const [error, setError]   = useState<string | null>(null);
   const [snaps, setSnaps] = useState<CatalogSnapshotEntry[]>([]);
@@ -162,7 +165,7 @@ export default function CatalogTableDetail() {
   }, [tenant, tenantDb, schema, table]);
 
   function loadPreview(force = false) {
-    if (!tenant || !tenantDb || !schema || !table) return;
+    if (!tenant || !tenantDb || !schema || !table || nested) return;
     if (!force && previewLoading) return;
     setPreviewLoading(true);
     setPreviewError(null);
@@ -324,8 +327,10 @@ export default function CatalogTableDetail() {
           // instead the viewed snapshot gets its "act" companion.
           <button
             type="button"
-            disabled={resolvedId == null}
-            title={resolvedId == null
+            disabled={nested || resolvedId == null}
+            title={nested
+              ? NESTED_SCHEMA_NOTE
+              : resolvedId == null
               ? 'resolving the selected snapshot...'
               : `Restore ${schema}.${table} to its state at snapshot ${resolvedId}`}
             onClick={() => resolvedId != null && setRestoreAt(resolvedId)}
@@ -517,6 +522,7 @@ export default function CatalogTableDetail() {
                 label: 'Preview',
                 body: (
                   <>
+                    {nested && <p className="subtle">{NESTED_SCHEMA_NOTE}.</p>}
                     {previewLoading && <p className="subtle">Loading preview...</p>}
                     {previewError && (
                       <p style={{ color: 'red', marginTop: 8 }}>Error: {previewError}</p>
@@ -546,10 +552,12 @@ export default function CatalogTableDetail() {
                       {(['schema', 'data'] as const).map(mode => (
                         <label
                           key={mode}
+                          title={nested && mode === 'data' ? NESTED_SCHEMA_NOTE : undefined}
                           style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
                         >
                           <input
                             type="checkbox"
+                            disabled={nested && mode === 'data'}
                             checked={compareMode === mode}
                             onChange={() => setCompareMode(mode)}
                           />
