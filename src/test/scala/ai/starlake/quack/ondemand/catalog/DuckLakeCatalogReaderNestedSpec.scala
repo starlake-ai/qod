@@ -172,6 +172,22 @@ class DuckLakeCatalogReaderNestedSpec extends AnyFlatSpec with Matchers with Pos
     }
   }
 
+  "DuckLake's change functions" should "read the flat schema by its path text, its nested namesake by the raw name" in
+    withCatalog("nested", nested) { (reader, _) =>
+      val head = reader.maxSnapshotId().value
+      // 4 rows in the flat table, 2 in the nested one.
+      runSqlOnCatalog(
+        List("flat" -> SchemaPath.top("a.main"), "nested" -> "a.main")
+          .map((t, s) =>
+            s"CREATE TABLE lake.main.$t AS SELECT rowid AS r FROM " +
+              s"ducklake_table_insertions('lake', '$s', 't', 1, $head);"
+          )
+          .mkString("\n")
+      )
+      reader.getTable("main", "flat").value.table.rowCount shouldBe 4L
+      reader.getTable("main", "nested").value.table.rowCount shouldBe 2L
+    }
+
   "a branch's change set" should "report a nested change as unsupported, never as the flat table's" in
     withCatalog("nested", nested) { (reader, _) =>
       val fork = reader.maxSnapshotId().value

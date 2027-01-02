@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.catalog.SchemaPath
 import io.circe.Json
 
 /** Shared vocabulary + SQL builders for `ducklake_table_changes`-based diffs (Spec 02 data diff,
@@ -22,7 +23,8 @@ private[quack] object DataDiffSql:
 
   /** The arguments every change function takes: catalog, schema, table and the two snapshot bounds.
     * Both bounds are inclusive, hence `fromId + 1` for a diff exclusive of `fromId`; this is the
-    * one place that convention lives.
+    * one place that convention lives. `schema` is a top-level schema's raw name; the functions read
+    * a path ([[SchemaPath]]), in which `a.main` is the nested schema whenever there is one.
     */
   private def feedArgs(
       alias: String,
@@ -31,7 +33,7 @@ private[quack] object DataDiffSql:
       fromId: Long,
       toId: Long
   ): String =
-    s"${quoteLit(alias)}, ${quoteLit(schema)}, ${quoteLit(table)}, ${fromId + 1}, $toId"
+    s"${quoteLit(alias)}, ${quoteLit(SchemaPath.top(schema))}, ${quoteLit(table)}, ${fromId + 1}, $toId"
 
   def diffFn(alias: String, schema: String, table: String, fromId: Long, toId: Long): String =
     s"ducklake_table_changes(${feedArgs(alias, schema, table, fromId, toId)})"

@@ -29,6 +29,12 @@ nested path fall back to its last segment.
   has no table version and lands in `unsupported` (the merge is refused), and threshold compaction skips
   nested tables, which only the scheduled whole-database run compacts.
 
+**DuckLake's functions read a path in their schema argument**: `'a.main'` is the nested schema whenever it
+exists. Every `ducklake_table_changes` / `_insertions` / `_deletions` call takes `SchemaPath.top(name)`
+(`DataDiffSql`, `RowMergeSql`), never the raw name. A DuckLake 1.0 catalog takes the raw name alone, so
+there, until the manager migrates it, a diff or merge in a schema whose name holds a dot or a double quote
+fails with "does not exist" (accepted).
+
 No query names `ducklake_schema.parent_schema_id`: a DuckLake 1.0 catalog lacks it, so it is read
 through `to_jsonb`. `ducklake_schema` has one row per `schema_id` and DuckLake cannot rename a schema,
 which is why a path can be built without looking at snapshots.

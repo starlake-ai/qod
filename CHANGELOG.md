@@ -27,6 +27,11 @@
   its small files could start a compaction of `main.t`. Dropped nested tables are no longer listed as
   recoverable, a branch that changed one is refused at merge, and only the scheduled maintenance of the
   whole database compacts them.
+- **A schema named `"a.main"` no longer passes for `main` inside `a` when changes are read.** With both
+  in one catalog, the data diff, a restore's dry run and a branch's row counts and row merge asked
+  DuckLake for the nested schema's changes instead.
+- **`qod catalog` takes schema and table names holding `/`, `?`, `#` or `%`.** They asked for another
+  address.
 - **Table history counts the files a compaction removed from a renamed table.** They were missed.
 
 ### Upgrading

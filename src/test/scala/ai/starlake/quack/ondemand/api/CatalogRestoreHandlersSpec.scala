@@ -826,3 +826,6 @@ class CatalogRestoreHandlersSpec extends AnyFlatSpec with Matchers:
     )
     restore(h, schema = "\"a.main\"") shouldBe a[Right[?, ?]]
     writeSql.get should include("\"a.main\".\"orders\"")
+    // The dry run's change functions read a path: the raw name would be the nested schema's.
+    restore(h, schema = "\"a.main\"", dryRun = Some(true)) shouldBe a[Right[?, ?]]
+    readSql.get should include("'\"a.main\"', 'orders'")

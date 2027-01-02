@@ -1038,7 +1038,9 @@ class CatalogPreviewHandlersSpec extends AnyFlatSpec with Matchers:
     val d = handlers(executorOverride = queuedExecutor)
     queueDiffResults(Nil, Nil)
     dataDiff(d, schema = "\"a.main\"").map(_.schema) shouldBe Right("\"a.main\"")
-    seenSqls.foreach(_ should include("'a.main'"))
+    // Its change functions read a path: the raw name would be the nested schema's.
+    seenSqls should have size 2
+    seenSqls.foreach(_ should include("'\"a.main\"'"))
 
 /** Credentials shared by the executor-identity cases of the catalog handler specs: a superuser's
   * session (`root`, the default credential of those specs), a session for `alice`, and a PAT owned

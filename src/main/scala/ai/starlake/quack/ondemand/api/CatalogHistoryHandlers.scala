@@ -84,12 +84,13 @@ final class CatalogHistoryHandlers(
             val filter         = TableHistoryFilter(from, to, operation, author)
             SchemaArg
               .path(schema)
-              .map(
-                resolveReader(tid, db).listTableHistory(_, table, filter, effectiveLimit, before)
+              .map(path =>
+                path -> resolveReader(tid, db)
+                  .listTableHistory(path, table, filter, effectiveLimit, before)
               )
               .flatMap {
-                case None       => notFound
-                case Some(page) =>
+                case (_, None)          => notFound
+                case (path, Some(page)) =>
                   if auditReads then
                     audit.rest(
                       apiKey,
@@ -100,13 +101,13 @@ final class CatalogHistoryHandlers(
                       target = Some(db),
                       detail = Map(
                         "endpoint" -> "history",
-                        "table"    -> s"$schema.$table",
+                        "table"    -> s"$path.$table",
                         "commits"  -> page.commits.length.toString
                       )
                     )
                   Right(
                     CatalogHistoryResponse(
-                      table = CatalogHistoryTableRef(schema, table, page.tableId),
+                      table = CatalogHistoryTableRef(path, table, page.tableId),
                       commits = page.commits,
                       hasMore = page.hasMore
                     )

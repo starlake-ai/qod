@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.branch
 
 import ai.starlake.quack.model.SqlLiterals
+import ai.starlake.quack.ondemand.catalog.SchemaPath
 import io.circe.Json
 
 /** One table going through the row merge: what to read, on each side. `index` names its working
@@ -151,7 +152,9 @@ object RowMergeSql:
   private def forkRows(parentAlias: String, t: RowMergeTable, fork: Long): String =
     s"SELECT rowid, ${named(t)} FROM ${target(parentAlias, t)} AT (VERSION => $fork)"
 
-  /** One change function over every range. */
+  /** One change function over every range. It reads its schema argument as a path ([[SchemaPath]]),
+    * in which `a.main` is the nested schema whenever there is one.
+    */
   private def events(
       fn: String,
       alias: String,
@@ -161,7 +164,7 @@ object RowMergeSql:
   ): String =
     ranges
       .map(r =>
-        s"SELECT $projection FROM $fn(${lit(alias)}, ${lit(t.schema)}, ${lit(t.table)}, " +
+        s"SELECT $projection FROM $fn(${lit(alias)}, ${lit(SchemaPath.top(t.schema))}, ${lit(t.table)}, " +
           s"${r.from}, ${r.to})"
       )
       .mkString(" UNION ALL ")

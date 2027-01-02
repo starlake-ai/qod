@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 import typer
 
 from ..registry import covers
@@ -14,6 +16,11 @@ TABLE = typer.Argument(..., metavar="TABLE")
 
 def _base(tenant: str, db: str) -> str:
     return f"/api/catalog/tenant/{tenant}/database/{db}"
+
+
+def _seg(name: str) -> str:
+    """One path segment of a URL: a schema or table name may hold `/`, `?`, `#` or `%`."""
+    return quote(name, safe="")
 
 
 def _at_most_one(**selectors) -> None:
@@ -76,9 +83,9 @@ def tables(
     ctx: typer.Context, tenant: str = TENANT, db: str = DB, schema: str = SCHEMA, iceberg: str = ICEBERG
 ):
     if iceberg:
-        call(ctx, "GET", f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{schema}/tables")
+        call(ctx, "GET", f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{_seg(schema)}/tables")
     else:
-        call(ctx, "GET", f"{_base(tenant, db)}/schemas/{schema}/tables")
+        call(ctx, "GET", f"{_base(tenant, db)}/schemas/{_seg(schema)}/tables")
 
 
 @app.command()
@@ -113,13 +120,13 @@ def describe(
 ):
     if iceberg:
         _refused_with_iceberg(**{"--as-of": as_of, "--as-of-tag": as_of_tag, "--as-of-ts": as_of_ts})
-        call(ctx, "GET", f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{schema}/tables/{table}")
+        call(ctx, "GET", f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{_seg(schema)}/tables/{_seg(table)}")
         return
     _at_most_one(as_of=as_of, as_of_tag=as_of_tag, as_of_ts=as_of_ts)
     call(
         ctx,
         "GET",
-        f"{_base(tenant, db)}/schemas/{schema}/tables/{table}",
+        f"{_base(tenant, db)}/schemas/{_seg(schema)}/tables/{_seg(table)}",
         params={"asOf": _snapshot_id(as_of, "--as-of"), "asOfTag": as_of_tag, "asOfTs": as_of_ts},
     )
 
@@ -191,14 +198,14 @@ def history(
         call(
             ctx,
             "GET",
-            f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{schema}/tables/{table}/history",
+            f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{_seg(schema)}/tables/{_seg(table)}/history",
             params={"limit": limit, "before": before, "operation": operation},
         )
         return
     call(
         ctx,
         "GET",
-        f"{_base(tenant, db)}/schemas/{schema}/tables/{table}/history",
+        f"{_base(tenant, db)}/schemas/{_seg(schema)}/tables/{_seg(table)}/history",
         params={
             "limit": limit,
             "before": _snapshot_id(before, "--before"),
@@ -258,7 +265,7 @@ def preview(
         call(
             ctx,
             "GET",
-            f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{schema}/tables/{table}/preview",
+            f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{_seg(schema)}/tables/{_seg(table)}/preview",
             params={"asOf": as_of, "asOfTs": as_of_ts, "limit": limit},
         )
         return
@@ -266,7 +273,7 @@ def preview(
     call(
         ctx,
         "GET",
-        f"{_base(tenant, db)}/schemas/{schema}/tables/{table}/preview",
+        f"{_base(tenant, db)}/schemas/{_seg(schema)}/tables/{_seg(table)}/preview",
         params={"asOf": _snapshot_id(as_of, "--as-of"), "asOfTag": as_of_tag, "asOfTs": as_of_ts, "limit": limit},
     )
 
@@ -320,14 +327,14 @@ def data_diff(
         call(
             ctx,
             "GET",
-            f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{schema}/tables/{table}/data-diff",
+            f"{_base(tenant, db)}/iceberg/{iceberg}/schemas/{_seg(schema)}/tables/{_seg(table)}/data-diff",
             params={"from": from_, "to": to, "limit": limit, "changeType": change_type},
         )
         return
     call(
         ctx,
         "GET",
-        f"{_base(tenant, db)}/schemas/{schema}/tables/{table}/data-diff",
+        f"{_base(tenant, db)}/schemas/{_seg(schema)}/tables/{_seg(table)}/data-diff",
         params={"from": from_, "to": to, "limit": limit, "cursor": cursor, "changeType": change_type},
     )
 
@@ -350,7 +357,7 @@ def schema_diff(
     call(
         ctx,
         "GET",
-        f"{_base(tenant, db)}/schemas/{schema}/tables/{table}/schema-diff",
+        f"{_base(tenant, db)}/schemas/{_seg(schema)}/tables/{_seg(table)}/schema-diff",
         params={"from": from_, "to": to},
     )
 
