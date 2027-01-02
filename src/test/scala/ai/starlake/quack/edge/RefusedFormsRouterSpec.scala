@@ -124,8 +124,12 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     // The rewrite's own predicate, then the filter's derived table around each catalog function:
     // the filter saw the rewritten statement, so it ran after the rewriter.
     sql should include("NOT internal AND in_search_path(database_name, schema_name)")
-    sql should include("(SELECT * FROM duckdb_tables() WHERE (lower(database_name) = 'memory'")
-    sql should include("(SELECT * FROM duckdb_views() WHERE (lower(database_name) = 'memory'")
+    sql should include(
+      "(SELECT * FROM duckdb_tables() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'memory'"
+    )
+    sql should include(
+      "(SELECT * FROM duckdb_views() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'memory'"
+    )
     sql should include("table_name = 't'")
   }
 
@@ -134,7 +138,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     run(router, "DESCRIBE t", tenantUser).isRight shouldBe true
     val sql = sent().last
     sql should include("AND NOT EXISTS (SELECT 1 FROM \"memory\".\"main\".\"t\" LIMIT 0)")
-    sql should include("(SELECT * FROM information_schema.columns WHERE")
+    sql should include(") \"columns\" WHERE (")
     sql should include("table_name = 't'")
     sql should not include "DESCRIBE"
     // History keeps what the client sent.
@@ -161,7 +165,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
 
   /** The same, its first column under another name. */
   private def columnsNamed(first: String): String => QuackResponse = sql =>
-    if sql.contains("information_schema.columns") then
+    if sql.contains(") \"columns\" WHERE") || sql.contains("information_schema.columns") then
       QuackResponse.Ok(
         TestArrow.readerFor(
           s"SELECT * FROM (VALUES ('$first', 'INTEGER', 'NO', NULL, NULL, NULL), " +

@@ -21,6 +21,13 @@ The `EffectiveSet` is cached in `PoolSupervisor` (`qod_effective_sets`, at most 
 
 **DML / DDL grants are enforced per-table.** The node describes every object a plan reads or writes with its access; `GrantMatch.verbCovers` maps the canonical grant verbs (`RO`/`RW`/`DDL`/`ALL`, see `RolePermission.ValidVerbs`) onto the collapsed `Read | Write | Ddl`. A role permission of `verb=ALL` covers anything; `verb=RW` covers `Read` and `Write` but not `Ddl`; `verb=RO` covers only `Read`. A wildcard catalog grant covers only the session's own catalogs (`GrantMatch.catalogMatch`), never a sibling tenant's. Trigger DDL is superuser-only (tenant admins included).
 
+**Filtered listings leave nested schemas out.** DuckDB lists a schema nested in another (DuckLake 1.1)
+under its last name alone, where a grant on the flat schema of that name would match it. So every
+listing `MetadataFilterRewriter` narrows drops them by oid (`isFlat`). The `information_schema` views
+carry no oid: their replacement reads the catalog functions through the views' own definitions, copied
+from the pinned DuckDB (`ViewArms`), which `MetadataFilterRewriterSpec` holds equal to DuckDB's row for
+row. A scope that does not narrow (`*.*.* ALL`, an explicit information_schema grant) still lists them.
+
 **Names compare as DuckDB binds them** (security review C1): DuckDB folds identifier case for ASCII
 letters only, so `"Clés"` and `"clÉs"` are two tables of one schema and a CTE `"clÉs"` does not
 shadow the table `"Clés"`. Every comparison of a name against what DuckDB resolves (grants in

@@ -68,6 +68,11 @@ enum MetadataFilterOutcome:
   * reach, as the narrowing does. No other listing a non-superuser may call carries a row count or a
   * size ([[EstimateListing]]).
   *
+  * A narrowed listing holds nothing of a nested schema (`NestedSchemas`): DuckDB lists one under
+  * its last name alone, where a grant on the flat schema of that name would match it. The
+  * replacement of an information_schema view reads DuckDB's catalog functions for that
+  * (`flatRows`).
+  *
   * Comments (#494). DuckDB lists `COMMENT ON` text in the catalog functions' `comment` and `tags`
   * and in information_schema's `TABLE_COMMENT` and `COLUMN_COMMENT`. A principal who is not an
   * admin of the tenant reads NULL (and an empty `tags`) for a column a column policy of theirs
@@ -503,7 +508,7 @@ final class MetadataFilterRewriter(
     private def replacementFor(t: Table, meta: String): Option[FromItem] =
       val source =
         if scope.narrows then
-          s"information_schema.$meta WHERE " +
+          s"${flatRows(meta)} WHERE " +
             predicateFor(meta, grants, ctx.defaultDatabase.getOrElse(""))
         else s"information_schema.$meta"
       derivedTable(
@@ -1064,6 +1069,110 @@ object MetadataFilterRewriter:
         )
     (s"$catalogCol = 'system' AND $systemRows" :: clauses).mkString("(", ") OR (", ")")
 
+  /** The schemas nested in another one (DuckLake 1.1), by oid. DuckDB lists them, and what they
+    * hold, under their last name alone: `hr.main` reads `main` in every listing, so a grant on the
+    * flat `main` would show its tables, columns and view text. No grant can name a nested schema
+    * and the node refuses every statement on one (#203), so a narrowed listing leaves them out.
+    */
+  private val NestedSchemas: String =
+    "(SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL)"
+
+  /** That a row of the catalog function `fn` is of a top-level schema, or is one. */
+  private def isFlat(fn: String): String =
+    if fn == "duckdb_schemas" then "parent_schema_oid IS NULL"
+    else s"schema_oid NOT IN $NestedSchemas"
+
+  /** The four information_schema views as DuckDB 2.0.1 defines them: for each, the columns selected
+    * from a catalog function, and whether the rows DuckDB marks internal are left out (a view over
+    * `duckdb_columns` or `duckdb_views` without parentheses reads DuckDB's own view of that name,
+    * which leaves them out). Read from here rather than through the views, as the views carry no
+    * schema oid to tell a nested schema by. `MetadataFilterRewriterSpec` holds each equal to
+    * DuckDB's view, row for row, so a DuckDB pin bump that changes one fails there.
+    */
+  private val ViewArms: Map[String, List[(String, String, Boolean)]] = Map(
+    "columns" -> List(
+      (
+        "database_name AS table_catalog, schema_name AS table_schema, table_name, " +
+          "column_name, column_index AS ordinal_position, column_default, CASE WHEN " +
+          "(is_nullable) THEN ('YES') ELSE 'NO' END AS is_nullable, data_type, " +
+          "character_maximum_length, CAST(NULL AS INTEGER) AS character_octet_length, " +
+          "numeric_precision, numeric_precision_radix, numeric_scale, CAST(NULL AS INTEGER) AS " +
+          "datetime_precision, CAST(NULL AS VARCHAR) AS interval_type, CAST(NULL AS INTEGER) AS " +
+          "interval_precision, CAST(NULL AS VARCHAR) AS character_set_catalog, CAST(NULL AS " +
+          "VARCHAR) AS character_set_schema, CAST(NULL AS VARCHAR) AS character_set_name, " +
+          "CAST(NULL AS VARCHAR) AS collation_catalog, CAST(NULL AS VARCHAR) AS " +
+          "collation_schema, CAST(NULL AS VARCHAR) AS collation_name, CAST(NULL AS VARCHAR) AS " +
+          "domain_catalog, CAST(NULL AS VARCHAR) AS domain_schema, CAST(NULL AS VARCHAR) AS " +
+          "domain_name, CAST(NULL AS VARCHAR) AS udt_catalog, CAST(NULL AS VARCHAR) AS " +
+          "udt_schema, CAST(NULL AS VARCHAR) AS udt_name, CAST(NULL AS VARCHAR) AS " +
+          "scope_catalog, CAST(NULL AS VARCHAR) AS scope_schema, CAST(NULL AS VARCHAR) AS " +
+          "scope_name, CAST(NULL AS BIGINT) AS maximum_cardinality, CAST(NULL AS VARCHAR) AS " +
+          "dtd_identifier, CAST(NULL AS BOOL) AS is_self_referencing, CAST(NULL AS BOOL) AS " +
+          "is_identity, CAST(NULL AS VARCHAR) AS identity_generation, CAST(NULL AS VARCHAR) AS " +
+          "identity_start, CAST(NULL AS VARCHAR) AS identity_increment, CAST(NULL AS VARCHAR) " +
+          "AS identity_maximum, CAST(NULL AS VARCHAR) AS identity_minimum, CAST(NULL AS BOOL) " +
+          "AS identity_cycle, CASE WHEN (is_generated) THEN ('ALWAYS') ELSE 'NEVER' END AS " +
+          "is_generated, generation_expression, CAST(NULL AS BOOL) AS is_updatable, \"comment\" " +
+          "AS COLUMN_COMMENT",
+        "duckdb_columns",
+        true
+      )
+    ),
+    "schemata" -> List(
+      (
+        "database_name AS catalog_name, schema_name, 'duckdb' AS schema_owner, CAST(NULL AS " +
+          "VARCHAR) AS default_character_set_catalog, CAST(NULL AS VARCHAR) AS " +
+          "default_character_set_schema, CAST(NULL AS VARCHAR) AS default_character_set_name, " +
+          "\"sql\" AS sql_path",
+        "duckdb_schemas",
+        false
+      )
+    ),
+    "tables" -> List(
+      (
+        "database_name AS table_catalog, schema_name AS table_schema, table_name, CASE WHEN " +
+          "(\"temporary\") THEN ('LOCAL TEMPORARY') ELSE 'BASE TABLE' END AS table_type, " +
+          "CAST(NULL AS VARCHAR) AS self_referencing_column_name, CAST(NULL AS VARCHAR) AS " +
+          "reference_generation, CAST(NULL AS VARCHAR) AS user_defined_type_catalog, CAST(NULL " +
+          "AS VARCHAR) AS user_defined_type_schema, CAST(NULL AS VARCHAR) AS " +
+          "user_defined_type_name, 'YES' AS is_insertable_into, 'NO' AS is_typed, CASE WHEN " +
+          "(\"temporary\") THEN ('PRESERVE') ELSE NULL END AS commit_action, \"comment\" AS " +
+          "TABLE_COMMENT",
+        "duckdb_tables",
+        false
+      ),
+      (
+        "database_name AS table_catalog, schema_name AS table_schema, view_name AS " +
+          "table_name, 'VIEW' AS table_type, NULL AS self_referencing_column_name, NULL AS " +
+          "reference_generation, NULL AS user_defined_type_catalog, NULL AS " +
+          "user_defined_type_schema, NULL AS user_defined_type_name, 'NO' AS " +
+          "is_insertable_into, 'NO' AS is_typed, NULL AS commit_action, \"comment\" AS " +
+          "TABLE_COMMENT",
+        "duckdb_views",
+        true
+      )
+    ),
+    "views" -> List(
+      (
+        "database_name AS table_catalog, schema_name AS table_schema, view_name AS " +
+          "table_name, \"sql\" AS view_definition, 'NONE' AS check_option, 'NO' AS is_updatable, " +
+          "'NO' AS is_insertable_into, 'NO' AS is_trigger_updatable, 'NO' AS " +
+          "is_trigger_deletable, 'NO' AS is_trigger_insertable_into",
+        "duckdb_views",
+        false
+      )
+    )
+  )
+
+  /** `information_schema.<meta>` without what nested schemas hold, as a FROM item of that name. */
+  private[meta] def flatRows(meta: String): String =
+    ViewArms(meta)
+      .map { (columns, fn, skipsInternal) =>
+        s"SELECT $columns FROM $fn() WHERE " +
+          (if skipsInternal then "NOT internal AND " else "") + isFlat(fn)
+      }
+      .mkString("(", " UNION ALL ", s""") "$meta"""")
+
   /** The WHERE of a filtered catalog function call: the rows each grant covers in its catalog
     * ([[catalogClauses]] on `database_name`; the functions list every attached catalog, the
     * DuckLake metadata one included). No system-row clause: the internal views live in the `system`
@@ -1094,7 +1203,8 @@ object MetadataFilterRewriter:
         catalogClauses(grants, sessionCat, "database_name", "schema_name", Some("view_name"))
       case _ =>
         catalogClauses(grants, sessionCat, "database_name", "schema_name", Some("table_name"))
-    if clauses.isEmpty then "FALSE" else clauses.mkString("(", ") OR (", ")")
+    if clauses.isEmpty then "FALSE"
+    else clauses.mkString(s"${isFlat(fn)} AND ((", ") OR (", "))")
 
   /** SHOW TABLES handling (jsqlparser models it as a statement the filter walker never sees). Plain
     * SHOW TABLES is replaced by the filtered listing matching DuckDB's native single-column `name`
@@ -1142,7 +1252,7 @@ object MetadataFilterRewriter:
       val schema  = lit(ctx.defaultSchema.getOrElse("main"))
       // The session schema of the session catalog only: a grant on another catalog lists it in
       // the predicate, never here.
-      s"SELECT table_name AS name FROM information_schema.tables " +
+      s"SELECT table_name AS name FROM ${flatRows("tables")} " +
         s"WHERE lower(table_catalog) = ${lit(session.toLowerCase(Locale.ROOT))} " +
         s"AND table_schema = $schema AND ($pred) ORDER BY name"
 

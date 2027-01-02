@@ -12,6 +12,7 @@ import scala.concurrent.duration.*
 class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
 
   import MetadataFilterOutcome._
+  import MetadataFilterRewriter.{flatRows, FilterableTables}
 
   private val rw  = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false)
   private val ctx =
@@ -58,7 +59,7 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
     ) match
       case Rewritten(sql) =>
-        sql should include("information_schema.tables")
+        sql should include(") \"tables\" WHERE (")
         sql should include("table_schema = 'tpch1' AND table_name = 'customer'")
         sql should include("table_schema IN ('information_schema', 'pg_catalog')")
       case other => fail(s"expected Rewritten, got $other")
@@ -168,7 +169,7 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
     ) match
       case Rewritten(sql) =>
         sql should include("table_schema = 'tpch1' AND table_name = 'customer'")
-        sql should include("information_schema.columns")
+        sql should include(") \"columns\" WHERE (")
       case other => fail(s"expected Rewritten, got $other")
   }
 
@@ -179,8 +180,8 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
     ) match
       case Rewritten(sql) =>
-        sql should include("information_schema.tables")
-        sql should include("information_schema.views")
+        sql should include(") \"tables\" WHERE (")
+        sql should include(") \"views\" WHERE (")
         java.util.regex.Pattern
           .quote("table_name = 'customer'")
           .r
@@ -576,8 +577,8 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
     ) match
       case Rewritten(sql) =>
-        sql should include("information_schema.columns")
-        sql should include("information_schema.tables")
+        sql should include(") \"columns\" WHERE (")
+        sql should include(") \"tables\" WHERE (")
         java.util.regex.Pattern
           .quote("table_name = 'customer'")
           .r
@@ -758,7 +759,9 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
     ) match
       case Rewritten(sql) =>
-        sql should include("FROM duckdb_tables() WHERE (lower(database_name) = 'acme_tpch' AND (")
+        sql should include(
+          "FROM duckdb_tables() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'acme_tpch' AND ("
+        )
         sql should include("schema_name = 'tpch1' AND table_name = 'customer'")
         sql should not include "table_schema"
       case other => fail(s"expected Rewritten, got $other")
@@ -771,8 +774,12 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, grant("acme_tpch", "tpch1", "customer"), grant("*", "sales", "*"))
     ) match
       case Rewritten(sql) =>
-        sql should include("FROM duckdb_tables() WHERE (lower(database_name) = 'acme_tpch'")
-        sql should include("FROM duckdb_views() WHERE (lower(database_name) = 'acme_tpch'")
+        sql should include(
+          "FROM duckdb_tables() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'acme_tpch'"
+        )
+        sql should include(
+          "FROM duckdb_views() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'acme_tpch'"
+        )
         sql should include("schema_name = 'tpch1' AND table_name = 'customer'")
         sql should include("schema_name = 'tpch1' AND view_name = 'customer'")
         sql should include("(schema_name = 'sales')")
@@ -787,13 +794,17 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
     ) match
       case Rewritten(sql) =>
-        sql should include("FROM duckdb_schemas() WHERE (lower(database_name) = 'acme_tpch' AND (")
+        sql should include(
+          "FROM duckdb_schemas() WHERE parent_schema_oid IS NULL AND ((lower(database_name) = 'acme_tpch' AND ("
+        )
         sql should include("schema_name = 'tpch1'")
         sql should not include "table_name"
       case other => fail(s"expected Rewritten, got $other")
     go("SELECT * FROM duckdb_columns()", eff(tenantUser, grant("acme_tpch", "*", "orders"))) match
       case Rewritten(sql) =>
-        sql should include("FROM duckdb_columns() WHERE (lower(database_name) = 'acme_tpch' AND (")
+        sql should include(
+          "FROM duckdb_columns() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'acme_tpch' AND ("
+        )
         sql should include("(table_name = 'orders')")
       case other => fail(s"expected Rewritten, got $other")
   }
@@ -825,7 +836,7 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
     // jsqlparser re-serializes boolean literals in lowercase.
     go("SELECT * FROM duckdb_tables()", eff(tenantUser, grant("*", "*", "*", verb = "RO"))) match
       case Rewritten(sql) =>
-        sql.toUpperCase should include("WHERE (LOWER(DATABASE_NAME) = 'ACME_TPCH'))")
+        sql.toUpperCase should include("AND ((LOWER(DATABASE_NAME) = 'ACME_TPCH'))")
       case other => fail(s"expected Rewritten, got $other")
     go("SELECT * FROM duckdb_tables()", eff(tenantUser)) match
       case Rewritten(sql) =>
@@ -857,8 +868,12 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
     ) match
       case Rewritten(sql) =>
-        sql should include("FROM duckdb_tables() WHERE (lower(database_name) = 'acme_tpch'")
-        sql should include("FROM duckdb_schemas() WHERE (lower(database_name) = 'acme_tpch'")
+        sql should include(
+          "FROM duckdb_tables() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'acme_tpch'"
+        )
+        sql should include(
+          "FROM duckdb_schemas() WHERE parent_schema_oid IS NULL AND ((lower(database_name) = 'acme_tpch'"
+        )
       case other => fail(s"expected Rewritten, got $other")
   }
 
@@ -1460,6 +1475,114 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
         Map("customer" -> None)
       comments(rewritten(isTabs, opa, rwOpa), "table_name", "TABLE_COMMENT") shouldBe
         Map("customer" -> None)
+    finally conn.close()
+  }
+
+  "a nested schema" should "be in no narrowed listing, whatever grant its last name matches" in {
+    val dir  = java.nio.file.Files.createTempDirectory("qod-nested-listing")
+    val conn = java.sql.DriverManager.getConnection("jdbc:duckdb:")
+    try
+      val st = conn.createStatement()
+      st.execute("INSTALL ducklake")
+      st.execute("LOAD ducklake")
+      st.execute(s"ATTACH 'ducklake:$dir/meta.db' AS acme_tpch (DATA_PATH '$dir/data/')")
+      List(
+        "CREATE SCHEMA acme_tpch.tpch1",
+        "CREATE SCHEMA acme_tpch.hr",
+        "CREATE SCHEMA acme_tpch.hr.tpch1",
+        "CREATE SCHEMA acme_tpch.hr.only_nested",
+        "CREATE TABLE acme_tpch.tpch1.customer (id INTEGER, shared VARCHAR)",
+        "CREATE VIEW acme_tpch.tpch1.v AS SELECT 1 AS shown",
+        // A twin of each flat entry, and an entry of its own.
+        "CREATE TABLE acme_tpch.hr.tpch1.customer (id INTEGER, shared INTEGER, salary INTEGER)",
+        "CREATE VIEW acme_tpch.hr.tpch1.v AS SELECT 2 AS hidden",
+        "CREATE TABLE acme_tpch.hr.tpch1.secret (salary INTEGER)",
+        "CREATE VIEW acme_tpch.hr.tpch1.secret_view AS SELECT 3 AS hidden",
+        "CREATE TABLE acme_tpch.hr.only_nested.deep (salary INTEGER)",
+        "USE acme_tpch.tpch1"
+      ).foreach(st.execute)
+      def rows(sql: String, e: EffectiveSet): List[String] =
+        go(sql, e) match
+          case Rewritten(filtered) =>
+            val rs  = st.executeQuery(filtered)
+            val n   = rs.getMetaData.getColumnCount
+            val out = List.newBuilder[String]
+            while rs.next() do out += (1 to n).map(rs.getString).mkString(".")
+            out.result().sorted
+          case other => fail(s"expected Rewritten, got $other")
+      List(
+        grant("acme_tpch", "tpch1", "*"),
+        grant("*", "*", "*", "RO")
+      ).foreach { g =>
+        val e        = eff(tenantUser, g)
+        val everyone = g.schemaName == "*"
+        val columns  = List("tpch1.customer.id", "tpch1.customer.shared", "tpch1.v.shown")
+        rows("SHOW TABLES", e) shouldBe List("customer", "v")
+        rows(
+          "SELECT table_schema, table_name FROM information_schema.tables " +
+            "WHERE table_catalog = 'acme_tpch'",
+          e
+        ) shouldBe List("tpch1.customer", "tpch1.v")
+        rows(
+          "SELECT table_schema, table_name, column_name FROM information_schema.columns " +
+            "WHERE table_catalog = 'acme_tpch'",
+          e
+        ) shouldBe columns
+        rows(
+          "SELECT table_schema, table_name, view_definition FROM information_schema.views " +
+            "WHERE table_catalog = 'acme_tpch' AND table_schema = 'tpch1'",
+          e
+        ) should have size 1
+        rows(
+          "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = 'acme_tpch'",
+          e
+        ) shouldBe (if everyone then List("hr", "main", "tpch1") else List("tpch1"))
+        rows("SELECT schema_name, table_name FROM duckdb_tables()", e) shouldBe
+          List("tpch1.customer")
+        rows(
+          "SELECT schema_name, view_name FROM duckdb_views() WHERE schema_name = 'tpch1'",
+          e
+        ) shouldBe List("tpch1.v")
+        rows(
+          "SELECT schema_name, table_name, column_name FROM duckdb_columns() " +
+            "WHERE schema_name = 'tpch1'",
+          e
+        ) shouldBe columns
+        rows(
+          "SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'acme_tpch'",
+          e
+        ) shouldBe (if everyone then List("hr", "main", "tpch1") else List("main", "tpch1"))
+      }
+    finally conn.close()
+  }
+
+  "the information_schema listings" should "answer as DuckDB's own views, in their order" in {
+    val conn = java.sql.DriverManager.getConnection("jdbc:duckdb:")
+    try
+      val st = conn.createStatement()
+      List(
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id INTEGER NOT NULL DEFAULT 7, d DECIMAL(9, 2), g AS (id + 1))",
+        "COMMENT ON TABLE s.t IS 'a table'",
+        "COMMENT ON COLUMN s.t.d IS 'a column'",
+        "CREATE VIEW s.v AS SELECT id FROM s.t",
+        "COMMENT ON VIEW s.v IS 'a view'",
+        "CREATE TEMP TABLE scratch (i INTEGER)"
+      ).foreach(st.execute)
+      def read(source: String): (List[(String, String)], List[List[String]]) =
+        val rs   = st.executeQuery(s"SELECT * FROM $source")
+        val md   = rs.getMetaData
+        val n    = md.getColumnCount
+        val rows = List.newBuilder[List[String]]
+        while rs.next() do rows += (1 to n).map(rs.getString).toList
+        ((1 to n).map(i => md.getColumnName(i) -> md.getColumnTypeName(i)).toList, rows.result())
+      FilterableTables.foreach { meta =>
+        withClue(meta) {
+          val theirs = read(s"information_schema.$meta")
+          theirs._2 should not be empty
+          read(flatRows(meta)) shouldBe theirs
+        }
+      }
     finally conn.close()
   }
 
