@@ -293,7 +293,11 @@ name (inside a built-in macro's body too), is refused until classified or called
 plain view or stored expression (generated column, default, CHECK, trigger) that calls a user macro, an
 unclassified or (outside a secure view) superuser-class function, the `histogram(<table>, <column>)`
 table macro, or a `query()` that is not a literal query, or views nested past 16, makes its view or
-table unreadable or unwritable; secure views follow the definition and session rules above; DESCRIBE
+table unreadable or unwritable; secure views follow the definition and session rules above; a name
+that was a view at the snapshot an `AT (...)` clause names is refused (a catalog preview of one, and a
+CTE of that name, included), and so is a volatile function or a SQL `PREPARE` parameter in an `AT`
+clause (`CallNames::RefuseViewAt`): the node judges a view by its definition now, while DuckDB runs
+the one it had then (owner ruling 2027-01-02); DESCRIBE
 `key` / table_info `pk` are NULL; for an OPA tenant's user with no read-covering QoD grant, DESCRIBE and
 SHOW TABLES are empty and SUMMARIZE is refused (the listings follow QoD grants, which OPA does not narrow);
 `*.*.*` never covers a federated catalog (grant it by its alias). It does cover DuckDB's
