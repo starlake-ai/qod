@@ -151,3 +151,14 @@ class NodeCatalogSpec extends AnyFlatSpec with Matchers:
       .get
     (note.comment, note.commentTruncated) shouldBe (Some("y" * 4096), true)
   }
+
+  it should "be cut by the query, so a long one never leaves the node" in withNodeAnd(
+    List(
+      s"COMMENT ON TABLE \"it's db\".sales.orders IS '${"y" * 5000}'",
+      s"COMMENT ON COLUMN \"it's db\".sales.orders.note IS '${"y" * 5000}'"
+    )
+  ) { run =>
+    val answers = run(NodeCatalog.tablesSql("it's db", "sales")) ++
+      run(NodeCatalog.columnsSql("it's db", "sales", "orders"))
+    answers.flatten.flatMap(_.asString).map(_.length).max shouldBe 4097
+  }

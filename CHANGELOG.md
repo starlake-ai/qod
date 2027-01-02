@@ -4,6 +4,37 @@
 
 ### Added
 
+- **Managers of two releases can share a fleet or Kubernetes control plane during an upgrade.** A node
+  belongs to the node protocol of the manager that started it, and a manager lists, routes to,
+  restarts and counts only its own. Releases with the same protocol share their nodes. To upgrade
+  with HA: start new managers and servers beside the old ones, stop the old managers once the new
+  ones answer 200 on `/ready/nodes`, then drain and stop the old servers. New node ids and per-pool
+  Secret names carry the protocol (`p17`). The local runtime does not change. Limits:
+  - A protocol change needs spare servers or pods, or capacity drops while they are replaced.
+  - A statement that outlives a manager's drain time fails when that manager stops.
+  - While two releases run, a scale-down or pool stop also stops the other release's surplus nodes
+    without waiting for their statements. Autoscale of this release pauses for a pool another release
+    serves, and never stops the other release's nodes; that of 0.20.0 or earlier does not pause.
+  - With shared nodes, `qod fleet drain` does not wait for the statements running on the server's
+    node, and they fail.
+  - A release that changes the DuckLake format of a catalog is not covered; its entry here says so.
+  - A release is present while one of its managers runs. When all of them are silent for 120 s and
+    none holds its node leadership (with HA), another release treats it as gone: on a fleet it
+    removes the nodes of its servers that are silent too or run another protocol. Releases up to
+    0.20.0 record no presence, so a silent server of theirs keeps its node until you run
+    `qod fleet remove`. No release removes a running Kubernetes pod of another release: after a
+    protocol change, once you will not roll back, delete the old pods in the manager's namespace
+    (`kubectl delete pod -l managed-by=quack-on-demand,quack-node-protocol=<old>`).
+  - A manager of 0.19 or earlier can also claim a server of a newer release.
+  - From 0.20.0 or earlier this works on a fleet. On Kubernetes the running node pods are adopted
+    and are not routed to until you restart them.
+  - To keep a clean rollback to 0.20.0 or earlier, keep the old servers until you will not roll back.
+    Without them the rollback is a change in place, during which queries fail.
+    After a rollback in place to 0.20.0 or earlier, suspend and resume each pool that runs. With the
+    old servers kept, do so only for a pool created, woken, or stopped and started after the old
+    managers stopped: it has no node that serves until then.
+  - The Helm chart's readiness probe stays `/ready` by default. The new `probes.readiness.path` can
+    be `/ready/nodes` only between two releases that both have this feature (see the chart README).
 - **A `duckdb-file` database can be opened read-only.** `qod database create --kind duckdb-file
   --read-only` (`readOnly` on REST and in the manifest, `read_only` on MCP, a checkbox in the
   console) attaches the file `READ_ONLY` on every node. Several nodes can then open one file, which
@@ -41,7 +72,10 @@
   one, or one that just woke. Pools that are disabled or of size 0 are left out, and with no other
   pool it answers 200. A node that dies is noticed at the next health check
   (`QOD_HEALTH_CHECK_INTERVAL_SEC`, 5 s). `/ready` and `/health` do not change: keep start order,
-  rollouts and fleet heartbeats on `/ready`. The CLI has `qod ready --nodes`.
+  rollouts and fleet heartbeats on `/ready`. With HA, after a manager starts while another release serves
+  the same pools, it also waits until each pool that is not suspended has, for reads and for writes,
+  as many routable nodes of its own as the other release still serves, up to the pool's size, for 30 s.
+  The CLI has `qod ready --nodes`.
 - **QoD can serve a DuckDB file read-only on Cloud Run** (#596). `examples/cloud-run` holds the deploy
   files. Each copy starts with a control plane of its own, built from one bootstrap file, so Cloud Run
   can run several at once and the same access token works on all of them. Data, users and tokens change
@@ -125,6 +159,24 @@
 
 ### Fixed
 
+- **The native Quack front door follows your transaction through every statement of a batch.** When
+  you sent several statements at once, it read only the first word. After `ROLLBACK; BEGIN` or
+  `COMMIT; BEGIN` the next statements committed one by one, and inside a transaction, after
+  `INSERT ...; COMMIT`, the session still counted as inside one. The last `BEGIN`, `COMMIT` or
+  `ROLLBACK` of the batch now decides. When a batch opens a transaction without ending it and a
+  later statement of it fails, the next ones are refused until your `ROLLBACK`, as in DuckDB. One
+  difference remains: when a statement fails inside a transaction, ahead of a `COMMIT` or `ROLLBACK`
+  of the same batch, DuckDB waits for another `ROLLBACK`, and the front door may not.
+- **The native Quack front door never runs a batch twice.** Inside a transaction, a batch that began
+  with `ROLLBACK` was sent again when its answer was lost. An `INSERT` after the `ROLLBACK` could
+  then load its rows twice, and the client read a success. The client now reads that the outcome is
+  unknown, and the transaction ends there.
+- **A DuckLake write sent together with `BEGIN`, `COMMIT` or `ROLLBACK` no longer fails because of
+  the commit author.** On FlightSQL, REST and MCP, `INSERT ...; BEGIN; ...; COMMIT` failed with
+  "cannot start a transaction within a transaction". On the native Quack front door,
+  `INSERT ...; COMMIT` outside a transaction answered "commit failed" while the row was kept. You
+  now read DuckDB's own error, "no transaction is active". The row is still kept, as in DuckDB, so
+  do not send it again. Such a write does not carry its author in DuckLake's history.
 - **A distributed query no longer answers -0.0 for 0.0 from another part of the query.** When two
   parts of one query grouped the same table by a `DOUBLE` or `FLOAT` column under different filters,
   they could share one read. DuckDB treats 0.0 and -0.0 as equal and keeps one of them, so a part
@@ -231,16 +283,29 @@
 
 ### Upgrading
 
-- **Restart every node after upgrading: this release speaks node protocol 17 (session handle version
-  15).** A node an earlier release started refuses this manager's handles, so it is never routed to
-  until it restarts. On Kubernetes pull this release's node image. Fleet servers need this release's
-  `qod fleet join`.
+- **Replace every node: this release speaks node protocol 17 (session handle version 15).** A node an
+  earlier release started refuses this manager's handles, so it is never routed to. Fleet servers
+  need this release's `qod fleet join`: upgrade without failed reads by starting new managers and
+  servers beside the old ones, or upgrade in place and restart every join. On Kubernetes pull this
+  release's node image and restart every node.
+- **Control-plane schema: `0080-node-protocol`.** It adds the nullable column
+  `qodstate_node.node_protocol` and the table `qodstate_release_presence`, and applies at boot. A
+  manager of an earlier release still works on the migrated database, and no restore is needed to roll
+  back. Rows written before it have no protocol: on a fleet they belong to the protocol their claim
+  names, else to the one their server reports, and on Kubernetes the new manager adopts them.
 - **If you share a data dictionary view built on one of these functions, replace it.** Users can run
   the same query themselves and get the rows they are granted. In a DuckDB file database, a superuser
   can also make it a secure view, if everyone who can read it may see every row. DuckLake has no
   secure views. Creating such a view, or one over `information_schema`, is refused as well: have a
   superuser run any job that does. A write that fires a trigger whose body calls one of these
   functions is refused too: rewrite the trigger.
+
+### Security
+
+- **Large comments on a table can no longer stop the manager.** MCP and the catalog pages cut a
+  comment to 4096 characters, but the manager loaded it whole first: a user who could alter a table
+  could give its columns comments of several megabytes each, and one read of the table then took all
+  of the manager's memory (GHSA-mgf9-6v6f-46p9). The catalog query now cuts the comment.
 
 ## 0.20.0
 

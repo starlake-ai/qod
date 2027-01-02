@@ -890,9 +890,12 @@ object LocalQuackBackendSpec:
     else List("sh", "-c", s"sleep $seconds")
 
   /** Dump the child's environment as `KEY=VALUE` lines to `file`, then linger `seconds` so the
-    * parent can read it before stop().
+    * parent can read it before stop(). The dump is written beside `file` and renamed onto it, so
+    * `file` is empty until it holds the whole dump: the tests read it as soon as it is not empty,
+    * and a dump written in place could be read half written.
     */
   def envDumpCmd(file: String, seconds: Int): List[String] =
+    val partial = s"$file.partial"
     if isWindows then
       List(
         "powershell.exe",
@@ -900,6 +903,8 @@ object LocalQuackBackendSpec:
         "-NonInteractive",
         "-Command",
         s"""Get-ChildItem Env: | ForEach-Object { "$$($$_.Name)=$$($$_.Value)" } | """ +
-          s"""Set-Content -LiteralPath '$file' -Encoding utf8; Start-Sleep -Seconds $seconds"""
+          s"""Set-Content -LiteralPath '$partial' -Encoding utf8; """ +
+          s"""Move-Item -LiteralPath '$partial' -Destination '$file' -Force; """ +
+          s"""Start-Sleep -Seconds $seconds"""
       )
-    else List("sh", "-c", s"env > '$file'; sleep $seconds")
+    else List("sh", "-c", s"env > '$partial' && mv -f '$partial' '$file'; sleep $seconds")

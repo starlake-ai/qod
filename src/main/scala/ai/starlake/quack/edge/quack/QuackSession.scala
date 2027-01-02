@@ -1,6 +1,6 @@
 package ai.starlake.quack.edge.quack
 
-import ai.starlake.quack.edge.{HandshakeBound, RouterFailure}
+import ai.starlake.quack.edge.{FlightSqlRouter, HandshakeBound, RouterFailure}
 import ai.starlake.quack.edge.adapter.{CommitOnClose, QuackError}
 import ai.starlake.quack.model.StatementKind
 import cats.effect.{Deferred, IO}
@@ -69,7 +69,8 @@ object OwedCommit:
   * a statement served in full (its kill handle and its deadline) and leaves the link open for the
   * drain grace: a kill or a time limit then has nothing to stop, and must not end a client
   * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q). `failed` tells the router of
-  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]).
+  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]). `sentOutside`: it was sent
+  * outside a transaction, though a BEGIN further on may open one on its link.
   */
 final case class QuackStatement(
     link: QuackNodeLink,
@@ -80,7 +81,9 @@ final case class QuackStatement(
     excerptWithheld: Boolean,
     commit: OwedCommit,
     retire: () => Unit = () => (),
-    failed: QuackError => Option[RouterFailure] = _ => None
+    failed: QuackError => Option[RouterFailure] = _ => None,
+    tx: FlightSqlRouter.TransactionControl = FlightSqlRouter.TransactionControl(false, None),
+    sentOutside: Boolean = false
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
   val closed: AtomicBoolean                       = new AtomicBoolean(false)
@@ -100,6 +103,11 @@ final case class QuackStatement(
     * client reads the one row of the result, the count, and asks for nothing after it.
     */
   val fedByClient: AtomicBoolean = new AtomicBoolean(false)
+
+  /** Set once the session's transaction ended with this answer read to its end: the link is then
+    * the statement's alone, to disconnect when it is finished.
+    */
+  val detached: AtomicBoolean = new AtomicBoolean(false)
 
   /** The node's end of the result, when the manager read it ahead of the client: what every later
     * FETCH is answered, as the COMMIT closed the result on the node.

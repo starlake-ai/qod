@@ -71,7 +71,9 @@ ui/*.tsbuildinfo
 ui/vite.config.d.ts
 ui/vite.config.js
 
-.claude/
+# Local Claude Code state stays out; the shared topic files in .claude/rules/ are tracked.
+.claude/*
+!.claude/rules/
 distrib/
 ducklake/
 certs/

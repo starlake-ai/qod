@@ -39,6 +39,14 @@ enum LinkFailure(val message: String):
 
 object LinkFailure:
 
+  /** Whether `f` kept the statement from being sent: its session handle failed, it was interrupted
+    * before it went, or the node's process was replaced.
+    */
+  def unsent(f: LinkFailure): Boolean = f match
+    case HandleFailed(_, _) => true
+    case other              =>
+      other.message == NodeInterrupt.Unsent || other.message == QuackNodeLink.ProcessReplaced
+
   /** A failed session handle's cause, worded so that a 503 is not reported as a refusal. */
   def handleCause(refused: Boolean): String =
     if refused then "the node refused the statement's session handle"

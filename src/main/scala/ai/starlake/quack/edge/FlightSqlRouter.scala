@@ -2199,6 +2199,11 @@ final class FlightSqlRouter(
                     finalSql,
                     commitMessage
                   )
+                    // The stamp opens a transaction of the manager's, which the client's own
+                    // transaction statements would end or nest in.
+                    .filterNot(_ =>
+                      FlightSqlRouter.transactionControl(finalSql, classifier.classify).present
+                    )
                 else None
               import ai.starlake.quack.route.{PlacementDirectory, PlacementRequest, RoutingRefs}
               val refs =
@@ -3181,11 +3186,23 @@ object FlightSqlRouter:
   /** `UNDROP TABLE` inside a client transaction (review M5): refused on both doors, since its
     * recovery commits on a connection of its own and the client's ROLLBACK would not undo it.
     */
-  /** The transaction statements of one request on a front door whose requests share no node
-    * connection: whether it holds any (`present`), and why it cannot run (`refusal`) when they do
-    * not pair up within it.
+  /** The transaction statements of one request: whether it holds any (`present`), and why it cannot
+    * run (`refusal`) on a front door whose requests share no node connection, when they do not pair
+    * up within it. `opens` / `closes` say what the last of them does, `lastLeads` that it is also
+    * the request's first statement, and `batch` that the request holds more than one statement.
+    * `mayCommit`: sent inside a transaction, the request may leave rows that no ROLLBACK undoes,
+    * through its COMMIT or through a statement that runs after its ROLLBACK.
     */
-  final case class TransactionControl(present: Boolean, refusal: Option[RouterFailure])
+  final case class TransactionControl(
+      present: Boolean,
+      refusal: Option[RouterFailure],
+      holdsBegin: Boolean = false,
+      mayCommit: Boolean = false,
+      opens: Boolean = false,
+      closes: Boolean = false,
+      lastLeads: Boolean = false,
+      batch: Boolean = false
+  )
 
   /** Reads `sql`'s statements, split as DuckDB's lexer splits them and each classified by
     * `classify`, for BEGIN / START and COMMIT / END / ROLLBACK / ABORT (the classifier's buckets).
@@ -3193,12 +3210,14 @@ object FlightSqlRouter:
     * refused: the next request would run on another connection, outside it.
     */
   def transactionControl(sql: String, classify: String => StatementKind): TransactionControl =
-    val kinds = SqlCommentStripper
-      .splitStatements(sql)
-      .map(classify)
-      .filter(k =>
-        k == StatementKind.Begin || k == StatementKind.Commit || k == StatementKind.Rollback
-      )
+    def isTx(k: StatementKind) =
+      k == StatementKind.Begin || k == StatementKind.Commit || k == StatementKind.Rollback
+    val all            = SqlCommentStripper.splitStatements(sql).map(classify)
+    val kinds          = all.filter(isTx)
+    val (_, mayCommit) = all.foldLeft((true, false)) { case ((open, may), k) =>
+      if isTx(k) then (k == StatementKind.Begin, may || k == StatementKind.Commit)
+      else (open, may || !open)
+    }
     val (open, strayEnd) = kinds.foldLeft((false, false)) { case ((open, stray), k) =>
       if k == StatementKind.Begin then (true, stray) else (false, stray || !open)
     }
@@ -3206,7 +3225,16 @@ object FlightSqlRouter:
       if strayEnd then Some("it ends a transaction it did not open")
       else if open then Some("it opens a transaction it does not end")
       else None
-    TransactionControl(kinds.nonEmpty, why.map(w => RouterFailure.BadRequest(crossRequestTx(w))))
+    TransactionControl(
+      kinds.nonEmpty,
+      why.map(w => RouterFailure.BadRequest(crossRequestTx(w))),
+      holdsBegin = kinds.contains(StatementKind.Begin),
+      mayCommit = mayCommit,
+      opens = kinds.lastOption.contains(StatementKind.Begin),
+      closes = kinds.lastOption.exists(_ != StatementKind.Begin),
+      lastLeads = all.lastIndexWhere(isTx) == 0,
+      batch = all.sizeIs > 1
+    )
 
   private def crossRequestTx(why: String): String =
     s"transaction refused: $why. Each FlightSQL request runs on a node connection of its own, " +

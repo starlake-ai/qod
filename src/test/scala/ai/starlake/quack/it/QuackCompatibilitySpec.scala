@@ -587,6 +587,60 @@ abstract class QuackCompatibilityCases(kind: TenantDbKind)
     withClue(err2)(rc shouldBe 0)
     count shouldBe "60000"
 
+  /** Each of `sends` as one `quack_query_by_name` of one client, whose errors it returns. */
+  private def sendByName(sends: String*): String =
+    val calls = sends.map(s => s"SELECT * FROM quack_query_by_name('q', '$s');")
+    cliScript((attach +: calls).mkString("", "\n", "\n"))._3
+
+  /** An INSERT into the one table alice writes, under a key no other case uses. */
+  private def order(key: Int): String =
+    s"INSERT INTO acme_db.tpch1.orders VALUES ($key, ''batch'')"
+
+  /** Which of `keys` another client reads back. */
+  private def kept(keys: Int*): List[Int] =
+    val (rc, out, err) = cli(
+      s"$attach SELECT c_custkey FROM q.tpch1.orders " +
+        s"WHERE c_custkey IN (${keys.mkString(", ")}) ORDER BY 1;"
+    )
+    withClue(err)(rc shouldBe 0)
+    out.split("\n").toList.filter(_.nonEmpty).map(_.trim.toInt)
+
+  "a transaction sent one quack_query_by_name at a time" should "be undone or kept as it ends" in:
+    assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")
+    val undone = sendByName("BEGIN", order(700041), "ROLLBACK")
+    withClue(undone)(kept(700041) shouldBe Nil)
+    undone shouldBe ""
+    val done = sendByName("BEGIN", order(700042), "COMMIT")
+    withClue(done)(kept(700042) shouldBe List(700042))
+    done shouldBe ""
+
+  "a transaction opened by the send that ends another" should "be undone by ROLLBACK, after a ROLLBACK" in:
+    assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")
+    val err =
+      sendByName("BEGIN", order(700001), "ROLLBACK; BEGIN", order(700002), "ROLLBACK")
+    withClue(err)(kept(700001, 700002) shouldBe Nil)
+    err shouldBe ""
+
+  it should "be undone by ROLLBACK, after a COMMIT" in:
+    assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")
+    val err = sendByName("BEGIN", order(700011), "COMMIT; BEGIN", order(700012), "ROLLBACK")
+    withClue(err)(kept(700011, 700012) shouldBe List(700011))
+    err shouldBe ""
+
+  it should "be kept by COMMIT, after a COMMIT" in:
+    assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")
+    val err = sendByName("BEGIN", order(700021), "COMMIT; BEGIN", order(700022), "COMMIT")
+    withClue(err)(kept(700021, 700022) shouldBe List(700021, 700022))
+    err shouldBe ""
+
+  if onDuckLake then
+    "a stamped pool's write sent with a COMMIT of none" should "be kept and answer DuckDB's own error" in:
+      assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")
+      val err = sendByName(s"${order(700031)}; COMMIT")
+      withClue(err)(kept(700031) shouldBe List(700031))
+      err should include("cannot commit - no transaction is active")
+      err should not include "commit failed"
+
   /** Run a Python script under a uv-provisioned `duckdb` package; returns (exit code, stdout,
     * stderr).
     */
