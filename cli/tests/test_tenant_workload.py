@@ -27,7 +27,8 @@ def test_check_signs_with_local_credentials(runner, monkeypatch):
 
     seen = {}
 
-    def sign(kind, *, audience, aws_region):
+    def sign(kind, *, audience, aws_region, token_file):
+        assert token_file == ""
         seen.update(kind=kind, audience=audience, aws_region=aws_region)
         return "Bearer qod_wi_v1_aws_signed"
 
@@ -49,7 +50,8 @@ def test_check_signs_for_the_configured_audience_and_region(runner, monkeypatch)
 
     seen = {}
 
-    def sign(kind, *, audience, aws_region):
+    def sign(kind, *, audience, aws_region, token_file):
+        assert token_file == ""
         seen.update(kind=kind, audience=audience, aws_region=aws_region)
         return "Bearer qod_wi_v1_aws_signed"
 
@@ -81,7 +83,8 @@ def test_a_failing_signer_is_an_error_line_and_sends_nothing(runner, monkeypatch
         """Stands for a botocore error (an expired SSO session), which is neither ValueError nor
         RuntimeError."""
 
-    def sign(kind, *, audience, aws_region):
+    def sign(kind, *, audience, aws_region, token_file):
+        assert token_file == ""
         raise ExpiredSso("the SSO session has expired")
 
     monkeypatch.setattr(workload, "authorization", sign)
@@ -135,7 +138,8 @@ def test_check_refuses_a_plain_http_manager_off_this_host(runner, monkeypatch):
     # manager URL would carry it over a network in the clear.
     from qod_cli import workload
 
-    def sign(kind, *, audience, aws_region):
+    def sign(kind, *, audience, aws_region, token_file):
+        assert token_file == ""
         raise AssertionError("signed a proof for a plain http manager")
 
     monkeypatch.setattr(workload, "authorization", sign)
@@ -231,7 +235,7 @@ def test_issuer_update_sends_an_entra_tenant_id_and_refuses_it_with_regions(runn
          "--region", "us-east-1"],
     )
     assert both.exit_code == 2
-    assert "not both" in both.output
+    assert "one kind" in both.output
     assert route.call_count == 1
 
 

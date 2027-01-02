@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">TPC-H and TPC-DS at scale factor 1000, total time</title><desc id="d">TPC-H, 22 queries: 1,021 seconds on one node, 190 seconds on eight. TPC-DS, 98 queries: 2,147 seconds on one node, 439 seconds on eight.</desc>
+<style>text{fill:#F0F6FC;font-size:16px}.b{font-weight:600}.m{fill:#9198A1;font-size:14px}</style>
+<rect x="150" y="9" width="12" height="12" rx="3" fill="#7D8590"/><text class="m" x="170" y="20">1 node</text><rect x="240" y="9" width="12" height="12" rx="3" fill="#EA6A0C"/><text class="m" x="260" y="20">8 nodes</text><text class="m" x="950" y="20" text-anchor="end">Total seconds, scale factor 1000. Shorter is better.</text>
+<text class="b" x="10" y="80">TPC-H</text><text class="m" x="10" y="100">22 queries</text><path d="M150 60h262.4a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-262.4z" fill="#7D8590"/><text x="426.4" y="77">1,021 s</text>
+<path d="M150 86h45.6a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-45.6z" fill="#EA6A0C"/><text x="209.6" y="103">190 s</text>
+<text class="b" x="950" y="104" text-anchor="end" style="font-size:24px">5.4× faster</text>
+<text class="b" x="10" y="180">TPC-DS</text><text class="m" x="10" y="200">98 queries</text><path d="M150 160h556.0a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-556.0z" fill="#7D8590"/><text x="720.0" y="177">2,147 s</text>
+<path d="M150 186h110.5a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-110.5z" fill="#EA6A0C"/><text x="274.5" y="203">439 s</text>
+<text class="b" x="950" y="204" text-anchor="end" style="font-size:24px">4.9× faster</text>
+<path d="M150 48V222" stroke="#3D444D"/>
+</svg>

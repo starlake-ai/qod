@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.{
   Names,
@@ -393,7 +394,8 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
         IO { hangEntered.put(spec.nodeId, ()); () } *> IO.never
       else
         IO {
-          specs += spec
+          // Pools are repaired side by side, and a pool's nodes start side by side.
+          specs.synchronized(specs += spec)
           startsByPool
             .getOrElseUpdate(spec.poolKey, new java.util.concurrent.atomic.AtomicInteger)
             .incrementAndGet()
@@ -402,7 +404,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
             spec.poolKey,
             spec.role,
             "127.0.0.1",
-            21000 + nodes.size,
+            TestPorts.ofSlot(21000, spec.nodeId),
             "tok-" + spec.nodeId,
             spawnPid,
             None,
@@ -414,7 +416,7 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     def stop(key: PoolKey, id: String): IO[Unit] =
       if failStops.contains(id) then
         IO.raiseError(new RuntimeException(s"apiserver 503 stopping $id"))
-      else IO { stopped += id; nodes.remove(id); () }
+      else IO { stopped.synchronized(stopped += id); nodes.remove(id); () }
     def isAlive(id: String): Boolean                                = nodes.contains(id)
     def discoverExisting(): IO[List[RunningNode]]                   = IO.pure(nodes.values.toList)
     def cleanup(): IO[Unit]                                         = IO(nodes.clear())
@@ -1401,8 +1403,10 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
       )
     failures(second) shouldBe List(ch.qos.logback.classic.Level.INFO)
     b.failStarts -= failing
+    val spawnsBeforeHeal = b.specs.size
     sup.reconcile().unsafeRunSync()
-    b.specs.last.nodeId shouldBe failing
+    // Both pools are repaired in the same pass, side by side, in no set order.
+    b.specs.drop(spawnsBeforeHeal).map(_.nodeId) should contain(failing)
     b.failStarts += failing
     b.liveIds = Some(Set(healing))
     val (_, again) =

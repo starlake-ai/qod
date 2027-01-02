@@ -494,7 +494,7 @@ class LocalQuackBackendSpec extends AnyFlatSpec with Matchers with org.scalatest
 
   it should "hand the node its pool's cpu and memory as the resourceSql SETs" in:
     resourceSqlSeen("node-resources", 23120, Some("2"), Some("4Gi")) shouldBe
-      "SET threads = 2;\nSET memory_limit = '4096MiB';\n"
+      "SET threads = 2;\nSET async_threads = 16;\nSET memory_limit = '4096MiB';\n"
 
   it should "hand the node an empty resourceSql when its pool sets neither cpu nor memory" in:
     resourceSqlSeen("node-no-resources", 23122, None, None) shouldBe ""
@@ -844,6 +844,34 @@ class LocalQuackBackendSpec extends AnyFlatSpec with Matchers with org.scalatest
       backend.stop(key, spec.nodeId).unsafeRunSync()
       java.nio.file.Files.deleteIfExists(capture.toPath)
 
+  // The nodes of a pool start at once: each takes a port and a secrets directory of its own, and
+  // their stops at once give every port back.
+  it should "start and stop the nodes of a pool at once, each on a port of its own" in:
+    assume(!isWindows)
+    val backend = new LocalQuackBackend(
+      23400,
+      23415,
+      commandFor = (_, _, _) => sleepCmd(30),
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig(),
+      exchange = true
+    )
+    val key   = PoolKey("t", "t_default", "p")
+    val specs =
+      (1 to 8).toList.map(i => NodeSpec(key, s"node-par-$i", Role.Dual, Map.empty, Map.empty))
+    val nodes = cats.effect.IO.parTraverseN(8)(specs)(backend.start).unsafeRunSync()
+    try
+      nodes.map(_.port).distinct should have size 8
+      nodes.map(_.port).sorted shouldBe (23400 to 23415 by 2).toList
+      specs.foreach(s => backend.isAlive(s.nodeId) shouldBe true)
+    finally cats.effect.IO.parTraverseN(8)(specs)(s => backend.stop(key, s.nodeId)).unsafeRunSync()
+    specs.foreach(s => backend.isAlive(s.nodeId) shouldBe false)
+    // Every port came back: the same eight nodes start again.
+    val again = cats.effect.IO.parTraverseN(8)(specs)(backend.start).unsafeRunSync()
+    try again.map(_.port).sorted shouldBe (23400 to 23415 by 2).toList
+    finally cats.effect.IO.parTraverseN(8)(specs)(s => backend.stop(key, s.nodeId)).unsafeRunSync()
+
 object LocalQuackBackendSpec:
   val isWindows: Boolean = sys.props.getOrElse("os.name", "").toLowerCase.contains("win")
 
@@ -862,9 +890,12 @@ object LocalQuackBackendSpec:
     else List("sh", "-c", s"sleep $seconds")
 
   /** Dump the child's environment as `KEY=VALUE` lines to `file`, then linger `seconds` so the
-    * parent can read it before stop().
+    * parent can read it before stop(). The dump is written beside `file` and renamed onto it, so
+    * `file` is empty until it holds the whole dump: the tests read it as soon as it is not empty,
+    * and a dump written in place could be read half written.
     */
   def envDumpCmd(file: String, seconds: Int): List[String] =
+    val partial = s"$file.partial"
     if isWindows then
       List(
         "powershell.exe",
@@ -872,6 +903,8 @@ object LocalQuackBackendSpec:
         "-NonInteractive",
         "-Command",
         s"""Get-ChildItem Env: | ForEach-Object { "$$($$_.Name)=$$($$_.Value)" } | """ +
-          s"""Set-Content -LiteralPath '$file' -Encoding utf8; Start-Sleep -Seconds $seconds"""
+          s"""Set-Content -LiteralPath '$partial' -Encoding utf8; """ +
+          s"""Move-Item -LiteralPath '$partial' -Destination '$file' -Force; """ +
+          s"""Start-Sleep -Seconds $seconds"""
       )
-    else List("sh", "-c", s"env > '$file'; sleep $seconds")
+    else List("sh", "-c", s"env > '$partial' && mv -f '$partial' '$file'; sleep $seconds")

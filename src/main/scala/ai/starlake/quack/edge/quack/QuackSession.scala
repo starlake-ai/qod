@@ -1,10 +1,11 @@
 package ai.starlake.quack.edge.quack
 
-import ai.starlake.quack.edge.{HandshakeBound, RouterFailure}
-import ai.starlake.quack.edge.adapter.{CommitOnClose, QuackError}
+import ai.starlake.quack.edge.{CallerStop, FlightSqlRouter, HandshakeBound, RouterFailure}
+import ai.starlake.quack.edge.adapter.{CommitOnClose, NodeInterrupt, QuackError}
 import ai.starlake.quack.model.StatementKind
 import cats.effect.{Deferred, IO}
 import cats.effect.std.Mutex
+import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 
 import java.security.SecureRandom
@@ -22,6 +23,16 @@ final class OwedCommit(stamped: Boolean) extends CommitOnClose:
   import OwedCommit.State
 
   private val state = new AtomicReference(if stamped then State.Owed else State.NotOwed)
+  @volatile private var committed = false
+  @volatile private var over      = false
+
+  /** The COMMIT [[take]] handed out succeeded. */
+  def succeeded(): Unit = committed = true
+
+  /** The COMMIT [[take]] handed out was answered, or its answer is lost. */
+  def ended(): Unit = over = true
+
+  override def committedAtEnd: Boolean = committed
 
   /** True for the one caller that is to send the COMMIT. */
   def take(): Boolean = state.compareAndSet(State.Owed, State.Taken)
@@ -32,6 +43,9 @@ final class OwedCommit(stamped: Boolean) extends CommitOnClose:
 
   override def tryDisarm(): Boolean =
     state.compareAndSet(State.Owed, State.CalledOff) || state.get() != State.Taken
+
+  /** The COMMIT was sent and has not ended so far. */
+  def underWay: Boolean = state.get() == State.Taken && !over
 
   /** A stop called the COMMIT off: the write is not kept, whatever the node answers. */
   def calledOff: Boolean = state.get() == State.CalledOff
@@ -56,9 +70,11 @@ object OwedCommit:
   * a statement served in full (its kill handle and its deadline) and leaves the link open for the
   * drain grace: a kill or a time limit then has nothing to stop, and must not end a client
   * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q). `failed` tells the router of
-  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]).
+  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]). `uuid` is the one its
+  * PREPARE gave the node, which every FETCH of its result names.
   */
 final case class QuackStatement(
+    uuid: QuackWire.Hugeint,
     link: QuackNodeLink,
     nodeId: String,
     kind: StatementKind,
@@ -67,15 +83,13 @@ final case class QuackStatement(
     excerptWithheld: Boolean,
     commit: OwedCommit,
     retire: () => Unit = () => (),
-    failed: QuackError => Option[RouterFailure] = _ => None
+    failed: QuackError => Option[RouterFailure] = _ => None,
+    tx: FlightSqlRouter.TransactionControl = FlightSqlRouter.TransactionControl(false, None),
+    stop: Option[QuackStop] = None
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
+  val closed: AtomicBoolean                       = new AtomicBoolean(false)
   val drainedAt: AtomicReference[Option[Instant]] = new AtomicReference(None)
-
-  /** Set once a kill or a time limit had the node interrupt the statement and released its link:
-    * finishing it later interrupts nothing more.
-    */
-  val stopped: AtomicBoolean = new AtomicBoolean(false)
 
   /** The error the client read when it ended this statement's answer: the first one, as what the
     * node says after it is about a connection already closed.
@@ -87,10 +101,141 @@ final case class QuackStatement(
     */
   val fedByClient: AtomicBoolean = new AtomicBoolean(false)
 
+  /** Set once the session's transaction ended with this answer read to its end: the link is then
+    * the statement's alone, to disconnect when it is finished.
+    */
+  val detached: AtomicBoolean = new AtomicBoolean(false)
+
   /** The node's end of the result, when the manager read it ahead of the client: what every later
     * FETCH is answered, as the COMMIT closed the result on the node.
     */
   val end: AtomicReference[Option[Array[Byte]]] = new AtomicReference(None)
+
+  /** What the client is answered once a kill or a time limit stopped the statement. */
+  def stopped: Option[String] =
+    stop
+      .flatMap(_.answer)
+      .map(a => if commit.notKept then QuackFrontDoor.StoppedWriteMessage else a)
+
+object QuackStop:
+
+  /** Answer to a stopped batch that holds a COMMIT or a ROLLBACK, and to every statement after it
+    * until ROLLBACK: what ran before that COMMIT, or after that ROLLBACK, may be kept.
+    */
+  val OutcomeUnknownMessage: String =
+    "the transaction's outcome is unknown: a batch that holds a COMMIT or ROLLBACK was killed by " +
+      "an administrator or ran past its time limit, and part of it may have run; check the data " +
+      "before retrying, and ROLLBACK to continue"
+
+/** A kill or a time limit of one relayed statement. [[fence]] runs inside the registry and never
+  * blocks: it takes a stamped write's COMMIT away and ends the client transaction in the session.
+  * [[release]] then talks to the node, on its own reference to the link, so it does not matter that
+  * the statement was finished meanwhile.
+  *
+  * Make it once the session holds the statement's text, and before reading its `txAborted`: a fence
+  * raises that before it clears `txLink`.
+  */
+final class QuackStop(session: QuackSession, opensTx: Boolean, unpin: () => Unit)
+    extends CallerStop:
+
+  private enum State:
+    case Armed, Taken
+    case Stopped(failure: RouterFailure)
+
+  /** One of a COMMIT and a stop wins. */
+  private val state = new AtomicReference[State](State.Armed)
+
+  /** The link of the client transaction the statement is part of. */
+  private val joined: Option[QuackNodeLink] = session.txLink.get().map(_._2)
+
+  /** The statement is a batch that holds a COMMIT or a ROLLBACK. */
+  private val batchEndsTx: Boolean =
+    val statements = ai.starlake.sql.SqlCommentStripper.splitStatements(session.statementText.get())
+    statements.sizeIs > 1 && statements.exists(
+      ai.starlake.quack.edge.FlightSqlRouter.endsTransaction
+    )
+
+  /** Such a batch in a session already fenced: it runs on a link of its own. */
+  private val fenced: Boolean =
+    batchEndsTx && joined.isEmpty && session.txAborted.get().isDefined
+
+  @volatile private var unsent: Boolean = false
+
+  private def txAnswer: String =
+    if batchEndsTx && !unsent then QuackStop.OutcomeUnknownMessage
+    else QuackFrontDoor.TxKilledMessage
+
+  /** The statement never went out to the node, so nothing of it is kept. */
+  def neverSent(): Unit = unsent = true
+
+  @volatile private var opened: Option[QuackNodeLink] = None
+
+  /** The link and whether it was released, so releasing one attempt's leaves the next one's. */
+  @volatile private var link: Option[(QuackNodeLink, AtomicBoolean)] =
+    joined.map(_ -> new AtomicBoolean(false))
+
+  /** The link the statement runs on. */
+  def runsOn(l: QuackNodeLink): Unit =
+    unsent = false
+    if !link.exists(_._1 eq l) then link = Some(l -> new AtomicBoolean(false))
+    if opensTx then opened = Some(l)
+
+  /** True when the statement is part of a client transaction that `current` no longer holds. */
+  def lostTx(current: Option[QuackNodeLink]): Boolean =
+    joined.exists(l => !current.exists(_ eq l))
+
+  /** Claims the statement's effect, a COMMIT about to be sent: false once it was stopped. A claimed
+    * statement can no longer be stopped.
+    */
+  def take(): Boolean = state.compareAndSet(State.Armed, State.Taken) || state.get() == State.Taken
+
+  def failure: Option[RouterFailure] = state.get() match
+    case State.Stopped(f) => Some(f)
+    case _                => None
+
+  def answer: Option[String] =
+    failure.map(f => if joined.isDefined || fenced then txAnswer else f.reason)
+
+  /** The answer to a stopped batch that holds a COMMIT or a ROLLBACK, sent or not. */
+  def batchAnswer: Option[String] = answer.filter(_ => batchEndsTx && (joined.isDefined || fenced))
+
+  /** The same when it was sent: it may have ended the client's transaction. */
+  def outcomeUnknown: Option[String] = answer.filter(_ == QuackStop.OutcomeUnknownMessage)
+
+  def fence(failure: RouterFailure): Boolean = synchronized {
+    state.compareAndSet(State.Armed, State.Stopped(failure))
+    val stopped = state.get() != State.Taken
+    if stopped && fenced then session.txAborted.set(Some(txAnswer))
+    if stopped then
+      joined.orElse(opened).foreach { l =>
+        if session.txLink.get().exists(_._2 eq l) then
+          session.txAborted.set(Some(txAnswer))
+          session.txLink.updateAndGet(cur => if cur.exists(_._2 eq l) then None else cur)
+          unpin()
+      }
+    stopped
+  }
+
+  /** Leaves no transaction behind a stopped statement that opened one on `l`, once a running
+    * [[fence]] is over. A batch keeps the fence, as its later statements failed inside the
+    * transaction; a lone BEGIN leaves none.
+    */
+  def dropBegin(l: QuackNodeLink, batch: Boolean): Unit = synchronized {
+    session.txLink.updateAndGet(cur => if cur.exists(_._2 eq l) then None else cur)
+    session.txAborted.set(Option.when(batch)(txAnswer))
+  }
+
+  def isReleased: Boolean = link.exists(_._2.get())
+
+  /** Interrupts the statement if asked, then DISCONNECTs its link. Once per link. */
+  def release(interrupt: Boolean): IO[Unit] = IO.defer {
+    link match
+      case Some((l, released)) if released.compareAndSet(false, true) =>
+        IO.whenA(interrupt)(l.interrupt(NodeInterrupt.Within)) *> l.close()
+      case _ => IO.unit
+  }
+
+  def cancel(): Unit = release(interrupt = true).unsafeRunSync()
 
 /** One client connection to the front door: the bound principal, the client's hello (its protocol
   * generation and DuckDB version drive what the relay may forward), the heartbeat lease, the

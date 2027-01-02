@@ -16,6 +16,7 @@ import ai.starlake.quack.edge.config.{
   WorkloadIdentityConfig
 }
 import ai.starlake.quack.boot.{
+  AutoscaleWiringSupport,
   BootFactories,
   BootPreflight,
   CatalogReaders,
@@ -56,6 +57,7 @@ import ai.starlake.quack.ondemand.ha.{
   PgPoolLocker,
   PgStateChangePublisher,
   PoolLocker,
+  PresenceHeartbeat,
   StateChangePublisher
 }
 import ai.starlake.quack.ondemand.auth.GrantsLookup
@@ -225,7 +227,11 @@ object Main extends IOApp with LazyLogging:
         IO.blocking(ai.starlake.quack.cli.EmbeddedMigrateCli.run(rest, System.out, System.err))
           .map(ExitCode(_))
       case "demo" :: rest =>
-        onSupportedHost()(exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)))
+        onSupportedHost()(
+          onSupportedHost(ai.starlake.quack.boot.WindowsRuntime.refusal())(
+            exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest))
+          )
+        )
       case _ =>
         onSupportedHost()(exitOnRefusal(normalManagerRun))
 
@@ -273,31 +279,37 @@ object Main extends IOApp with LazyLogging:
     * This is deliberately NOT `DemoConfig.overlay`: it does not touch `runtimeType`, TLS, or ACL,
     * so a persistent embedded install keeps the normal secure posture. `DemoConfig.overlay` remains
     * reachable only from `DemoRunner.runDemo`.
+    *
+    * `runtimeRefusal` is asked before the server starts: a Windows without the Visual C++ runtime
+    * cannot run it ([[ai.starlake.quack.boot.WindowsRuntime]]).
     */
   private[quack] def withEmbeddedControlPlane(
       mgrCfg: ManagerConfig,
       authCfg: AuthenticationConfig,
-      env: String => Option[String] = sys.env.get
+      env: String => Option[String] = sys.env.get,
+      runtimeRefusal: => Option[String] = ai.starlake.quack.boot.WindowsRuntime.refusal()
   )(boot: (ManagerConfig, AuthenticationConfig) => IO[ExitCode]): IO[ExitCode] =
     if !mgrCfg.embeddedPostgres.enabled then boot(mgrCfg, authCfg)
     else
-      IO.blocking(ai.starlake.quack.boot.EmbeddedControlPlane.start(mgrCfg.embeddedPostgres))
-        .flatMap { cp =>
-          // Deferred: `bootManager` runs its refusals (sys.error) while it builds its IO, and an
-          // eager call would throw before `guarantee` is attached, leaving the server running.
-          (IO.blocking(cp.ensureDatabase(mgrCfg.defaultMetastore.dbName)) *>
-            IO.defer(
-              boot(
-                ai.starlake.quack.boot.EmbeddedControlPlane.applyCoordinates(mgrCfg, cp),
-                ai.starlake.quack.boot.EmbeddedControlPlane.applyAuthCoordinates(
-                  authCfg,
-                  cp,
-                  mgrCfg.defaultMetastore.dbName,
-                  env
+      onSupportedHost(runtimeRefusal)(
+        IO.blocking(ai.starlake.quack.boot.EmbeddedControlPlane.start(mgrCfg.embeddedPostgres))
+          .flatMap { cp =>
+            // Deferred: `bootManager` runs its refusals (sys.error) while it builds its IO, and an
+            // eager call would throw before `guarantee` is attached, leaving the server running.
+            (IO.blocking(cp.ensureDatabase(mgrCfg.defaultMetastore.dbName)) *>
+              IO.defer(
+                boot(
+                  ai.starlake.quack.boot.EmbeddedControlPlane.applyCoordinates(mgrCfg, cp),
+                  ai.starlake.quack.boot.EmbeddedControlPlane.applyAuthCoordinates(
+                    authCfg,
+                    cp,
+                    mgrCfg.defaultMetastore.dbName,
+                    env
+                  )
                 )
-              )
-            )).guarantee(IO.blocking(cp.stop()))
-        }
+              )).guarantee(IO.blocking(cp.stop()))
+          }
+      )
 
   private def normalManagerRun: IO[ExitCode] =
     val source   = ConfigSource.default
@@ -751,15 +763,22 @@ object Main extends IOApp with LazyLogging:
     val engineStatsTracker = new EngineStatsTracker
     // Each node's authorization counters (decision 26): the health probe reads them on healthy
     // ticks on every replica, MetricsBindings exports them as qod_node_authz_<counter>_total from
-    // the HA leader only.
+    // each release's node leader only.
     val nodeAuthzStats = new NodeAuthzStatsTracker
     logger.info("state storage: postgres (normalized qodstate_* tables via Liquibase)")
+    // On the runtimes several managers can share, a node belongs to the node protocol of the
+    // manager that started it: during an upgrade each release sees only its own.
+    val nodeOwner: Option[Int] =
+      Option.when(RuntimeType.isMultiManager(mgrCfg.runtimeType))(QodNodeBinary.Protocol)
     val store: PostgresControlPlaneStore =
       PostgresControlPlaneStore.fromDefaultMetastore(
         mgrCfg.defaultMetastore.asMap,
         tls = PgTls.fromConfig(mgrCfg.defaultMetastore),
-        patCeilingSec = mgrCfg.pat.maxTtlSec
+        patCeilingSec = mgrCfg.pat.maxTtlSec,
+        nodeOwner = nodeOwner
       )
+    // Before anything reads node rows, and until the process ends.
+    if store.nodeOwner.isDefined then PresenceHeartbeat.start(() => store.touchPresence())
     // After every module changelog (above) and before pool restore, which renders federated
     // sources: modules whose providers need stored state load it here (ManagerModule.prepare).
     ai.starlake.quack.ondemand.module.ModuleMigrations
@@ -1128,13 +1147,29 @@ object Main extends IOApp with LazyLogging:
     def catalogReader(tenant: String, tenantDb: String): DuckLakeCatalogReader =
       catalogReaders.get(tenant, tenantDb)
 
-    val dbHealth   = new CachedDbHealth(() => store.ping())
+    val dbHealth   = new CachedCheck(() => store.ping())
     val nodesReady = new NodeReadiness(
       sup,
       tracker.snapshot,
       scala.concurrent.duration.DurationLong(edgeCfg.resumeHoldTimeoutSec).seconds
     )
-    val health = new HealthHandler(sup, () => dbHealth.healthy(), () => nodesReady.servesPool())
+    val othersServing =
+      ReleaseTakeover.servedByOthers(haOn, () => sup.otherReleaseServing())
+    val presenceSettled =
+      ReleaseTakeover.presenceSettled(haOn, () => store.presenceSettled)
+    val takeover =
+      new ReleaseTakeover(
+        sup,
+        tracker.snapshot,
+        () => nodesReady.servesPool(),
+        othersServing,
+        presenceSettled
+      )
+    val health = new HealthHandler(
+      sup,
+      () => dbHealth.healthy(),
+      () => takeover.ready()
+    )
 
     val sessionTokens = new SessionTokenStore(
       secret = mgrCfg.auth.management.sessionJwtSecret,
@@ -1878,7 +1913,9 @@ object Main extends IOApp with LazyLogging:
         workloadCfgResolved,
         ai.starlake.quack.edge.workload.WorkloadDirectory(sup),
         ai.starlake.quack.edge.workload.AwsWorkloadVerifier(),
-        ai.starlake.quack.edge.workload.JwtWorkloadVerifier(),
+        ai.starlake.quack.edge.workload.JwtWorkloadVerifier(
+          new ai.starlake.quack.edge.auth.TenantIssuerGuard(authCfg.privateIssuerHosts)
+        ),
         tlsEnabled = edgeCfg.tlsEnabled,
         audit = ai.starlake.quack.ondemand.telemetry.WorkloadAudit.toJournal(eventJournal)
       )
@@ -3072,7 +3109,7 @@ object Main extends IOApp with LazyLogging:
             .discoverExisting()
             .flatMap(found =>
               IO.delay(logger.info(s"discovered ${found.size} pre-existing node(s)"))
-            ),
+            ) *> sup.collectUnreadCredentials(),
           reconcile = sup.reconcile(),
           seedRevoked = IO.blocking(sessionTokens.seedRevoked(store.listRevokedJti())),
           restoreReplica = IO.blocking(sup.restore()),
@@ -3286,7 +3323,8 @@ object Main extends IOApp with LazyLogging:
                         d,
                         force = false,
                         reason = "autoscale",
-                        onBusy = PoolSupervisor.OnBusy.Skip("autoscale")
+                        onBusy = PoolSupervisor.OnBusy.Skip("autoscale"),
+                        trimOtherReleases = false
                       )
                       .attempt
                       .flatMap {
@@ -3297,7 +3335,10 @@ object Main extends IOApp with LazyLogging:
                       }
                   },
                   isLeader = () => coordinator.forall(_.isLeader),
-                  audit = auditRecorder
+                  audit = auditRecorder,
+                  servedElsewhere =
+                    () => AutoscaleWiringSupport.servedElsewhere(sup, othersServing()),
+                  presenceSettled = presenceSettled
                 )
                 val autoscaleFiber = autoscaleWiring.fiber
 
@@ -3503,9 +3544,9 @@ object Main extends IOApp with LazyLogging:
               sessions,
               () => sup.list(),
               nodeAuthzStats,
-              // Only the HA leader exports the node authz counters (every replica probes every
-              // node); a single manager has no coordinator and always leads.
-              isLeader = () => coordinator.forall(_.isLeader),
+              // Only the HA node leader of this release exports the node authz counters (every
+              // replica probes every node); a single manager has no coordinator and always leads.
+              leadsNodes = () => coordinator.forall(_.leadsNodes),
               engineStatsTracker
             )
           val metricsEndpoint = new MetricsEndpoint(metricsReg.prometheus, () => bindings.refresh())

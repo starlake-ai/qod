@@ -175,7 +175,11 @@ object RunProfile:
       case OpBody.Get(_, _, table, _, _, _, _, _) => Some(s"Scan $table")
       case _: OpBody.Filter                       => Some("Filter")
       case OpBody.Projection                      => None
-      case OpBody.Aggregate(groups, _, _, _)      =>
+      // What the node's facts write a DISTINCT as (qod-node's GroupBeforeExchanges); a GROUP BY with
+      // no aggregate call is one too.
+      case a: OpBody.Aggregate if a.groups.nonEmpty && a.aggregates.isEmpty && !a.rolled =>
+        Some("Distinct")
+      case OpBody.Aggregate(groups, _, _, _) =>
         Some(
           if groups.isEmpty then "Aggregate"
           else s"Aggregate by ${names(groups.map(_.key))}"

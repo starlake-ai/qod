@@ -128,7 +128,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
     // NULLIF turns the empty-string fallback into NULL so the UI can show
     // "(none)" cleanly when DuckLake is missing the data_path metadata.
     val sql =
-      """SELECT s.schema_name,
+      s"""SELECT s.schema_name,
         |       t.table_name,
         |       coalesce(ts.record_count, -1) AS row_count,
         |       count(d.data_file_id) FILTER (WHERE d.end_snapshot IS NULL) AS data_file_count,
@@ -141,7 +141,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
         |                   ) || s.path || t.path
         |         END
         |       , '') AS folder,
-        |       (SELECT tg.value FROM ducklake_tag tg
+        |       (SELECT ${CatalogComments.selected("tg.value")} FROM ducklake_tag tg
         |         WHERE tg.object_id = t.table_id AND tg.key = 'comment'
         |           AND tg.end_snapshot IS NULL
         |         ORDER BY tg.begin_snapshot DESC LIMIT 1) AS comment
@@ -484,7 +484,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
          |                   ) || s.path || t.path
          |         END
          |       , '') AS folder,
-         |       (SELECT tg.value FROM ducklake_tag tg
+         |       (SELECT ${CatalogComments.selected("tg.value")} FROM ducklake_tag tg
          |         WHERE tg.object_id = t.table_id AND tg.key = 'comment' AND $gPred
          |         ORDER BY tg.begin_snapshot DESC LIMIT 1) AS comment
          |  FROM ducklake_schema s
@@ -551,7 +551,7 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
          |       c.column_name,
          |       c.column_type,
          |       c.nulls_allowed,
-         |       (SELECT ct.value FROM ducklake_column_tag ct
+         |       (SELECT ${CatalogComments.selected("ct.value")} FROM ducklake_column_tag ct
          |         WHERE ct.table_id = t.table_id AND ct.column_id = c.column_id
          |           AND ct.key = 'comment' AND $gPred
          |         ORDER BY ct.begin_snapshot DESC LIMIT 1) AS comment

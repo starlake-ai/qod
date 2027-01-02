@@ -6,7 +6,7 @@ import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.hibernate.{Hibernation, HibernationView}
 import ai.starlake.quack.ondemand.state.ControlPlaneStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
-import cats.effect.{FiberIO, IO}
+import cats.effect.{FiberIO, IO, Outcome}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.time.Instant
@@ -46,43 +46,30 @@ final class HibernationWiring(
           val sweptAt              = now()
           val (toSuspend, updated) =
             Hibernation.candidates(sweptAt, vs, activity, firstSeen)
-          toSuspend
-            .foldLeft(IO.pure(Set.empty[PoolKey])) { (acc, key) =>
-              acc.flatMap { succeeded =>
-                suspend(key).attempt.map {
-                  case Right(Right(())) =>
-                    val idleFor = activity
-                      .get(key)
-                      .map(last => s"${(sweptAt.toEpochMilli - last.toEpochMilli) / 60000}m idle")
-                      .getOrElse("never active")
-                    logger.info(s"hibernation: suspended $key ($idleFor)")
-                    auditSuspend(key, idleFor, outcome = "success", error = None)
-                    succeeded + key
-                  case Right(Left(err)) =>
-                    if err.contains("not found") then
-                      logger.debug(s"hibernation: $key vanished before suspend: $err")
-                    else
-                      logger.warn(
-                        s"hibernation: suspend failed for $key, will retry next sweep: $err"
-                      )
-                      auditSuspend(key, "", outcome = "error", error = Some(err))
-                    succeeded
-                  case Left(_: PoolSupervisor.PoolBusy) =>
-                    // Its lock is held (a teardown draining it): retried next sweep.
-                    logger.info(s"hibernation: $key is busy; retried next sweep")
-                    succeeded
-                  case Left(t) =>
-                    logger.warn(
-                      s"hibernation: suspend threw for $key, will retry next sweep: ${t.getMessage}"
-                    )
-                    succeeded
+          // The pools are suspended side by side, at most MaxInParallel at a time, and each
+          // outcome is booked once the suspends have ended, in the order of the candidates; a
+          // sweep cancelled meanwhile books those that ended.
+          val indexed = toSuspend.zipWithIndex
+          IO.ref(Map.empty[Int, Either[Throwable, Either[String, Unit]]]).flatMap { done =>
+            val book: IO[Set[PoolKey]] = done.get.map { outcomes =>
+              val succeeded = indexed.foldLeft(Set.empty[PoolKey]) { case (acc, (key, i)) =>
+                outcomes.get(i).fold(acc) { o =>
+                  if noteSuspend(key, o, activity, sweptAt) then acc + key else acc
                 }
               }
-            }
-            .flatMap { succeeded =>
               // A suspended pool is no longer a running candidate; dropping it here (rather
               // than waiting for the next sweep's prune) keeps the baseline map exact.
               firstSeen = updated -- succeeded
+              succeeded
+            }
+            PoolSupervisor
+              .boundedParallel(PoolSupervisor.MaxInParallel)(indexed) { (key, i) =>
+                suspend(key).attempt.flatMap(o => done.update(_.updated(i, o)))
+              }
+              .guaranteeCase {
+                case Outcome.Succeeded(_) => IO.unit
+                case _                    => book.void
+              } *> book.flatMap { succeeded =>
               IO.whenA(toSuspend.nonEmpty)(
                 IO.delay(
                   logger.info(
@@ -92,8 +79,40 @@ final class HibernationWiring(
                 )
               )
             }
+          }
         }
     }
+
+  /** Logs and audits what one suspend came to, and says whether it suspended the pool. */
+  private def noteSuspend(
+      key: PoolKey,
+      outcome: Either[Throwable, Either[String, Unit]],
+      activity: Map[PoolKey, Instant],
+      sweptAt: Instant
+  ): Boolean =
+    outcome match
+      case Right(Right(())) =>
+        val idleFor = activity
+          .get(key)
+          .map(last => s"${(sweptAt.toEpochMilli - last.toEpochMilli) / 60000}m idle")
+          .getOrElse("never active")
+        logger.info(s"hibernation: suspended $key ($idleFor)")
+        auditSuspend(key, idleFor, outcome = "success", error = None)
+        true
+      case Right(Left(err)) =>
+        if err.contains("not found") then
+          logger.debug(s"hibernation: $key vanished before suspend: $err")
+        else
+          logger.warn(s"hibernation: suspend failed for $key, will retry next sweep: $err")
+          auditSuspend(key, "", outcome = "error", error = Some(err))
+        false
+      case Left(_: PoolSupervisor.PoolBusy) =>
+        // Its lock is held (a teardown draining it): retried next sweep.
+        logger.info(s"hibernation: $key is busy; retried next sweep")
+        false
+      case Left(t) =>
+        logger.warn(s"hibernation: suspend threw for $key, will retry next sweep: ${t.getMessage}")
+        false
 
   private def auditSuspend(
       key: PoolKey,

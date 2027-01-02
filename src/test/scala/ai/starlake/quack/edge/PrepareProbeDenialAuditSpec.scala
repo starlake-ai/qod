@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter._
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.model.{
@@ -48,7 +49,7 @@ class PrepareProbeDenialAuditSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          24500 + n.size,
+          TestPorts.ofSlot(24500, s.nodeId),
           "tok",
           Some(4L),
           None,

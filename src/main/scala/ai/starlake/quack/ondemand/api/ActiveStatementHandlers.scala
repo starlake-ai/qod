@@ -120,7 +120,10 @@ final class ActiveStatementHandlers(
           // Cross-tenant: 404, never 403 (no existence leak across tenants).
           Left((StatusCode.NotFound, ErrorResponse("not_found", s"statement ${req.id} not found")))
         case Some(s) =>
-          val killed = killAndRecord(req.id)
+          val status =
+            if killAndRecord(req.id) then "accepted"
+            else if registry.isCommitting(req.id) then "committing"
+            else "already-completed"
           audit.rest(
             apiKey,
             "control-plane",
@@ -129,7 +132,7 @@ final class ActiveStatementHandlers(
             tenant = Some(s.tenant),
             target = Some(req.id)
           )
-          Right(KillStatementResponse(if killed then "accepted" else "already-completed"))
+          Right(KillStatementResponse(status))
         case None if haEnabled =>
           // Another replica may own it: fan out, carrying the caller's tenant scope.
           store.notifyListeners(

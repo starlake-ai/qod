@@ -46,10 +46,12 @@ import ai.starlake.quack.ondemand.state.{
   DbAdmin,
   EmailPolicy,
   NoopDbAdmin,
+  OtherServing,
   PoolPermission,
   RbacGroup,
   RbacRole,
   RbacUser,
+  ReconcileView,
   RolePermission
 }
 import ai.starlake.quack.ondemand.storage.{ManagedBucketMask, ManagedPrefix}
@@ -194,6 +196,34 @@ final class PoolSupervisor(
     drainTimeout: scala.concurrent.duration.FiniteDuration = PoolSupervisor.DefaultDrainTimeout
 ) extends LazyLogging:
 
+  private def slotId(key: PoolKey, index: Int): String =
+    PoolSupervisor.nodeId(key, index, store.nodeOwner)
+
+  /** Per pool id with nodes of other releases, those that still serve, by role. */
+  def otherReleaseServing(): Map[String, OtherServing] =
+    store.otherReleaseServing(backend.serverDeadAfterSec)
+
+  /** Removes the per-pool credentials no node reads, each pool's under its lock. A pool another
+    * holder has (a maintenance run, a teardown) is left to the next term: this never waits.
+    */
+  def collectUnreadCredentials(): IO[Unit] =
+    backend
+      .unreadCredentialPools()
+      .flatMap(_.toList.traverse_ { key =>
+        locks
+          .tryWithLock(key)(backend.collectUnreadCredentials(key))
+          .flatMap {
+            case Some(_) => IO.unit
+            case None    => IO.delay(logger.info(s"credential-cleanup: $key is busy; skipped"))
+          }
+          .handleErrorWith(t =>
+            IO.delay(logger.warn(s"collecting unread credentials of $key failed: ${t.getMessage}"))
+          )
+      })
+      .handleErrorWith(t =>
+        IO.delay(logger.warn(s"listing the pools with unread credentials failed: ${t.getMessage}"))
+      )
+
   /** Each tenant's policy version (Liquibase 0050), refreshed after every local RBAC or ACL
     * mutation and on every [[restore]].
     */
@@ -256,6 +286,21 @@ final class PoolSupervisor(
   // by NoFreeServer. Replica-local: it explains this replica's last attempt, which under HA is the
   // leader's reconcile or the replica that served the scale call. Read via pendingReason.
   private final case class PendingCause(reason: String, detail: Option[String])
+
+  /** What a respawn of one dead node came to in a reconcile pass. */
+  private enum Respawned:
+    /** A fresh node replaced it, recorded. */
+    case Fresh(node: RunningNode)
+
+    /** No server holds it and none is free: its row is gone, its slot pending. */
+    case Pending(cause: PendingCause, doomsAll: Boolean)
+
+    /** Its server is dead and none other is free: it stays on that server, row and all. */
+    case Stranded(cause: PendingCause, doomsAll: Boolean)
+
+    /** Its replacement's claim went before its row was written: its row is gone. */
+    case Gone
+
   private val pendingReasons = TrieMap.empty[PoolKey, PendingCause]
   // The last wake of each pool as this replica saw it ([[wokenWithin]]): None while a wake it runs
   // is under way, else when it ended, or when a restore first showed a pool a peer had woken, on
@@ -2294,8 +2339,81 @@ final class PoolSupervisor(
     }
     PoolSupervisor.ReconcilePartition(blocked, waiting, runnable)
 
-  /** Re-check every persisted node; respawn dead ones. */
-  def reconcile(): IO[Unit] = IO.defer {
+  /** Removes the nodes of releases that are gone ([[ControlPlaneStore.goneReleaseNodes]]), under
+    * each pool's lock. It stops no pod: a row with no server goes only once the runtime finds no
+    * pod of its name ([[QuackBackend.removeAbsent]]), and a fleet node's claim and row go together,
+    * only if it is still gone then ([[ControlPlaneStore.removeGoneServerNode]]). A node that could
+    * not be removed keeps its row and is tried again next pass. Never fails: a pool's failure holds
+    * back no other pool, nor the reconcile.
+    */
+  private def removeGoneReleaseNodes(): IO[Unit] =
+    val goneNodes =
+      IO.blocking(store.goneReleaseNodes(backend.serverDeadAfterSec))
+    goneNodes
+      .flatMap(_.groupMap(_._1)(_._3).toList.traverse_ { (key, candidates) =>
+        lockFor(key, PoolSupervisor.OnBusy.Skip("release-cleanup")) {
+          // Read again before each node: its release may be back, after the lock wait or the removal
+          // of the node before, or a teardown may have taken the rows meanwhile.
+          candidates.traverse_(candidate =>
+            goneNodes.flatMap(
+              _.find((pool, _, n) => pool == key && n.nodeId == candidate.nodeId)
+                .traverse_((_, owner, n) => removeGoneReleaseNode(key, owner, n))
+            )
+          )
+        }.recover { case _: PoolSupervisor.PoolBusy => () }
+          .handleErrorWith(t =>
+            IO.delay(
+              logger
+                .warn(s"reconcile: removing gone releases' nodes of $key failed: ${t.getMessage}")
+            )
+          )
+      })
+      .handleErrorWith(t =>
+        IO.delay(logger.warn(s"reconcile: reading gone releases' nodes failed: ${t.getMessage}"))
+      )
+
+  private def removeGoneReleaseNode(key: PoolKey, owner: Option[Int], n: RunningNode): IO[Unit] =
+    n.serverName
+      .fold(
+        backend
+          .removeAbsent(key, n.nodeId)
+          .flatTap(absent => IO.whenA(absent)(IO.blocking(store.deleteNode(n.nodeId))))
+      )(_ => IO.blocking(store.removeGoneServerNode(n.nodeId, backend.serverDeadAfterSec)))
+      .flatMap(removed =>
+        IO.whenA(removed)(IO.delay {
+          events.emit(
+            ManagerEvent
+              .NodeStopped(key.tenant, key.tenantDb, key.pool, n.nodeId, "release-gone")
+          )
+          tracker.remove(n.nodeId)
+          logger.warn(
+            s"reconcile: removed $key/${n.nodeId}: no manager of its release (node protocol " +
+              s"${owner.fold("unknown")(_.toString)}) runs it any more"
+          )
+        })
+      )
+      .handleErrorWith(t =>
+        IO.delay(
+          logger.warn(
+            s"reconcile: $key/${n.nodeId} of a gone release could not be removed, retried next " +
+              s"pass: ${t.getMessage}"
+          )
+        )
+      )
+
+  /** Re-check every persisted node; respawn dead ones. Pools are repaired side by side, at most
+    * [[PoolSupervisor.MaxInParallel]] at a time, and the pass ends once every pool's has.
+    */
+  def reconcile(): IO[Unit] =
+    removeGoneReleaseNodes() *>
+      backend
+        .releaseAbandonedClaims()
+        .handleErrorWith(t =>
+          IO.delay(logger.warn(s"reconcile: releasing abandoned claims failed: ${t.getMessage}"))
+        ) *>
+      reconcileOwnNodes()
+
+  private def reconcileOwnNodes(): IO[Unit] = IO.defer {
     // A dataPath-blocked tenant-db must not have its pools' spawns retried every pass (that
     // reproduces the per-node DATA_PATH noise this guard eliminates). Skip those pools; the guard
     // only re-runs at boot/create/update, never per tick. The pools of a database the current
@@ -2334,10 +2452,78 @@ final class PoolSupervisor(
       backend.reservePorts(pools.values.toList.flatMap(_.nodes)).handleErrorWith { t =>
         IO.delay(logger.warn(s"reconcile: reserving leftover node ports failed: ${t.getMessage}"))
       } *>
-      runnable.foldLeft(IO.unit) { case (acc, (key, state)) =>
-        acc *> reconcilePool(key, state).void.handleErrorWith(reportReconcileFailure(key, _))
+      // Side by side, at most MaxInParallel pools at a time: a pool whose repair is stuck (a node
+      // start that waits its whole timeout) holds one place, not the pass. Each pool's failure is
+      // its own, as before.
+      needingRepair(runnable).flatMap { repair =>
+        PoolSupervisor.boundedParallel(PoolSupervisor.MaxInParallel)(repair) { (key, state) =>
+          reconcilePool(key, state).void.handleErrorWith(reportReconcileFailure(key, _))
+        }
       }
   }
+
+  /** The pools of `runnable` this pass repairs under their lock: all but those whose node rows
+    * agree with their stored target and with the backend's listing ([[agrees]]), both read once,
+    * before any lock, the listing first: a backend with none, as the local one, costs no read of
+    * the store. For such a pool the full repair would read the same rows, find every node live
+    * where its row says, adopt each where it runs (which does nothing on a backend that answers a
+    * listing, [[QuackBackend.liveListing]]), start nothing and change nothing; it would also end
+    * the pool's record of nodes kept on a dead server, of a failed repair and of skips of its lock,
+    * which is done here. When the store or the backend cannot answer, every pool is repaired as
+    * before.
+    */
+  private def needingRepair(
+      runnable: List[(PoolKey, PoolState)]
+  ): IO[List[(PoolKey, PoolState)]] =
+    backend
+      .liveListing()
+      .flatMap {
+        case None          => IO.pure(None)
+        case Some(listing) => IO.blocking(store.reconcileView()).map(_.map(view => (view, listing)))
+      }
+      .attempt
+      .flatMap {
+        case Right(Some((view, listing))) =>
+          val (healthy, rest) = runnable.partition((key, _) => agrees(key, view, listing))
+          IO.delay {
+            healthy.foreach { (key, _) =>
+              strandedNodes.remove(key)
+              reconcileFailures.remove(key)
+              leaderSkips.remove((PoolSupervisor.ReconcileDuty, key))
+            }
+            rest
+          }
+        case Right(_) => IO.pure(runnable)
+        case Left(t)  =>
+          IO.delay(
+            logger.warn(
+              s"reconcile: reading every pool's nodes at once failed: ${t.getMessage}; " +
+                "repairing each pool under its lock"
+            )
+          ).as(runnable)
+      }
+
+  /** Whether `key`'s pool needs nothing of this pass: its tenant enabled, the pool not suspended,
+    * node rows that fill its stored target slot for slot, none carrying a pid (whose liveness is
+    * the process's, not the listing's), each node live in `listing` where its row says, and no
+    * other node of the pool live there ([[stopUnrecorded]]).
+    */
+  private def agrees(
+      key: PoolKey,
+      view: ReconcileView,
+      listing: QuackBackend.LiveListing
+  ): Boolean =
+    !backend.recordsPids && !tenantDisabled(key.tenant) && pools.get(key).exists(!_.suspended) &&
+      poolIdByKey.get(key).exists { pid =>
+        view.targets.get(pid).exists { target =>
+          val rows = view.nodes.getOrElse(pid, Nil)
+          rows.nonEmpty && rows.size == target.total && rows.forall(_.pid.isEmpty) &&
+          missingSlots(key, target, rows).isEmpty && {
+            val live = listing.live(key)
+            live == rows.map(_.nodeId).toSet && rows.forall(listing.atRecorded)
+          }
+        }
+      }
 
   /** The last failure each pool's reconcile reported, so a pool that keeps failing the same way
     * logs it at ERROR once, then at INFO each pass, until it heals or fails otherwise.
@@ -2378,7 +2564,7 @@ final class PoolSupervisor(
     * pass takes it again ([[lockFor]]).
     */
   private def reconcilePool(key: PoolKey, state: PoolState): IO[PoolState] =
-    lockFor(key, PoolSupervisor.OnBusy.Skip("reconcile")) {
+    lockFor(key, PoolSupervisor.OnBusy.Skip(PoolSupervisor.ReconcileDuty)) {
       reconcilePoolUnlocked(key, state)
     }.flatTap(_ => IO.delay(reconcileFailures.remove(key)).void)
       .recover { case _: PoolSupervisor.PoolBusy => state }
@@ -2426,28 +2612,82 @@ final class PoolSupervisor(
     //      pass snapshot and this pool's turn, on its stale suspended=true;
     //   2. the persisted node rows, on top of that fresh state.
     // Deferred via IO.blocking so the reads run when withLock's bracket executes (after the lock is
-    // acquired), not at IO-construction time. Fall back to the passed / fresh state when the pool or
-    // its rows are missing (InMemory / no-row cases).
+    // acquired), not at IO-construction time. A pool this replica no longer lists, or whose row the
+    // store no longer holds, was deleted since the pass began, here or by a peer: `state` must not
+    // start it again. Nodes no row lists fall back to the cached ones.
     IO.blocking {
-      val current = pools.get(key).getOrElse(state)
-      poolId(key) match
-        case Some(pid) =>
-          val rows      = store.listNodes(pid)
-          val withNodes = if rows.nonEmpty then current.copy(nodes = rows) else current
-          // The distribution above rides the in-memory `pools` cache, which can lag the
-          // persisted row (stale-low on a peer replica's fresh scale-up, or after a restore
-          // race). A too-small cached distribution makes the heal below compute a too-small
-          // target, pruning a dead row the true target would have respawned instead. Overlay
-          // the authoritative distribution from the store when the pool's row is found; keep
-          // the cached value otherwise (InMemory / no-row cases).
-          val storeRow =
-            poolRows
-              .get(pid)
-              .map(_.tenantDbId)
-              .flatMap(tid => store.listPools(tid).find(_.id == pid))
-          storeRow.fold(withNodes)(row => withNodes.copy(distribution = row.distribution))
-        case None => current
-    }.flatMap(fresh => reconcilePoolUnlockedWith(key, fresh))
+      pools.get(key).flatMap(lockedState(key, _))
+    }.flatMap {
+      case None =>
+        IO.delay(logger.info(s"reconcile: $key was deleted meanwhile; nothing to repair")).as(state)
+      case Some(fresh) =>
+        stopUnrecorded(
+          key,
+          backend.liveNodeIds(key),
+          fresh.nodes,
+          "reconcile-stray"
+        ) *> reconcilePoolUnlockedWith(key, fresh)
+    }
+
+  /** Stops every node of `key`'s pool that is in `running` and none of `known`, its node rows read
+    * under the lock and the nodes this replica caches: a manager killed while it started the pool's
+    * nodes left it. Nothing else would ever stop it, and on Kubernetes its pod keeps the name, so a
+    * start of the same slot fails for good. A node is started and its row written under the pool's
+    * lock, so to whoever holds that lock a node without a row is no start under way. Call it there
+    * only. One whose row is another pool's is left alone: pools whose names read alike once shared
+    * an id.
+    *
+    * Does nothing when the backend cannot list what runs (the local one, whose own sweeps find a
+    * left process, or a failed listing), or when this replica knows no row for the pool. A
+    * maintenance or a merge node, which never has a row, runs under a pool key of its own.
+    */
+  private def stopUnrecorded(
+      key: PoolKey,
+      running: IO[Option[Set[String]]],
+      known: List[RunningNode],
+      reason: String
+  ): IO[Unit] =
+    if poolId(key).isEmpty then IO.unit
+    else
+      running
+        .map(live => (live.getOrElse(Set.empty) -- known.map(_.nodeId)).toList.sorted)
+        .flatMap(ids =>
+          if ids.isEmpty then IO.pure(Nil) else IO.blocking(ids.filterNot(store.nodeExists))
+        )
+        .flatMap { left =>
+          if left.isEmpty then IO.unit
+          else
+            IO.delay(
+              logger.warn(
+                s"$key: stopping ${left.size} node(s) that no row records, left by a start that was " +
+                  s"cut short: ${left.mkString(", ")}"
+              )
+            ) *> PoolSupervisor.boundedParallel(PoolSupervisor.MaxInParallel)(left)(
+              stopNodeBestEffort(key, _, reason)
+            )
+        }
+
+  /** `current`, the cached state of `key`'s pool, with the node rows and the target the store holds
+    * now, or None when the store no longer holds the pool's row. Reads the store: call it under the
+    * pool's lock, in a blocking context.
+    */
+  private def lockedState(key: PoolKey, current: PoolState): Option[PoolState] =
+    poolId(key) match
+      case None      => Some(current)
+      case Some(pid) =>
+        val rows      = store.listNodes(pid)
+        val withNodes = if rows.nonEmpty then current.copy(nodes = rows) else current
+        poolRows.get(pid).map(_.tenantDbId) match
+          case None             => Some(withNodes)
+          case Some(tenantDbId) =>
+            // The distribution rides the in-memory `pools` cache, which can lag the persisted row
+            // (stale-low on a peer replica's fresh scale-up, or after a restore race). A too-small
+            // cached distribution makes the heal below compute a too-small target, pruning a dead
+            // row the true target would have respawned instead: the row's own is taken.
+            store
+              .listPools(tenantDbId)
+              .find(_.id == pid)
+              .map(row => withNodes.copy(distribution = row.distribution))
 
   /** The tenant-db's CURRENT federation blob, or `None` when one could not be produced - the caller
     * then keeps its last-known-good value rather than spawning without federation.
@@ -2568,14 +2808,94 @@ final class PoolSupervisor(
       podTemplateYaml = Option(state.podTemplateYaml).filter(_.nonEmpty)
     )
 
-  /** Start `specs` sequentially, clearing any stale NodeLoadTracker entry first (a reused node id
+  /** Starts `specs` of `key`, at most [[PoolSupervisor.MaxInParallel]] at a time, and hands `up`
+    * each node that started, with its position in `specs`, as soon as it is up.
+    *
+    * First, for each slot in turn, `before`, then the start's ordered part
+    * ([[QuackBackend.claimStart]]): on the fleet the claim, as which server a slot gets depends on
+    * the claims before it. A [[NoFreeServer]] goes to `missed` with the slot's position, and the
+    * slots after it are claimed as before. Then the rest of each start runs, side by side.
+    *
+    * `up` runs in the same uncancelable step as the end of its start, so a node that started is
+    * never lost to a cancellation: `up` records it or stops it. A start that fails, an `up` that
+    * fails, or a cancellation of the caller, cancels the starts still running and waits for them,
+    * releases every ordered part whose start did not run or did not succeed, then propagates. When
+    * several starts or `up`s fail, the error raised is that of the lowest position that failed.
+    */
+  private def startNodes(
+      key: PoolKey,
+      specs: List[NodeSpec],
+      before: (Int, NodeSpec) => IO[Unit],
+      missed: (Int, NoFreeServer) => IO[Unit],
+      up: (Int, RunningNode) => IO[Unit]
+  ): IO[Unit] =
+    (
+      Ref.of[IO, Map[Int, QuackBackend.ClaimedStart]](Map.empty),
+      Ref.of[IO, Map[Int, Throwable]](Map.empty)
+    ).flatMapN { (open, failed) =>
+      def take(i: Int): IO[Option[QuackBackend.ClaimedStart]] =
+        open.modify(m => (m - i, m.get(i)))
+      val releaseOpen: IO[Unit] =
+        open.getAndSet(Map.empty).flatMap(_.toList.sortBy(_._1).traverse_(_._2.release))
+      val claims: IO[Unit] = specs.zipWithIndex.traverse_ { (spec, i) =>
+        (before(i, spec) *> refuseWhenTenantDisabled(key) *>
+          IO.uncancelable(_ => backend.claimStart(spec).flatMap(c => open.update(_.updated(i, c)))))
+          .recoverWith { case m: NoFreeServer => missed(i, m) }
+      }
+      val finishes: IO[Unit] = open.get.flatMap { claimed =>
+        PoolSupervisor.boundedParallel(PoolSupervisor.MaxInParallel)(claimed.keys.toList.sorted) {
+          i =>
+            IO.uncancelable { poll =>
+              take(i)
+                .flatMap(_.traverse_ { c =>
+                  c.run(poll)
+                    .flatTap(n =>
+                      IO(
+                        events.emit(
+                          ManagerEvent.NodeStarted(key.tenant, key.tenantDb, key.pool, n.nodeId)
+                        )
+                      )
+                    )
+                    .flatMap(n => up(i, n))
+                    .recoverWith { case m: NoFreeServer => missed(i, m) }
+                })
+                .onError { case t => failed.update(_.updated(i, t)) }
+            }
+        }
+      }
+      (claims *> finishes)
+        .guaranteeCase {
+          case Outcome.Succeeded(_) => IO.unit
+          case _                    => IO.uncancelable(_ => releaseOpen)
+        }
+        .handleErrorWith(t =>
+          failed.get.flatMap(f => IO.raiseError(f.toList.minByOption(_._1).fold(t)(_._2)))
+        )
+    }
+
+  /** The most pressing of `misses`, ranked in slot order after `seed` ([[morePressing]]), so the
+    * answer does not depend on which start ended first.
+    */
+  private def mostPressing(
+      seed: Option[PendingCause],
+      misses: Map[Int, PendingCause]
+  ): Option[PendingCause] =
+    misses.toList.sortBy(_._1).map(_._2).foldLeft(seed)(morePressing)
+
+  private def pendingCauseOf(key: PoolKey, m: NoFreeServer): IO[PendingCause] =
+    IO.delay(logger.info(s"fleet: slot ${m.nodeId} of $key pending (${m.reason})"))
+      .as(PendingCause(m.reason, m.detail))
+
+  /** Start `specs` ([[startNodes]]: at most [[PoolSupervisor.MaxInParallel]] at a time, the ordered
+    * part of each in slot order), clearing any stale NodeLoadTracker entry first (a reused node id
     * must not inherit a lingering draining=true flag), then write each started node's row
     * ([[publishNode]]) under `poolId`, then hand `recorded` the nodes whose row was written, in
-    * spawn order; a node whose fleet claim went before its write is left out (its server stops it).
+    * slot order; a node whose fleet claim went before its write is left out (its server stops it).
     * With no `poolId` (the control plane out of sync) no row is written and `recorded` gets every
     * started node. `beforeRows` runs once every start has succeeded, before the first row: a write
     * the caller makes together with the nodes (a scale's new target). `recorded` is where the
-    * caller puts the nodes in its cache.
+    * caller puts the nodes in its cache. A create and a scale-up use it: they are one unit, as they
+    * answer an error. A wake and reconcile use [[spawnListed]].
     *
     * A [[NoFreeServer]] (fleet backend: no server free, none fits or none carries the cohort's
     * labels) leaves that slot pending instead of failing the operation; reconcile fills it once
@@ -2592,16 +2912,16 @@ final class PoolSupervisor(
     * id would conflict with its pod on every reconcile pass. A row already written stays, with its
     * node: reconcile reads it.
     *
-    * Cancellation safety: each start stays cancelable (the backend releases its own in-flight claim
-    * on cancel), but a completed start is recorded in `started` in the same uncancelable step
-    * ([[startNodeEmitting]]). Once every start has returned, the rest is one uncancelable step:
-    * `beforeRows`, every row and `recorded`. So a cancellation either reaches the starts, and every
-    * started node is stopped before any row is written, or waits for the nodes to be recorded and
-    * cached: none is left with a row the caller's cache does not hold, which for a new pool would
-    * keep it out of the cache, unserved and never reconciled, on this replica. A node leaves
-    * `started` in the step that writes its row, so the rollback of a failure sees exactly the nodes
-    * no row records. The rollback stops run in parallel (each releases its own claim) so the pool
-    * lock is held about one stop timeout at worst.
+    * Cancellation safety: each start stays cancelable (the backend's ordered part is released when
+    * its start does not succeed), but a completed start is recorded in `started` in the same
+    * uncancelable step ([[startNodes]]). Once every start has returned, the rest is one
+    * uncancelable step: `beforeRows`, every row and `recorded`. So a cancellation either reaches
+    * the starts, and every started node is stopped before any row is written, or waits for the
+    * nodes to be recorded and cached: none is left with a row the caller's cache does not hold,
+    * which for a new pool would keep it out of the cache, unserved and never reconciled, on this
+    * replica. A node leaves `started` in the step that writes its row, so the rollback of a failure
+    * sees exactly the nodes no row records. The rollback stops run in parallel (each releases its
+    * own claim) so the pool lock is held about one stop timeout at worst.
     */
   private def spawnAll[A](
       key: PoolKey,
@@ -2611,46 +2931,45 @@ final class PoolSupervisor(
       beforeRows: IO[Unit] = IO.unit
   )(recorded: List[RunningNode] => IO[A]): IO[A] =
     (
-      Ref.of[IO, List[RunningNode]](Nil),
-      Ref.of[IO, Option[PendingCause]](seed),
+      Ref.of[IO, Vector[(Int, RunningNode)]](Vector.empty),
+      Ref.of[IO, Map[Int, PendingCause]](Map.empty),
       Ref.of[IO, Boolean](false)
     ).flatMapN { (started, missed, recording) =>
       // Slots of different cohorts can miss for different reasons (one on labels, the next on
       // a free server once an earlier slot took the last one), but a pool shows one. Keep the
-      // most pressing miss of THIS batch (the later one on a tie, its listing is fresher) and
+      // most pressing miss of THIS batch (the later slot on a tie, its listing is fresher) and
       // write it once below: a per-slot write would let the last miss hide a label miss only
       // an operator can fix, and merging with the stored entry would let a reason from an
       // earlier pass outrank this one's.
-      val startEach: IO[Unit] = specs.traverse_ { spec =>
-        (IO.delay(tracker.remove(spec.nodeId)) *>
-          IO.uncancelable { poll =>
-            startNodeEmitting(key, spec, poll).flatMap(n => started.update(_ :+ n))
-          }).recoverWith { case NoFreeServer(_, id, reason, _, detail) =>
-          IO.delay(logger.info(s"fleet: slot $id of $key pending ($reason)")) *>
-            missed.update(morePressing(_, PendingCause(reason, detail)))
-        }
-      }
+      val startEach: IO[Unit] = startNodes(
+        key,
+        specs,
+        before = (_, spec) => IO.delay(tracker.remove(spec.nodeId)),
+        missed = (i, m) => pendingCauseOf(key, m).flatMap(c => missed.update(_.updated(i, c))),
+        up = (i, n) => started.update(_ :+ (i -> n))
+      )
       // Written on every outcome, as the per-slot write it replaces was: a later slot failing on
       // another error (which rolls the batch back below) or a cancellation still leaves the
       // earlier misses recorded.
       val recordMissed: IO[Unit] =
-        missed.get.flatMap(_.traverse_(c => IO.delay(pendingReasons.put(key, c))))
+        missed.get.flatMap(m => IO.delay(mostPressing(seed, m).foreach(pendingReasons.put(key, _))))
       val recordEach: IO[A] = IO.uncancelable { _ =>
-        recording.set(true) *> beforeRows *> started.get.flatMap { nodes =>
+        recording.set(true) *> beforeRows *> started.get.flatMap { found =>
+          val nodes                          = found.sortBy(_._1).map(_._2).toList
           val written: IO[List[RunningNode]] = poolId match
             case None      => IO.pure(nodes)
             case Some(pid) =>
               nodes.foldLeft(IO.pure(List.empty[RunningNode])) { (acc, n) =>
                 acc.flatMap { kept =>
                   publishNode(n, pid)
-                    .flatTap(_ => started.update(_.filterNot(_ eq n)))
+                    .flatTap(_ => started.update(_.filterNot(_._2 eq n)))
                     .map(w => if w then kept :+ n else kept)
                 }
               }
           written.flatMap(recorded)
         }
       }
-      def rollback(cause: String): IO[Unit] = started.get.flatMap { rs =>
+      def rollback(cause: String): IO[Unit] = started.get.map(_.map(_._2)).flatMap { rs =>
         if rs.isEmpty then IO.unit
         else
           IO.delay(
@@ -2677,19 +2996,113 @@ final class PoolSupervisor(
       }
     }
 
+  /** Start `specs` as [[spawnAll]] does, but record each node as soon as it is up: its row is
+    * written ([[publishNode]]) and `listed` gets every node recorded so far, in slot order, so the
+    * caller lists it and the pool serves from its first node. A wake and reconcile use it; a create
+    * and a scale-up stay one unit ([[spawnAll]]), as they answer an error. Answers the recorded
+    * nodes in slot order.
+    *
+    * A node is recorded or stopped (#409): a node whose row cannot be written is stopped before the
+    * failure propagates, and a failure or a cancellation stops the starts still running
+    * ([[startNodes]]). The nodes recorded before it keep their rows and stay listed, which is what
+    * reconcile reads. A node whose fleet claim went before its write is left out (its server stops
+    * it). With no `poolId` no row is written. Misses are written once at the end, as in
+    * [[spawnAll]], ranked after `seed`.
+    */
+  private def spawnListed(
+      key: PoolKey,
+      specs: List[NodeSpec],
+      poolId: Option[String],
+      seed: Option[PendingCause],
+      listed: List[RunningNode] => IO[Unit]
+  ): IO[List[RunningNode]] =
+    (
+      Ref.of[IO, Vector[(Int, RunningNode)]](Vector.empty),
+      Ref.of[IO, Map[Int, PendingCause]](Map.empty)
+    ).flatMapN { (recorded, missed) =>
+      def inOrder(rs: Vector[(Int, RunningNode)]): List[RunningNode] =
+        rs.sortBy(_._1).map(_._2).toList
+      PoolSupervisor.listedInTurn(recorded, rs => listed(inOrder(rs))).flatMap { record =>
+        def up(i: Int, n: RunningNode): IO[Unit] =
+          recordOne(key, n, poolId).flatMap { written =>
+            if written then record(_ :+ (i -> n)) else IO.unit
+          }
+        val recordMissed: IO[Unit] =
+          missed.get
+            .flatMap(m => IO.delay(mostPressing(seed, m).foreach(pendingReasons.put(key, _))))
+        startNodes(
+          key,
+          specs,
+          before = (_, spec) => IO.delay(tracker.remove(spec.nodeId)),
+          missed = (i, m) => pendingCauseOf(key, m).flatMap(c => missed.update(_.updated(i, c))),
+          up = up
+        ).guarantee(recordMissed) *> recorded.get.map(inOrder)
+      }
+    }
+
+  /** [[spawnListed]] with no earlier miss to rank, for the specs of this package. */
+  private[ondemand] def spawnListedAnew(
+      key: PoolKey,
+      specs: List[NodeSpec],
+      poolId: Option[String],
+      listed: List[RunningNode] => IO[Unit]
+  ): IO[List[RunningNode]] =
+    spawnListed(key, specs, poolId, seed = None, listed = listed)
+
+  /** Writes the row of `n`, a node a start just returned, under `poolId`, and answers whether it
+    * was written; a row that cannot be written stops the node before the failure propagates, so the
+    * node is recorded or stopped (#409). With no `poolId` (the control plane out of sync) no row is
+    * written and the node counts as recorded.
+    */
+  private def recordOne(key: PoolKey, n: RunningNode, poolId: Option[String]): IO[Boolean] =
+    poolId match
+      case None      => IO.pure(true)
+      case Some(pid) =>
+        publishNode(n, pid).onError { case t =>
+          IO.delay(
+            logger.warn(
+              s"spawn of $key/${n.nodeId} could not be recorded (${FailureText.of(t)}); " +
+                "stopping the node it started"
+            )
+          ) *> stopNodeBestEffort(key, n.nodeId, "spawn-rollback")
+        }
+
+  /** Lists `nodes` as `key`'s nodes in this replica's cache, with the target and the federation
+    * blob of `from`, what the batch that started them read. Every other field stays as the cache
+    * holds it now: a setter that takes no pool lock (disabled, resources, template) may have
+    * changed it meanwhile. With no entry, `from` stands for it. Answers the entry written.
+    */
+  private def cacheNodes(key: PoolKey, from: PoolState, nodes: List[RunningNode]): PoolState =
+    pools
+      .updateWith(key) { now =>
+        Some(
+          now
+            .fold(from)(
+              _.copy(distribution = from.distribution, extraSetupSql = from.extraSetupSql)
+            )
+            .copy(nodes = nodes)
+        )
+      }
+      .getOrElse(from.copy(nodes = nodes))
+
+  /** The one refusal of a start in a disabled tenant: every pool node start passes here (create,
+    * scale-up, resume, restart, reconcile's respawns).
+    */
+  private def refuseWhenTenantDisabled(key: PoolKey): IO[Unit] =
+    if tenantDisabled(key.tenant) then
+      IO.raiseError(
+        new PoolSupervisor.TenantDisabledOff(PoolSupervisor.tenantDisabledMessage(key.tenant))
+      )
+    else IO.unit
+
   /** Start one node and emit [[ManagerEvent.NodeStarted]]. Every `backend.start` call site routes
     * through here so module event emission can't drift out of sync with a new spawn path. Only the
     * start runs under `poll`: called inside an uncancelable region, a start that returns is not
     * lost to a cancellation that arrived while it ran, so the caller records the node or stops it.
     */
   private def startNodeEmitting(key: PoolKey, spec: NodeSpec, poll: Poll[IO]): IO[RunningNode] =
-    // A disabled tenant runs no node: the one refusal, as every pool node start passes here
-    // (create, scale-up, resume, restart, reconcile's respawns).
-    if tenantDisabled(key.tenant) then
-      IO.raiseError(
-        new PoolSupervisor.TenantDisabledOff(PoolSupervisor.tenantDisabledMessage(key.tenant))
-      )
-    else
+    // A disabled tenant runs no node.
+    refuseWhenTenantDisabled(key) *>
       poll(backend.start(spec)).flatTap(n =>
         IO(events.emit(ManagerEvent.NodeStarted(key.tenant, key.tenantDb, key.pool, n.nodeId)))
       )
@@ -2708,20 +3121,7 @@ final class PoolSupervisor(
   )(recorded: Option[RunningNode] => IO[A]): IO[A] =
     IO.uncancelable { poll =>
       startNodeEmitting(key, spec, poll).flatMap { n =>
-        val written: IO[Option[RunningNode]] = poolId match
-          case None      => IO.pure(Some(n))
-          case Some(pid) =>
-            publishNode(n, pid)
-              .onError { case t =>
-                IO.delay(
-                  logger.warn(
-                    s"spawn of $key/${n.nodeId} could not be recorded (${FailureText.of(t)}); " +
-                      "stopping the node it started"
-                  )
-                ) *> stopNodeBestEffort(key, n.nodeId, "spawn-rollback")
-              }
-              .map(w => Option.when(w)(n))
-        written.flatMap(recorded)
+        recordOne(key, n, poolId).map(w => Option.when(w)(n)).flatMap(recorded)
       }
     }
 
@@ -2732,10 +3132,18 @@ final class PoolSupervisor(
     backend.stop(key, nodeId) <*
       IO(events.emit(ManagerEvent.NodeStopped(key.tenant, key.tenantDb, key.pool, nodeId, reason)))
 
+  /** Stops a node of another release, failing if the backend could not: only its row names it, so
+    * the row goes after a stop that did not fail.
+    */
+  private def stopOtherReleaseNode(key: PoolKey, nodeId: String, reason: String): IO[Unit] =
+    backend.stopOrFail(key, nodeId) <*
+      IO(events.emit(ManagerEvent.NodeStopped(key.tenant, key.tenantDb, key.pool, nodeId, reason)))
+
   /** Writes the node row of a node a start returned, and answers whether it was written. A fleet
     * claim released meanwhile (an orphan release, a drain) gets no row: its server stops the node,
     * and reconcile starts the slot again. Every caller puts a node in the pool cache only once its
-    * row is written ([[spawnAll]], [[startRecorded]]), so a refused node never enters it.
+    * row is written ([[spawnAll]], [[recordOne]], [[startRecorded]]), so a refused node never
+    * enters it.
     *
     * Every caller holds the pool's lock from the start to this write (createPool, scale, reconcile,
     * resumePool, restartNode), and so does [[setMaxConcurrent]], so no set lands between them: the
@@ -2774,6 +3182,19 @@ final class PoolSupervisor(
         )
       )
     }
+
+  /** [[stopNodeBestEffort]] for each of `nodes`, at most [[PoolSupervisor.MaxInParallel]] at a
+    * time. Inside an uncancelable region it stays so: a cancellation of the caller does not stop
+    * it, as it did not stop the stops one after another.
+    */
+  private def stopNodesBestEffort(
+      key: PoolKey,
+      nodes: List[RunningNode],
+      reason: String
+  ): IO[Unit] =
+    PoolSupervisor.boundedParallel(PoolSupervisor.MaxInParallel)(nodes)(n =>
+      stopNodeBestEffort(key, n.nodeId, reason)
+    )
 
   private def respawnSpec(key: PoolKey, state: PoolState, n: RunningNode): NodeSpec =
     specFromState(key, state, n.nodeId, n.role, placementForNodeId(key, n.nodeId), n.maxConcurrent)
@@ -3040,138 +3461,178 @@ final class PoolSupervisor(
         val respawnStateIO: IO[PoolState] =
           if blobRefreshed then stateWithFreshBlob(key, state) else IO.pure(state)
 
-        // The fold carries (surviving nodes, whether a respawn miss dooms every other claim of the
-        // pool this pass, the dead nodes kept on their server for lack of a free one, the most
-        // pressing respawn miss so far). Respawn misses are ranked like a batch's in spawnAll and
-        // written once after the fill, so a later `none_free` cannot hide an earlier label miss.
+        // Live nodes are adopted where they run, in order. Dead ones are started again through
+        // [[startNodes]]: their claims one after another in order, their starts side by side, each
+        // recorded and listed as soon as it is up. The pass ends with (surviving nodes, whether a
+        // respawn miss dooms every other claim of the pool this pass, the dead nodes kept on their
+        // server for lack of a free one, the most pressing respawn miss). Respawn misses are ranked
+        // like a batch's in spawnAll and written once after the fill, so a later `none_free` cannot
+        // hide an earlier label miss.
         pruneIO *> respawnStateIO.flatMap { spawnState =>
-          keep
-            .foldLeft(
-              IO.pure(
-                (
-                  List.empty[RunningNode],
-                  false,
-                  Set.empty[String],
-                  Option.empty[PendingCause]
-                )
-              )
-            ) { (acc, n) =>
-              acc.flatMap { case (kept, noFree, stranded, best) =>
-                if podAlive(n) then
-                  backend.located(n).flatMap { at =>
-                    // Live elsewhere than its row says (a fleet claim whose row write was lost):
-                    // rewrite the row, and route to where the node actually runs.
-                    val rewrite: IO[Boolean] =
-                      if at eq n then IO.pure(true)
-                      else
-                        IO.delay(
-                          logger.warn(
-                            s"reconcile: $key/${n.nodeId} runs at ${at.host}:${at.port} on " +
-                              s"${at.serverName.getOrElse("?")}, not its recorded " +
-                              s"${n.host}:${n.port}; rewriting its row"
-                          )
-                        ) *> poolIdByKey
-                          .get(key)
-                          .fold(IO.pure(true))(pid => publishNode(at, pid))
-                    rewrite.ifM(
-                      backend.adopt(at).as((kept :+ at, noFree, stranded, best)),
-                      // Its claim went before the rewrite: its server stops it.
-                      forgetUnclaimed(n).as((kept, noFree, stranded, best))
-                    )
+          val poolId = poolIdByKey.get(key)
+          IO.blocking(keep.filter(podAlive).map(_.nodeId).toSet)
+            .flatMap { aliveNow =>
+              val dead = keep.filterNot(n => aliveNow(n.nodeId)).toVector
+              val adoptLive: IO[Map[String, RunningNode]] =
+                keep
+                  .filter(n => aliveNow(n.nodeId))
+                  .foldLeft(IO.pure(Map.empty[String, RunningNode])) { (acc, n) =>
+                    acc.flatMap { found =>
+                      backend.located(n).flatMap { at =>
+                        // Live elsewhere than its row says (a fleet claim whose row write was
+                        // lost): rewrite the row, and route to where the node actually runs.
+                        val rewrite: IO[Boolean] =
+                          if at eq n then IO.pure(true)
+                          else
+                            IO.delay(
+                              logger.warn(
+                                s"reconcile: $key/${n.nodeId} runs at ${at.host}:${at.port} on " +
+                                  s"${at.serverName.getOrElse("?")}, not its recorded " +
+                                  s"${n.host}:${n.port}; rewriting its row"
+                              )
+                            ) *> poolId.fold(IO.pure(true))(pid => publishNode(at, pid))
+                        rewrite.ifM(
+                          backend.adopt(at).as(found.updated(n.nodeId, at)),
+                          // Its claim went before the rewrite: its server stops it.
+                          forgetUnclaimed(n).as(found)
+                        )
+                      }
+                    }
                   }
-                else
-                  // A row another runtime wrote says where it came from, so the log tells a
-                  // fleet leftover from a node that died here, at ERROR (the default level): it
-                  // is replaced once, and it explains a node that was unhealthy until now.
-                  val leftover = NodeUnhealthy.leftover(n, backend.recordsPids)
-                  val msg      = leftover.fold(
-                    s"reconcile: $key/${n.nodeId} (pid=${n.pid.getOrElse("?")} port=${n.port}) " +
-                      "is dead; respawning"
-                  )(c => s"reconcile: $key/${n.nodeId}: ${c.detail}")
-                  // Already kept on its dead server by an earlier pass: a per-pass retry, not news.
-                  if alreadyKept.exists(_.contains(n.nodeId)) then logger.info(msg)
-                  else if leftover.isDefined then logger.error(msg)
-                  else logger.warn(msg)
-                  // The tracker entry is cleared only when a fresh node replaces this one (or its
-                  // row goes): a kept node keeps its full state, healthy = false included, so it
-                  // stays unroutable and keeps its counters and an operator draining flag.
-                  val wasQuarantined = tracker.snapshot(n.nodeId).quarantined
-                  val spec           = respawnSpec(key, spawnState, n)
-                  // Whether this respawn's miss says a claim for any other slot of the pool would
-                  // miss too: true for `none_free` (nothing is free at all), and for any reason when
-                  // the claim had no selector (every slot then shares its candidates and memory
+              adoptLive.flatMap { live =>
+                (
+                  Ref.of[IO, Map[Int, Respawned]](Map.empty),
+                  Ref.of[IO, Map[Int, Boolean]](Map.empty)
+                ).flatMapN { (outcomes, quarantined) =>
+                  def nodesWith(done: Map[Int, Respawned]): List[RunningNode] =
+                    keep.flatMap { n =>
+                      if aliveNow(n.nodeId) then live.get(n.nodeId).toList
+                      else
+                        done.get(dead.indexWhere(_.nodeId == n.nodeId)) match
+                          case Some(Respawned.Fresh(f))       => List(f)
+                          case Some(Respawned.Stranded(_, _)) => List(n)
+                          case Some(Respawned.Pending(_, _))  => Nil
+                          case Some(Respawned.Gone)           => Nil
+                          // Still starting: listed as it was, unhealthy, until replaced.
+                          case None => List(n)
+                    }
+                  // Whether a respawn miss says a claim for any other slot of the pool would miss
+                  // too: true for `none_free` (nothing is free at all), and for any reason when the
+                  // claim had no selector (every slot then shares its candidates and memory
                   // request). A label miss, or a memory miss among one cohort's servers, says
                   // nothing about another cohort's slots: those still get the fill.
-                  def doomsAll(reason: String): Boolean =
+                  def doomsAll(spec: NodeSpec, reason: String): Boolean =
                     reason == "none_free" || spec.placement.nodeSelector.isEmpty
-                  // The replacement's row is written together with its start ([[startRecorded]]):
-                  // a replacement whose row cannot be written is stopped, and the row keeps naming
-                  // the dead node, so the next pass starts it again. The pass puts its cache once,
-                  // at its end: only a shutdown cancels a pass.
-                  (backend.stopStray(n) *>
-                    startRecorded(key, spec, poolIdByKey.get(key))(IO.pure)).attempt
-                    .flatMap {
-                      case Left(NoFreeServer(_, _, reason, None, detail)) =>
+                  val specs = dead.toList.map(n => respawnSpec(key, spawnState, n))
+                  def before(i: Int, spec: NodeSpec): IO[Unit] =
+                    val n = dead(i)
+                    IO.delay {
+                      // A row another runtime wrote says where it came from, so the log tells a
+                      // fleet leftover from a node that died here, at ERROR (the default level):
+                      // it is replaced once, and it explains a node that was unhealthy until now.
+                      val leftover = NodeUnhealthy.leftover(n, backend.recordsPids)
+                      val msg      = leftover.fold(
+                        s"reconcile: $key/${n.nodeId} (pid=${n.pid.getOrElse("?")} " +
+                          s"port=${n.port}) is dead; respawning"
+                      )(c => s"reconcile: $key/${n.nodeId}: ${c.detail}")
+                      // Already kept on its dead server by an earlier pass: a per-pass retry.
+                      if alreadyKept.exists(_.contains(n.nodeId)) then logger.info(msg)
+                      else if leftover.isDefined then logger.error(msg)
+                      else logger.warn(msg)
+                      // The tracker entry is cleared only when a fresh node replaces this one (or
+                      // its row goes): a kept node keeps its full state, healthy = false included,
+                      // so it stays unroutable and keeps its counters and an operator draining flag.
+                      tracker.snapshot(n.nodeId).quarantined
+                    }.flatMap(q => quarantined.update(_.updated(i, q))) *> backend.stopStray(n)
+                  def missed(i: Int, m: NoFreeServer): IO[Unit] =
+                    val n     = dead(i)
+                    val cause = PendingCause(m.reason, m.detail)
+                    val dooms = doomsAll(specs(i), m.reason)
+                    m.heldBy match
+                      case None =>
                         // Fleet: no server holds the node any more (drained, removed or
-                        // released) and no other is free. Drop the row; the missing-slot fill
-                        // of a later pass recreates it when capacity appears. The stop is a
-                        // no-op release, kept as the row deletion's own guarantee that no
-                        // server is left assigned to an id no row tracks. A miss that does not
-                        // doom the pool (a label miss) lets this pass's fill retry the slot at
-                        // once; it misses the same way unless a matching server freed meanwhile.
+                        // released) and no other is free. Drop the row; the missing-slot fill of
+                        // a later pass recreates it when capacity appears. The stop is a no-op
+                        // release, kept as the row deletion's own guarantee that no server is
+                        // left assigned to an id no row tracks. A miss that does not doom the pool
+                        // (a label miss) lets this pass's fill retry the slot at once; it misses
+                        // the same way unless a matching server freed meanwhile.
                         IO.delay {
                           logger.warn(
                             s"fleet: $key/${n.nodeId} has no server and none is free " +
-                              s"($reason); slot pending"
+                              s"(${m.reason}); slot pending"
                           )
                         } *> stopNodeBestEffort(key, n.nodeId, "reconcile-pending") *>
                           IO.blocking(store.deleteNode(n.nodeId)) *>
-                          IO.delay(tracker.remove(n.nodeId))
-                            .as(
-                              (
-                                kept,
-                                noFree || doomsAll(reason),
-                                stranded,
-                                morePressing(best, PendingCause(reason, detail))
-                              )
-                            )
-                      case Left(NoFreeServer(_, _, reason, Some(_), detail)) =>
+                          IO.delay(tracker.remove(n.nodeId)) *>
+                          outcomes.update(_.updated(i, Respawned.Pending(cause, dooms)))
+                      case Some(_) =>
                         // Fleet, owner policy: the node's server is dead and no other is free.
-                        // KEEP the row and the assignment (claimReplacing rolled back, so the
-                        // dead server still holds it): if that server returns first, its join process
-                        // still runs the node under the same epoch, liveNodeIds lists it again
-                        // and the next pass adopts it with no restart. If capacity appears
-                        // first, the next respawn's claimReplacing moves it and the returning
-                        // server stops its orphan. Kept as the same instance, so the pass
-                        // reports no change for it; the row keeps the slot's index, so the fill
-                        // never renumbers it; the router skips it (its probe fails).
+                        // KEEP the row and the assignment (claimReplacing rolled back, so the dead
+                        // server still holds it): if that server returns first, its join process
+                        // still runs the node under the same epoch, liveNodeIds lists it again and
+                        // the next pass adopts it with no restart. If capacity appears first, the
+                        // next respawn's claimReplacing moves it and the returning server stops
+                        // its orphan. Kept as the same instance, so the pass reports no change for
+                        // it; the row keeps the slot's index, so the fill never renumbers it; the
+                        // router skips it (its probe fails).
                         IO.delay {
                           logger.info(
                             s"fleet: $key/${n.nodeId} is dead and no other server is free " +
-                              s"($reason); keeping it on its server until one frees or it returns"
+                              s"(${m.reason}); keeping it on its server until one frees or it returns"
                           )
-                        }.as(
-                          (
-                            kept :+ n,
-                            noFree || doomsAll(reason),
-                            stranded + n.nodeId,
-                            morePressing(best, PendingCause(reason, detail))
+                        } *>
+                          outcomes.update(
+                            _.updated(i, Respawned.Stranded(cause, dooms))
                           )
-                        )
-                      case Left(t)            => IO.raiseError(t)
-                      case Right(Some(fresh)) =>
-                        // Reset the replaced node's tracker entry (a reused id must not inherit
-                        // its health, counters or draining flag), then re-apply the quarantine
-                        // so an operator quarantine survives a node crash. Only automatic
-                        // reconcile respawn preserves it; restartNode clears it.
-                        IO.delay(tracker.remove(fresh.nodeId)) *>
-                          (if wasQuarantined then
-                             IO.delay(tracker.setQuarantined(fresh.nodeId, true))
-                           else IO.unit).as((kept :+ fresh, noFree, stranded, best))
-                      case Right(None) =>
-                        // Its claim went before the publication: its server stops it.
-                        forgetUnclaimed(n).as((kept, noFree, stranded, best))
+                  // The replacement's row is written as soon as it is up ([[recordOne]]): a
+                  // replacement whose row cannot be written is stopped, and the row keeps naming the
+                  // dead node, so the next pass starts it again. Its tracker entry is reset first
+                  // (a reused id must not inherit its health, counters or draining flag), then the
+                  // quarantine is put back, so an operator quarantine survives a node crash, and
+                  // only then is it listed. Only automatic reconcile respawn preserves it;
+                  // restartNode clears it.
+                  val listFresh = PoolSupervisor.listedInTurn(
+                    outcomes,
+                    done =>
+                      IO.delay {
+                        cacheNodes(key, spawnState, nodesWith(done))
+                        publish.topologyChanged()
+                      }
+                  )
+                  listFresh.flatMap { record =>
+                    def up(i: Int, fresh: RunningNode): IO[Unit] =
+                      recordOne(key, fresh, poolId).flatMap { written =>
+                        if written then
+                          IO.delay(tracker.remove(fresh.nodeId)) *>
+                            quarantined.get.flatMap { q =>
+                              if q.getOrElse(i, false) then
+                                IO.delay(tracker.setQuarantined(fresh.nodeId, true))
+                              else IO.unit
+                            } *>
+                            record(_.updated(i, Respawned.Fresh(fresh)))
+                        else
+                          // Its claim went before the publication: its server stops it.
+                          forgetUnclaimed(dead(i)) *>
+                            outcomes.update(_.updated(i, Respawned.Gone))
+                      }
+                    startNodes(key, specs, before, missed, up) *> outcomes.get.map { done =>
+                      val misses = done.toList.sortBy(_._1).collect {
+                        case (_, Respawned.Pending(c, d))  => (c, d)
+                        case (_, Respawned.Stranded(c, d)) => (c, d)
+                      }
+                      val stranded = done.collect { case (i, Respawned.Stranded(_, _)) =>
+                        dead(i).nodeId
+                      }.toSet
+                      (
+                        nodesWith(done),
+                        misses.exists(_._2),
+                        stranded,
+                        misses.map(_._1).foldLeft(Option.empty[PendingCause])(morePressing)
+                      )
                     }
+                  }
+                }
               }
             }
             .flatMap { case (newNodes, noFree, stranded, best) =>
@@ -3193,7 +3654,7 @@ final class PoolSupervisor(
                     if blobRefreshed then IO.pure(afterHeal) else stateWithFreshBlob(key, afterHeal)
                   freshIO.onError { case _ => recordBest }.flatMap { fresh =>
                     val specs = missing.map { case (idx, role) =>
-                      val id = PoolSupervisor.nodeId(key, idx)
+                      val id = slotId(key, idx)
                       specFromState(
                         key,
                         fresh,
@@ -3204,24 +3665,35 @@ final class PoolSupervisor(
                       )
                     }
                     // Only the recorded nodes join the pool: a refused one's slot stays missing.
-                    spawnAll(key, specs, poolIdByKey.get(key), seed = best)(IO.pure)
+                    // Each is listed as soon as it is up.
+                    def list(added: List[RunningNode]): IO[Unit] =
+                      IO.delay {
+                        cacheNodes(key, afterHeal, newNodes ++ added)
+                        publish.topologyChanged()
+                      }
+                    spawnListed(key, specs, poolIdByKey.get(key), seed = best, listed = list)
                   }
               fillIO.flatMap { added =>
                 val all     = newNodes ++ added
                 val changed = excess.nonEmpty || added.nonEmpty || newNodes.size != keep.size ||
                   newNodes.zip(keep).exists((a, b) => a ne b)
                 if changed then
-                  val updated = afterHeal.copy(nodes = all)
-                  IO.delay { pools.put(key, updated); publish.topologyChanged() }.as(updated)
+                  IO.delay {
+                    val updated = cacheNodes(key, afterHeal, all)
+                    publish.topologyChanged()
+                    updated
+                  }
                 else IO.pure(state)
               }
             }
         }
       }
 
-  /** Spawn the full distribution for a pool whose persisted state has no nodes yet. Mirrors
-    * createPool's spawn block on an existing PoolState. Cohort placement is recovered from the
-    * pool's authored cohorts when present; otherwise nodes spawn placement-less.
+  /** Spawn the full distribution for a pool whose persisted state has no nodes yet: a wake, or a
+    * pool whose rows hold no node. Mirrors createPool's spawn block on an existing PoolState, but
+    * records and lists each node as soon as it is up ([[spawnListed]]): a node that failed to start
+    * leaves the others serving, and reconcile starts its slot again. Cohort placement is recovered
+    * from the pool's authored cohorts when present; otherwise nodes spawn placement-less.
     */
   private def spawnFromDistribution(key: PoolKey, state: PoolState): IO[PoolState] =
     val poolEntity = poolIdByKey.get(key).flatMap(poolRows.get)
@@ -3244,16 +3716,18 @@ final class PoolSupervisor(
         specFromState(
           key,
           spawnState,
-          PoolSupervisor.nodeId(key, i + 1),
+          slotId(key, i + 1),
           role,
           placement,
           spawnState.maxConcurrentPerNode
         )
       }
-      spawnAll(key, specs, poolIdByKey.get(key)) { running =>
+      // Each node is listed as soon as it is up, so the pool serves from its first node.
+      def list(nodes: List[RunningNode]): IO[Unit] =
+        IO.delay { cacheNodes(key, spawnState, nodes); publish.topologyChanged() }
+      spawnListed(key, specs, poolIdByKey.get(key), seed = None, listed = list).flatMap { running =>
         IO.delay {
-          val updated = spawnState.copy(nodes = running)
-          pools.put(key, updated)
+          val updated = cacheNodes(key, spawnState, running)
           logger.info(s"reconcile: spawned ${running.size} node(s) for empty pool $key")
           publish.topologyChanged()
           updated
@@ -5044,7 +5518,7 @@ final class PoolSupervisor(
                     specFromState(
                       key,
                       preState,
-                      PoolSupervisor.nodeId(key, i + 1),
+                      slotId(key, i + 1),
                       role,
                       placement,
                       maxConcurrentPerNode
@@ -5455,6 +5929,10 @@ final class PoolSupervisor(
       }
     })
 
+  /** Scales the pool to `newDist`, stopping the other releases' nodes over it too unless
+    * `trimOtherReleases` is false. Autoscale passes false: it decides before the pool's lock is
+    * held, so another release may serve the pool by the time it acts.
+    */
   def scale(
       key: PoolKey,
       targetSize: Int,
@@ -5462,9 +5940,20 @@ final class PoolSupervisor(
       force: Boolean,
       gateBypass: Boolean = false,
       reason: String = "manual",
-      onBusy: PoolSupervisor.OnBusy = PoolSupervisor.OnBusy.Wait
+      onBusy: PoolSupervisor.OnBusy = PoolSupervisor.OnBusy.Wait,
+      trimOtherReleases: Boolean = true
   ): IO[List[RunningNode]] =
-    scaleWith(key, targetSize, newDist, force, gateBypass, reason, onBusy, stops = false)
+    scaleWith(
+      key,
+      targetSize,
+      newDist,
+      force,
+      gateBypass,
+      reason,
+      onBusy,
+      stops = false,
+      trimOtherReleases
+    )
 
   /** [[scale]], or with `stops` [[stopPool]]'s scale to zero ([[scaleUnlocked]]). */
   private def scaleWith(
@@ -5475,7 +5964,8 @@ final class PoolSupervisor(
       gateBypass: Boolean,
       reason: String,
       onBusy: PoolSupervisor.OnBusy,
-      stops: Boolean
+      stops: Boolean,
+      trimOtherReleases: Boolean = true
   ): IO[List[RunningNode]] =
     require(newDist.isValidFor(targetSize), "role distribution does not sum to targetSize")
     val st    = get(key)
@@ -5500,7 +5990,7 @@ final class PoolSupervisor(
           // Deferred: the pool state is read once the lock is held, never before, so a restart or a
           // max concurrency set that held the lock first is not put back by this scale.
           withCacheRecoveryIO("scale")(
-            IO.defer(scaleUnlocked(key, targetSize, newDist, force, stops))
+            IO.defer(scaleUnlocked(key, targetSize, newDist, force, stops, trimOtherReleases))
           )
         }
           .flatTap { nodes =>
@@ -5524,7 +6014,8 @@ final class PoolSupervisor(
       targetSize: Int,
       newDist: RoleDistribution,
       force: Boolean,
-      stops: Boolean
+      stops: Boolean,
+      trimOtherReleases: Boolean = true
   ): IO[List[RunningNode]] =
     pools.get(key) match
       case None         => IO.raiseError(new NoSuchElementException(s"pool not found: $key"))
@@ -5552,7 +6043,7 @@ final class PoolSupervisor(
               if gone.nonEmpty then
                 pools.put(key, cached.copy(nodes = cached.nodes.filterNot(gone.contains)))
                 gone.foreach(n => tracker.remove(n.nodeId))
-            } *> scaleNodes(key, stored, newDist, force)
+            } *> scaleNodes(key, stored, newDist, force, trimOtherReleases)
         }
 
   /** A pool as [[storedPool]] reads it: its row, None for a pool this replica holds no row id for,
@@ -5587,25 +6078,65 @@ final class PoolSupervisor(
             )
           }
 
-  /** [[stopPool]] of a pool the store holds suspended: no node runs, so its distribution is zeroed
-    * and the flag cleared, persisted from the row just read, so that it stays down instead of
-    * auto-waking on the next query.
+  /** [[stopPool]] of a pool the store holds suspended: the nodes its rows still name are stopped,
+    * its distribution is zeroed and the flag cleared, persisted from the row just read, so that it
+    * stays down instead of auto-waking on the next query.
     */
   private def stopSuspended(key: PoolKey, stored: StoredPool): IO[Unit] =
-    stored.row match
-      case None    => IO.unit
-      case Some(p) =>
-        val zero    = RoleDistribution(0, 0, 0)
-        val updated = p.copy(size = 0, distribution = zero, cohorts = Nil, suspended = false)
-        IO.blocking {
-          store.upsertPool(updated)
-          poolRows.put(updated.id, updated)
-          pools.put(
-            key,
-            stored.state.copy(nodes = Nil, distribution = zero, suspended = false)
-          )
-          publish.topologyChanged()
-        }
+    // A release drains its suspended pool's nodes itself, but no longer once the flag is cleared:
+    // neither another release nor this one, when another did the suspend and this one has not
+    // drained yet.
+    drainAndForgetNodes(key, stored.state.nodes) *>
+      removeOtherReleaseSurplus(key, RoleDistribution(0, 0, 0)) *> (stored.row match
+        case None    => IO.unit
+        case Some(p) =>
+          val zero    = RoleDistribution(0, 0, 0)
+          val updated = p.copy(size = 0, distribution = zero, cohorts = Nil, suspended = false)
+          IO.blocking {
+            store.upsertPool(updated)
+            poolRows.put(updated.id, updated)
+            pools.put(
+              key,
+              stored.state.copy(nodes = Nil, distribution = zero, suspended = false)
+            )
+            publish.topologyChanged()
+          })
+
+  /** Of `nodes`, those over `dist` for their role, highest slot index first out. Ordered by the
+    * index the id ends with, never by the id as text, where `--10` sorts before `--9`.
+    */
+  private def surplusOf(nodes: List[RunningNode], dist: RoleDistribution): List[RunningNode] =
+    RoleDistribution.spawnOrder.flatMap { role =>
+      val have = nodes
+        .filter(_.role == role)
+        .sortBy(n => MissingSlots.indexOf(n.nodeId).getOrElse(0))
+      val excess = have.size - dist.countFor(role)
+      if excess > 0 then have.takeRight(excess) else Nil
+    }
+
+  /** Stops the nodes each other release holds over `dist` and deletes their rows: no reconcile
+    * removes a live node over its target, so no other manager would. They are not drained, as this
+    * replica sees none of their statements. Call it under the pool's lock.
+    */
+  private def removeOtherReleaseSurplus(key: PoolKey, dist: RoleDistribution): IO[Unit] =
+    IO.blocking(poolIdByKey.get(key).map(store.otherReleaseNodes).getOrElse(Map.empty))
+      .flatMap { byOwner =>
+        val surplus = byOwner.values.toList.flatMap(surplusOf(_, dist))
+        if surplus.isEmpty then IO.unit
+        else
+          surplus.traverse_(n =>
+            stopOtherReleaseNode(key, n.nodeId, "scale-down").attempt.flatMap {
+              case Right(_) => IO.blocking(store.deleteNode(n.nodeId))
+              case Left(t)  =>
+                IO.delay(
+                  logger.warn(
+                    s"stop of $key/${n.nodeId} of another release failed, its row is kept: " +
+                      t.getMessage
+                  )
+                )
+            }
+          ) *> IO.delay(publish.topologyChanged())
+      }
 
   /** Persists `dist` as the pool's target, from `row`, the row [[storedPool]] read under the lock,
     * never from the cached [[poolRows]] entry: a peer's write since this replica's last restore (a
@@ -5629,7 +6160,8 @@ final class PoolSupervisor(
       key: PoolKey,
       stored: StoredPool,
       newDist: RoleDistribution,
-      force: Boolean
+      force: Boolean,
+      trimOtherReleases: Boolean
   ): IO[List[RunningNode]] =
     val state  = stored.state
     val poolId = poolIdByKey.getOrElse(key, "")
@@ -5640,23 +6172,16 @@ final class PoolSupervisor(
     // (e.g. swap a ReadOnly for a WriteOnly at constant size). Counts read by name via
     // `newDist.countFor`.
 
-    // Surplus nodes of each over-provisioned role (highest slot index first), and the deficit
-    // roles to spawn. Ordered by the index the id ends with, never by the id as text, where `--10`
-    // sorts before `--9`.
-    val toRemove: List[RunningNode] = RoleDistribution.spawnOrder.flatMap { role =>
-      val have = state.nodes
-        .filter(_.role == role)
-        .sortBy(n => MissingSlots.indexOf(n.nodeId).getOrElse(0))
-      val excess = have.size - newDist.countFor(role)
-      if excess > 0 then have.takeRight(excess) else Nil
-    }
-    val rolesToAdd: List[Role] = RoleDistribution.spawnOrder.flatMap { role =>
+    // Surplus nodes of each over-provisioned role, and the deficit roles to spawn.
+    val toRemove: List[RunningNode] = surplusOf(state.nodes, newDist)
+    val rolesToAdd: List[Role]      = RoleDistribution.spawnOrder.flatMap { role =>
       List.fill((newDist.countFor(role) - state.nodes.count(_.role == role)).max(0))(role)
     }
     // A new node could only start and fail: refused before any node stops, nothing written. A
     // scale that starts none still goes through.
     val localFilesOff = if rolesToAdd.isEmpty then None else localFilesRefusal(key)
     val azureOff      = if rolesToAdd.isEmpty then None else azureAccountRefusal(key)
+    val trimOthers    = IO.whenA(trimOtherReleases)(removeOtherReleaseSurplus(key, newDist))
 
     if localFilesOff.isDefined then
       IO.raiseError(new PoolSupervisor.LocalFilesOff(localFilesOff.getOrElse("")))
@@ -5666,12 +6191,12 @@ final class PoolSupervisor(
       if newDist == state.distribution then
         // Nothing to move or persist: the stored target is the one asked for. The cache takes the
         // pool as the store holds it.
-        IO.delay { pools.put(key, state); state.nodes }
+        trimOthers *> IO.delay { pools.put(key, state); state.nodes }
       else
         // No node moves, but the target changed: pending slots (fleet) were added or dropped.
         // Persist it, or a stop / scale-down of pending slots is lost and the next reconcile
         // spawns them back once a server frees up.
-        IO.blocking {
+        trimOthers *> IO.blocking {
           pools.put(key, state.copy(distribution = newDist))
           persistTarget(stored.row, newDist)
           publish.topologyChanged()
@@ -5691,10 +6216,7 @@ final class PoolSupervisor(
       val survivors = state.nodes.filterNot(n => toRemove.exists(_.nodeId == n.nodeId))
 
       val stopRemoved =
-        if force then
-          toRemove.foldLeft(IO.unit)((acc, n) =>
-            acc *> stopNodeBestEffort(key, n.nodeId, "scale-down")
-          )
+        if force then stopNodesBestEffort(key, toRemove, "scale-down")
         else drainAndStop(key, toRemove, waitForHolds = true)
       val deleteRemoved =
         // Drop both the store row and the tracker entry now the node is stopped. setDraining
@@ -5704,12 +6226,12 @@ final class PoolSupervisor(
           acc *> IO.blocking(store.deleteNode(n.nodeId)) *> IO.delay(tracker.remove(n.nodeId))
         }
 
-      stopRemoved *> deleteRemoved *> spawnStateIO.flatMap { spawnState =>
+      trimOthers *> stopRemoved *> deleteRemoved *> spawnStateIO.flatMap { spawnState =>
         val specs = rolesToAdd.zipWithIndex.map { case (role, i) =>
           specFromState(
             key,
             spawnState,
-            PoolSupervisor.nodeId(key, baseIndex + i + 1),
+            slotId(key, baseIndex + i + 1),
             role,
             NodePlacement.empty,
             spawnState.maxConcurrentPerNode
@@ -5894,20 +6416,27 @@ final class PoolSupervisor(
           // as idle and stops it at once: like every drain, it waits for this replica's statements
           // only.
           val stopAll =
-            if force then
-              nodes.foldLeft(IO.unit)((acc, n) =>
-                acc *> stopNodeBestEffort(key, n.nodeId, "pool-delete")
-              )
+            if force then stopNodesBestEffort(key, nodes, "pool-delete")
             else drainAndStop(key, nodes, waitForHolds = true)
-          stopAll *> deletePoolRows(key, nodes)
+          // Once the pool is gone, no repair pass looks for a node it left.
+          stopAll *>
+            stopUnrecorded(
+              key,
+              backend.liveNodeIdsOfAllReleases(key),
+              nodes,
+              "pool-delete"
+            ) *> deletePoolRows(key, nodes)
         }
 
-  /** The pool's node rows (the authoritative list) followed by each node of `cached` that no row
-    * names, by node id. Reads the store: call it under the pool's lock, in a blocking context.
+  /** The pool's node rows (the authoritative list), every release's, followed by each node of
+    * `cached` that no row names, by node id. Reads the store: call it under the pool's lock, in a
+    * blocking context.
     */
   private def rowsAndCached(key: PoolKey, cached: List[RunningNode]): List[RunningNode] =
-    val rows = poolIdByKey.get(key).map(store.listNodes).getOrElse(Nil)
-    val ids  = rows.iterator.map(_.nodeId).toSet
+    val rows = poolIdByKey.get(key).toList.flatMap { pid =>
+      store.listNodes(pid) ++ store.otherReleaseNodes(pid).values.flatten
+    }
+    val ids = rows.iterator.map(_.nodeId).toSet
     rows ++ cached.filterNot(n => ids.contains(n.nodeId))
 
   /** [[deletePool]]'s end, once every node is stopped: the node rows, the pool row and every cache
@@ -5955,7 +6484,8 @@ final class PoolSupervisor(
     *
     * The wait sees this replica's statements only: under HA, another replica's are not waited for.
     * Cancelling the wait clears the draining flags, so the nodes stay routable. Once the wait ends
-    * the stops run uncancelable: no cancellation gap can leave a stopped node routable again.
+    * the stops run uncancelable, side by side ([[stopNodesBestEffort]]): no cancellation gap can
+    * leave a stopped node routable again.
     */
   private def drainAndStop(
       key: PoolKey,
@@ -5993,7 +6523,7 @@ final class PoolSupervisor(
           poll(bounded).onCancel(
             IO.delay(nodes.foreach(n => tracker.setDraining(n.nodeId, false)))
           ) *>
-          nodes.traverse_(n => stopNodeBestEffort(key, n.nodeId, reason))
+          stopNodesBestEffort(key, nodes, reason)
       }
 
   /** Drain-stop then forget `nodes` ([[drainAndStop]] with reason "suspend", in-flight statements
@@ -8094,6 +8624,63 @@ object PoolSupervisor:
   /** Consecutive skips of a busy pool after which a leader duty queues for its lock instead. */
   val MaxLeaderSkips: Int = 3
 
+  /** At most this many nodes of one pool start, or stop, at a time, and at most this many pools are
+    * repaired, scaled or suspended at a time by the reconcile loop and the autoscale and
+    * hibernation sweeps.
+    */
+  val MaxInParallel: Int = 8
+
+  /** The leader duty name reconcile takes pool locks under ([[OnBusy.Skip]]). */
+  private val ReconcileDuty: String = "reconcile"
+
+  /** Runs `f` over `items`, at most `n` at a time. The first to fail cancels the others, waits
+    * until each of them has ended, then is raised; a cancellation of the caller cancels them all
+    * and waits for them likewise. Each cancellation is sent at once and awaited, so a step that
+    * cannot be cancelled (a node start in an uncancelable region) ends before this does. A step
+    * that cancels itself cancels the caller, as it would have had it run on the caller's fiber.
+    * Library's `parTraverseN` is not used: it can answer before a step that cannot be cancelled has
+    * ended, and a node that step starts would then be left out of what the caller records.
+    */
+  private[quack] def boundedParallel[A](n: Int)(items: List[A])(f: A => IO[Unit]): IO[Unit] =
+    (cats.effect.std.Semaphore[IO](n.toLong), cats.effect.Deferred[IO, Throwable]).flatMapN {
+      (slots, firstFailure) =>
+        IO.uncancelable { poll =>
+          items
+            .traverse(a =>
+              // The cede lets a step that cancelled itself in an uncancelable region end
+              // cancelled: its fiber could otherwise end before it looks at its own state.
+              (slots.permit.surround(f(a)) *> IO.cede).onError { case t =>
+                firstFailure.complete(t).void
+              }.start
+            )
+            .flatMap { fibers =>
+              val stopAll: IO[Unit] =
+                fibers.traverse(_.cancel.start).flatMap(_.traverse_(_.join))
+              poll(IO.race(firstFailure.get, fibers.traverse(_.join)))
+                .onCancel(stopAll)
+                .flatMap {
+                  case Left(t)         => stopAll *> IO.raiseError(t)
+                  case Right(outcomes) =>
+                    firstFailure.tryGet.flatMap {
+                      case Some(t) => IO.raiseError(t)
+                      case None    => IO.pure(outcomes.exists(_.isCanceled))
+                    }
+                }
+            }
+          // Outside the region: a cancellation asked for inside it could end with the caller's
+          // fiber, never seen, when nothing follows this.
+        }.flatMap(cancelled => if cancelled then IO.canceled else IO.unit)
+    }
+
+  /** A function that applies its argument to `ref` and hands what `ref` then holds to `list`, one
+    * call at a time. Nodes that come up together are listed in turn: the list of the one that came
+    * up later is never put before the older list of the other, which would then hide it.
+    */
+  private def listedInTurn[A](ref: Ref[IO, A], list: A => IO[Unit]): IO[(A => A) => IO[Unit]] =
+    cats.effect.std
+      .Mutex[IO]
+      .map(lock => f => lock.lock.surround(ref.updateAndGet(f).flatMap(list)))
+
   /** Effective sets kept at most, one per (user, JWT roles, JWT groups). */
   val EffectiveCacheMaxEntries: Long = 10_000L
 
@@ -8148,6 +8735,10 @@ object PoolSupervisor:
     * its index and a hashed one a hex digit, so the two never meet. The index stays last, since
     * [[MissingSlots]] and `placementForNodeId` read it.
     *
+    * With a `nodeOwner` (a runtime several managers share) a plain id names the node protocol
+    * before the index, `--p<protocol>--<i>`, and a hashed one hashes it, so two releases never
+    * compose one id for a slot.
+    *
     * The hash covers the names as given, joined by a NUL, which no name can hold: a pool made
     * before the rule can hold anything else, but Postgres stores no NUL. So a hashed id's start
     * need only be readable, and it reads anything outside `[a-z0-9-]` as `-`, which a Service name
@@ -8155,14 +8746,20 @@ object PoolSupervisor:
     * id. Only a fresh slot is composed: a node with a row keeps the id in it, so one an earlier
     * release started keeps its form, `-` between fields and possibly past the limit.
     */
-  def nodeId(key: ai.starlake.quack.model.PoolKey, index: Int): String =
-    val stem  = s"quack--${poolReading(key)}"
-    val whole = s"$stem--$index"
-    val plain = whole.length <= NodeIdMaxChars &&
+  def nodeId(
+      key: ai.starlake.quack.model.PoolKey,
+      index: Int,
+      nodeOwner: Option[Int] = None
+  ): String =
+    val protocol = nodeOwner.map(p => s"p$p")
+    val stem     = s"quack--${poolReading(key)}"
+    val whole    = (stem :: protocol.toList ::: List(index.toString)).mkString("--")
+    val plain    = whole.length <= NodeIdMaxChars &&
       Names.newCreateCouldMake(key.tenant, key.tenantDb, key.pool)
     if plain then whole
     else
-      val names  = List(key.tenant, key.tenantDb, key.pool, index.toString).mkString("\u0000")
+      val names =
+        (List(key.tenant, key.tenantDb, key.pool, index.toString) ++ protocol).mkString("\u0000")
       val digest = java.security.MessageDigest
         .getInstance("SHA-256")
         .digest(names.getBytes(java.nio.charset.StandardCharsets.UTF_8))

@@ -1,15 +1,61 @@
 package ai.starlake.quack.ondemand.runtime
 
 import ai.starlake.quack.model.{NodeSpec, PoolKey, RunningNode}
-import cats.effect.IO
+import cats.effect.{IO, Outcome, Poll}
 
 trait QuackBackend:
+
+  /** The silence past which a server is dead, for what another release's rows say: None when
+    * silence never makes it so. Only the fleet has servers.
+    */
+  def serverDeadAfterSec: Option[Long] = None
+
+  /** The pools that seem to hold per-pool credentials no node reads, from one look at all of them
+    * and no lock: [[collectUnreadCredentials]] looks again under the pool's.
+    */
+  def unreadCredentialPools(): IO[Set[PoolKey]] = IO.pure(Set.empty)
+
+  /** Removes `key`'s per-pool credentials that no node reads. Call it under the pool's lock: a
+    * start writes them before its node exists.
+    */
+  def collectUnreadCredentials(key: PoolKey): IO[Unit] = IO.unit
+
   def start(spec: NodeSpec): IO[RunningNode]
+
+  /** The part of `spec`'s start that must run in slot order, and what is left of it. The supervisor
+    * starts several nodes of a pool at once: it calls this for each slot in turn, then runs the
+    * rest of the starts side by side. The fleet backend claims its server here, as which server a
+    * slot gets depends on the claims of the slots before it, and raises [[NoFreeServer]] here. The
+    * default does nothing first and leaves the whole start.
+    *
+    * Called inside an uncancelable region. The caller then either runs the answer with
+    * [[QuackBackend.ClaimedStart.run]] or, when it never does, its `release`.
+    */
+  def claimStart(spec: NodeSpec): IO[QuackBackend.ClaimedStart] =
+    IO.pure(QuackBackend.ClaimedStart(start(spec), IO.unit))
+
+  /** [[stop]], failing when the node may still be named somewhere and not told to stop, where
+    * [[stop]] only logs it: for a caller that keeps the node's row to try again.
+    */
+  def stopOrFail(key: PoolKey, nodeId: String): IO[Unit] = stop(key, nodeId)
 
   /** Stop the node's runtime resources. `key` is passed by the caller (the supervisor always knows
     * it) so backends never have to read it back off a possibly-already-deleted resource.
     */
   def stop(key: PoolKey, nodeId: String): IO[Unit]
+
+  /** Clears what the runtime still holds of a node it does not run, and never stops one: for the
+    * rows of a gone release. True when the node was absent; false also where the runtime cannot
+    * tell.
+    */
+  def removeAbsent(key: PoolKey, nodeId: String): IO[Boolean] = IO.pure(false)
+
+  /** Releases what a manager of an earlier release claimed and never tracked, which no start of
+    * this release asks for again. Run at each reconcile: it can appear after [[discoverExisting]],
+    * once the machine holding it is upgraded.
+    */
+  def releaseAbandonedClaims(): IO[Unit] = IO.unit
+
   def isAlive(nodeId: String): Boolean
   def discoverExisting(): IO[List[RunningNode]]
   def cleanup(): IO[Unit]
@@ -76,8 +122,50 @@ trait QuackBackend:
     */
   def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = IO.pure(None)
 
+  /** [[liveNodeIds]], with those other releases started: for a pool that goes away for all. */
+  def liveNodeIdsOfAllReleases(key: PoolKey): IO[Option[Set[String]]] = liveNodeIds(key)
+
+  /** One listing of the live nodes of every pool, which reconcile reads before it takes any pool's
+    * lock ([[QuackBackend.LiveListing]]). A pool whose node rows match its target and this listing
+    * is left alone for the pass, so that pass neither adopts ([[adopt]]) nor locates ([[located]])
+    * its nodes: a backend whose `adopt` does anything answers None. None too when the listing
+    * failed; every pool then takes the full repair, which never removes a node on a failed listing.
+    * The default has no such listing.
+    */
+  def liveListing(): IO[Option[QuackBackend.LiveListing]] = IO.pure(None)
+
   /** The port `node` serves the distributed engine's exchange on, at `node.host`
     * ([[ExchangePort]]), None when its qod-node serves none (a Windows build, or a local
     * `QOD_NODE_BIN` built without it): a pool holding such a node runs every statement on one node.
     */
   def exchangePort(node: RunningNode): Option[Int] = None
+
+object QuackBackend:
+
+  /** What one listing says of the nodes it saw ([[QuackBackend.liveListing]]). */
+  trait LiveListing:
+
+    /** The live node ids of `key`'s pool, as [[QuackBackend.liveNodeIds]] answers them. */
+    def live(key: PoolKey): Set[String]
+
+    /** Whether `node` runs where its row says, so that [[QuackBackend.located]] answers it as it
+      * is. False when the listing cannot tell.
+      */
+    def atRecorded(node: RunningNode): Boolean
+
+  /** A start whose ordered part ran ([[QuackBackend.claimStart]]). `finish` is the rest of it and
+    * answers the node. `release` undoes the ordered part (the fleet releases its claim). It never
+    * fails, and it runs once whenever `finish` does not succeed, or never runs.
+    */
+  final case class ClaimedStart(finish: IO[RunningNode], release: IO[Unit]):
+
+    /** Runs `finish` under `poll` (the caller's uncancelable region) and `release` when it does not
+      * succeed, a cancellation included. The release is armed outside `poll`, so a cancellation
+      * that arrives as `finish` begins or ends still runs it, and a node `finish` answered reaches
+      * the caller.
+      */
+    def run(poll: Poll[IO]): IO[RunningNode] =
+      poll(finish).guaranteeCase {
+        case Outcome.Succeeded(_) => IO.unit
+        case _                    => release
+      }

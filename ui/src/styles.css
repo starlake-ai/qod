@@ -890,6 +890,17 @@ button.catalog-node.table.selected {
 .catalog-facts dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .catalog-facts .catalog-facts-wide dd { font-weight: 400; overflow-wrap: anywhere; }
 
+/* A comment can hold line breaks and run to 4096 characters. */
+.catalog-comment {
+  display: block;
+  max-width: 80ch;
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.catalog-columns .catalog-comment { min-width: 24ch; }
+
 table.catalog-columns td, table.catalog-columns th { padding: .4rem .75rem; }
 table.catalog-columns tbody tr { border-top: 1px solid var(--border); }
 .catalog-explorer .num, .catalog-dropped .num { text-align: right; font-variant-numeric: tabular-nums; }

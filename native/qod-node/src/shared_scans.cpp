@@ -6,6 +6,7 @@
 #include "stage_sql.hpp"
 
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/function/aggregate/distributive_functions.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/function/function_binder.hpp"
@@ -49,6 +50,24 @@ bool IsPlainAggregate(const LogicalOperator &op) {
 	}
 	auto &aggregate = op.Cast<LogicalAggregate>();
 	return aggregate.grouping_sets.size() <= 1 && aggregate.grouping_functions.empty();
+}
+
+//! Whether `block` groups on a type whose equal values may differ: 0.0 and -0.0, 30 days and a month, one number as two
+//! of a VARIANT's types, and any type holding one. DuckDB keeps one of the values it groups together, so a cover over
+//! the rows of several blocks may answer one of them with a value only another holds.
+bool GroupsEqualValuesThatDiffer(const LogicalOperator &block) {
+	if (!IsPlainAggregate(block)) {
+		return false;
+	}
+	for (auto &group : block.Cast<LogicalAggregate>().groups) {
+		if (TypeVisitor::Contains(group->GetReturnType(), [](const LogicalType &type) {
+			    return type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE ||
+			           type.id() == LogicalTypeId::INTERVAL || type.id() == LogicalTypeId::VARIANT;
+		    })) {
+			return true;
+		}
+	}
+	return false;
 }
 
 //! An operator no block may hold: a CTE (its reference or definition) or a delim join's parts.
@@ -232,13 +251,22 @@ std::vector<ShareGroup> FindShareGroups(ClientContext &context, LogicalOperator 
 		list.push_back(block);
 	}
 
+	auto fulls_of = [](const std::vector<LogicalOperator *> &list) {
+		std::set<std::string> fulls;
+		for (auto *block : list) {
+			fulls.insert(BlockSignature(*block, SignatureForm::FULL));
+		}
+		return fulls.size();
+	};
+
 	// Every group of at least two blocks, before D4: a group nested in another group's block is dropped whether or not
 	// that group passes D4 (design, "Groups"), so when the aggregates over two scans group, the scans under them never
-	// group on their own.
+	// group on their own. Aggregates that group equal values that differ are no group unless they are alike in full:
+	// the reads under them then group on their own.
 	std::vector<ShareGroup> groups;
 	for (auto &skeleton : order) {
 		auto &list = by_skeleton[skeleton];
-		if (list.size() < 2) {
+		if (list.size() < 2 || (GroupsEqualValuesThatDiffer(*list[0]) && fulls_of(list) > 1)) {
 			continue;
 		}
 		ShareGroup group;
@@ -285,13 +313,6 @@ std::vector<ShareGroup> FindShareGroups(ClientContext &context, LogicalOperator 
 			}
 		}
 		return true;
-	};
-	auto fulls_of = [](const std::vector<LogicalOperator *> &list) {
-		std::set<std::string> fulls;
-		for (auto *block : list) {
-			fulls.insert(BlockSignature(*block, SignatureForm::FULL));
-		}
-		return fulls.size();
 	};
 	std::vector<ShareGroup> kept;
 	for (auto &group : outermost) {

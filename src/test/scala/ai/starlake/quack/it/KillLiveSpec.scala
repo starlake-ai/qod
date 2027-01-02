@@ -4,6 +4,7 @@ import ai.starlake.quack.edge.*
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.edge.authz.{MintedHandles, NodeKeys, PolicyVersions, ReadOnlyCatalogs}
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
+import ai.starlake.quack.edge.quack.{QuackFrontDoor, QuackSessionRegistry, QuackWire}
 import ai.starlake.quack.model.*
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
@@ -12,9 +13,11 @@ import ai.starlake.quack.ondemand.api.{
   KillStatementResponse
 }
 import ai.starlake.quack.ondemand.auth.SessionScope
-import ai.starlake.quack.ondemand.rbac.EffectiveSet
+import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, EffectiveSet}
 import ai.starlake.quack.ondemand.runtime.{LiveQodNode, QodNodeTestBinary, QuackBackend}
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser}
+import ai.starlake.quack.security.InMemoryAuthService
+import ai.starlake.quack.spi.ManagerEventSink
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalatest.BeforeAndAfterAll
@@ -44,6 +47,9 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     "SELECT count(*) FROM range(10000000) a CROSS JOIN range(10000000) b"
   private val RowsSql =
     "SELECT a.range + b.range AS s FROM range(10000000) a CROSS JOIN range(10000000) b"
+
+  /** What follows a COMMIT in the same request: DuckDB ignores interrupts from there to its end. */
+  private val AfterCommitSql = s"BEGIN; COMMIT; $CountSql"
 
   private var dir: Path                 = null
   private var live: LiveQodNode         = null
@@ -201,14 +207,14 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     out.isRight shouldBe true
     out.foreach(_.close())
 
-  "an administrator's kill" should "stop a cross join running on the node" in {
+  private def killsWhileItRuns(sql: String): Unit =
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
     val r       = router()
     val h       = handlers(r)
-    val running = run(r, CountSql).unsafeToFuture()
-    eventually(20.seconds)(r.registry.list().exists(_.sql == CountSql)) shouldBe true
+    val running = run(r, sql).unsafeToFuture()
+    eventually(20.seconds)(r.registry.list().exists(_.sql == sql)) shouldBe true
     val (_, after) = busyThenIdle("kill while it runs") {
-      val id = r.registry.list().find(_.sql == CountSql).get.id
+      val id = r.registry.list().find(_.sql == sql).get.id
       h.kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
         .unsafeRunSync() shouldBe Right(KillStatementResponse("accepted"))
     }
@@ -217,7 +223,11 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     out.left.map(_.reason) shouldBe Left(FlightSqlRouter.KilledReason)
     r.registry.list() shouldBe Nil
     stillServes(r)
-  }
+
+  "an administrator's kill" should "stop a cross join running on the node" in
+    killsWhileItRuns(CountSql)
+
+  it should "stop one that follows a COMMIT in its request" in killsWhileItRuns(AfterCommitSql)
 
   it should "stop a cross join whose rows are being read" in {
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
@@ -257,7 +267,7 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     stillServes(r)
   }
 
-  "a statement time limit" should "stop a cross join running on the node" in {
+  private def timesOutWhileItRuns(sql: String): Unit =
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
     val r     = router(limit = Some(3.seconds))
     val h     = handlers(r)
@@ -265,7 +275,7 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       .unsafeRunSync()
     try
       val t0      = System.nanoTime()
-      val running = run(r, CountSql).unsafeToFuture()
+      val running = run(r, sql).unsafeToFuture()
       var before  = 0.0
       eventually(3.seconds) { before = cores(500.millis); before > 0.5 } shouldBe true
       val out  = Await.result(running, 30.seconds)
@@ -281,7 +291,11 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       took should be < 10000L
       stillServes(r)
     finally sweep.cancel.unsafeRunSync()
-  }
+
+  "a statement time limit" should "stop a cross join running on the node" in
+    timesOutWhileItRuns(CountSql)
+
+  it should "stop one that follows a COMMIT in its request" in timesOutWhileItRuns(AfterCommitSql)
 
   it should "end a stream being read with a timeout, never as complete" in {
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
@@ -310,3 +324,110 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       stillServes(r)
     finally sweep.cancel.unsafeRunSync()
   }
+
+  // ---- the native front door, driven message by message ----
+
+  import QuackWire.*
+
+  private val ResultUuid = Hugeint(7L, 42L)
+  private val OtherUuid  = Hugeint(7L, 43L)
+
+  /** A native front door on `r`, which sends the live node real requests. */
+  private def frontDoor(r: FlightSqlRouter): QuackFrontDoor =
+    val handshake = new EdgeHandshake(
+      InMemoryAuthService.acceptingAnyPassword(),
+      lookupPool = (t, p) =>
+        sup.findPoolKeyByTenantAndPoolName(t, p).map(_.tenantDb).toRight(s"pool '$p' not found"),
+      resolveTenant = raw => sup.getTenant(raw),
+      authorize = _ => Right(AuthorizedHandshake(poolKey, "t-1", "p-1", root.user, root)),
+      versions = sup.policyVersions,
+      sessionLookup = _ => ai.starlake.quack.ondemand.api.SessionTokenStore.LookupResult.Invalid,
+      audit = ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop
+    )
+    new QuackFrontDoor(
+      r,
+      handshake,
+      new QuackSessionRegistry(sessionTtlSec = 3600, maxHeartbeatSec = 3600),
+      new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient()),
+      ManagerEventSink.noop,
+      "test"
+    )
+
+  private final class Client(door: QuackFrontDoor):
+    private val hello =
+      ConnectionRequest(
+        "tenant=acme&pool=bi&user=root&password=pw",
+        "v2.0.1",
+        "test",
+        3L,
+        3L,
+        "kill-live",
+        3600L
+      )
+    private val id =
+      decodeConnectionResponse(
+        door.handle(encodeConnectionRequest(hello, 1L)).unsafeRunSync()
+      ).fold(e => fail(e.message), _._1)
+
+    /** No row waited for, so the answer comes while the statement still runs. */
+    def prepare(sql: String, uuid: Hugeint = ResultUuid): Array[Byte] =
+      door
+        .handle(encodePrepareRequest(id, 3L, PrepareRequest(sql, Some(uuid), Some(0L))))
+        .unsafeRunSync()
+
+    def fetch(uuid: Hugeint): IO[Array[Byte]] =
+      door.handle(encodeFetchRequest(id, 3L, uuid, 1L))
+
+    def disconnect(): Unit = door.handle(encodeDisconnect(id)).unsafeRunSync()
+
+  private def refusal(resp: Array[Byte]): String =
+    messageType(resp) shouldBe Type.ErrorResponse
+    decodeErrorMessage(resp).fold(e => fail(e.message), identity)
+
+  /** A statement of a native client that runs on the node, in a transaction or not. */
+  private def runningAtFrontDoor(inTransaction: Boolean): (FlightSqlRouter, Client) =
+    assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
+    val r      = router()
+    val client = new Client(frontDoor(r))
+    if inTransaction then messageType(client.prepare("BEGIN")) shouldBe Type.PrepareResponse
+    messageType(client.prepare(CountSql)) shouldBe Type.PrepareResponse
+    r.registry.list().map(_.sql) shouldBe List(CountSql)
+    (r, client)
+
+  "a native client's statement" should "be stopped by a kill after a FETCH that names another" in:
+    for inTransaction <- List(true, false) do
+      val (r, client) = runningAtFrontDoor(inTransaction)
+      // One that waits for the first row: it alone keeps the statement running past a DISCONNECT.
+      val waiting    = client.fetch(ResultUuid).unsafeToFuture()
+      val (_, after) = busyThenIdle(s"in a transaction: $inTransaction") {
+        refusal(client.fetch(OtherUuid).unsafeRunSync()) shouldBe "Result has been closed"
+        val id = r.registry.list().find(_.sql == CountSql).get.id
+        r.registry.kill(id) should not be empty
+      }
+      after should be < 0.1
+      messageType(Await.result(waiting, 10.seconds)) shouldBe Type.ErrorResponse
+      client.disconnect()
+      stillServes(r)
+
+  it should "be stopped by the next one of its transaction, though refused before the node" in:
+    val (r, client) = runningAtFrontDoor(inTransaction = true)
+    val (_, after)  = busyThenIdle("a refused statement") {
+      refusal(client.prepare("UNDROP TABLE t")) should include("inside a transaction")
+    }
+    after should be < 0.1
+    r.registry.list() shouldBe Nil
+    client.disconnect()
+    stillServes(r)
+
+  it should "leave its transaction as it was when it had ended on the node" in:
+    assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
+    val r      = router()
+    val client = new Client(frontDoor(r))
+    List("BEGIN", "CREATE TEMP TABLE kept AS SELECT 1 AS x", "SELECT * FROM range(100000)")
+      .foreach(sql => messageType(client.prepare(sql)) shouldBe Type.PrepareResponse)
+    // Unread, and all of it with the node.
+    eventually(5.seconds)(cores(300.millis) < 0.1) shouldBe true
+    List("SELECT x FROM kept", "COMMIT").foreach(sql =>
+      withClue(s"$sql: ")(messageType(client.prepare(sql)) shouldBe Type.PrepareResponse)
+    )
+    client.disconnect()

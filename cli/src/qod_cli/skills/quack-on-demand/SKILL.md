@@ -910,7 +910,7 @@ qod pool set-resources --tenant acme --db acme_tpch --pool bi --cpu 2 --memory 8
 qod pool set-pod-template --tenant acme --db acme_tpch --pool bi --file pod-template.yaml
 ```
 
-On the local and fleet runtimes a pool's cpu and memory become each node's DuckDB `threads` (cpu rounded up) and `memory_limit`, set before the database's and pool's `initSql`, so a `SET threads` / `SET memory_limit` there still wins; a pool that sets neither keeps DuckDB's defaults (all cores, 80% of the host's memory locally). DuckDB enforces it, not the kernel. The local backend ignores the pod template. The Helm chart's `resources` block sizes the MANAGER container, not node pods; use `qod pool set-resources` for node-pod sizing.
+On the local and fleet runtimes a pool's cpu and memory become each node's DuckDB `threads` (cpu rounded up) and `memory_limit`, set before the database's and pool's `initSql`, so a `SET threads` / `SET memory_limit` there still wins; a pool that sets neither keeps DuckDB's defaults (all cores, 80% of the host's memory locally). The cpu also sets `async_threads`, the threads that wait for s3 and http reads, to 8 per thread (256 at most), on Kubernetes too. It follows the pool's cpu, not a `SET threads` in `initSql`; to change it, a superuser sets `async_threads` there too. DuckDB enforces it, not the kernel. The local backend ignores the pod template. The Helm chart's `resources` block sizes the MANAGER container, not node pods; use `qod pool set-resources` for node-pod sizing.
 
 `pool/setResources` is mutation-gated as of 2026-08-13, like `pool/create` and `pool/scale`: a module gate may refuse it, and the refusal surfaces as **HTTP 429 `quota_exceeded`** with the reason in the body. Superuser callers (a superuser session or PAT) bypass the gate, as everywhere. Zero-module (plain OSS) boots have no gates registered, so nothing changes there.
 
@@ -1807,8 +1807,9 @@ cur.execute("SELECT * FROM sales WHERE region = ? AND id IN ?", ("eu", [1, 2, 3]
 ### Workload identities (cloud identities sign in to Flight SQL with no password)
 
 A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center), an Azure
-managed identity or service principal (a VM, Container Apps, AKS workload identity), or a Google
-Cloud service account (Cloud Run, Compute Engine, Cloud Functions, GKE), signs in with
+managed identity or service principal (a VM, Container Apps, AKS workload identity), a Google
+Cloud service account (Cloud Run, Compute Engine, Cloud Functions, GKE), or a Kubernetes service
+account (a projected token, any cluster), signs in with
 the credentials it already holds, as the tenant user its identity is mapped to. Flight SQL over TLS
 only; the native Quack front door does not take it.
 
@@ -1891,13 +1892,58 @@ signing keys from `www.googleapis.com` only. A Google ID token signs in until 60
 an hour after it is minted, even once the service account is deleted (removing the mapping stops
 it).
 
+Kubernetes (a service account of any cluster, through a projected service account token):
+
+```bash
+# A Kubernetes cluster: its service account issuer URL, exactly as its tokens carry it
+# (kubectl get --raw /.well-known/openid-configuration prints it as "issuer").
+qod tenant workload issuer add acme prod-eks --kind oidc --issuer-url https://oidc.eks.eu-west-3.amazonaws.com/id/ABC
+qod tenant workload mapping add acme prod-eks system:serviceaccount:etl:loader --user loader
+# In the pod (a projected token for the deployment's audience):
+QOD_WORKLOAD_TOKEN_FILE=/var/run/secrets/qod/token qod sql --workload oidc --tenant acme --pool bi 'SELECT 1'
+```
+
+The manager reads the keys from the cluster's discovery document, and only from hosts that resolve
+to public addresses: for a cluster on a private address, list the issuer's host (and its `jwks_uri`'s)
+in `QOD_AUTH_PRIVATE_ISSUER_HOSTS` on every replica, or give the issuer its keys. A refused host is
+logged at ERROR, and the check reads `keys_unavailable`.
+A cluster the manager cannot reach gives the issuer its keys (`--jwks-file`, from `kubectl get --raw
+/openid/v1/jwks`), replaced when the cluster rotates its signing key (`qod tenant workload issuer
+update acme <issuer> --issuer-url <url> --jwks-file <file>`: an update replaces the whole config).
+Stored keys verify until they are replaced, a key the cluster retired included: whoever holds a
+retired or stolen cluster signing key can mint tokens for any service account, with any `exp`, and
+sign in as every user the issuer's mappings name. On a compromise, replace the keys at once (new
+sign-ins are refused, open sessions run on) or remove the issuer (its open sessions are refused at
+their next statement too). An issuer reading its keys from discovery stops accepting a key the
+cluster no longer publishes within 5 minutes (a replica reads the key set again once its copy is 5
+minutes old).
+`issuer_mismatch` means the issuer URL differs from the tokens' `iss` (a trailing `/`, or the case
+of its host): set the URL with the console's Edit, which keeps the stored keys, or `qod tenant
+workload issuer update acme <issuer> --issuer-url <iss>`, with `--jwks-file` again when the issuer
+holds its keys, else they are dropped. The issuer's Edit in the console's Tenant > Workload
+identities changes its keys, and its URL as far as the host's case and one trailing `/`; an empty
+Signing keys field there returns the issuer to its discovery document. The pod
+mounts a projected `serviceAccountToken` volume for the deployment's audience alone, never the
+default service account token, whose audience is the API server: the client refuses a token whose
+`aud` is not that audience alone. The manager refuses one minted for several audiences too
+(`kubectl create token` with `--audience` repeated; a check reads `wrong_audience`), as whoever runs
+another service it lists could sign in here as the mapped user.
+Deleting the service account or the pod does not stop a token already issued (removing the mapping
+does).
+
 Typical failures:
 
 - `invalid, expired or unmapped workload identity proof` (`UNAUTHENTICATED`): the reason is withheld
   from the caller. A tenant admin runs `qod tenant workload check acme --workload aws` where the AWS
   credentials are (`--workload azure --audience <audience>` where the Azure ones are,
-  `--workload gcp` where a service account's credentials are), or pipes a
-  proof on stdin, or pastes a proof in the console's Tenant > Workload identities, and reads it: no
+  `--workload gcp` where a service account's credentials are, `--workload oidc --token-file
+  token` with a pod's token copied out owner-only by `(umask 077; kubectl exec <pod> -- cat
+  /var/run/secrets/qod/token > token)`, a bearer credential until it expires: delete it after;
+  add `--audience <the issuer's effective audience>` when this machine's `QOD_WORKLOAD_AUDIENCE`
+  or edge host is not it, as the CLI refuses before sending a token whose `aud` is not the audience
+  it checks for, alone), or pipes a proof on stdin, or pastes a proof in the console's Tenant > Workload
+  identities (the whole proof, `qod_wi_v1_jwt_<token>` for a token: a bare token reads
+  `malformed_proof`, so give it with `--token-file`), and reads it: no
   mapping for the identity, a region the issuer does not list, an expired proof (check the client's
   clock), no audience, a proof STS refuses (most often one signed for another audience than the
   manager's). The check sends the proof to the manager, so it needs an
@@ -1905,8 +1951,10 @@ Typical failures:
   console open over HTTPS.
 - `the workload identity proof could not be verified right now; retry` (`UNAVAILABLE`): the manager
   cannot reach `sts.<region>.amazonaws.com`, or STS failed or throttled it, or cannot fetch the
-  signing keys from `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress,
-  retry.
+  signing keys from `login.microsoftonline.com` (azure), `www.googleapis.com` (gcp) or an oidc
+  issuer's discovery document; open egress, retry. A discovery document the manager refuses (it
+  names another issuer, or no https `jwks_uri`) answers so too, and a retry does not cure it: fix
+  the issuer URL, or give the issuer its keys (`--jwks-file`).
 - `permission denied: ...` (`UNAUTHORIZED`): the proof signed in, but the mapped user is disabled or
   holds no grant on the pool.
 - `workload identity sign-in needs Flight SQL over TLS`, `... drop the superuser header`, `no
@@ -1923,12 +1971,17 @@ Typical failures:
   version changes, a managed identity keeps handing out the token it holds for up to 24 hours: ask
   by the client id for v2, or wait. For gcp, the token carries the audience the workload asked for
   (`QOD_WORKLOAD_AUDIENCE`, else the Flight SQL host): make the issuer's audience (or the
-  deployment's `QOD_WORKLOAD_AUDIENCE` when the issuer names none) and that value the same.
+  deployment's `QOD_WORKLOAD_AUDIENCE` when the issuer names none) and that value the same. For
+  oidc, a Kubernetes token carries the audience of its projected volume
+  (`serviceAccountToken.audience`): make it the issuer's effective audience, and the only one.
 - `keys_unavailable` (from `check`; sign-in answers `UNAVAILABLE`): the manager cannot reach
-  `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress, retry.
+  `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress, retry. For oidc,
+  the issuer's discovery document must be reachable over HTTPS with a trusted certificate and name
+  the issuer URL exactly as its `issuer`; else give the issuer its keys (`--jwks-file`).
 - `tenant_mismatch` / `missing_claim` (Azure): the token's tenant id is not the issuer's, or it
   lacks `oid` / `tid` / `exp`. For gcp, `missing_claim` is a token with no `sub` of digits (a
-  service account's unique id) or no `exp`.
+  service account's unique id) or no `exp`; for oidc, one with no `exp` or no `sub` of 1 to 1024
+  characters without control characters or surrounding spaces.
 
 ### Recover a dropped table (UNDROP TABLE, self-service)
 
@@ -1970,6 +2023,7 @@ to recover that drop; the name alone recovers the newest.
 - a dropped table read `AT (TIMESTAMP => ...)` can be refused when the node cannot pin the
   timestamp to the same snapshot DuckLake reads (sub-microsecond rounding, a session TimeZone it
   cannot apply): read it `AT (VERSION => n)` instead, which is never affected.
+- a view is read as it is now: `AT (...)` on one is refused to everyone but a superuser.
 
 ## Federation - external catalogs via DuckDB extensions
 
@@ -2086,7 +2140,8 @@ fact encrypted. QoD's pre-attach guard is what catches that, in both directions.
 **Upgrading on Kubernetes:** node credentials (`pgPassword`, and `encryptionKey` for encrypted
 `duckdb-file` databases) now reach a pod through a per-pool Secret instead of the pod's plain
 environment. Pods created by an earlier manager keep the old shape and are not migrated in
-place. Restart every node after upgrading, for example by scaling each pool down and back up.
+place. Restart every node after upgrading, for example by scaling each pool down and back up, unless
+the upgrade already replaced them with new pods (see "Upgrading a fleet" for when it does).
 
 ### Update a database
 
@@ -2830,7 +2885,7 @@ Authorization metrics (Prometheus sink, the default `QOD_METRICS_SINK=prometheus
 - `qod_authz_decide_duration_ms{kind}` (milliseconds, buckets 0.5 to 5000; exported as `_bucket`,
   `_count`, `_sum` and `_max`). p95:
   `histogram_quantile(0.95, sum(rate(qod_authz_decide_duration_ms_bucket[5m])) by (le, kind))`.
-- Per node, exported by the HA leader only (a single manager always is), after the node's first
+- Per node, exported by each release's node leader only (a single manager always is), after the node's first
   healthy probe tick: `qod_node_authz_{plan_cache_hits,plan_cache_misses,decide_calls,decide_unavailable,decide_refused,local_refusals,screen_calls,verdict_cache_evictions}_total{tenant, pool, node}`
   and the gauges `qod_node_authz_verdict_cache_size` / `qod_node_authz_credential_sets_size`.
   `screen_calls` includes the manager's own statements (preludes, health probe reads). A rising
@@ -2866,18 +2921,20 @@ qod node restart --tenant acme --db acme_tpch --pool bi --node-id bi-1
 qod node active-statements
 
 # Kill by statement id from the list above: the node interrupts the statement, then the manager
-# disconnects. Response is "accepted" or "already-completed" (the statement finished, or its write
-# was already committing, before the kill arrived). History shows a killed statement as "killed".
+# disconnects. Response is "accepted", "committing" (a DuckLake write whose COMMIT the manager
+# already sent, on the replica that runs it: it can no longer be stopped, and its rows are kept if
+# the COMMIT succeeds) or "already-completed" (nothing is left to stop: history says how it ended).
+# History shows a killed statement as "killed".
 # Escalate with node restart only when a node from before the upgrade keeps it running (restart
 # every node after upgrading).
 qod statement kill <statement-id>
 
 # A FlightSQL client can stop its own running read with the CancelFlightInfo action (or the older
-# CancelQuery), in the session that runs it (connections that send the same token share one session):
-# the stream ends with CANCELLED. A write or a request of several statements answers NOT_CANCELLABLE
-# (an admin can kill it), as does a metadata call. A statement that session is not running answers
-# NOT_FOUND, as does a read sent over DoPut. Under HA the action must reach the replica that runs the
-# statement.
+# CancelQuery), in the session that runs it: the stream ends with CANCELLED. Connections that send
+# the same token as their bearer on every call, for the same pool, share one session. A write or a
+# request of several statements answers NOT_CANCELLABLE (an admin can kill it), as does a metadata
+# call. A statement that session is not running answers NOT_FOUND, as does a read sent over DoPut.
+# Under HA the action must reach the replica that runs the statement.
 # A read whose client cancelled or left part way shows "ok" and then "cancelled" in `qod node statements`.
 
 # Statement time limit: QOD_STATEMENT_TIMEOUT_SEC (default 3600 s, 0 = none) stops any statement
@@ -3421,50 +3478,157 @@ rotated key reaches a server on its next heartbeat; restart the nodes for it to 
 
 ### Upgrading a fleet
 
-There is no fleet-wide upgrade command and no supported window where the manager and its servers run
-different releases: servers must run the manager's release. Each server's node is the qod-node that its
-`qod fleet join` bundles, so upgrading a server means upgrading the `qod` it runs and restarting the join.
-`qod node restart` on an old server starts the same old binary again. A server left on an older release
-fails closed: its node rejects the new manager's session handles, is never routed to, and its pool's
-statements answer as if no node could serve them. It does not serve wrong results. Plan a short
-window per pool, and run the steps back to back.
+On a fleet or Kubernetes, a node belongs to the node protocol of the manager that started it. A manager
+lists, routes to, restarts and counts only its own nodes. So managers and servers of two releases can
+run on one control plane while you upgrade. Releases with the same node protocol share their nodes. The
+release notes say when a release changes the node protocol. There is no fleet-wide upgrade command.
+
+**Upgrade without failed reads** (one exception with shared nodes, in step 5). You need HA
+(`QOD_HA_ENABLED=true`) and a load balancer in front of the managers. Set it up to check two paths on
+the REST port:
+
+- queries (FlightSQL) go to managers whose `GET /ready/nodes` answers 200. A manager of 0.20.0 or
+  earlier has no such path and answers 404: accept 404 too while one of them serves.
+- heartbeats (`qod fleet join --manager`) go to managers whose `GET /ready` answers 200. Every
+  request must be able to reach another manager, so set no session affinity (source address or
+  cookie): a server held on a manager of the other release never gets its node, and the new release
+  never becomes ready.
+
+A protocol change needs spare servers, because the new release starts its own nodes beside the old
+ones. With fewer spare servers, capacity drops while you replace servers. A release that changes the
+DuckLake format of a catalog is not covered by this procedure: its release notes say so.
 
 1. **Before you start.** Read the release notes' Upgrading block (one-way schema or DuckLake changes,
    a minimum release to upgrade from). Back up the control-plane database and every catalog database:
-   a DuckLake migration cannot be undone. See which release each server runs:
+   a DuckLake migration cannot be undone. Both releases work on one migrated control-plane database.
+   See which release each server runs:
 
        qod fleet servers            # qodVersion and duckdbVersion per server, and the node it runs
 
-2. **Upgrade the manager** (every replica under HA) the way you installed it, and check that it is
-   ready (`qod status`, or `qod healthcheck manager` in a container). From here until step 3 is done,
-   pools whose nodes sit on servers that have not been upgraded yet are down.
+2. **Start the new managers** beside the old ones.
+3. **Start the new servers** beside the old ones, on the new release's `qod` or image. Approve them if
+   your auto-approve rule does not (`qod fleet approve <name>`). A new manager answers 200 on
+   `/ready/nodes` once it can serve a pool and each enabled pool that is not suspended has, for reads
+   and for writes, as many routable nodes of the new release as the old release still serves, up to
+   the pool's size, for 30 s without a break or a new node of the old release. From then on the
+   old release no longer counts, and the path answers 200 while a pool can take a query. With the same
+   protocol the nodes are shared, so it does not wait. A lost old server can hold `/ready/nodes` at 503 until
+   `QOD_FLEET_REASSIGN_AFTER_SEC` has passed, or `qod fleet remove <name>`. With
+   `QOD_FLEET_REASSIGN_AFTER_SEC=-1` it holds the 503, and pauses autoscale of its pools, until
+   `qod fleet remove <name>`.
+4. **Stop the old managers** once every new manager answers 200 on `/ready/nodes`
+   (`qod ready --nodes`). Take each one out of the load balancer first, then stop it, and give it at
+   least `QOD_DRAIN_TIMEOUT_SEC` + 15 s to stop. A statement that outlives the drain time fails when
+   its manager stops. A client whose session was on a stopped manager signs in again.
+5. **Stop the old servers** (fleet) or delete the old pods (Kubernetes), once the old managers are
+   stopped and you will not roll back. On a fleet, one server at a time:
 
-3. **Upgrade each server, one at a time.** With a free server to take the node (better: the node
-   moves instead of going down while you work):
+       qod fleet drain <name>       # no new node goes there; with shared nodes, its node moves
+       qod pool list                # wait until no pool is pending and each has its nodes
+       # stop its qod fleet join, then:
+       qod fleet remove <name>
 
-       qod fleet drain <name>       # on the manager: the node moves to a free server, or goes pending
+   With shared nodes, a pool answers no read (or no write) while its only node for reads (or for
+   writes) moves. A dual node counts for both. So scale up that role by one before the drain, and back
+   down after. `qod fleet drain` also does not wait for the statements running on that node: the
+   server's join stops the node at its next heartbeat, and the node exits without finishing them, so
+   they fail. With shared nodes, drain when those statements may fail.
+
+   On Kubernetes the old release's pods stay, as a fleet's servers do, so a rollback finds them. When
+   the node protocol changed, delete them:
+
+       kubectl delete pod -n <namespace> -l managed-by=quack-on-demand,quack-node-protocol=<old>
+
+   `managed-by=quack-on-demand` is the manager's pod label (`QOD_K8S_POD_LABEL`; use the old
+   managers' value when it was set), and `<old>` the old release's node protocol
+   (`kubectl get pods -L quack-node-protocol`). The new managers then drop their rows, Services and
+   Secrets within a few minutes. Until then the pods use capacity. They drop the old release's
+   per-pool Secrets only when both use the same `QOD_K8S_POD_LABEL`: with another value those stay,
+   and you delete them (`kubectl get secrets -n <namespace> -l quack-node-protocol=<old>`).
+
+**While both releases run:**
+
+- A server that holds a node and heartbeats to a manager of another protocol gets `409 other_release`.
+  It keeps its node, says so once, and retries. This is normal. A server whose node no release claims
+  any more stops it, whichever release's manager tells it so. A join process of this
+  release ignores that answer from a manager of 0.20.0 or earlier, which gives it for a node of another
+  release too.
+- Scaling a pool down or stopping it also stops the other release's surplus nodes, without waiting for
+  their statements. A pool stop or scale keeps the row of another release's node that it
+  could not stop.
+- A stop of a suspended pool also stops nodes that the release which suspended it did not drain.
+- A manager of this release pauses autoscale for a pool while another release serves it, and its
+  autoscale never stops the other release's nodes.
+- A manager of 0.19 or earlier can also claim a server of a newer release.
+- A release is present while one of its managers runs: presence is a lease. When all of them are
+  silent for 120 s and none holds its node leadership (with HA), another release removes what is
+  gone of its nodes, after that release's manager
+  has run for at least two minutes: on a fleet a node whose server is removed (`qod fleet remove`),
+  reports another protocol, or stays silent past `QOD_FLEET_REASSIGN_AFTER_SEC` (never with `-1`), so
+  a node whose server still runs it stays. Releases up to 0.20.0 record no presence, so a silent server
+  of theirs keeps its node until `qod fleet remove <name>`. On Kubernetes only the rows of pods that no
+  longer exist: no release removes another release's running pod by itself.
+- While nodes of the other release are recorded (its servers or pods are kept for a rollback), a manager
+  that restarts answers 503 on `/ready/nodes` for at least 30 s. Restart one at a time.
+
+**Rollback.** Do the same in the other direction: start the old release's managers, wait until they
+serve, stop the newer managers, then the newer servers. To roll back to 0.20.0 or earlier without
+failed queries, keep the old servers running until you will not roll back. If they are stopped already,
+an earlier manager counts the newer nodes as its own and starts none. The rollback is then a change in
+place, during which queries fail: start the old managers, stop the newer ones, then install the old
+release on each server and restart its `qod fleet join`.
+
+If a pool was scaled down by autoscale and another up since the upgrade, the old release still has its
+former nodes, and they can use the servers the other pool needs: `/ready/nodes` then stays 503. Set the
+size of the pool that has too many with `qod pool scale` on the old release, or add a server.
+
+0.20.0 and earlier count the newer release's nodes as their own. So after a rollback to one of them, once
+the newer servers are stopped or changed, run `qod pool suspend` and then `qod pool resume` on the old
+release for each pool whose nodes the newer release started:
+
+- After a rollback in place, that is every pool that runs. Without this, the next upgrade side by side
+  takes the nodes for its own and stops them.
+- With the old servers kept, it is a pool created, woken, or stopped and started after the old managers
+  stopped: it has no old node, so its queries fail until you do this or until
+  `QOD_FLEET_REASSIGN_AFTER_SEC` has passed.
+
+**First upgrade from 0.20.0 or earlier.** The procedure works on a fleet: a released `qod fleet join`
+keeps its node when a manager refuses its heartbeat.
+
+**Upgrade in place** (no HA, or no spare servers and a short outage is fine):
+
+1. Upgrade the manager (every replica) the way you installed it, and check that it is ready
+   (`qod status`, or `qod healthcheck manager` in a container). After a protocol change, a pool whose
+   nodes sit on servers that are not upgraded yet is down until they are. `/ready/nodes` can stay 503
+   for up to 150 s after the last manager of the other release stops. After 0.20.0 or earlier it can
+   stay 503 until 30 s after the old release's servers are upgraded, removed or counted dead. On Kubernetes the
+   old release's pods stay: delete them as in step 5 above. Without room in the cluster for both sets
+   of pods, each new pod stays `Pending` until `QOD_K8S_STARTUP_TIMEOUT_SEC` (120 s), the manager
+   then removes it and tries again, and its pool is down until the old pods are deleted: delete them
+   as soon as the old managers have stopped.
+2. Upgrade each server, one at a time:
+
        uv tool upgrade qod          # on the server (or pip install -U qod), then restart the join:
        sudo systemctl restart qod-fleet-join
        qod fleet servers            # on the manager: <name> reachable, qodVersion = the manager's
-       qod fleet undrain <name>     # on the manager
 
-   With no free server, skip the drain: upgrade `qod` and restart the join. The server keeps its
-   assignment and starts the node again on the new release; that pool is down from the stop until the
-   node answers. Pin the version (`uv tool install qod==X.Y.Z`) rather than taking the latest when the
-   manager is not on the latest release. A `uvx qod fleet join ...` unit resolves its version at each
-   start: pin it there too (`uvx qod@X.Y.Z fleet join ...`). macOS: `sudo launchctl kickstart -k
+   After a protocol change the manager starts the server's node again at its next reconcile (every
+   30 s by default, `QOD_RECONCILE_INTERVAL_SEC`), on this server or on another free one. Before you go
+   on to the next server, check that `qod fleet servers` shows it running (`nodeState`).
+
+   Pin the version (`uv tool install qod==X.Y.Z`) rather than taking the latest when the manager is not
+   on the latest release. A `uvx qod fleet join ...` unit resolves its version at each start: pin it
+   there too (`uvx qod@X.Y.Z fleet join ...`). macOS: `sudo launchctl kickstart -k
    system/ai.starlake.qod-fleet-join` after the upgrade.
-
-4. **Check.** `qod fleet servers` shows every server on the manager's release and reachable, `qod pool
+3. Check: `qod fleet servers` shows every server on the manager's release and reachable, `qod pool
    list` shows no pool left `pending`, and a query on each pool answers. A server whose `qod fleet join`
    exits with code 2 at start reporting a node protocol mismatch is running a qod-node of another
    release (`--qod-node-bin` pointing at an old build): remove the flag or point it at the new build.
 
-Do not leave servers on the old release to "catch up later": the manager keeps assigning nodes to
-them, and those nodes never become routable. Retire such a server instead (drain, stop its join,
-`qod fleet remove <name>`).
+After an upgrade, do not leave servers on an old protocol to "catch up later": the manager gives them
+no node. Retire such a server instead (drain, stop its join, `qod fleet remove <name>`).
 
-Containers: the same steps, with step 3 as `docker pull starlakeai/quack-on-demand:<version>`, then
+Containers: in place, upgrade a server with `docker pull starlakeai/quack-on-demand:<version>`, then
 `docker stop qod-worker && docker rm qod-worker` (stop, not `rm -f`, so the node gets its
 stop timeout) and the same `docker run` with the new tag, keeping `QOD_FLEET_NAME`,
 `QOD_FLEET_ADVERTISE_HOST` and the node port as they were (the same name and address keep the
@@ -3883,6 +4047,7 @@ The audit reads the answering replica's configuration and the shared control pla
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| On Windows, `qod serve` or the demo stops with `the embedded PostgreSQL needs the Microsoft Visual C++ runtime (x64)`, or, on an earlier release, with `embedded Postgres failed to start ... initdb.exe ... failed` | The bundled PostgreSQL needs `vcruntime140.dll`, `vcruntime140_1.dll` and `msvcp140.dll`, which a fresh Windows does not have | Install https://aka.ms/vs/17/release/vc_redist.x64.exe (the x64 one on Windows on ARM too), open a new terminal and run the same command again |
 | `/api/*` returns 401 (the CLI adds "run qod login, or set QOD_TOKEN to a personal access token") | No valid credential on the call: none sent, an expired or revoked session or PAT, or a former static API key | `qod login`, or set `QOD_TOKEN` to a personal access token (`X-API-Key: <token>` on raw REST calls) |
 | REST data edge (`/data/v1`) returns 401 on every call | Not a live PAT of a tenant user: static key, session, superuser-owned or revoked token | Mint a PAT as the tenant user (`qod auth pat create --tool rest ...`) and send `Authorization: Bearer qod_pat_...` |
 | REST data edge returns 403 `forbidden` | Path tenant is not the token's tenant, or the token's `tools` axis lacks `rest` | Fix the URL's tenant, or mint a token with `--tool rest` (or no `--tool` at all) |

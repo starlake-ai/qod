@@ -238,9 +238,8 @@ const std::string kParallelRun = "0123456789abcdef0123456789abcdef";
 
 // Parallel sends: a table of 32 row groups (enough that a small runner still reads it on several threads) read by
 // four threads through a hash exchange of 256 partitions. Every row reaches its partition once, the answers add up to
-// what each partition holds, and the store holds about two blocks per partition, which its rows fill one and a half
-// of, while at least three threads sent to each: the threads' rows share each partition's blocks, never a block per
-// thread and partition. The answers report one chunk collection per thread and partition it sent rows to.
+// what each partition holds, and the store holds fewer blocks than one per thread and partition: the threads' rows
+// share each partition's blocks. The answers report one chunk collection per thread and partition it sent rows to.
 void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Connection &user) {
 	const int64_t rows = 32 * 122880;
 	const int64_t partitions = 256;
@@ -279,14 +278,16 @@ void ParallelSends(duckdb::DuckDB &db, duckdb::Connection &superuser, duckdb::Co
 	Expect(total == rows, "the answers count every row once: " + std::to_string(total));
 	Expect(uncounted == 0, "each partition's answer counts one collection per thread that sent to it: " +
 	                           std::to_string(uncounted) + " partitions counted otherwise");
-	// At least three threads per partition: with two, a block per thread and partition would hold two blocks per
-	// partition too, within the bound below.
+	// At least three threads per partition: with two, the two blocks that a partition's rows need are one per thread.
 	Expect(filled > 0 && pairs >= 3 * filled,
 	       "at least three threads sent to each partition: " + std::to_string(pairs) +
 	           " (thread, partition) pairs for " + std::to_string(filled) + " partitions");
 	auto block = static_cast<int64_t>(duckdb::BufferManager::GetBufferManager(*db.instance).GetBlockSize());
-	Expect(held > 0 && held <= filled * block * 5 / 2,
-	       "the store holds about two blocks per partition: " + std::to_string(held) + " bytes, " +
+	// Not a fixed number of blocks: each thread's last chunk is partly filled, so a partition's 7.5 chunks of rows take
+	// 8 to 11 from four threads, by how the scan shared the row groups out. A block holds five, so that is two blocks
+	// or three; from three threads it is at most ten chunks, two blocks.
+	Expect(held > 0 && held < pairs * block,
+	       "the threads share each partition's blocks: the store holds " + std::to_string(held) + " bytes, " +
 	           std::to_string(held / block) + " blocks for " + std::to_string(filled) + " partitions sent by " +
 	           std::to_string(pairs) + " (thread, partition) pairs");
 

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -80,8 +81,9 @@ struct ReachedName {
 	duckdb::idx_t arguments = 0;
 	//! A relation whose unqualified name is a CTE in scope here: no table is read.
 	bool cte = false;
-	//! A relation read with an AT clause.
+	//! A relation read with an AT clause, and that clause.
 	bool versioned = false;
+	std::shared_ptr<duckdb::AtClause> at;
 	//! A write target's verbs, as a plan's description would name them.
 	std::vector<std::string> accesses;
 	//! A relation the statement's own tree names, so not one of a query() or query_table() literal: valid while

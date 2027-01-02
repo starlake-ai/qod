@@ -1035,6 +1035,9 @@ private:
 				reached_->back().cte = name.Path().size() == 1 &&
 				                       ctes_.count(StringUtil::Lower(name.Name().GetIdentifierName())) != 0;
 				reached_->back().versioned = base.at_clause != nullptr;
+				if (base.at_clause) {
+					reached_->back().at = base.at_clause->Copy();
+				}
 				if (nesting_ == 0) {
 					reached_->back().table = base;
 				}

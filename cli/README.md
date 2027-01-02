@@ -1,37 +1,29 @@
-# qod - the quack-on-demand CLI
+# qod: Quack on Demand
 
-`qod` is a Python command-line client for quack-on-demand. It wraps the
-manager's admin REST surface (tenants, databases, pools, nodes, RBAC, catalog
-browsing, federation, audit, usage) and the FlightSQL query plane (`qod sql`,
-one-shot or interactive REPL) behind one noun-verb command tree.
+**The open-source, agent-safe data plane for DuckDB and DuckLake.** Turn DuckDB into a server for your whole team, with row-level security and column masking. BI tools, Python and AI agents can connect to it.
+
+```bash
+uvx qod@latest serve --demo          # try it, with sample data
+uvx qod@latest serve ./sales.duckdb  # serve your own
+```
+
+On an Intel Mac, [use Docker](https://github.com/starlake-ai/qod#try-it).
+
+![In one DuckDB session, the admin's query shows customers from several segments with their phone numbers. The same query run as alice returns only BUILDING customers, with phone numbers masked.](https://raw.githubusercontent.com/starlake-ai/qod/main/assets/readme/demo.gif)
+
+[GitHub](https://github.com/starlake-ai/qod) · [Quickstart](https://docs.starlake.ai/qod/getting-started/quickstart) · [Docs](https://docs.starlake.ai/qod) · [Discord](https://discord.gg/rmNHUsJMxK)
+
+This package is the `qod` command. It starts Quack on Demand, administers it (tenants, databases, pools, access rules, audit) and runs SQL on it with `qod sql`.
 
 ## Install
 
-From the repo root, against a local checkout:
-
-```bash
-pip install ./cli
-```
-
-For development (editable install, plus pytest/respx):
-
-```bash
-pip install -e 'cli[dev]'
-```
-
-Released versions are published to PyPI as `qod` (`qod-cli`, the original name,
-remains as a compatibility alias built from [shim-qod-cli/](https://github.com/starlake-ai/qod/tree/main/cli/shim-qod-cli)):
+With [uv](https://docs.astral.sh/uv/), `uvx qod@latest` runs it without installing. To install it:
 
 ```bash
 pip install qod
 ```
 
-Both routes install the `qod` console script. With [uv](https://docs.astral.sh/uv/)
-no install step is needed at all:
-
-```bash
-uvx qod@latest serve --demo
-```
+`qod-cli`, the original name, remains as a [compatibility alias](https://github.com/starlake-ai/qod/tree/main/cli/shim-qod-cli). To work on the CLI, run `pip install -e 'cli[dev]'` from the root of a checkout.
 
 When a newer `qod` is on PyPI, commands run in a terminal print a one-line note on
 stderr with the upgrade command for the way qod was installed (`uvx qod@latest`,

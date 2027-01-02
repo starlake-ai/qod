@@ -4,6 +4,7 @@ import ai.starlake.quack.BuildVersions
 import ai.starlake.quack.model.{FederatedSecret, FederatedSource}
 import ai.starlake.quack.ondemand.{DuckDbExtensionSource, PoolSupervisor}
 import ai.starlake.quack.ondemand.federation.{FederationBlobBuilder, PostgresSecretResolver}
+import ai.starlake.quack.ondemand.fleet.NodeResourceSql
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -369,6 +370,12 @@ class SpawnScriptLiveNodeSpec
     withLakeNode(env = Seq("resourceSql" -> "SET threads = 3 -- three threads")) { (port, db) =>
       threads(port) shouldBe List("3")
       lakeUp(port, db)
+    }
+
+  "the manager's resource SQL" should "size the threads and the async threads of a real node" in
+    withLakeNode(env = Seq("resourceSql" -> NodeResourceSql.render(Some("2"), None))) { (port, _) =>
+      threads(port) shouldBe List("2")
+      onNode(port, "SELECT current_setting('async_threads')") shouldBe List("16")
     }
 
   "the manager's object-store SQL with no final semicolon" should

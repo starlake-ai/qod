@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.edge.sql.RefusedForms
@@ -55,7 +56,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          25000 + n.size,
+          TestPorts.ofSlot(25000, s.nodeId),
           "tok",
           Some(1L),
           None,

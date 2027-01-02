@@ -493,7 +493,12 @@ final case class FleetAssignmentDto(
 final case class FleetHeartbeatResponse(
     heartbeatSec: Int,
     assignment: Option[FleetAssignmentDto],
-    approval: String
+    approval: String,
+    // The answering manager's node protocol. A manager that names one answers "no assignment" to a
+    // server of another protocol only when the shared store holds no claim for it (with a claim it
+    // answers 409), so a server acts on that answer whatever the number. A manager that names none
+    // (0.20.0 or earlier) also withholds an assignment it holds, and is not believed.
+    nodeProtocol: Option[Int] = None
 )
 
 /** One fleet server (GET /api/fleet/servers). `liveness` is reachable | unreachable | dead;
@@ -542,7 +547,7 @@ final case class ActiveStatementInfo(
 )
 final case class ActiveStatementsResponse(statements: List[ActiveStatementInfo])
 final case class KillStatementRequest(id: String)
-final case class KillStatementResponse(status: String) // accepted | already-completed
+final case class KillStatementResponse(status: String) // accepted | committing | already-completed
 
 /** A suggested fix attached to an error. `where` is `manager` (any host with an admin qod profile)
   * or `server` (the fleet server named in the error's `details("server")`). Several actions on one

@@ -43,9 +43,13 @@ final class PortAllocator(min: Int, max: Int, width: Int = 1):
     catch case _: java.io.IOException => true
     finally s.close()
 
-  /** Hint to allocator that this port is in use (used on restart recovery). */
-  def markLeased(port: Int): Unit =
+  /** Hint to allocator that this port is in use (used on restart recovery). Like every change of
+    * the leases, it waits for a lease in progress: pools are repaired side by side, and a mark
+    * between a lease's check and its write would let the lease take the marked port.
+    */
+  def markLeased(port: Int): Unit = synchronized {
     run(port).filter(p => p >= min && p <= max).foreach(leased.put(_, ()))
+  }
 
   /** Lease `port` itself when its whole run is in range and free; false otherwise. */
   def tryLease(port: Int): Boolean = synchronized {
@@ -55,4 +59,4 @@ final class PortAllocator(min: Int, max: Int, width: Int = 1):
       true
   }
 
-  def release(port: Int): Unit = { run(port).foreach(leased.remove); () }
+  def release(port: Int): Unit = synchronized { run(port).foreach(leased.remove); () }

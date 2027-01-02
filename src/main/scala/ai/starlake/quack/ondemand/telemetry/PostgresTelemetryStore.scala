@@ -434,7 +434,7 @@ final class PostgresTelemetryStore(
   override def recentMeasuredRuns(perShape: Int, limit: Int): List[MeasuredRun] =
     withConn { c =>
       // The partial index idx_qodstate_stmt_history_measured (0065) holds these rows and the ones
-      // written before column_bytes (0080), which the filter on it drops: their bytes count whole
+      // written before column_bytes (0081), which the filter on it drops: their bytes count whole
       // files, which a rate is no longer priced over. The window runs over all of them before the
       // LIMIT (bounded by history retention); the timeout keeps a slow control plane from holding
       // the boot, whose caller then starts empty.

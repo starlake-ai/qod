@@ -32,21 +32,25 @@ final class StubQuackBackend(
 
   override def allowsLocalFiles: Boolean = localFilesAllowed()
 
+  // The count and the put go together: a pool's nodes start side by side, and two starts reading
+  // one count would get one port.
   def start(spec: NodeSpec): IO[RunningNode] = IO {
-    val n = RunningNode(
-      spec.nodeId,
-      spec.poolKey,
-      spec.role,
-      "127.0.0.1",
-      portBase + nodes.size,
-      tokenFor(spec.nodeId),
-      Some(1L),
-      None,
-      startedAt,
-      maxConcurrent = spec.maxConcurrent,
-      serverName = serverName
-    )
-    nodes.put(spec.nodeId, n); n
+    nodes.synchronized {
+      val n = RunningNode(
+        spec.nodeId,
+        spec.poolKey,
+        spec.role,
+        "127.0.0.1",
+        portBase + nodes.size,
+        tokenFor(spec.nodeId),
+        Some(1L),
+        None,
+        startedAt,
+        maxConcurrent = spec.maxConcurrent,
+        serverName = serverName
+      )
+      nodes.put(spec.nodeId, n); n
+    }
   }
   def stop(key: PoolKey, id: String): IO[Unit]  = IO { nodes.remove(id); () }
   def isAlive(id: String): Boolean              = nodes.contains(id)

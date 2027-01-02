@@ -640,12 +640,12 @@ if [[ "$MEM_BYTES" =~ ^[0-9]+$ ]] && (( MEM_BYTES > 0 && MEM_BYTES < 90000000000
   (( MEM_MIB < 256 )) && MEM_MIB=256
   RESOURCE_SQL+="SET memory_limit = '${MEM_MIB}MiB';"$'\n'
 fi
+CPU_THREADS=""
 if [[ -r /sys/fs/cgroup/cpu.max ]]; then
   read -r CPU_QUOTA CPU_PERIOD < /sys/fs/cgroup/cpu.max              # cgroup v2: "<quota> <period>"
   if [[ "$CPU_QUOTA" =~ ^[0-9]+$ && "$CPU_PERIOD" =~ ^[0-9]+$ && "$CPU_PERIOD" -gt 0 ]]; then
     CPU_THREADS=$(( (CPU_QUOTA + CPU_PERIOD - 1) / CPU_PERIOD ))     # ceil(quota / period)
     (( CPU_THREADS < 1 )) && CPU_THREADS=1
-    RESOURCE_SQL+="SET threads = ${CPU_THREADS};"$'\n'
   fi
 elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
   CPU_QUOTA="$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null)"   # cgroup v1
@@ -653,8 +653,13 @@ elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_
   if [[ "$CPU_QUOTA" =~ ^[0-9]+$ && "$CPU_PERIOD" =~ ^[0-9]+$ && "$CPU_PERIOD" -gt 0 ]]; then
     CPU_THREADS=$(( (CPU_QUOTA + CPU_PERIOD - 1) / CPU_PERIOD ))
     (( CPU_THREADS < 1 )) && CPU_THREADS=1
-    RESOURCE_SQL+="SET threads = ${CPU_THREADS};"$'\n'
   fi
+fi
+if [[ -n "$CPU_THREADS" ]]; then
+  # async_threads only wait for storage: 8 per thread, as in NodeResourceSql.
+  ASYNC_THREADS=$(( CPU_THREADS * 8 ))
+  (( ASYNC_THREADS > 256 )) && ASYNC_THREADS=256
+  RESOURCE_SQL+="SET threads = ${CPU_THREADS};"$'\n'"SET async_threads = ${ASYNC_THREADS};"$'\n'
 fi
 
 # Feed init SQL. Per-kind branching below:

@@ -1841,7 +1841,7 @@ object ManifestImporter extends LazyLogging:
   )
 
   /** `wi` through the checks of the REST path ([[ai.starlake.quack.model.WorkloadRules]]): name,
-    * kind (one this release verifies), config, audience and each mapping's subject.
+    * kind, config, audience and each mapping's subject.
     */
   private def resolveWorkloadIssuer(
       tenantName: String,

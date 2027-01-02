@@ -40,6 +40,7 @@ ENV_VARS = {
     "workload": "QOD_WORKLOAD",
     "workload_audience": "QOD_WORKLOAD_AUDIENCE",
     "workload_aws_region": "QOD_WORKLOAD_AWS_REGION",
+    "workload_token_file": "QOD_WORKLOAD_TOKEN_FILE",
     "tenant": "QOD_TENANT",
     "pool": "QOD_POOL",
     "branch": "QOD_BRANCH",
@@ -70,6 +71,7 @@ class Settings:
     workload: str = ""
     workload_audience: str = ""
     workload_aws_region: str = ""
+    workload_token_file: str = ""
     tenant: str = ""
     pool: str = ""
     # Branch targeting for `qod sql` (Epic 1): sent as the FlightSQL `branch` header when set.

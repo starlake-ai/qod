@@ -67,10 +67,11 @@ class MaintenanceSchedulerSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "enqueue a table-scoped threshold run when small files exceed the minimum" in {
-    // cron far in the future so only the threshold can fire
+    // February 31 never comes, so only the threshold can fire. A real date (such as January 1)
+    // is due for 48 hours after it passes, as a lake that never ran looks back that far.
     val (store, sched) = fixture(
       smallFiles = Map(("tpch1", "region") -> 5),
-      policyRows = List(enabledPolicy(cron = "0 0 1 1 *"))
+      policyRows = List(enabledPolicy(cron = "0 0 31 2 *"))
     )
     sched.tickOnce(Instant.now())
     val runs = store.listMaintenanceRuns("acme", "acme_db", 10, None)
@@ -95,7 +96,7 @@ class MaintenanceSchedulerSpec extends AnyFlatSpec with Matchers:
 
   it should "skip a threshold-triggered run for a table whose effective policy disables it, " +
     "while other hot tables in the same lake still get enqueued (F3a)" in {
-      // cron far in the future so only the threshold path can fire
+      // February 31 never comes, so only the threshold path can fire
       val tableDisabled = MaintenancePolicy(
         Names.newSurrogateId("mpol"),
         "acme",
@@ -115,7 +116,7 @@ class MaintenanceSchedulerSpec extends AnyFlatSpec with Matchers:
       )
       val (store, sched) = fixture(
         smallFiles = Map(("tpch1", "region") -> 5, ("tpch1", "nation") -> 5),
-        policyRows = List(enabledPolicy(cron = "0 0 1 1 *"), tableDisabled)
+        policyRows = List(enabledPolicy(cron = "0 0 31 2 *"), tableDisabled)
       )
       // tickOnce enqueues at most one threshold-triggered table per tick; tick, drain, tick
       // again (well past minIntervalMinutes so the second tick isn't interval-blocked) so both

@@ -164,4 +164,6 @@ databaseChangeLog:
   - include:
       file: db/changelog/0079-export-signed-in-links.yaml
   - include:
-      file: db/changelog/0080-stmt-history-column-bytes.yaml
+      file: db/changelog/0080-node-protocol.yaml
+  - include:
+      file: db/changelog/0081-stmt-history-column-bytes.yaml

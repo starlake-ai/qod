@@ -1260,6 +1260,8 @@ export interface CatalogTableEntry {
   dataFileCount: number;
   folder: string | null;   // table data-folder (parent dir of its parquet files);
                            // null when the table has no committed data files yet
+  comment: string | null;  // null when there is none, or the caller may not read it
+  commentTruncated: boolean;
 }
 
 export interface CatalogColumnEntry {
@@ -1268,6 +1270,8 @@ export interface CatalogColumnEntry {
   typeName: string;
   nullable: boolean;
   isPrimaryKey: boolean;
+  comment: string | null;  // as CatalogTableEntry.comment
+  commentTruncated: boolean;
 }
 
 export interface CatalogDataFileEntry {
@@ -1788,7 +1792,7 @@ export interface ActiveStatementsResponse {
   statements: ActiveStatementInfo[];
 }
 export interface KillStatementRequest { id: string; }
-export interface KillStatementResponse { status: string; } // accepted | already-completed
+export interface KillStatementResponse { status: string; } // accepted | committing | already-completed
 
 // ----- History trends -----
 export interface TrendBucketEntry {

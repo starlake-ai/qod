@@ -99,8 +99,16 @@
           "op" : 18
         },
         {
-          "mode" : "partial",
+          "mode" : "whole",
           "op" : 19
+        },
+        {
+          "mode" : "whole",
+          "op" : 20
+        },
+        {
+          "mode" : "partial",
+          "op" : 21
         }
       ],
       "outputs" : [
@@ -174,22 +182,22 @@
           "cut" : null,
           "keep" : [
           ],
-          "op" : 6
-        },
-        {
-          "cut" : null,
-          "keep" : [
-          ],
           "op" : 7
         },
         {
           "cut" : null,
           "keep" : [
           ],
-          "op" : 16
+          "op" : 8
+        },
+        {
+          "cut" : null,
+          "keep" : [
+          ],
+          "op" : 18
         }
       ],
-      "root" : 19,
+      "root" : 21,
       "tasks" : 8
     },
     {
@@ -197,29 +205,29 @@
       "inputs" : [
         {
           "exchange" : 0,
-          "op" : 19,
+          "op" : 21,
           "slot" : 0
         }
       ],
       "ops" : [
         {
           "mode" : "final",
-          "op" : 19
-        },
-        {
-          "mode" : "whole",
-          "op" : 20
-        },
-        {
-          "mode" : "whole",
           "op" : 21
+        },
+        {
+          "mode" : "whole",
+          "op" : 22
+        },
+        {
+          "mode" : "whole",
+          "op" : 23
         }
       ],
       "outputs" : [
       ],
       "reads" : [
       ],
-      "root" : 21,
+      "root" : 23,
       "tasks" : 1
     }
   ],

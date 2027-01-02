@@ -6,6 +6,7 @@ import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.storage.S3ManagedStoreClient
 import io.circe.Json
+import org.apache.arrow.flight.FlightStatusCode
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -2112,6 +2113,179 @@ abstract class AuthzEndToEndCases(
       stack.postStatus("/api/user/delete", obj("id" -> s(frankId)))
   }
 
+  // ---------- access removed while a result streams ----------
+
+  // Far more than the edge and the client buffer, so most of it is unsent at the first batch.
+  private val LongRows = 5000000L
+
+  private def longRead: String =
+    s"SELECT o.id FROM $lake.main.orders o, range(${LongRows / 10}) r(i)"
+
+  private def stillRunning(user: String): Unit =
+    val running = stack.get("/api/node/active-statements").hcursor.downField("statements")
+    val users   = running.as[List[Json]].fold(e => throw e, identity)
+    users.flatMap(_.hcursor.get[String]("user").toOption) should contain(user)
+
+  "a grant revoked while a result streams" should "leave that result whole and refuse the next statement" in {
+    ready()
+    val held = stack.heldFlight("alice", AlicePw, Acme, "lake")
+    try
+      val (rows, error) = held.stream(longRead) {
+        stillRunning("alice")
+        stack.post("/api/role/permission/revoke", obj("id" -> s(ordersGrant)))
+      }
+      error shouldBe None
+      rows shouldBe LongRows
+      held.run(s"SELECT count(*) FROM $lake.main.orders") match
+        case Left(err) => err should include("lacks grants")
+        case Right(r)  => fail(s"expected a refusal, got rows $r")
+    finally
+      held.close()
+      // Fails harmlessly when the case already revoked it.
+      stack.postStatus("/api/role/permission/revoke", obj("id" -> s(ordersGrant)))
+      ordersGrant = grant(lake, "main", "orders", "RO")
+  }
+
+  "a user disabled while a result streams" should "leave that result whole and be refused the next statement" in {
+    ready()
+    val gusPw = "gus-e2e-pw-1"
+    val gusId = stack
+      .post(
+        "/api/user/create",
+        obj(
+          "tenant"   -> s(Acme),
+          "username" -> s("gus"),
+          "password" -> s(gusPw),
+          "kind"     -> s("user"),
+          "roles"    -> Json.arr(s("e2e_reader")),
+          "groups"   -> Json.arr(s("qod_all_pools"))
+        )
+      )
+      .hcursor
+      .get[String]("id")
+      .fold(e => throw e, identity)
+    try
+      val held = stack.heldFlight("gus", gusPw, Acme, "lake")
+      try
+        val (rows, error) = held.stream(longRead) {
+          stillRunning("gus")
+          stack.post("/api/user/update", obj("id" -> s(gusId), "enabled" -> Json.False))
+        }
+        error shouldBe None
+        rows shouldBe LongRows
+        held.run(s"SELECT count(*) FROM $lake.main.orders") match
+          case Left(err) => err should include("user 'gus' is disabled")
+          case Right(r)  => fail(s"expected a refusal, got rows $r")
+      finally held.close()
+      // A disabled user's sign-in answers as for a wrong password.
+      stack
+        .flightCall("SELECT 1", "gus", gusPw, Acme, "lake")
+        .left
+        .map(_.status.code) shouldBe Left(FlightStatusCode.UNAUTHENTICATED)
+    finally stack.postStatus("/api/user/delete", obj("id" -> s(gusId)))
+  }
+
+  "a token revoked while its result streams" should "end the stream with an error, short of its rows" in {
+    ready()
+    val session = stack.login(Some(Acme), "alice", AlicePw)
+    val created = stack.post(
+      "/api/auth/pat/create",
+      obj("name" -> s(s"stream-revoke-$run"), "dropAdmin" -> Json.False),
+      token = session
+    )
+    val tok  = created.hcursor.get[String]("token").fold(e => throw e, identity)
+    val id   = created.hcursor.get[String]("id").fold(e => throw e, identity)
+    val held = stack.heldFlight("token", tok, Acme, "lake")
+    try
+      val (rows, error) = held.stream(longRead) {
+        stillRunning("alice")
+        stack.post("/api/auth/pat/revoke", obj("id" -> s(id)), token = session)
+      }
+      error.map(_.status.code) shouldBe Some(FlightStatusCode.UNAUTHORIZED)
+      // Some rows first: a token that may not use the pool gets the same status and none.
+      rows should (be > 0L and be < LongRows)
+      held.run("SELECT 1") shouldBe a[Left[?, ?]]
+    finally held.close()
+  }
+
+  // ---------- MCP run_sql ----------
+
+  private val mcpTokens = scala.collection.mutable.Map.empty[String, String]
+
+  /** `sql` through MCP `run_sql` under a token of `user`: every row as `a,b`, as the doors give
+    * them (Right), or the tool's error (Left).
+    */
+  private def overMcp(user: String, database: String, sql: String): Either[String, List[String]] =
+    val pat = mcpTokens.getOrElseUpdate(user, patOf(user, s"mcp-door-$user"))
+    stack.mcp(pat, sql, database).map { text =>
+      val answer = io.circe.parser.parse(text).fold(e => throw e, identity).hcursor
+      answer.get[Boolean]("truncated") shouldBe Right(false)
+      answer
+        .get[List[List[Json]]]("rows")
+        .fold(e => throw e, identity)
+        .map(_.map(c => c.asString.getOrElse(c.noSpaces)).mkString(","))
+    }
+
+  private def refusedOverMcp(user: String, database: String, sql: String): Unit =
+    withClue(s"[mcp] $user: $sql -> ") {
+      overMcp(user, database, sql) match
+        case Left(err) => err should (include("QoD: ") and include("lacks grants"))
+        case Right(r)  => fail(s"expected a refusal, got rows $r")
+    }
+
+  "MCP run_sql" should "allow and refuse by grant, on the node" in {
+    ready()
+    overMcp("alice", lake, s"SELECT count(*) FROM $lake.main.orders") shouldBe Right(List("10"))
+    overMcp("alice", lake, s"INSERT INTO $lake.main.events VALUES (900, 'mcp')") shouldBe
+      a[Right[?, ?]]
+    try
+      overMcp("alice", lake, s"SELECT v FROM $lake.main.events WHERE id = 900") shouldBe
+        Right(List("mcp"))
+    finally admin("lake", s"DELETE FROM $lake.main.events WHERE id = 900")
+    List(
+      s"SELECT x FROM $lake.main.secret",
+      s"SELECT x FROM $lake.main.v_secret",
+      s"UPDATE $lake.main.orders SET v = 'x'",
+      s"DELETE FROM $lake.main.orders",
+      s"INSERT INTO $lake.main.events SELECT x, 'leak' FROM $lake.main.secret",
+      s"SELECT 1; INSERT INTO $lake.main.orders VALUES (99, 'batch')"
+    ).foreach(refusedOverMcp("alice", lake, _))
+    admin("lake", s"SELECT count(*) FROM $lake.main.orders WHERE v <> 'x'") shouldBe List("10")
+    admin("lake", s"SELECT count(*) FROM $lake.main.events WHERE v = 'leak'") shouldBe List("0")
+  }
+
+  it should "answer only the rows a row policy keeps" in {
+    ready()
+    val cases = List(
+      "SELECT id, v FROM pgfed.e2e.orders ORDER BY id" -> List("1,a"),
+      "SELECT count(*) FROM pgfed.e2e.orders"          -> List("1"),
+      "SELECT v FROM pgfed.e2e.orders WHERE id = 2"    -> Nil
+    )
+    cases.foreach { (sql, rows) =>
+      withClue(s"$sql -> ")(overMcp("rhea", fed, sql) shouldBe Right(rows))
+    }
+  }
+
+  it should "answer a masked column masked, a predicate on it included" in {
+    ready()
+    feedRange // feed_a, whose email column mona reads masked
+    overMcp("maya", fed, "SELECT * FROM pgfed.e2e.orders WHERE id <= 2 ORDER BY id") shouldBe
+      Right(List("1,***", "2,***"))
+    overMcp("maya", fed, "SELECT id FROM pgfed.e2e.orders WHERE v = 'a'") shouldBe Right(Nil)
+    overMcp("mona", lake, s"SELECT email FROM $lake.main.feed_a WHERE id = 1") shouldBe
+      Right(List("***"))
+  }
+
+  it should "refuse on the next call under the same token once a grant is revoked" in {
+    ready()
+    val sql         = s"SELECT x FROM $lake.main.secret"
+    val secretGrant = grant(lake, "main", "secret", "RO")
+    try overMcp("alice", lake, sql) shouldBe Right(List("42"))
+    finally stack.post("/api/role/permission/revoke", obj("id" -> s(secretGrant)))
+    refusedOverMcp("alice", lake, sql)
+    overMcp("alice", lake, s"SELECT count(*) FROM $lake.main.orders") shouldBe Right(List("10"))
+  }
+
   "a dead decision replica" should "give a retryable error, and the retry pass" in {
     ready()
     // A plan the node has never decided (no other case calls these functions on orders), so no
@@ -3827,6 +4001,54 @@ abstract class AuthzEndToEndCases(
     refused("alice", "lake", s"SELECT * FROM $lake.main.m_dict()")
   }
 
+  it should "be refused in a view read at another snapshot, whatever the view is now" in {
+    ready()
+    val view                          = s"$lake.main.v_dict_then"
+    val travels                       = "a time-travel (AT) read of a view"
+    def refusedThen(at: String): Unit =
+      List("alice", "bob").foreach { user =>
+        refused(user, "lake", s"SELECT * FROM $view AT (VERSION => $at)", node = travels)
+      }
+    admin("lake", s"CREATE OR REPLACE VIEW $view AS SELECT table_name FROM duckdb_tables()")
+    grant(lake, "main", "v_dict_then", "RO")
+    val at = admin("lake", s"SELECT max(snapshot_id) FROM ducklake_snapshots('$lake')").head
+    refusedThen(at)
+    admin("lake", s"CREATE OR REPLACE VIEW $view AS SELECT 1 AS a")
+    refusedThen(at)
+    doors.foreach(d => as(d, "alice", "lake", s"SELECT * FROM $view") shouldBe Right(List("1")))
+    admin("lake", s"DROP VIEW $view")
+    refusedThen(at)
+  }
+
+  it should "be refused in a view read as it was before it was renamed or dropped" in {
+    ready()
+    val views = List(
+      "v_then_tables" -> "SELECT table_name FROM duckdb_tables()",
+      // Superuser-only functions. The second is a macro: its call is gone from the plan.
+      "v_then_secrets" -> "SELECT name FROM duckdb_secrets()",
+      "v_then_viewdef" -> "SELECT pg_get_viewdef(1) AS d"
+    )
+    views.foreach { (name, body) =>
+      admin("lake", s"CREATE OR REPLACE VIEW $lake.main.$name AS $body")
+      grant(lake, "main", name, "RO")
+    }
+    val at = admin("lake", s"SELECT max(snapshot_id) FROM ducklake_snapshots('$lake')").head
+    admin("lake", s"ALTER VIEW $lake.main.v_then_tables RENAME TO v_then_renamed")
+    admin("lake", s"DROP VIEW $lake.main.v_then_secrets")
+    admin("lake", s"DROP VIEW $lake.main.v_then_viewdef")
+    for
+      (name, _) <- views
+      user      <- List("alice", "bob")
+    do
+      refused(
+        user,
+        "lake",
+        s"SELECT * FROM $lake.main.$name AT (VERSION => $at)",
+        node = "a time-travel (AT) read of a view"
+      )
+    admin("lake", s"DROP VIEW $lake.main.v_then_renamed")
+  }
+
   it should "be refused when a user creates the view, the filtered information_schema views included" in {
     ready()
     // bob holds `*.*.* ALL` and no policy, so the gateway rewrites none of these.
@@ -4185,6 +4407,26 @@ abstract class AuthzEndToEndCases(
 
   "an OPA tenant's statements" should "be decided by its policy on the node, fail closed" in {
     ready()
+    feedRange // feed_a, which fran and tess read with no policy on it
+    admin("lake", s"COMMENT ON TABLE $lake.main.feed_a IS 'opa_table'")
+    admin("lake", s"COMMENT ON COLUMN $lake.main.feed_a.v IS 'opa_column'")
+    // Both are read through the manager's metadata filter, as `Main` builds it (#494).
+    def comments(user: String, table: String, column: String): Unit =
+      allowed(
+        user,
+        "lake",
+        "SELECT coalesce(comment, '-') FROM duckdb_tables() " +
+          s"WHERE database_name = '$lake' AND table_name = 'feed_a'",
+        Some(List(table))
+      )
+      allowed(
+        user,
+        "lake",
+        "SELECT coalesce(COLUMN_COMMENT, '-') FROM information_schema.columns " +
+          s"WHERE table_catalog = '$lake' AND table_name = 'feed_a' AND column_name = 'v'",
+        Some(List(column))
+      )
+    comments("fran", "opa_table", "opa_column")
     val opa = new FakeOpa(denyTable = "secret")
     opa.start()
     def setAcl(fields: (String, Json)*): Unit =
@@ -4199,6 +4441,9 @@ abstract class AuthzEndToEndCases(
         s"SELECT min(x) FROM $lake.main.secret",
         node = "denied by policy"
       )
+      // A member reads no comment, the tenant's admin reads them all.
+      comments("fran", "-", "-")
+      comments("tess", "opa_table", "opa_column")
       // A local rule refuses before OPA is asked.
       val asked = opa.statementCalls
       refused("alice", "lake", "SELECT current_setting('TimeZone')", node = "current_setting")
@@ -4218,10 +4463,12 @@ abstract class AuthzEndToEndCases(
     finally
       try setAcl("mode" -> s("qod"))
       finally opa.stop()
+    admin("lake", s"COMMENT ON TABLE $lake.main.feed_a IS NULL")
+    admin("lake", s"COMMENT ON COLUMN $lake.main.feed_a.v IS NULL")
     allowed("alice", "lake", s"SELECT count(*) FROM $lake.main.orders", Some(List("10")))
   }
 
-  // Last, so that no earlier case reads feed_a's comments.
+  // Last: it leaves its comments on feed_a. The OPA case above sets its own and clears them.
   "a column comment" should "read as none to a holder of a policy on its column (#494)" in {
     ready()
     feedRange // feed_a (id, v, email), whose email column mona reads masked

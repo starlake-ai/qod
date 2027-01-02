@@ -4,6 +4,37 @@
 
 ### Added
 
+- **Managers of two releases can share a fleet or Kubernetes control plane during an upgrade.** A node
+  belongs to the node protocol of the manager that started it, and a manager lists, routes to,
+  restarts and counts only its own. Releases with the same protocol share their nodes. To upgrade
+  with HA: start new managers and servers beside the old ones, stop the old managers once the new
+  ones answer 200 on `/ready/nodes`, then drain and stop the old servers. New node ids and per-pool
+  Secret names carry the protocol (`p17`). The local runtime does not change. Limits:
+  - A protocol change needs spare servers or pods, or capacity drops while they are replaced.
+  - A statement that outlives a manager's drain time fails when that manager stops.
+  - While two releases run, a scale-down or pool stop also stops the other release's surplus nodes
+    without waiting for their statements. Autoscale of this release pauses for a pool another release
+    serves, and never stops the other release's nodes; that of 0.20.0 or earlier does not pause.
+  - With shared nodes, `qod fleet drain` does not wait for the statements running on the server's
+    node, and they fail.
+  - A release that changes the DuckLake format of a catalog is not covered; its entry here says so.
+  - A release is present while one of its managers runs. When all of them are silent for 120 s and
+    none holds its node leadership (with HA), another release treats it as gone: on a fleet it
+    removes the nodes of its servers that are silent too or run another protocol. Releases up to
+    0.20.0 record no presence, so a silent server of theirs keeps its node until you run
+    `qod fleet remove`. No release removes a running Kubernetes pod of another release: after a
+    protocol change, once you will not roll back, delete the old pods in the manager's namespace
+    (`kubectl delete pod -l managed-by=quack-on-demand,quack-node-protocol=<old>`).
+  - A manager of 0.19 or earlier can also claim a server of a newer release.
+  - From 0.20.0 or earlier this works on a fleet. On Kubernetes the running node pods are adopted
+    and are not routed to until you restart them.
+  - To keep a clean rollback to 0.20.0 or earlier, keep the old servers until you will not roll back.
+    Without them the rollback is a change in place, during which queries fail.
+    After a rollback in place to 0.20.0 or earlier, suspend and resume each pool that runs. With the
+    old servers kept, do so only for a pool created, woken, or stopped and started after the old
+    managers stopped: it has no node that serves until then.
+  - The Helm chart's readiness probe stays `/ready` by default. The new `probes.readiness.path` can
+    be `/ready/nodes` only between two releases that both have this feature (see the chart README).
 - **A `duckdb-file` database can be opened read-only.** `qod database create --kind duckdb-file
   --read-only` (`readOnly` on REST and in the manifest, `read_only` on MCP, a checkbox in the
   console) attaches the file `READ_ONLY` on every node. Several nodes can then open one file, which
@@ -18,6 +49,8 @@
   such managers restart each other's nodes and queries fail, and the default log did not tell why.
   Each one now logs an ERROR when it finds that the other replaced its node. Nothing else changes:
   this set-up stays unsupported. It is not reported with `QOD_RECONCILE_INTERVAL_SEC=0`.
+- **The console shows comments.** The catalog's table and column views show the `COMMENT ON` text the
+  catalog routes already return.
 - **A manifest can declare a user's personal access tokens.** `users[].tokens` takes a name, the
   token's SHA-256 hash, an expiry and the scope fields of `qod auth pat create`. The same token then
   works on every manager set up from that manifest. `qod manifest token` makes a token and prints it
@@ -41,7 +74,10 @@
   one, or one that just woke. Pools that are disabled or of size 0 are left out, and with no other
   pool it answers 200. A node that dies is noticed at the next health check
   (`QOD_HEALTH_CHECK_INTERVAL_SEC`, 5 s). `/ready` and `/health` do not change: keep start order,
-  rollouts and fleet heartbeats on `/ready`. The CLI has `qod ready --nodes`.
+  rollouts and fleet heartbeats on `/ready`. With HA, after a manager starts while another release serves
+  the same pools, it also waits until each pool that is not suspended has, for reads and for writes,
+  as many routable nodes of its own as the other release still serves, up to the pool's size, for 30 s.
+  The CLI has `qod ready --nodes`.
 - **QoD can serve a DuckDB file read-only on Cloud Run** (#596). `examples/cloud-run` holds the deploy
   files. Each copy starts with a control plane of its own, built from one bootstrap file, so Cloud Run
   can run several at once and the same access token works on all of them. Data, users and tokens change
@@ -64,6 +100,22 @@
   `qod export download`, writes an `export.open` row. It does not say that the file arrived: the
   bucket's access logs do. A link from `qod export link` or `get_export` on a destination with links
   that anyone may use writes none.
+- **Workload identity for Kubernetes.** A pod signs in to Flight SQL over ADBC with a projected
+  service account token for the deployment's audience: a tenant admin adds an oidc issuer naming the
+  cluster's service account issuer URL (`qod tenant workload issuer add ... --kind oidc --issuer-url
+  <url>`, or a Kubernetes preset in the console: EKS, GKE, AKS, another cluster) and maps each
+  service account as `system:serviceaccount:<namespace>:<name>`. The keys come from the cluster's
+  discovery document, or, for a cluster the manager cannot reach, from the key set the issuer holds
+  (`--jwks-file`, `kubectl get --raw /openid/v1/jwks`), replaced when the cluster rotates its
+  signing key. The console's Edit on an oidc issuer changes its keys and its URL (the host's case, a
+  trailing `/`), and an empty Signing keys field returns it to the discovery document. `qod sql
+  --workload oidc` reads the token from the file `QOD_WORKLOAD_TOKEN_FILE` names and refuses to send
+  one whose `aud` is not the deployment's audience alone, as the manager does. The manager reads a
+  cluster's keys only from hosts on public addresses or listed in `QOD_AUTH_PRIVATE_ISSUER_HOSTS`. Any OIDC issuer can be trusted the same way. A
+  check of a token whose `iss` is not the oidc issuer's URL exactly (a trailing `/`, the case of its
+  host) says `issuer_mismatch`. A tenant admin chooses an oidc issuer's host, and one that hangs can
+  stall Flight SQL sign-ins for every tenant: read the guide's Security section before upgrading.
+  See examples/python/WORKLOAD_IDENTITY.md.
 
 ### Changed
 
@@ -74,6 +126,11 @@
   identity provider names still grants nothing. An access token made there keeps working after the
   user leaves the identity provider: disable the QoD user too, or limit how long tokens live with
   `qod tenant set-pat-max-ttl`.
+- **A node gets 8 storage threads per CPU of its pool.** DuckDB reads s3 and http files on separate
+  threads (`async_threads`), 4 per core by default. That was few for a small pod, and on a shared
+  host each node took 4 per core of the whole host. With no CPU set on the pool and no CPU limit on
+  the container, DuckDB's default stays. A superuser can set another number in `initSql`. A node
+  picks this up when it restarts, on Kubernetes with this release's node image.
 - **A `QOD_BOOTSTRAP_YAML` file that cannot be loaded stops the start.** The manager used to start
   empty and answer `/ready` with 200, and the default log said nothing. While the control plane has
   no tenants, a file that is missing, is not valid, is refused by the import or holds nothing (a
@@ -86,6 +143,20 @@
   `linkSeconds`. It limits when a download starts, not how long it takes. The console now calls
   `POST /api/export/open` in place of `/api/export/link`: a proxy that publishes the console's routes
   one by one must publish that one too.
+- **A pool's nodes start and stop side by side**, at most eight at a time, so a large pool is ready
+  sooner after a create, a scale-up, a wake or a repair, and is suspended, scaled down or deleted
+  sooner. When a node of a create or a scale-up fails to start, the nodes started with it are
+  stopped, and the answer is the error of the lowest-numbered node that failed. On a fleet the
+  servers are still claimed one at a time, in node order: only the wait for them runs side by side.
+  After a wake or a repair, each node is listed as soon as it is up, so queries can reach it while
+  others still start. The query that wakes a pool is the exception: it waits until every node is up
+  or has failed to start. When a node of a woken pool fails to start, the nodes that did start stay,
+  and the repair loop starts the missing one, possibly under another number. That loop works on up
+  to eight pools at a time, so a pool whose node is slow to start no longer delays the others
+  repaired in the same pass. The next pass still waits for it: a pool that breaks in the meantime
+  is repaired once that start has ended. On Kubernetes and on a fleet the loop first reads every
+  pool's nodes at once, and leaves alone a pool whose nodes all run as its size says. The autoscale
+  and hibernation sweeps also act on up to eight pools at a time.
 - **Listing the columns of many tables takes a few statements, not one per table.** A Flight SQL
   `GetTables` that asks for each table's schema (what JDBC's `getColumns` and most SQL tools send)
   read the tables one after the other, one statement each. It now reads up to 50 tables in each
@@ -114,9 +185,52 @@
   value splits more queries. `QOD_SPLIT_MIN_BYTES` and `QOD_SPLIT_SMALL_TABLE_BYTES` still compare
   the files' sizes, and statement history still shows the bytes of files read. With
   `QOD_SPLIT_LEARN=true`, a pool learns its read rates again from the runs of this release only.
+- **Distributed `SELECT DISTINCT`, `UNION`, `INTERSECT` and `EXCEPT` send fewer rows between nodes.**
+  Each node sent every row it read, and duplicates were removed on arrival. Now each node can remove
+  its own duplicates first. The planner chooses by predicted time, so a query may still send its rows
+  as they are, and a query that one node runs does not change. Over nearly unique rows the local pass
+  removes almost nothing, so such a query can be slower than before, as a `GROUP BY` on the same
+  columns already is. Its first run after a manager restart can be slower still, as the manager does
+  not know the number of distinct rows yet and may collect them on one node. Nodes need this release:
+  restart them.
 
 ### Fixed
 
+- **A workload identity mapped again signs in at once.** After a mapping was removed and added again
+  (or its issuer was), a client sending the same Azure or Google Cloud token was let in and then
+  refused at its first statement (`no longer mapped to this user; reconnect`) until the token was
+  renewed or the old session ended, an hour by default: the edge gave it back the session of the
+  removed mapping.
+- **The native Quack front door follows your transaction through every statement of a batch.** When
+  you sent several statements at once, it read only the first word. After `ROLLBACK; BEGIN` or
+  `COMMIT; BEGIN` the next statements committed one by one, and inside a transaction, after
+  `INSERT ...; COMMIT`, the session still counted as inside one. The last `BEGIN`, `COMMIT` or
+  `ROLLBACK` of the batch now decides. When a batch opens a transaction without ending it and a
+  later statement of it fails, the next ones are refused until your `ROLLBACK`, as in DuckDB. One
+  difference remains: when a statement fails inside a transaction, ahead of a `COMMIT` or `ROLLBACK`
+  of the same batch, DuckDB waits for another `ROLLBACK`, and the front door may not.
+- **The native Quack front door never runs a batch twice.** Inside a transaction, a batch that began
+  with `ROLLBACK` was sent again when its answer was lost. An `INSERT` after the `ROLLBACK` could
+  then load its rows twice, and the client read a success. The client now reads that the outcome is
+  unknown, and the transaction ends there.
+- **A DuckLake write sent together with `BEGIN`, `COMMIT` or `ROLLBACK` no longer fails because of
+  the commit author.** On FlightSQL, REST and MCP, `INSERT ...; BEGIN; ...; COMMIT` failed with
+  "cannot start a transaction within a transaction". On the native Quack front door,
+  `INSERT ...; COMMIT` outside a transaction answered "commit failed" while the row was kept. You
+  now read DuckDB's own error, "no transaction is active". The row is still kept, as in DuckDB, so
+  do not send it again. Such a write does not carry its author in DuckLake's history.
+- **A distributed query no longer answers -0.0 for 0.0 from another part of the query.** When two
+  parts of one query grouped the same table by a `DOUBLE` or `FLOAT` column under different filters,
+  they could share one read. DuckDB treats 0.0 and -0.0 as equal and keeps one of them, so a part
+  could answer `-0.0` where only the other part held it. Such parts no longer share their grouping.
+- **A deleted pool stays deleted.** A pool deleted while the repair loop was busy with another could
+  come back: its nodes ran again, with nothing about it in the database, until a second delete
+  (#633).
+- **Nodes left by a manager that was killed are removed.** On Kubernetes, a manager killed while it
+  started a pool's nodes left pods that nothing removed, not even deleting the pool, and the pool
+  could stay empty for good. The repair loop now stops them and the pool comes back. Deleting a pool
+  stops them too. A fleet server held by such a node is freed the same way. Pods left by a pool you
+  have already deleted are not found: remove those with `kubectl` (#634).
 - **Rows loaded from a DuckDB client into DuckLake are kept.** On the native Quack front door, an
   `INSERT ... SELECT` from a table on the client, or a `COPY` from a file there, wrote nothing to a
   DuckLake database. There was no error, and the statement history said `ok`. The same statement
@@ -127,8 +241,15 @@
   to DuckLake was being committed. The write was then recorded as `killed` or `timeout` although
   its rows were kept. Now, if the stop comes first, the rows are not written and the client reads
   an error. If the commit has already started, the write is left to finish and a kill on the
-  replica that runs it answers `already-completed`. The same rule applies on FlightSQL, REST and
-  MCP.
+  replica that runs it answers `committing`. The same rule applies on FlightSQL, REST and MCP.
+- **A kill of a DuckLake write that is committing says so.** It answered `already-completed`, and
+  the console said that the statement had completed, while its commit still ran. On the replica that
+  runs it, the kill now answers `committing`: the write can no longer be stopped, and its rows are
+  kept if the commit succeeds. The console shows the same. A script that reads any answer other
+  than `accepted` as finished needs an update. On the native Quack front door, such a write also
+  stays listed until its commit ends, even when the client sends another statement or disconnects
+  meanwhile. Either action used to send an interrupt during the commit, and the write could be
+  answered `commit failed` while its rows were kept.
 - **A DuckLake write whose commit loses its answer no longer reads as failed.** On the native Quack
   front door, the client read `commit failed` although its rows could have been written. Running
   the statement again could then load them twice. The client now reads that the outcome is unknown
@@ -138,6 +259,16 @@
   the manager that stopped the statement. A load that was killed could read `ok` there. The stored
   history, and the audit sink when one is set, now get it too, beside the statement's own row. Usage
   is unchanged: it counts a stopped statement once, by its own row (#630).
+- **On the native Quack front door, a kill or a time limit ends the client's transaction at once.**
+  A kill from another replica, the statement time limit, or a node slow to answer the interrupt
+  left a gap in which the client's next statements still ran in the transaction and could be
+  committed. The session is now fenced before the statement is recorded `killed` or `timeout`. A
+  client's `COMMIT` on its way to the node is left to finish: it is not recorded, and a kill
+  answers `already-completed`. One case is left as it was: a statement stopped just as the node has
+  worked out a computed file location can leave the transaction open, and its `COMMIT` goes through.
+  A batch that holds a `COMMIT` or a `ROLLBACK` (`COMMIT; SELECT ...`) and is stopped inside a
+  transaction may have been kept in part. The client now reads that the outcome is unknown, and
+  every later statement is refused until it sends a `ROLLBACK`.
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
 - **A UNION value that is a list, a struct, a map or a decimal is answered as it is.** On the REST
@@ -201,19 +332,51 @@
   superuser. The same calls inside a `query('...')` string are refused too: holders of `*.*.* ALL`
   with no policy could run them until now. Creating a view over `information_schema` is refused as
   well, as reading one already was. Secure views are not affected: they run with their owner's rights.
+- **A view can no longer be read at another snapshot, but by a superuser.** `SELECT ... FROM <view>
+  AT (...)` runs the definition the view had then, while the node checked the one it has now. So a
+  view replaced or dropped since could still list the whole catalog. A catalog preview of a view at a
+  snapshot is refused too. Tables read `AT (...)` as before, but the version or timestamp can no longer
+  be a parameter of a SQL `PREPARE` or call a volatile function such as `random()`.
+- **A kill or a time limit now stops a request that goes on after a COMMIT.** DuckDB ignores
+  interrupts from a COMMIT to the end of the request that holds it. So when `BEGIN; COMMIT; SELECT
+  ...` was sent as one request, a kill or the time limit gave the client its error, but the SELECT
+  kept a core of the node busy. The node now takes interrupts again after each COMMIT, and the
+  manager asks again until the node says that the statement stopped. If a node does not confirm that
+  within 2 seconds, the manager logs an ERROR that names the node. On the native Quack front door, a
+  client transaction whose statement was stopped that way then ends, as the statement may still run
+  on its connection.
+- **On the native Quack front door, a client can no longer take its own statement out of reach of a
+  kill and of its time limit.** A FETCH that named another statement, or that the node could not
+  read, removed the running statement from the list of active ones while the node went on with it. So
+  did a statement refused before it reached the node, sent in the same transaction. The front door
+  now refuses such a FETCH and leaves the statement in the list. When it ends a statement that may
+  still run, it has the node stop it.
 
 ### Upgrading
 
-- **Restart every node after upgrading: this release speaks node protocol 17 (session handle version
-  15).** A node an earlier release started refuses this manager's handles, so it is never routed to
-  until it restarts. On Kubernetes pull this release's node image. Fleet servers need this release's
-  `qod fleet join`.
+- **Replace every node: this release speaks node protocol 17 (session handle version 15).** A node an
+  earlier release started refuses this manager's handles, so it is never routed to. Fleet servers
+  need this release's `qod fleet join`: upgrade without failed reads by starting new managers and
+  servers beside the old ones, or upgrade in place and restart every join. On Kubernetes pull this
+  release's node image and restart every node.
+- **Control-plane schema: `0080-node-protocol`.** It adds the nullable column
+  `qodstate_node.node_protocol` and the table `qodstate_release_presence`, and applies at boot. A
+  manager of an earlier release still works on the migrated database, and no restore is needed to roll
+  back. Rows written before it have no protocol: on a fleet they belong to the protocol their claim
+  names, else to the one their server reports, and on Kubernetes the new manager adopts them.
 - **If you share a data dictionary view built on one of these functions, replace it.** Users can run
   the same query themselves and get the rows they are granted. In a DuckDB file database, a superuser
   can also make it a secure view, if everyone who can read it may see every row. DuckLake has no
   secure views. Creating such a view, or one over `information_schema`, is refused as well: have a
   superuser run any job that does. A write that fires a trigger whose body calls one of these
   functions is refused too: rewrite the trigger.
+
+### Security
+
+- **Large comments on a table can no longer stop the manager.** MCP and the catalog pages cut a
+  comment to 4096 characters, but the manager loaded it whole first: a user who could alter a table
+  could give its columns comments of several megabytes each, and one read of the table then took all
+  of the manager's memory (GHSA-mgf9-6v6f-46p9). The catalog query now cuts the comment.
 
 ## 0.20.0
 
@@ -240,10 +403,10 @@
   `CancelQuery`, answered `UNIMPLEMENTED`. They now stop the read on its node, or while it waits for
   a suspended pool, and its stream ends with `CANCELLED`. A session can cancel only its own
   statements, and two runs of the same SQL at once in one session both stop. Connections that send
-  the same token on every call share one session. A write or a request of several statements is not
-  stopped and answers `NOT_CANCELLABLE`, as does a metadata call. A statement the session is not
-  running answers `NOT_FOUND`, as does a read sent over DoPut. `GetSqlInfo` now says that the server
-  supports cancelling.
+  the same token as their bearer on every call, for the same pool, share one session. A write or a
+  request of several statements is not stopped and answers `NOT_CANCELLABLE`, as does a metadata
+  call. A statement the session is not running answers `NOT_FOUND`, as does a read sent over DoPut.
+  `GetSqlInfo` now says that the server supports cancelling.
 - **Statement history can record why each statement was allowed or refused.** Switch it on per
   tenant with `qod tenant set-access-decisions <tenant> --mode on|off|default`
   (`POST /api/tenant/setAccessDecisions`, manifest `tenants[].accessDecisions`). `default` follows

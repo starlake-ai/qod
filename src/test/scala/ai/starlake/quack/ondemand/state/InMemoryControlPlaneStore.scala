@@ -467,6 +467,15 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     nodes.get(nodeId).map(n => nodes.put(nodeId, n.copy(maxConcurrent = max))).isDefined
   def listNodes(poolId: String): List[RunningNode] =
     nodeIndex.collect { case (nid, pid) if pid == poolId => nodes(nid) }.toList.sortBy(_.nodeId)
+  override def reconcileView(): Option[ReconcileView] =
+    val byPool =
+      nodeIndex.readOnlySnapshot().toList.flatMap((nid, pid) => nodes.get(nid).map(pid -> _))
+    Some(
+      ReconcileView(
+        targets = pools.readOnlySnapshot().map((id, p) => id -> p.distribution).toMap,
+        nodes = byPool.groupMap(_._1)(_._2).map((pid, ns) => pid -> ns.sortBy(_.nodeId))
+      )
+    )
   def deleteNode(nodeId: String): Unit =
     nodes.remove(nodeId)
     nodeIndex.remove(nodeId)

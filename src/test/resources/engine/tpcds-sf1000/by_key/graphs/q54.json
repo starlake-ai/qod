@@ -90,7 +90,7 @@
       "id" : 3,
       "keys" : [
         {
-          "col" : 43,
+          "col" : 47,
           "type" : "BIGINT"
         }
       ],

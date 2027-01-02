@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.model.{
   NodeSpec,
@@ -84,7 +85,7 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
           s.poolKey,
           s.role,
           "127.0.0.1",
-          24500 + n.size,
+          TestPorts.ofSlot(24500, s.nodeId),
           "tok",
           Some(1L),
           None,
@@ -824,44 +825,64 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       )
     finally edge.close()
 
+  /** Runs `sql` as `otherPeer` on a thread of its own: how many reads were registered when its
+    * stream got its error.
+    */
+  private def runningAtError(edge: Edge, sql: String): scala.concurrent.Future[Int] =
+    val running  = scala.concurrent.Promise[Int]()
+    val listener = new FlightProducer.ServerStreamListener:
+      def isCancelled(): Boolean                      = false
+      def setOnCancelHandler(handler: Runnable): Unit = ()
+      def isReady(): Boolean                          = true
+      def start(
+          root: org.apache.arrow.vector.VectorSchemaRoot,
+          dictionaries: org.apache.arrow.vector.dictionary.DictionaryProvider,
+          option: org.apache.arrow.vector.ipc.message.IpcOption
+      ): Unit = ()
+      def putNext(): Unit                                               = ()
+      def putNext(metadata: org.apache.arrow.memory.ArrowBuf): Unit     = ()
+      def putMetadata(metadata: org.apache.arrow.memory.ArrowBuf): Unit = ()
+      def completed(): Unit                                             = ()
+      def error(t: Throwable): Unit = running.success(edge.producer.runningCount)
+    val context = new FlightProducer.CallContext:
+      def peerIdentity(): String = edge.otherPeer
+      def isCancelled(): Boolean = false
+      def getMiddleware[T <: FlightServerMiddleware](key: FlightServerMiddleware.Key[T]): T =
+        null.asInstanceOf[T]
+      def getMiddleware(): java.util.Map[FlightServerMiddleware.Key[?], FlightServerMiddleware] =
+        java.util.Map.of()
+    val command = FlightSql.TicketStatementQuery
+      .newBuilder()
+      .setStatementHandle(ByteString.copyFromUtf8(sql))
+      .build()
+    val reader = new Thread(() => edge.producer.getStreamStatement(command, context, listener))
+    reader.setDaemon(true)
+    reader.start()
+    running.future
+
   it should "answer only once the stopped read's stream has its error" in:
     val edge = new Edge
     try
-      val runningAtError = scala.concurrent.Promise[Int]()
-      val listener       = new FlightProducer.ServerStreamListener:
-        def isCancelled(): Boolean                      = false
-        def setOnCancelHandler(handler: Runnable): Unit = ()
-        def isReady(): Boolean                          = true
-        def start(
-            root: org.apache.arrow.vector.VectorSchemaRoot,
-            dictionaries: org.apache.arrow.vector.dictionary.DictionaryProvider,
-            option: org.apache.arrow.vector.ipc.message.IpcOption
-        ): Unit = ()
-        def putNext(): Unit                                               = ()
-        def putNext(metadata: org.apache.arrow.memory.ArrowBuf): Unit     = ()
-        def putMetadata(metadata: org.apache.arrow.memory.ArrowBuf): Unit = ()
-        def completed(): Unit                                             = ()
-        def error(t: Throwable): Unit = runningAtError.success(edge.producer.runningCount)
-      val context = new FlightProducer.CallContext:
-        def peerIdentity(): String = edge.otherPeer
-        def isCancelled(): Boolean = false
-        def getMiddleware[T <: FlightServerMiddleware](key: FlightServerMiddleware.Key[T]): T =
-          null.asInstanceOf[T]
-        def getMiddleware(): java.util.Map[FlightServerMiddleware.Key[?], FlightServerMiddleware] =
-          java.util.Map.of()
-      val ticket  = edge.statementTicket(Read)
-      val command = FlightSql.TicketStatementQuery
-        .newBuilder()
-        .setStatementHandle(ByteString.copyFromUtf8(Read))
-        .build()
-      val reader = new Thread(() => edge.producer.getStreamStatement(command, context, listener))
-      reader.setDaemon(true)
-      reader.start()
+      val running = runningAtError(edge, Read)
       edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
-      edge.cancel(ticket, as = Some(edge.otherPeer)) shouldBe CancelStatus.CANCELLED
+      edge.cancel(edge.statementTicket(Read), as = Some(edge.otherPeer)) shouldBe
+        CancelStatus.CANCELLED
       // Still registered when its stream got the error, so the action had not answered yet.
       scala.concurrent.Await
-        .result(runningAtError.future, scala.concurrent.duration.Duration(5, "s")) shouldBe 1
+        .result(running, scala.concurrent.duration.Duration(5, "s")) shouldBe 1
+      noneRunning(edge)
+    finally edge.close()
+
+  it should "find a read until its stream has its error, when its execution throws" in:
+    val edge = new Edge
+    try
+      edge.historyFails.set(true)
+      scala.concurrent.Await
+        .result(
+          runningAtError(edge, Answered),
+          scala.concurrent.duration.Duration(5, "s")
+        ) shouldBe 1
+      edge.historyFailed.getCount shouldBe 0
       noneRunning(edge)
     finally edge.close()
 

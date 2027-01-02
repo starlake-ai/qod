@@ -18,7 +18,7 @@ The full list behind the summary in the [README](README.md). Each table lists wh
 | Feature | Description | Added value |
 |---|---|---|
 | Pluggable authenticators | Postgres / any JDBC backend (BCrypt passwords), external JWT (HS256 / RS256 / PEM), or OIDC (Keycloak with ROPC, Google, Azure AD, AWS Cognito) | DuckDB has no users. QoD ties every connection to an identity from your IdP |
-| [Workload identity for Flight SQL](examples/python/WORKLOAD_IDENTITY.md) | AWS IAM roles, Azure managed identities or service principals and Google Cloud service accounts sign in over ADBC with no password, each mapped per tenant to an existing user | Pipelines on AWS, Azure or Google Cloud reach QoD with their own cloud identity: no stored secret, and the audit names the identity |
+| [Workload identity for Flight SQL](examples/python/WORKLOAD_IDENTITY.md) | AWS IAM roles, Azure managed identities or service principals, Google Cloud service accounts and Kubernetes service accounts sign in over ADBC with no password, each mapped per tenant to an existing user | Pipelines on AWS, Azure, Google Cloud or any Kubernetes cluster reach QoD with their own cloud identity: no stored secret, and the audit names the identity |
 | OIDC SSO for the admin console | Browser SSO, JWT session in an HttpOnly cookie | Admin access follows corporate identity |
 | Personal access tokens | Self-scoped, tenant-inferred tokens with restrictions such as read-only, one database, or branch-only, and a maximum lifetime set per manager, tenant and user | Least-privilege credentials for agents and CI |
 | SCIM 2.0 provisioning | Users and groups pushed by Okta / Entra, authenticated with a tenant-admin personal access token | Joiner-mover-leaver lifecycle drives RBAC membership automatically |
@@ -108,7 +108,7 @@ answered.
 | Pool suspend / resume | Scale to zero keeping the role distribution; wake on REST, query, module, or idle policy | Pay for compute only while queried |
 | Idle hibernation | Leader-gated sweep suspends pools after an idle window | Automatic cost control per pool |
 | Demand scale-out | Owner-declared min / max band; readers added under load and shed when quiet | Elastic read capacity with a hard cap and quota gating |
-| Active-active manager HA | N managers on Kubernetes or a fleet of servers, one leader by Postgres advisory lock, caches synced by LISTEN / NOTIFY | No single point of failure for the control plane |
+| Active-active manager HA | N managers on Kubernetes or a fleet of servers, Postgres advisory locks elect one leader for the singleton work and one node leader per node protocol, caches synced by LISTEN / NOTIFY | No single point of failure for the control plane |
 | Kubernetes backend | Pod plus Service per node, Secrets for tokens, federation SQL and metastore passwords, pod resources and templates, registry-drift healing | Production deployment shape, with the local backend for a single box |
 
 ## Operability and administration

@@ -12,6 +12,15 @@ object NodeResourceSql:
   /** The spawn environment variable, and the fleet assignment's field, the SETs travel in. */
   val EnvVar = "resourceSql"
 
+  /** DuckDB's `async_threads` per thread. They only wait for storage. DuckDB starts 4 per core of
+    * the host, which is slow over s3 where the host is small and far too many where it is shared.
+    * scripts/spawn-quack-node.sh uses the same numbers for a pod.
+    */
+  private val AsyncPerThread = 8L
+
+  /** DuckDB's own limit for its default. */
+  private val MaxAsyncThreads = 256L
+
   private val MiB = BigDecimal(1024L * 1024L)
 
   // The exact conversions sit inside the Try: an absurd quantity (cpu "1e10") throws and is
@@ -32,7 +41,14 @@ object NodeResourceSql:
     * empty string when neither is set. Floors: 1 thread, 64 MiB.
     */
   def render(cpu: Option[String], memory: Option[String]): String =
-    val t = cpu.filter(_.nonEmpty).flatMap(threads).map(n => s"SET threads = $n;\n").getOrElse("")
+    val t = cpu
+      .filter(_.nonEmpty)
+      .flatMap(threads)
+      .map { n =>
+        val async = (n * AsyncPerThread).min(MaxAsyncThreads)
+        s"SET threads = $n;\nSET async_threads = $async;\n"
+      }
+      .getOrElse("")
     val m = memory
       .filter(_.nonEmpty)
       .flatMap(memoryMiB)

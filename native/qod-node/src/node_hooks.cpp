@@ -339,6 +339,7 @@ public:
 	void QueryBegin(ClientContext &context) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = true;
+		interrupted_in_commit_ = false;
 		undecided_ = false;
 		pending_.reset();
 		answer_ = nullptr;
@@ -360,6 +361,10 @@ public:
 
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		std::lock_guard<std::mutex> guard(lock_);
+		auto ignoring = ClientInterruptState::INTERRUPTS_SUPPRESSED;
+		context.interrupt_state.compare_exchange_strong(ignoring, interrupted_in_commit_
+		                                                              ? ClientInterruptState::INTERRUPTED
+		                                                              : ClientInterruptState::NOT_INTERRUPTED);
 		query_active_ = false;
 		pending_.reset();
 		answer_ = nullptr;
@@ -367,6 +372,15 @@ public:
 		settings_pin_.reset();
 		clock_pin_.reset();
 #endif
+	}
+
+	//! From a COMMIT to the end of the request that holds it, DuckDB ignores interrupts
+	//! (ClientContext::SuppressInterrupts), so neither a kill nor a time limit stopped the statements after it.
+	//! QueryEnd has it take them again, and gives back one that came while the transaction committed. One that
+	//! lands between the two is lost: the manager asks again.
+	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
+		std::lock_guard<std::mutex> guard(lock_);
+		interrupted_in_commit_ = context.IsInterrupted();
 	}
 
 #ifdef QOD_NODE_ENGINE
@@ -493,6 +507,8 @@ private:
 	//! The node's checks (its clock), set at the first install; outlives the connection.
 	NodeAuthz *authz_ = nullptr;
 	bool query_active_ = false;
+	//! An interrupt came before the running statement's transaction had committed.
+	bool interrupted_in_commit_ = false;
 	std::shared_ptr<Gate> gate_;
 	bool undecided_ = false;
 	//! The current statement's facts-call answer, if it is one (RecordAnswer).

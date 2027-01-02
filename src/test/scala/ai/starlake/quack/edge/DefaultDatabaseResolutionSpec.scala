@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter._
 import ai.starlake.quack.model.{
   NodeSpec,
@@ -118,7 +119,7 @@ class DefaultDatabaseResolutionSpec extends AnyFlatSpec with Matchers:
         s.poolKey,
         s.role,
         "127.0.0.1",
-        26000 + n.size,
+        TestPorts.ofSlot(26000, s.nodeId),
         "tok",
         Some(6L),
         None,

@@ -1,6 +1,6 @@
 databaseChangeLog:
   - changeSet:
-      id: 0080-stmt-history-column-bytes
+      id: 0081-stmt-history-column-bytes
       author: quack-on-demand
       changes:
         # What a statement reads of the files the split decision measured (bytes_read): the bytes

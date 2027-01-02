@@ -564,6 +564,52 @@ int main() {
 	             "(SELECT g, sum(v) s FROM t WHERE n < 2 GROUP BY g) y ON x.g = y.g",
 	             1, "grouped calls whose residuals are NULL on some rows");
 
+	// DISTINCTs are GROUP BYs with no call in the facts plan (facts_plan.cpp's GroupBeforeExchanges), as are the inputs
+	// of an INTERSECT or an EXCEPT, so they are blocks: a cover groups once for its consumers, and each keeps the groups
+	// a row of its own reaches.
+	Expect(ShapesOf(con, "SELECT x.g, x.n, y.n FROM (SELECT DISTINCT g, n FROM t WHERE k < 40) x JOIN "
+	                     "(SELECT DISTINCT g, n FROM t WHERE k > 700) y ON x.g = y.g") == Shapes {{2, false, "grouped"}},
+	       "two DISTINCTs on the same columns, other predicates: one group of grouped blocks");
+	same_answers("SELECT x.g, x.n, y.n FROM (SELECT DISTINCT g, n FROM t WHERE k < 40) x JOIN "
+	             "(SELECT DISTINCT g, n FROM t WHERE k > 700) y ON x.g = y.g",
+	             1, "two DISTINCTs, other predicates");
+	same_answers("SELECT x.g, x.n AS n1, y.n AS n2 FROM (SELECT DISTINCT g, n FROM t WHERE k < 4) x FULL JOIN "
+	             "(SELECT DISTINCT g, n FROM t WHERE k > 990) y ON x.g = y.g AND x.n = y.n",
+	             1, "two DISTINCTs whose predicates empty some groups, NULLs among their values");
+	same_answers("SELECT x.g, x.n, y.n FROM (SELECT DISTINCT g, n FROM t WHERE k < 40) x JOIN "
+	             "(SELECT DISTINCT g, n FROM t WHERE k < 40) y ON x.g = y.g",
+	             1, "the same DISTINCT twice");
+	same_answers("SELECT g, n FROM t WHERE k < 600 INTERSECT SELECT g, n FROM t WHERE k > 300 AND g <> 'g1'", 1,
+	             "an INTERSECT of two reads of one table");
+	same_answers("SELECT g, n FROM t WHERE k < 600 EXCEPT SELECT g, n FROM t WHERE n < 4", 1,
+	             "an EXCEPT of two reads of one table");
+
+	// Values DuckDB groups together although they differ: 0.0 and -0.0, 30 days and a month, one number as two of a
+	// VARIANT's types. A cover over rows of both blocks would keep one of them for both, so blocks grouping such a type
+	// under other predicates never group; the reads under them still do. Alike in full, they group as any others.
+	con.Query("CREATE TABLE eq AS SELECT *, [f] AS l, {'a': d} AS s FROM (VALUES "
+	          "(1000, INTERVAL 1 MONTH, '-0.0'::DOUBLE, 1::BIGINT::VARIANT), "
+	          "(1, INTERVAL 30 DAY, 0.0::DOUBLE, 1::INTEGER::VARIANT)) r(k, d, f, v)");
+	for (auto &answer : std::vector<std::pair<std::string, std::string>> {
+	         {"d", "an interval"}, {"f", "a double"}, {"l", "a list of doubles"}, {"s", "a struct of an interval"}}) {
+		auto column = answer.first;
+		same_answers("SELECT " + column + " AS x FROM eq WHERE k < 40 INTERSECT SELECT " + column +
+		                 " AS x FROM eq WHERE k > 700",
+		             1, "an INTERSECT of " + answer.second + " whose two inputs hold equal values that differ");
+	}
+	same_answers("SELECT variant_typeof(v) FROM (SELECT v FROM eq WHERE k < 40 INTERSECT SELECT v FROM eq WHERE k > 700)",
+	             1, "an INTERSECT of a variant whose two inputs hold equal values that differ");
+	same_answers("SELECT x.f AS a, y.f AS b FROM (SELECT DISTINCT f FROM eq WHERE k < 40) x JOIN "
+	             "(SELECT DISTINCT f FROM eq WHERE k > 700) y ON x.f = y.f",
+	             1, "two DISTINCTs of a double, other predicates");
+	same_answers("SELECT x.f AS a, y.f AS b, c FROM (SELECT f, count(*) c FROM eq WHERE k < 40 GROUP BY f) x JOIN "
+	             "(SELECT f, count(*) n FROM eq WHERE k > 700 GROUP BY f) y ON x.f = y.f",
+	             1, "two GROUP BYs on a double, other predicates");
+	auto twice = "SELECT x.f AS a, y.f AS b FROM (SELECT DISTINCT f FROM eq WHERE k < 40) x JOIN "
+	             "(SELECT DISTINCT f FROM eq WHERE k < 40) y ON x.f = y.f";
+	Expect(ShapesOf(con, twice) == Shapes {{2, true, "grouped"}}, "the same DISTINCT of a double twice: grouped blocks");
+	same_answers(twice, 1, "the same DISTINCT of a double twice");
+
 	// D4 over casts: a cast raises only when DuckDB bound it able to fail (its error mode, from BoundCastCanThrow).
 	// DuckDB's BETWEEN binder casts a DECIMAL(7,2) column to DECIMAL(12,2) against integer bounds, a widening cast,
 	// so blocks whose BETWEENs differ share.

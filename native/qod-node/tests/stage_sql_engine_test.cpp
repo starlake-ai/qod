@@ -429,6 +429,43 @@ std::string WholeUnderGather(const Planned &p, int64_t aggregate, int64_t tasks,
 	return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
 }
 
+//! Each input of the plan's lowest set operation, a GROUP BY with no call, partial in a stage of three tasks cut on
+//! `table`'s k: hashed on `keys` (each a column's position and type) into a stage of two tasks running the inputs'
+//! finals, the set operation and everything above it up to the order, gathered into the order; with no `keys`,
+//! gathered into the last stage, which runs all of that.
+std::string SplitSetInputs(const Planned &p, const std::string &table,
+                           const std::vector<std::pair<size_t, std::string>> &keys) {
+	auto set = p.Of("set_operation")[0];
+	std::vector<StageSpec> stages;
+	std::vector<ExchangeSpec> exchanges;
+	std::set<std::pair<int64_t, int64_t>> cuts;
+	std::map<int64_t, std::string> finals;
+	std::vector<std::vector<int64_t>> inputs;
+	for (auto input : p.Op(set).children) {
+		auto id = static_cast<int64_t>(stages.size());
+		stages.push_back({input, 3, p.Under(input, {}), {{input, "partial"}},
+		                  {Cut(p.GetUnder(input, table), "k", {300, 700})}, {}, {id}});
+		std::vector<std::pair<int64_t, std::string>> columns;
+		for (auto &key : keys) {
+			columns.push_back({p.Op(input).output[key.first], key.second});
+		}
+		exchanges.push_back({keys.empty() ? "gather" : "hash", id, columns, keys.empty() ? 1 : 2, {2}});
+		cuts.insert({input, 0});
+		finals[input] = "final";
+		inputs.push_back({id, input, 0});
+	}
+	if (keys.empty()) {
+		stages.push_back({p.root, 1, p.Under(p.root, cuts), finals, {}, inputs, {}});
+		return GraphJson(stages, exchanges);
+	}
+	auto order = p.Of("order")[0];
+	auto top = p.Op(order).children[0];
+	stages.push_back({top, 2, p.Under(top, cuts), finals, {}, inputs, {2}});
+	stages.push_back({p.root, 1, p.Under(p.root, {{order, 0}}), {}, {}, {{2, order, 0}}, {}});
+	exchanges.push_back({"gather", 2, {}, 1, {3}});
+	return GraphJson(stages, exchanges);
+}
+
 // ---- running ------------------------------------------------------------------------------------------
 
 struct Rendered {
@@ -852,6 +889,83 @@ int main() {
 	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
 	    true);
 
+	// A GROUP BY with no aggregate call, which a DISTINCT becomes in the facts (facts_plan.hpp): each task keeps its
+	// rows once per group and the final keeps them once over the tasks, the NULLs of n a group of their own.
+	Composes(
+	    node, "a split GROUP BY with no call, gathered", "SELECT g, n FROM t GROUP BY g, n ORDER BY g, n",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    true);
+	Composes(
+	    node, "a split GROUP BY with no call, hashed on its groups", "SELECT g, n FROM t GROUP BY g, n ORDER BY g, n",
+	    [](const Planned &p) {
+		    auto aggregate = p.Of("aggregate")[0];
+		    return SplitHashedUnderOrder(p, aggregate, Cut(p.Get("t"), "k", {300, 700}),
+		                                 {{p.Op(aggregate).output[0], "VARCHAR"}, {p.Op(aggregate).output[1], "BIGINT"}});
+	    },
+	    true);
+	Composes(
+	    node, "a split GROUP BY with no call, hashed on one of its groups",
+	    "SELECT g, n FROM t GROUP BY g, n ORDER BY g, n",
+	    [](const Planned &p) {
+		    auto aggregate = p.Of("aggregate")[0];
+		    return SplitHashedUnderOrder(p, aggregate, Cut(p.Get("t"), "k", {300, 700}),
+		                                 {{p.Op(aggregate).output[1], "BIGINT"}});
+	    },
+	    true);
+
+	// A DISTINCT and the inputs of an INTERSECT or an EXCEPT split the same way (facts_plan.cpp's GroupBeforeExchanges),
+	// over inputs that repeat rows and hold NULLs, which a set operation matches as equal values.
+	Composes(
+	    node, "a split distinct at the root", "SELECT DISTINCT g, n FROM t",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    false);
+	Composes(
+	    node, "a split distinct under a limit", "SELECT count(*) AS c FROM (SELECT DISTINCT g, n FROM t LIMIT 40) s",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    false);
+	Composes(
+	    node, "a split distinct over a distinct",
+	    "SELECT DISTINCT n FROM (SELECT DISTINCT g, n FROM t) s WHERE g <> 'g1' ORDER BY n",
+	    [](const Planned &p) { return SplitInTwo(p, p.Of("aggregate")[0], 3, Cut(p.Get("t"), "k", {300, 700})); },
+	    true);
+	Composes(
+	    node, "a split union", "SELECT n FROM (SELECT g, n FROM t UNION SELECT g, n FROM t) s ORDER BY n",
+	    [](const Planned &p) {
+		    auto aggregate = p.Of("aggregate")[0];
+		    auto set = p.Of("set_operation")[0];
+		    StageSpec scan {aggregate, 1, p.Under(aggregate, {}), {{aggregate, "partial"}},
+		                    {Whole(p.GetUnder(p.Op(set).children[0], "t")), Whole(p.GetUnder(p.Op(set).children[1], "t"))},
+		                    {}, {0}};
+		    StageSpec last {p.root, 1, p.Under(p.root, {{aggregate, 0}}), {{aggregate, "final"}}, {}, {{0, aggregate, 0}},
+		                    {}};
+		    return GraphJson({scan, last}, {{"gather", 0, {}, 1, {1}}});
+	    },
+	    true);
+	for (std::string op : {"INTERSECT", "EXCEPT"}) {
+		auto sql = "SELECT g, n FROM t WHERE k < 900 " + op +
+		           " SELECT g, n FROM t WHERE (n < 4 OR n IS NULL) AND g <> 'g1' ORDER BY 1, 2";
+		Composes(
+		    node, "a split " + op + ", its inputs gathered", sql,
+		    [](const Planned &p) { return SplitSetInputs(p, "t", {}); }, true);
+		Composes(
+		    node, "a split " + op + ", its inputs hashed on every column", sql,
+		    [](const Planned &p) { return SplitSetInputs(p, "t", {{0, "VARCHAR"}, {1, "BIGINT"}}); }, true);
+		Composes(
+		    node, "a split " + op + ", its inputs hashed on one column", sql,
+		    [](const Planned &p) { return SplitSetInputs(p, "t", {{1, "BIGINT"}}); }, true);
+		// An input that answers one column twice keeps both, as the set operation reads its inputs by position, and
+		// intervals that are equal but differ (30 days, a month) meet, the left input's own answered.
+		Composes(
+		    node, "a split " + op + " of one column twice",
+		    "SELECT n, n AS m FROM t " + op + " SELECT n, k % 4 FROM t WHERE n < 9 ORDER BY 1, 2",
+		    [](const Planned &p) { return SplitSetInputs(p, "t", {}); }, true);
+		Composes(
+		    node, "a split " + op + " of an INTERVAL",
+		    "SELECT to_days(30 * n::INTEGER) AS i FROM t " + op +
+		        " SELECT to_months(n::INTEGER) FROM t WHERE n < 4 OR n IS NULL ORDER BY 1",
+		    [](const Planned &p) { return SplitSetInputs(p, "t", {}); }, true);
+	}
+
 	// A top-n and a limit split: each task keeps limit + offset rows, the final applies the offset.
 	Composes(
 	    node, "a top-n split", "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 7 OFFSET 2",
@@ -1121,7 +1235,8 @@ int main() {
 	    node, "a hash key typed in lower case", "SELECT g, count(*) AS c FROM t GROUP BY g ORDER BY g",
 	    [](const Planned &p) { return HashedUnder(p, p.Of("aggregate")[0], "g", "varchar"); }, true);
 
-	// A window over a hash exchange on its partition, and a distinct over a hash exchange on its first column.
+	// A window over a hash exchange on its partition, and a distinct (a GROUP BY in the facts) whole over a hash
+	// exchange on its first column.
 	Composes(
 	    node, "a window",
 	    "SELECT k, g, row_number() OVER (PARTITION BY g ORDER BY k) AS rn, sum(v) OVER (PARTITION BY g) AS sv FROM t "
@@ -1130,7 +1245,7 @@ int main() {
 	Composes(
 	    node, "a distinct", "SELECT DISTINCT g, n % 3 AS m FROM t ORDER BY 1, 2",
 	    [](const Planned &p) {
-		    auto distinct = p.Of("distinct")[0];
+		    auto distinct = p.Of("aggregate")[0];
 		    auto child = p.Op(distinct).children[0];
 		    auto order = p.Of("order")[0];
 		    auto top = p.Op(order).children[0];
@@ -1451,7 +1566,7 @@ int main() {
 	Refused(
 	    node, "an exchange key outside its stage's columns", "SELECT DISTINCT g, n % 3 AS m FROM t ORDER BY 1, 2",
 	    [](const Planned &p) {
-		    auto distinct = p.Of("distinct")[0];
+		    auto distinct = p.Of("aggregate")[0];
 		    auto child = p.Op(distinct).children[0];
 		    auto order = p.Of("order")[0];
 		    auto top = p.Op(order).children[0];

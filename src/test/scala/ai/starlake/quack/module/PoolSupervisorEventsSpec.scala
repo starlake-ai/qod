@@ -1,5 +1,6 @@
 package ai.starlake.quack.module
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.{
   NodeSpec,
@@ -40,7 +41,7 @@ class PoolSupervisorEventsSpec extends AnyFlatSpec with Matchers:
         spec.poolKey,
         spec.role,
         "127.0.0.1",
-        21000 + nodes.size,
+        TestPorts.ofSlot(21000, spec.nodeId),
         "tok-" + spec.nodeId,
         Some(1L),
         None,

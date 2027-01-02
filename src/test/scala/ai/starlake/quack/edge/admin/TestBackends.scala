@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.admin
 
+import ai.starlake.quack.ondemand.runtime.testkit.TestPorts
 import ai.starlake.quack.model.{NodeSpec, PoolKey, RunningNode}
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import cats.effect.IO
@@ -22,7 +23,7 @@ object TestBackends:
         s.poolKey,
         s.role,
         "127.0.0.1",
-        21000 + n.size,
+        TestPorts.ofSlot(21000, s.nodeId),
         "tok",
         Some(1L),
         None,

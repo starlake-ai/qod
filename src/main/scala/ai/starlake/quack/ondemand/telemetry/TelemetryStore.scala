@@ -129,7 +129,7 @@ final case class StatementEvent(
     bytesRead: Option[Long] = None,
     /** What one node reads of those files, less the files the statement's key ranges drop: the
       * bytes of the columns it reads and of each file's footer, which a rate is learned over
-      * ([[ai.starlake.quack.split.ShapeStats]]); None on rows before 0080 and where `bytesRead` is
+      * ([[ai.starlake.quack.split.ShapeStats]]); None on rows before 0081 and where `bytesRead` is
       * None.
       */
     columnBytes: Option[Long] = None,
