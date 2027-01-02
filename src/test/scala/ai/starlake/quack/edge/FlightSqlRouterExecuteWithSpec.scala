@@ -157,6 +157,33 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
     out.toOption.get.close()
     fx.router.registry.list() shouldBe empty
 
+  it should "tell from the caller's answer whether a COMMIT a kill left alone still runs" in:
+    val fx                 = setup()
+    @volatile var finished = false
+    val answer             = new CommitOnClose:
+      def disarm(): Unit                   = ()
+      override def committedAtEnd: Boolean = finished
+      override def tryDisarm(): Boolean    = false
+    val send: FlightSqlRouter.NodeSend[CommitOnClose] =
+      (_, _, _, _, _, _) => IO.pure(NodeOutcome.Ok(answer, 1L, () => ()))
+    fx.router
+      .executeWith(
+        "c-commit",
+        "alice",
+        poolKey,
+        "INSERT INTO t VALUES (1)",
+        None,
+        send,
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live,
+        recordAs = None
+      )
+      .unsafeRunSync()
+    val id = fx.router.registry.list().head.id
+    fx.router.registry.kill(id) shouldBe None
+    fx.router.registry.isCommitting(id) shouldBe true
+    finished = true
+    fx.router.registry.isCommitting(id) shouldBe false
+
   it should "retry a transient failure on another node" in:
     val fx                                     = setup(nodeCount = 2)
     var calls                                  = List.empty[String]

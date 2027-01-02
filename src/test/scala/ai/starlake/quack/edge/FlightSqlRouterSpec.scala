@@ -2893,6 +2893,79 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     answer.close()
     router.registry.list() shouldBe Nil
 
+  it should "answer committing to a kill while its COMMIT runs, then already-completed" in:
+    val started          = new java.util.concurrent.CountDownLatch(1)
+    val release          = new java.util.concurrent.CountDownLatch(1)
+    val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, answer) = stampedWrite(
+      () => {
+        started.countDown()
+        release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        commits.incrementAndGet()
+        ()
+      },
+      "kill-answers-committing"
+    )
+    val id      = router.registry.list().head.id
+    val history = new StatementHistoryStore()
+    val kills   = stopHandlers(router, history)
+    def kill()  =
+      kills
+        .kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
+        .unsafeRunTimed(10.seconds)
+    @volatile var read = Option.empty[scala.util.Try[Unit]]
+    val reading        =
+      new Thread(() => read = Some(scala.util.Try(while answer.rows.loadNextBatch() do ())))
+    reading.start()
+    val during =
+      try
+        started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+        val status = kill()
+        // The kill did not wait for the COMMIT, and took nothing off the list.
+        commits.get() shouldBe 0
+        router.registry.list().map(_.id) shouldBe List(id)
+        history.snapshot(10) shouldBe Nil
+        status
+      finally release.countDown()
+    reading.join(5000)
+    read.map(_.isSuccess) shouldBe Some(true)
+    commits.get() shouldBe 1
+    kill() shouldBe Some(Right(KillStatementResponse("already-completed")))
+    answer.close()
+    router.registry.list() shouldBe Nil
+    commits.get() shouldBe 1
+    history.snapshot(10) shouldBe Nil
+    during shouldBe Some(Right(KillStatementResponse("committing")))
+
+  it should "answer already-completed to a kill once its COMMIT failed, before it is closed" in:
+    val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, answer) = stampedWrite(
+      () => {
+        commits.incrementAndGet()
+        throw new RuntimeException("Transaction conflict")
+      },
+      "kill-commit-failed"
+    )
+    val id      = router.registry.list().head.id
+    val history = new StatementHistoryStore()
+    // HA is off: with it on, an id that left the registry answers accepted.
+    val kills = new ai.starlake.quack.ondemand.api.ActiveStatementHandlers(
+      router.registry,
+      history,
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
+      new InMemoryControlPlaneStore(),
+      haEnabled = false
+    )
+    val read = scala.util.Try(while answer.rows.loadNextBatch() do ())
+    read.failed.toOption.map(_.getMessage).getOrElse("") should include("Transaction conflict")
+    kills
+      .kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync() shouldBe Right(KillStatementResponse("already-completed"))
+    history.snapshot(10) shouldBe Nil
+    answer.close()
+    commits.get() shouldBe 1
+    router.registry.list() shouldBe Nil
+
   it should "record no kill for a stamped write that committed and is not closed yet" in:
     val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
     val (router, answer) = stampedWrite(() => { commits.incrementAndGet(); () }, "kill-committed")

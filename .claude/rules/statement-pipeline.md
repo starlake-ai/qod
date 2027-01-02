@@ -46,7 +46,9 @@ that still produces (`finishStatement`'s `stop`): a client DISCONNECT, an expire
 a FETCH the node answered with an error, and the client's next statement, in a transaction too, which
 the node would abort all the same and which the new statement may never reach. Once ended there, a
 statement is out of reach of a kill and of its time limit, so `stop` is false only for one that is over
-(served in full, its COMMIT refused after that, a stamped write to commit now). A FETCH that names
+(served in full, its COMMIT refused after that, a stamped write to commit now). A stamped write whose
+COMMIT was taken is not stopped either, whatever ends the statement: it stays registered until that
+COMMIT ends, a kill answers `committing`, and the FETCH that sent it closes the link. A FETCH that names
 another statement or no batch, or that cannot be read, is answered by the door and leaves the
 statement as it is (`askedOf`): a node answers it with an error while the statement runs on. The
 others are written again for the node, which reads their fields in one order only. A PREPARE holds

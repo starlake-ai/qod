@@ -1792,7 +1792,7 @@ export interface ActiveStatementsResponse {
   statements: ActiveStatementInfo[];
 }
 export interface KillStatementRequest { id: string; }
-export interface KillStatementResponse { status: string; } // accepted | already-completed
+export interface KillStatementResponse { status: string; } // accepted | committing | already-completed
 
 // ----- History trends -----
 export interface TrendBucketEntry {
