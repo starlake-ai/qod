@@ -4690,7 +4690,9 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     out shouldBe a[Right[?, ?]]
     capturedSql() should include("table_name AS name")
     capturedSql() should include("NOT internal AND in_search_path(database_name, schema_name)")
-    capturedSql() should include("duckdb_tables() WHERE (lower(database_name) = 'memory'")
+    capturedSql() should include(
+      "duckdb_tables() WHERE schema_oid NOT IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NOT NULL) AND ((lower(database_name) = 'memory'"
+    )
 
   it should "deny a SHOW TABLES variant without ever reaching a node" in:
     val (router, capturedSql, _) = setupWithPolicies(metadataFilter = metaFilterOn)

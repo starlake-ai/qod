@@ -311,6 +311,11 @@
 
 ### Security
 
+- **A nested schema's tables no longer show in a user's listings.** DuckDB lists a schema nested in
+  another one (DuckLake 1.1) under its last name alone, so a user with a grant on `main` saw the table,
+  column and view names, the comments and the view text of every nested `main`, in `SHOW TABLES`,
+  `information_schema` and the `duckdb_*` catalog functions. The listings showed
+  no rows. Superusers and holders of `ALL` on `*.*.*` still see nested schemas.
 - **A view can no longer pass on an unfiltered catalog listing.** `duckdb_tables()`,
   `duckdb_columns()`, `duckdb_views()` and `duckdb_schemas()` are filtered to the user's grants where
   the statement itself calls them, but not in a view's body. So whoever could read such a view got

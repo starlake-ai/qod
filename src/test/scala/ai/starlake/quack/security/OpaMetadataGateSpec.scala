@@ -62,13 +62,13 @@ class OpaMetadataGateSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     withBoot { (h, seen) =>
       query(h, bob, "SELECT * FROM information_schema.tables")
       wm.verify(0, statementCalls)
-      val forwarded = seen.asScala.toList.filter(_.contains("information_schema"))
+      val forwarded = seen.asScala.toList.filter(_.contains("duckdb_tables()"))
       forwarded should not be empty
       // The filter replaced the bare reference with a derived table narrowed to the system
       // rows (bob holds no grant), pinned to the system catalog.
       forwarded.foreach { sql =>
         sql should include(
-          "FROM information_schema.tables WHERE (table_catalog = 'system' AND " +
+          ") \"tables\" WHERE (table_catalog = 'system' AND " +
             "table_schema IN ('information_schema', 'pg_catalog'))"
         )
       }
@@ -80,7 +80,7 @@ class OpaMetadataGateSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     stubStatement(wm, deny("the gateway must not ask"))
     withBoot { (h, seen) =>
       query(h, bob, "SELECT * FROM information_schema.tables")
-      val forwarded = seen.asScala.toList.filter(_.contains("information_schema"))
+      val forwarded = seen.asScala.toList.filter(_.contains("duckdb_tables()"))
       forwarded should not be empty
       forwarded.foreach { sql =>
         sql should include("CASE WHEN true THEN NULL ELSE TABLE_COMMENT END AS TABLE_COMMENT")
