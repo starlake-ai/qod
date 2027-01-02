@@ -210,6 +210,16 @@
   the manager that stopped the statement. A load that was killed could read `ok` there. The stored
   history, and the audit sink when one is set, now get it too, beside the statement's own row. Usage
   is unchanged: it counts a stopped statement once, by its own row (#630).
+- **On the native Quack front door, a kill or a time limit ends the client's transaction at once.**
+  A kill from another replica, the statement time limit, or a node slow to answer the interrupt
+  left a gap in which the client's next statements still ran in the transaction and could be
+  committed. The session is now fenced before the statement is recorded `killed` or `timeout`. A
+  client's `COMMIT` on its way to the node is left to finish: it is not recorded, and a kill
+  answers `already-completed`. One case is left as it was: a statement stopped just as the node has
+  worked out a computed file location can leave the transaction open, and its `COMMIT` goes through.
+  A batch that holds a `COMMIT` or a `ROLLBACK` (`COMMIT; SELECT ...`) and is stopped inside a
+  transaction may have been kept in part. The client now reads that the outcome is unknown, and
+  every later statement is refused until it sends a `ROLLBACK`.
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
 - **A UNION value that is a list, a struct, a map or a decimal is answered as it is.** On the REST

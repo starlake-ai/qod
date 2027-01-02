@@ -39,7 +39,8 @@ final case class ActiveStatement(
   * A stop has two halves. The fence runs inside [[kill]] and [[takeOverdue]], before they return,
   * and never blocks: it marks the answer stopped and disarms a stamped write's COMMIT. The cancel
   * handle talks to the node and may run later. A fence that answers false (the COMMIT was already
-  * taken) leaves the statement registered: it is neither killed nor timed out.
+  * taken) leaves the statement registered: it is neither killed nor timed out. A `guard` given to
+  * [[register]] is a fence that stays whatever handle is attached later.
   *
   * An entry may hold its statement's deadline: [[takeOverdue]] (a sweep `Main` runs every second)
   * removes the entries past theirs and hands their handles to the sweep, which runs each as
@@ -53,6 +54,7 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
   private final case class Entry(
       info: ActiveStatement,
       handle: AtomicReference[Handle],
+      guard: () => Boolean,
       deadline: Option[Instant]
   )
 
@@ -67,7 +69,8 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
   /** Register a statement about to be sent to a node; returns its minted id. `deadline` is when
     * [[expire]] kills it, none for a statement with no limit. An entry not `listed` (a schema
     * probe, a preview read) stays out of [[list]] but is killed, expired and revoked like any
-    * other.
+    * other. `guard`, handed the statement's id, runs before every stop's own fence, must not block
+    * either, and answers false to leave the statement registered.
     */
   def register(
       user: String,
@@ -79,14 +82,15 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
       now: Instant = Instant.now(),
       deadline: Option[Instant] = None,
       listed: Boolean = true,
-      tenantDb: Option[String] = None
+      tenantDb: Option[String] = None,
+      guard: String => Boolean = _ => true
   ): String =
     val id      = UUID.randomUUID().toString
     val preview = if sql.length <= sqlPreviewChars then sql else sql.take(sqlPreviewChars) + "…"
     val info    =
       ActiveStatement(id, user, tenant, pool, nodeId, preview, now, patId, listed, tenantDb)
     val handle = Handle(() => true, () => ())
-    entries.put(id, Entry(info, new AtomicReference(handle), deadline))
+    entries.put(id, Entry(info, new AtomicReference(handle), () => guard(id), deadline))
     id
 
   /** Swap in the real cancel handle once the node starts streaming, with its `fence`, which must
@@ -97,14 +101,14 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     // goes on under the new one.
     entries.get(id).foreach(e => e.synchronized(e.handle.set(Handle(fence, cancel))))
 
-  /** Fences `id` and removes it, with its cancel handle; None when it is gone or its fence says to
-    * leave it.
+  /** Fences `id` and removes it, with its cancel handle; None when it is gone or its guard or fence
+    * says to leave it.
     */
   private def take(id: String): Option[(ActiveStatement, () => Unit)] =
     entries.get(id).flatMap { e =>
       e.synchronized {
         val handle = e.handle.get()
-        if entries.contains(id) && handle.fence() then
+        if entries.contains(id) && e.guard() && handle.fence() then
           entries.remove(id)
           Some((e.info, handle.cancel))
         else None

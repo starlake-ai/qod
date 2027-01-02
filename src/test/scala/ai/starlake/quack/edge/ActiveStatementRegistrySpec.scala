@@ -263,3 +263,29 @@ class ActiveStatementRegistrySpec extends AnyFlatSpec with Matchers:
     expired.takeOverdue(now) should have size 1
     val (left, leftId) = fencedAsItEnds { (r, id) => r.leave(id); () }
     left.kill(leftId).map(_.id) shouldBe Some(leftId)
+
+  "a guard" should "hold whatever handle is attached, and fence and record as one step" in:
+    val r              = new ActiveStatementRegistry()
+    var allow          = false
+    var ending: Thread = null
+    val id             = r.register(
+      "u1",
+      "t",
+      "p",
+      "n1",
+      "INSERT",
+      guard = id => {
+        // The statement ending by itself as it is stopped.
+        if allow then
+          ending = new Thread(() => r.deregister(id))
+          ending.start()
+          ending.join(200)
+        allow
+      }
+    )
+    r.attachCancel(id, () => ())
+    r.kill(id) shouldBe None
+    r.isRegistered(id) shouldBe true
+    allow = true
+    r.kill(id) shouldBe defined
+    ending.join(5000)
